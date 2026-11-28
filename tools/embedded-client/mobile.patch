@@ -25165,7 +25165,7 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +    assert_eq!(peers.matched_blocks().read().await.len(), 1);
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
-index db9e610e8efe9f2330c4ce4a475e002b24399f2d..02084c43db094e2a49cbe28cd3fce2df064d5537 100644
+index db9e610e8efe9f2330c4ce4a475e002b24399f2d..e554f75183ff90c445dc5912fa89202791eafc12 100644
 --- a/light-client-lib/src/tests/storage.rs
 +++ b/light-client-lib/src/tests/storage.rs
 @@ -3,6 +3,348 @@ use ckb_types::packed::Script;
@@ -25517,7 +25517,7 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..02084c43db094e2a49cbe28cd3fce2df
  #[test]
  fn test_forget_update_min_filtred_number() {
      let (storage, _tmp_dir) = new_storage("forget_update_min_filtred_block");
-@@ -24,3 +366,1402 @@ fn test_forget_update_min_filtred_number() {
+@@ -24,3 +366,1426 @@ fn test_forget_update_min_filtred_number() {
      );
      assert_eq!(storage.get_min_filtered_block_number(), 33);
  }
@@ -26919,6 +26919,30 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..02084c43db094e2a49cbe28cd3fce2df
 +        StorageBackend::get(&store, marker).unwrap().is_none(),
 +        "a registration clears it"
 +    );
++}
++
++/// P7: a user who picks Full history after the upgrade registers from 0; the
++/// floor drops to genesis and the script rescans from there.
++#[test]
++fn format_2_upgrade_then_full_history_registration_rescans_from_genesis() {
++    use crate::storage::scan::{ScanIdentity, ScanStorage};
++    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
++    let (store, _dir, script) = format_2_store("format2-full");
++    store.prepare_scoped_scans().unwrap();
++
++    store.update_filter_scripts(
++        vec![ScriptStatus {
++            script: script.clone(),
++            script_type: ScriptType::Lock,
++            block_number: 0,
++        }],
++        SetScriptsCommand::Partial,
++    );
++
++    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
++    let state = store.scan_state(&id).unwrap().unwrap();
++    assert_eq!(state.floor, 0, "floor drops to genesis");
++    assert_eq!(state.settled, 0, "rescans from genesis");
 +}
 diff --git a/light-client-lib/src/tests/utils/chain.rs b/light-client-lib/src/tests/utils/chain.rs
 index fd4a593481bf888d5d2c3a63f721914a1ac5af84..5f0740b2d8f007faca06db36c3aaacb534e1351c 100644

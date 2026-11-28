@@ -2,7 +2,7 @@
   "upstream_repository": "nervosnetwork/ckb-light-client",
   "upstream_commit": "9ce5fc6507ce1379dd8bd4b947426078bb2062e8",
   "archive_sha256": "24cb4a3043a96b42de717e8db4f60dcc6b5b2056265102960a97a9a3cad85f0f",
-  "mobile_patch_sha256": "092144b6946debac82a6700e0b92cce64683231956743fc12d2019e028d9a881",
+  "mobile_patch_sha256": "b8a6dbb345e680a10b1682e0de9f34770bfc276aa439ced595d26156c370c180",
   "upstream_files": {
     ".github/codecov.yaml": "35efb16290fe39a272f173155117104119f4de0d46725bf21a4fcb201f873abe",
     ".github/workflows/ci.yaml": "28eb6793d401496217141e70079ad646d23766aadd16e8ea63a63f813eef3399",
@@ -218,7 +218,7 @@
     "light-client-lib/src/tests/protocols/synchronizer.rs": "8662f4a57222928cc9c62d761fad711397f356f241233245ea4880fb5c36cd21",
     "light-client-lib/src/tests/specs/cells/always_success": "ec795a637fad8d6d2a04ea2d1a93e5cb77a45a499952ecd0dc2088a23f3fe710",
     "light-client-lib/src/tests/specs/dummy_pow.toml": "4197628a474576bff2d07ad41902749e4798616a61e3fd4bfe65521c08f06fff",
-    "light-client-lib/src/tests/storage.rs": "82db187fb567a10c6556e73fe2d92f0deecb10d4f87f86cdfc8d923b17a66b90",
+    "light-client-lib/src/tests/storage.rs": "a37b81d83f48de2c63bddf829740a47246a676219e875d14008f100a045ba4f0",
     "light-client-lib/src/tests/utils/chain.rs": "d43c78784a29adee764cbbae76e2bc6a5be4766c2ddff1be56c3d3921fc686a2",
     "light-client-lib/src/tests/utils/mod.rs": "7bf635c97a8810f5139946ac6b0a8e902d248203913441dd04453cca519c7a58",
     "light-client-lib/src/tests/utils/network_context.rs": "56da4217dacdc6ff49a3e9209d01134b2b6be81747428f9413e7aea343b2935e",

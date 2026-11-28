@@ -1765,3 +1765,27 @@ fn format_2_script_without_registration_is_marked_unseeded() {
         "a registration clears it"
     );
 }
+
+/// P7: a user who picks Full history after the upgrade registers from 0; the
+/// floor drops to genesis and the script rescans from there.
+#[test]
+fn format_2_upgrade_then_full_history_registration_rescans_from_genesis() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
+    let (store, _dir, script) = format_2_store("format2-full");
+    store.prepare_scoped_scans().unwrap();
+
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: script.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 0,
+        }],
+        SetScriptsCommand::Partial,
+    );
+
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!(state.floor, 0, "floor drops to genesis");
+    assert_eq!(state.settled, 0, "rescans from genesis");
+}
