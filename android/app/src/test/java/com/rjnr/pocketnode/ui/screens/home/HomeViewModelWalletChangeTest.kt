@@ -126,7 +126,7 @@ class HomeViewModelWalletChangeTest {
         coEvery { nodeLifecycle.awaitNodeReady() } returns true
         val startupReachedNode = CompletableDeferred<Unit>()
         coEvery { nodeLifecycle.initializeNode(any(), any()) } answers { startupReachedNode.complete(Unit) }
-        coEvery { upgradeRescan.offer(any(), any(), any(), any()) } returns null
+        coEvery { upgradeRescan.shouldOffer(any(), any(), any(), any()) } returns false
         val coordinator = mockk<SyncCoordinator>(relaxed = true)
         every { coordinator.registeredActiveWalletId } returns null
         val syncEngine = mockk<SyncEngine>(relaxed = true)
@@ -230,34 +230,52 @@ class HomeViewModelWalletChangeTest {
         |"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0",
         |"dao":"0x0","nonce":"0x0"}""".trimMargin()
 
-    /** 1.8.7.1: the banner's Scan is the CUSTOM resync from the offered block. */
+    /** 1.8.7.1: the banner's Scan is the full-history resync. */
     @Test
-    fun `upgrade scan banner action resyncs the wallet with CUSTOM from the offered block`() {
+    fun `upgrade scan banner action resyncs the wallet from full history`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
-        coEvery { upgradeRescan.offer("A", NetworkType.TESTNET, 0x2000L, 0x1000L) } returns 4_242L
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, 0x2000L, 0x1000L) } returns true
         val vm = newViewModel()
         vm.started()
-        settle { vm.uiState.value.upgradeRescanFromBlock == 4_242L }
+        settle { vm.uiState.value.showUpgradeRescanBanner }
         vm.startUpgradeRescan()
-        assertEquals(null, vm.uiState.value.upgradeRescanFromBlock)
+        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
         settle {
             runCatching {
-                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.CUSTOM, 4_242L) }
+                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.FULL_HISTORY) }
             }.isSuccess
         }
-        assertEquals(SyncMode.CUSTOM, vm.uiState.value.currentSyncMode)
-        assertEquals(4_242L, vm.uiState.value.savedCustomBlockHeight)
+        assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)
+    }
+
+    /** #631 review: a lookup that finishes after "Not now" must not bring the banner back. */
+    @Test
+    fun `upgrade scan lookup that finishes after not now is discarded`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } coAnswers {
+            entered.complete(Unit)
+            release.await()
+            true
+        }
+        val vm = newViewModel()
+        settle { entered.isCompleted }
+        vm.dismissUpgradeRescan()
+        release.complete(Unit)
+        settle()
+        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
     }
 
     @Test
     fun `upgrade scan banner not now hides it for this launch`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
-        coEvery { upgradeRescan.offer("A", NetworkType.TESTNET, any(), any()) } returns 4_242L
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
         val vm = newViewModel()
         vm.started()
-        settle { vm.uiState.value.upgradeRescanFromBlock == 4_242L }
+        settle { vm.uiState.value.showUpgradeRescanBanner }
         vm.dismissUpgradeRescan()
-        assertEquals(null, vm.uiState.value.upgradeRescanFromBlock)
+        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
         io.mockk.verify { upgradeRescan.dismissForLaunch("A", NetworkType.TESTNET) }
     }
 

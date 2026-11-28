@@ -579,7 +579,7 @@
     <string name="sync_stall_banner_action_switch_recent">Use Recent</string>
     <string name="sync_stall_banner_action_dismiss">Dismiss</string>
     <string name="upgrade_rescan_banner_title">Some older transactions are hidden</string>
-    <string name="upgrade_rescan_banner_body">Some of your older transactions are not shown after the last update. Scan from block %1$s to bring them back. Your funds are safe.</string>
+    <string name="upgrade_rescan_banner_body">Some of your older transactions are not shown after the last update. Scan your full history to bring them back. This can take a while. Your funds are safe.</string>
     <string name="upgrade_rescan_banner_action_scan">Scan</string>
     <string name="upgrade_rescan_banner_action_dismiss">Not now</string>
     <string name="gap_limit_banner_title">Funds may be on other addresses</string>

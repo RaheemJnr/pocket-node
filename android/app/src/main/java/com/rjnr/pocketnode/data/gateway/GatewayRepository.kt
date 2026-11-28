@@ -841,33 +841,33 @@ class GatewayRepository @Inject constructor(
                 )
             }
         }.onSuccess {
-            upgradeRescan?.recordResync(walletId, network, syncMode, customBlockHeight)
+            upgradeRescan?.recordResync(walletId, network, syncMode)
         }
     }
 
     /**
-     * 1.8.7.1: the block Home offers to scan from for the active wallet when
-     * the 1.8.6 -> 1.8.7 upgrade left older history out of its scan range,
-     * or null. Read-only: the scan itself only starts from the banner, through
-     * [resyncAccount] with CUSTOM. See [UpgradeRescanAdvisor].
+     * 1.8.7.1: true when Home should offer a full-history scan for the active
+     * wallet because the 1.8.6 -> 1.8.7 upgrade left older history out of its
+     * scan range. Read-only: the scan only starts from the banner, through
+     * [resyncAccount]. See [UpgradeRescanAdvisor].
      */
-    suspend fun upgradeRescanOffer(): Long? {
-        val advisor = upgradeRescan ?: return null
+    suspend fun upgradeRescanOffer(): Boolean {
+        val advisor = upgradeRescan ?: return false
         val walletId = activeWalletId
         val network = currentNetwork
         return try {
             withContext(Dispatchers.IO) {
                 val tip = lightClient.getTipHeader()?.let { json.decodeFromString<JniHeaderView>(it) }
-                    ?: return@withContext null
-                val number = tip.number.removePrefix("0x").toLongOrNull(16) ?: return@withContext null
-                val timestampMs = tip.timestamp.removePrefix("0x").toLongOrNull(16) ?: return@withContext null
-                advisor.offer(walletId, network, number, timestampMs)
+                    ?: return@withContext false
+                val number = tip.number.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
+                val timestampMs = tip.timestamp.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
+                advisor.shouldOffer(walletId, network, number, timestampMs)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.w(TAG, "upgradeRescanOffer failed", e)
-            null
+            false
         }
     }
 

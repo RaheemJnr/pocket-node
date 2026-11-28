@@ -723,11 +723,10 @@ fun HomeScreenUI(
             }
 
             // 1.8.7.1: older history the 1.8.6 -> 1.8.7 upgrade left out of
-            // this wallet's scan range. One tap starts a CUSTOM resync.
-            uiState.upgradeRescanFromBlock?.let { fromBlock ->
+            // this wallet's scan range. One tap starts a full-history resync.
+            if (uiState.showUpgradeRescanBanner) {
                 item {
                     UpgradeRescanBanner(
-                        fromBlock = fromBlock,
                         onScan = onUpgradeRescan,
                         onDismiss = onUpgradeRescanDismiss,
                     )

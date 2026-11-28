@@ -115,32 +115,6 @@ class UpgradeRescanTest {
         assertEquals(4_000L, ownStartSavedBlock(4_000L, SyncMode.RECENT))
     }
 
-    // ---- Pure: part A estimate ----
-
-    @Test fun `estimate from a block hint keeps the margin and never exceeds the oldest hint`() {
-        val start = estimateUpgradeRescanStart(1_000_000L, 0L, null, listOf(700_000L, 600_000L), SyncMode.NEW_WALLET)
-        assertEquals(600_000L - UPGRADE_RESCAN_MARGIN_BLOCKS, start)
-        assertTrue(start!! <= 600_000L - 10_000L)
-    }
-
-    @Test fun `estimate from a timestamp errs low and subtracts the recent window`() {
-        val tipTs = 1_000_000_000_000L
-        val day = 86_400_000L
-        val fromTime = estimateUpgradeRescanStart(2_000_000L, tipTs, tipTs - day, emptyList(), SyncMode.NEW_WALLET)
-        // 6 s blocks: one day is 14,400 blocks, a real day (8 to 13 s) is fewer.
-        assertEquals(2_000_000L - 14_400L - 10_000L, fromTime)
-        val recent = estimateUpgradeRescanStart(2_000_000L, tipTs, tipTs - day, emptyList(), SyncMode.RECENT)
-        assertEquals(fromTime!! - RECENT_WINDOW_BLOCKS, recent)
-        // A hint below the time estimate wins: never above the oldest row.
-        assertEquals(50_000L - 10_000L, estimateUpgradeRescanStart(2_000_000L, tipTs, tipTs - day, listOf(50_000L), SyncMode.NEW_WALLET))
-    }
-
-    @Test fun `estimate floors at zero and is null without evidence`() {
-        assertEquals(0L, estimateUpgradeRescanStart(1_000_000L, 0L, null, listOf(5_000L), SyncMode.NEW_WALLET))
-        assertEquals(0L, conservativeBlockAt(100L, 10_000_000L, 0L))
-        assertNull(estimateUpgradeRescanStart(1_000_000L, 1L, null, emptyList(), SyncMode.NEW_WALLET))
-    }
-
     // ---- Part B: handoff keeps each wallet's own start ----
 
     /** DB as 1.8.6 left it (schema 20 after the Room migrations): no applied generation. */
@@ -247,33 +221,30 @@ class UpgradeRescanTest {
     private val tipTs = 1_800_000_000_000L
     private val day = 86_400_000L
 
-    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs).apply { installTimeMs = { null } }
+    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs)
+    private suspend fun offered() = advisor().shouldOffer("w", NetworkType.TESTNET, tip, tipTs)
 
     /** What the 1.8.7 reconcile plus a NEW_WALLET restart at the tip leave behind. */
     private suspend fun seed187(mode: SyncMode = SyncMode.NEW_WALLET) {
         wallet("w", "aa", mode, createdAt = tipTs - 90 * day)
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
-        tx("old", "w", 0, status = "UNVERIFIED")
-    }
-
-    @Test fun `affected wallet gets an offer below its registered start`() = runTest {
-        seed187()
-        val offer = advisor().offer("w", NetworkType.TESTNET, tip, tipTs)
-        val expected = conservativeBlockAt(tip, tipTs, tipTs - 90 * day) - UPGRADE_RESCAN_MARGIN_BLOCKS
-        assertEquals(expected, offer)
-        assertEquals(expected, UpgradeRescanFlags(context).offered("w", "TESTNET"))
+        tx("old", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
     }
 
     @Test fun `NEW_WALLET restarted at the tip with older unverified rows gets the banner`() = runTest {
         seed187()
-        tx("older", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
-        assertTrue(advisor().offer("w", NetworkType.TESTNET, tip, tipTs) != null)
+        assertTrue(offered())
+    }
+
+    @Test fun `RECENT wallet with rows left below its window gets the banner`() = runTest {
+        seed187(SyncMode.RECENT)
+        assertTrue(offered())
     }
 
     @Test fun `completed full history rescan with a leftover unverified row gets no banner`() = runTest {
         seed187(SyncMode.FULL_HISTORY)
         // Synced from 0; the row is stale (e.g. no longer on chain), not hidden.
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(offered())
     }
 
     @Test fun `custom start that covered the rows gets no banner, one above them does`() = runTest {
@@ -282,9 +253,9 @@ class UpgradeRescanTest {
         // Last written by 1.8.6 five days ago: its block is at most ~14,400 below the tip.
         tx("old", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 5 * day)
         heights["w"] = tip - 1_000_000L
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(offered())
         heights["w"] = tip - 100L
-        assertTrue(advisor().offer("w", NetworkType.TESTNET, tip, tipTs) != null)
+        assertTrue(offered())
     }
 
     @Test fun `leftover rule per mode`() {
@@ -292,50 +263,42 @@ class UpgradeRescanTest {
         assertTrue(leftoverBelowStart(SyncMode.NEW_WALLET, null, emptyList(), emptyList(), tip, tipTs))
         assertTrue(leftoverBelowStart(SyncMode.CUSTOM, 5_000L, emptyList(), listOf(4_000L), tip, tipTs))
         assertFalse(leftoverBelowStart(SyncMode.CUSTOM, 5_000L, emptyList(), listOf(6_000L), tip, tipTs))
-        assertTrue(optimisticBlockAt(tip, tipTs, tipTs - day) >= conservativeBlockAt(tip, tipTs, tipTs - day))
+        // 30 s blocks: one day back is at most 2,880 blocks below the tip.
+        assertEquals(tip - 2_880L, optimisticBlockAt(tip, tipTs, tipTs - day))
     }
 
     @Test fun `fresh install is never offered a scan`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET, createdAt = tipTs - day)
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
         tx("new", "w", tip - 10)
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
-    }
-
-    @Test fun `full history wallet is never offered a scan`() = runTest {
-        seed187(SyncMode.FULL_HISTORY)
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(offered())
     }
 
     @Test fun `no offer while the scan is still catching up`() = runTest {
         seed187()
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(offered())
     }
 
     @Test fun `done flag and not now both hide the offer`() = runTest {
         seed187()
         val advisor = advisor()
         advisor.dismissForLaunch("w", NetworkType.TESTNET)
-        assertNull(advisor.offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
         // A new launch (new advisor) offers again until the flag is set.
-        assertTrue(advisor().offer("w", NetworkType.TESTNET, tip, tipTs) != null)
+        assertTrue(offered())
         UpgradeRescanFlags(context).markDone("w", "TESTNET")
-        assertNull(advisor().offer("w", NetworkType.TESTNET, tip, tipTs))
+        assertFalse(offered())
     }
 
-    @Test fun `done flag is set by a covering resync only`() = runTest {
+    @Test fun `only a landed full history resync sets the done flag`() = runTest {
         seed187()
         val advisor = advisor()
-        val offered = advisor.offer("w", NetworkType.TESTNET, tip, tipTs)!!
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM, offered + 1)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.RECENT)
         assertFalse(advisor.isDone("w", NetworkType.TESTNET))
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.RECENT, null)
-        assertFalse(advisor.isDone("w", NetworkType.TESTNET))
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM, offered)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.FULL_HISTORY)
         assertTrue(advisor.isDone("w", NetworkType.TESTNET))
-        context.getSharedPreferences(UpgradeRescanFlags.PREFS, Context.MODE_PRIVATE).edit().clear().commit()
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.FULL_HISTORY, null)
-        assertTrue(advisor.isDone("w", NetworkType.TESTNET))
+        assertFalse(offered())
     }
 }

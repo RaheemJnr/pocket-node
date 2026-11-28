@@ -594,8 +594,14 @@ class HomeViewModel @Inject constructor(
                 }
             // 1.8.7.1: older history the 1.8.6 -> 1.8.7 upgrade left outside
             // this wallet's scan range. An offer only, never an automatic scan.
-            val upgradeRescanFrom = repository.upgradeRescanOffer()
-            _uiState.update { it.copy(upgradeRescanFromBlock = upgradeRescanFrom) }
+            // A wallet switch, "Not now" or "Scan" while the lookup runs
+            // supersedes it: its result belongs to the old state (#631 review).
+            val generation = upgradeRescanGeneration
+            val wallet = _uiState.value.walletInfo
+            val offer = repository.upgradeRescanOffer()
+            if (generation == upgradeRescanGeneration && wallet == _uiState.value.walletInfo) {
+                _uiState.update { it.copy(showUpgradeRescanBanner = offer) }
+            }
         } finally {
             txRefreshMutex.unlock()
         }
@@ -765,6 +771,7 @@ class HomeViewModel @Inject constructor(
      * wallet; recompute them for the new one, as [switchWallet] does.
      */
     private fun onWalletChangedExternally() {
+        upgradeRescanGeneration++
         syncStallDetector.reset()
         stallBannerDismissed = false
         _uiState.update {
@@ -772,7 +779,7 @@ class HomeViewModel @Inject constructor(
                 showSyncStallBanner = false,
                 syncStallMinutes = 0L,
                 showGapLimitBanner = false,
-                upgradeRescanFromBlock = null,
+                showUpgradeRescanBanner = false,
                 transactions = emptyList(),
                 currentSyncMode = repository.getSavedSyncMode(),
                 savedCustomBlockHeight = repository.getSavedCustomBlockHeight(),
@@ -792,10 +799,11 @@ class HomeViewModel @Inject constructor(
     fun switchWallet(walletId: String) {
         viewModelScope.launch {
             ownSwitchInFlight = true
+            upgradeRescanGeneration++
             try {
                 syncStallDetector.reset()
                 stallBannerDismissed = false
-                _uiState.update { it.copy(isSwitchingWallet = true, showSyncStallBanner = false, syncStallMinutes = 0L, showGapLimitBanner = false, upgradeRescanFromBlock = null) }
+                _uiState.update { it.copy(isSwitchingWallet = true, showSyncStallBanner = false, syncStallMinutes = 0L, showGapLimitBanner = false, showUpgradeRescanBanner = false) }
                 walletRepository.switchActiveWallet(walletId)
                 val wallet = walletRepository.getById(walletId) ?: return@launch
                 repository.onActiveWalletChanged(wallet)
@@ -996,21 +1004,27 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(showSyncStallBanner = false) }
     }
 
+    // 1.8.7.1: bumped whenever an in-flight upgrade-scan lookup goes stale
+    // (wallet switch, "Not now", "Scan"). Main-thread only (viewModelScope).
+    private var upgradeRescanGeneration = 0L
+
     /** 1.8.7.1 upgrade-scan banner, "Not now": hidden until the next launch. */
     fun dismissUpgradeRescan() {
+        upgradeRescanGeneration++
         repository.dismissUpgradeRescan()
-        _uiState.update { it.copy(upgradeRescanFromBlock = null) }
+        _uiState.update { it.copy(showUpgradeRescanBanner = false) }
     }
 
     /**
-     * 1.8.7.1 upgrade-scan banner, "Scan": the same CUSTOM resync the sync
-     * options sheet runs. The done flag is written by the repository once
-     * the resync lands.
+     * 1.8.7.1 upgrade-scan banner, "Scan": the same full-history resync the
+     * sync options sheet runs. The repository writes the done flag once the
+     * resync lands.
      */
     fun startUpgradeRescan() {
-        val fromBlock = _uiState.value.upgradeRescanFromBlock ?: return
-        _uiState.update { it.copy(upgradeRescanFromBlock = null) }
-        changeSyncMode(SyncMode.CUSTOM, fromBlock)
+        if (!_uiState.value.showUpgradeRescanBanner) return
+        upgradeRescanGeneration++
+        _uiState.update { it.copy(showUpgradeRescanBanner = false) }
+        changeSyncMode(SyncMode.FULL_HISTORY)
     }
 
     /** #382 banner: per-wallet permanent dismissal; the Tier 2 deep scan will re-surface via its own flow. */
@@ -1333,8 +1347,8 @@ data class HomeUiState(
     val showBgSyncStalePill: Boolean = false,
     // #382: history shows change that left to addresses this app never derived
     val showGapLimitBanner: Boolean = false,
-    /** 1.8.7.1: block the upgrade-scan banner offers to scan from; null hides it. */
-    val upgradeRescanFromBlock: Long? = null,
+    /** 1.8.7.1: offer a full-history scan for history the 1.8.7 upgrade hid. */
+    val showUpgradeRescanBanner: Boolean = false,
     // #382 Tier 2: chain-axis scan state for the active wallet
     val gapLimitScanAvailable: Boolean = false,
     val gapLimitScanning: Boolean = false,
