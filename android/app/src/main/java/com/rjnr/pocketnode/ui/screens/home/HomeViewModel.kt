@@ -672,7 +672,10 @@ class HomeViewModel @Inject constructor(
             repository.resyncAccount(syncMode, customBlockHeight)
                 .onSuccess {
                     logger.d(TAG, "Resync initiated successfully")
-                    _uiState.update { it.copy(isLoading = false) }
+                    // A landed resync may have set the upgrade-scan done flag;
+                    // an offer looked up before it is stale (#631 review).
+                    upgradeRescanGeneration++
+                    _uiState.update { it.copy(isLoading = false, showUpgradeRescanBanner = false) }
                     checkSyncStatusAndRefresh()
                 }
                 .onFailure { error ->
