@@ -37,6 +37,10 @@ class HistoryRecoveryContractTest {
         for (wallet in listOf("active", "inactive")) db.syncProgressDao().upsert(SyncProgressEntity(wallet, "MAINNET", 12_000_000, 17_000_000, 1))
         db.historyRecovery().prepare("MAINNET", generation)
     }
+    /** An explicit (user-started) discovery recovery: jobs are never created implicitly. */
+    private suspend fun explicitScriptRecovery(vararg args: String) {
+        for (a in args) db.historyRecovery().ensureScript("active", "MAINNET", json.encodeToString(script.copy(args = a)), generation)
+    }
     private fun tip() = json.encodeToString(JniHeaderView("hash", "0x14", "0x0", "0x0", "parent", "tx", "prop", "extra", "dao", "0x0"))
     private fun registry() = object : WalletRegistry {
         override suspend fun allWallets() = listOf(
@@ -82,6 +86,7 @@ class HistoryRecoveryContractTest {
     @Test fun `candidate obligations survive parent completion without treating genesis as never scheduled`() = runTest {
         jobs()
         val candidate = SubAccountCandidateRecord("active", "m/44/309/1", 1, "0x03")
+        explicitScriptRecovery("0x03")
         val candidates = mockk<SubAccountCandidateStore>(relaxed = true)
         coEvery { candidates.getForParent("active") } returns listOf(candidate)
         coEvery { candidates.getForParent("inactive") } returns emptyList()
@@ -106,6 +111,7 @@ class HistoryRecoveryContractTest {
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("active", "path$it", it,
                 "0x${(it + 16).toString(16)}", "PENDING", 1)
         })
+        explicitScriptRecovery(*(1..7).map { "0x${(it + 16).toString(16)}" }.toTypedArray())
         val candidates = spyk(RoomSubAccountCandidateStore(db.subAccountCandidateDao()))
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
@@ -147,6 +153,7 @@ class HistoryRecoveryContractTest {
         val candidateScript = script.copy(args = "0x03")
         db.subAccountCandidateDao().insertAll(listOf(com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity(
             parentWalletId = "active", derivationPath = "path1", accountIndex = 1, scriptArgs = candidateScript.args, createdAt = 1)))
+        explicitScriptRecovery(candidateScript.args)
         val candidates = spyk(RoomSubAccountCandidateStore(db.subAccountCandidateDao()))
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
@@ -200,6 +207,7 @@ class HistoryRecoveryContractTest {
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("active", "path$it", it,
                 "0x${(it + 48).toString(16)}", if (it <= 5) "EMPTY" else "PENDING", 1, 100)
         })
+        explicitScriptRecovery(*(1..10).map { "0x${(it + 48).toString(16)}" }.toTypedArray())
         val payloads = mutableListOf<String>()
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
@@ -221,6 +229,7 @@ class HistoryRecoveryContractTest {
         val candidateScript = script.copy(args = "0x77")
         db.subAccountCandidateDao().insertAll(listOf(com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity(
             "active", "found-path", 1, candidateScript.args, "FOUND", 1, 100)))
+        explicitScriptRecovery(candidateScript.args)
         val payloads = mutableListOf<String>()
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
@@ -246,6 +255,7 @@ class HistoryRecoveryContractTest {
         val candidateScript = script.copy(args = "0x77")
         db.subAccountCandidateDao().insertAll(listOf(com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity(
             "active", "found-path", 1, candidateScript.args, "FOUND", 1, 100)))
+        explicitScriptRecovery(candidateScript.args)
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
             every { getScripts() } returns "[]"
@@ -445,5 +455,60 @@ class HistoryRecoveryContractTest {
         for (network in listOf("MAINNET", "TESTNET")) {
             assertEquals(setOf(json.encodeToString(siblingScript)), scriptJobs(network))
         }
+    }
+
+    /**
+     * P3/P6: after an upgrade (the epoch recorded, no job queued) and on a
+     * fresh install alike, registration is ordinary: each wallet resumes at
+     * its saved block, candidates register from their own historical start,
+     * nothing is sent from genesis with historyRecovery, and no discovery job
+     * is created implicitly.
+     */
+    @Test fun `upgrade and fresh install register at saved blocks with no implicit recovery`() = runTest {
+        db.historyRecovery().recordEpoch("MAINNET", generation)
+        db.subAccountCandidateDao().insertAll((1..3).map {
+            com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("active", "path$it", it,
+                "0x${(it + 80).toString(16)}", "PENDING", 1)
+        })
+        val saved = mapOf("active" to 19_100_000L, "inactive" to 19_050_000L)
+        val payloads = mutableListOf<String>()
+        val api = mockk<LightClientApi>(relaxed = true) {
+            every { getTipHeader() } returns tip()
+            every { getScripts() } returns "[]"
+            every { setScripts(capture(payloads), any()) } returns true
+        }
+        val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+            mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
+        coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
+            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { saved[it] ?: 0L }, onScriptsRegistered = {}))
+        val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single())
+        assertTrue("nothing registers from genesis with recovery", sent.none { it.historyRecovery })
+        assertEquals("0x" + 19_100_000L.toString(16), sent.single { it.script == script }.blockNumber)
+        assertEquals("0x" + 19_050_000L.toString(16), sent.single { it.script == inactiveScript }.blockNumber)
+        val candidates = sent.filter { it.script != script && it.script != inactiveScript }
+        assertEquals(3, candidates.size)
+        val candidateStart = candidateScanStart(historicalStartBlock(SyncMode.RECENT, null, 0x14, NetworkType.MAINNET), null, 0x14)
+        assertTrue("candidates use candidateScanStart", candidates.all { it.blockNumber == "0x" + candidateStart.toString(16) })
+        assertTrue("no implicit discovery jobs", db.historyRecovery().scripts("MAINNET").isEmpty())
+        assertTrue(db.historyRecovery().pending("MAINNET").isEmpty())
+    }
+
+    /** A script the light client reports unseeded registers from its mode start, not its saved block. */
+    @Test fun `an unseeded script registers from its mode start`() = runTest {
+        db.historyRecovery().recordEpoch("MAINNET", generation)
+        val payloads = mutableListOf<String>()
+        val api = mockk<LightClientApi>(relaxed = true) {
+            every { getTipHeader() } returns tip()
+            every { getScripts() } returns """[{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x0","history_unseeded":true}]"""
+            every { setScripts(capture(payloads), any()) } returns true
+        }
+        val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+            mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
+        coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
+            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 19_100_000L }, onScriptsRegistered = {}))
+        val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single())
+        val mode = historicalStartBlock(SyncMode.RECENT, null, 0x14, NetworkType.MAINNET)
+        assertEquals("0x" + mode.toString(16), sent.single { it.script == script }.blockNumber)
+        assertEquals("0x" + 19_100_000L.toString(16), sent.single { it.script == inactiveScript }.blockNumber)
     }
 }

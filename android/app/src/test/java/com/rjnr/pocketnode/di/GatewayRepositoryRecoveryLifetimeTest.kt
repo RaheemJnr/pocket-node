@@ -166,7 +166,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
         assertEquals("1", repository.balance.value?.capacityCkb)
 
         // The production invalidator, sharing the singleton the way Hilt wires it.
-        val gate = VerificationCacheGate(ApplicationProvider.getApplicationContext(), db, lifetime)
+        val gate = VerificationCacheGate(ApplicationProvider.getApplicationContext(), db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(ApplicationProvider.getApplicationContext(), com.rjnr.pocketnode.core.log.NoopLogger))
         runBlocking { gate.close() }
 
         assertNull("Invalidated coverage must clear the published balance", repository.balance.value)

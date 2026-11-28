@@ -39,6 +39,58 @@ data class HistoryScriptRecoveryJob(
     val generation: String, val targetBlock: Long?, val status: String,
 )
 
+/** A wallet's archived transaction block, as stored (hex, e.g. "0x1a2"). */
+data class WalletBlockHint(val walletId: String, val block: String?)
+
+/** A wallet and one block height. */
+data class WalletHeight(val walletId: String, val height: Long)
+
+/** Rescan margin below the earliest archived activity. */
+const val OWN_START_MARGIN = 1_000L
+
+/**
+ * Each wallet's own start after a chain-cache handoff: the lowest of its
+ * mode-derived start, its previous registration start ([progressStarts]), its
+ * earliest archived transaction block and its earliest archived DAO deposit
+ * (each archive hint minus [OWN_START_MARGIN]), clamped at 0. These are
+ * positions, never evidence, so they are safe to keep across a wipe.
+ *
+ * The result maps wallets to the saved block to seed. A wallet whose own
+ * start is 0 because its mode is Full history gets no entry: a missing row
+ * registers from its mode start, which is genesis. Any other 0 is seeded as
+ * 1, because a saved block of 0 means "no progress" and would register from
+ * the mode start (the tip for New wallet). A wallet with nothing known gets
+ * no entry and registers from its mode start.
+ */
+fun walletOwnStarts(
+    progressStarts: Map<String, Long>,
+    archiveHints: List<WalletBlockHint>,
+    daoHints: Map<String, Long>,
+    modeStarts: Map<String, Long>,
+): Map<String, Long> {
+    val txHints = archiveHints
+        .mapNotNull { hint -> hint.block?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0 }?.let { hint.walletId to it } }
+        .groupBy({ it.first }, { it.second })
+        .mapValues { (_, blocks) -> blocks.min() }
+    val wallets = progressStarts.keys + txHints.keys + daoHints.keys + modeStarts.keys
+    val result = mutableMapOf<String, Long>()
+    for (walletId in wallets) {
+        val candidates = listOfNotNull(
+            modeStarts[walletId],
+            progressStarts[walletId],
+            txHints[walletId]?.let { it - OWN_START_MARGIN },
+            daoHints[walletId]?.takeIf { it > 0 }?.let { it - OWN_START_MARGIN },
+        ).map { it.coerceAtLeast(0L) }
+        val start = candidates.minOrNull() ?: continue
+        when {
+            start > 0 -> result[walletId] = start
+            modeStarts[walletId] == 0L -> Unit
+            else -> result[walletId] = 1L
+        }
+    }
+    return result
+}
+
 /** Shared SQL contract used by both databases. Capture runs before evidence erasure. */
 @Dao
 interface HistoryRecoveryRoomDao {
@@ -108,6 +160,42 @@ interface HistoryRecoveryRoomDao {
 
     @Query("INSERT OR REPLACE INTO history_recovery_epochs VALUES (:network, :generation)")
     suspend fun recordEpoch(network: String, generation: String)
+
+    @Query("SELECT walletId, blockNumberHint AS block FROM history_archive WHERE network = :network AND blockNumberHint IS NOT NULL")
+    suspend fun archiveBlockHints(network: String): List<WalletBlockHint>
+
+    @Query("SELECT walletId, MIN(depositBlockHint) AS height FROM dao_history_archive WHERE network = :network AND depositBlockHint IS NOT NULL GROUP BY walletId")
+    suspend fun daoDepositHints(network: String): List<WalletHeight>
+
+    @Query("SELECT walletId, lightStartBlockNumber AS height FROM sync_progress WHERE network = :network")
+    suspend fun progressStarts(network: String): List<WalletHeight>
+
+    @Query("DELETE FROM sync_progress WHERE network = :network")
+    suspend fun clearNetworkProgress(network: String)
+
+    @Query("INSERT OR REPLACE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
+    suspend fun seedProgress(walletId: String, network: String, start: Long, now: Long)
+
+    /**
+     * A chain-cache handoff (a new verification generation: a 1.8.6 store's
+     * evidence was wiped, or a store was set aside) keeps each wallet's
+     * POSITION while its evidence is re-verified: every wallet's progress is
+     * rebased to its own start ([walletOwnStarts]) so it rescans from there,
+     * never from the tip and never from genesis unless Full history. Call
+     * after [captureArchive] so the archived hints are current. [modeStarts]
+     * is each wallet's mode-derived start where known (0 for Full history).
+     */
+    @Transaction
+    suspend fun rebaseProgress(network: String, modeStarts: Map<String, Long>, now: Long) {
+        val starts = walletOwnStarts(
+            progressStarts = progressStarts(network).associate { it.walletId to it.height },
+            archiveHints = archiveBlockHints(network),
+            daoHints = daoDepositHints(network).associate { it.walletId to it.height },
+            modeStarts = modeStarts,
+        )
+        clearNetworkProgress(network)
+        for ((walletId, start) in starts) seedProgress(walletId, network, start, now)
+    }
 
     /** True means a schema/generation handoff, even when old preference markers match. */
     @Transaction

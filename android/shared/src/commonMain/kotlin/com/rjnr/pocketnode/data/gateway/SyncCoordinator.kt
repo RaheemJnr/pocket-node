@@ -236,6 +236,34 @@ class SyncCoordinator(
     private suspend fun getScriptsRaw(): String? =
         withContext(queryContext) { lightClient.getScripts() }
 
+    @Serializable
+    private data class UnseededFlag(
+        val script: Script,
+        @kotlinx.serialization.SerialName("history_unseeded") val historyUnseeded: Boolean = false,
+    )
+
+    /**
+     * Lock args the light client reports as `history_unseeded`: a script its
+     * store upgrade could not seed from 1.8.7 data, so it restarted from
+     * genesis with its cells rolled back. Such a wallet must register from its
+     * own (mode) start, not its saved progress: progress above the rolled-back
+     * cells would leave them unscanned. Empty when unreadable.
+     */
+    suspend fun unseededScriptArgs(): Set<String> {
+        val raw = getScriptsRaw() ?: return emptySet()
+        return try {
+            Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
+                .filter { it.historyUnseeded }
+                .map { it.script.args }
+                .toSet()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Could not read unseeded scripts", e)
+            emptySet()
+        }
+    }
+
     /**
      * Per-call state the [GatewayRepository] owns and threads through.
      * Bundles the small handful of values + callbacks the sync logic
@@ -438,17 +466,9 @@ class SyncCoordinator(
         // rewind clamps. Unselected wallet obligations remain durable under mode/cap filtering.
         val obligations = historyRecovery?.pending(network.name).orEmpty().associateBy { it.walletId }
         val registrations = statuses.zip(walletIds).toMutableList()
-        val registry = if (historyRecovery != null) walletRegistry.allWallets() else emptyList()
-        val generation = historyRecovery?.generation(network.name)
-        if (generation != null) {
-            for (wallet in registry) {
-                val candidates = subAccountCandidateStore.getForParent(wallet.walletId)
-                    .filter { it.state != SubAccountCandidateRecord.STATE_RESTORED }
-                val ownScript = runCatching { WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress }) }.getOrNull() ?: continue
-                for (candidate in candidates) historyRecovery.ensureScript(wallet.walletId, network.name,
-                    json.encodeToString(ownScript.copy(args = candidate.scriptArgs)), generation)
-            }
-        }
+        // No discovery jobs are created here: candidates register from their
+        // own historical start (candidateScanStart). Existing jobs (an explicit
+        // recovery) still apply below.
         val scriptJobs = historyRecovery?.scripts(network.name).orEmpty().filter { it.status != "COMPLETE" }.associateBy { it.scriptJson }
         // Script jobs are discovery obligations: they apply only to candidate
         // registrations (no wallet id). A restored child wallet registers the
@@ -628,16 +648,6 @@ class SyncCoordinator(
         network: NetworkType?,
     ): List<CandidateRegistration> {
         val inventory = subAccountCandidateStore.getForParent(walletId)
-        val recoveryDao = historyRecovery
-        if (network != null && recoveryDao != null) {
-            val generation = recoveryDao.generation(network.name)
-            if (generation != null) {
-                for (candidate in inventory.filter { it.state != SubAccountCandidateRecord.STATE_RESTORED }) {
-                    recoveryDao.ensureScript(walletId, network.name,
-                        json.encodeToString(lockScript.copy(args = candidate.scriptArgs)), generation)
-                }
-            }
-        }
         val jobs = network?.let { historyRecovery?.scripts(it.name) }.orEmpty()
             .filter { it.parentWalletId == walletId && it.status != "COMPLETE" }.associateBy { it.scriptJson }
         // One selection combines ordinary discovery and outstanding recovery.
@@ -956,6 +966,7 @@ class SyncCoordinator(
         // boot without a BiometricPrompt (#213 sub-PR 5). The cached
         // WalletEntity already has the address; AddressUtils.decode
         // round-trips to the exact same Script.
+        val unseeded = unseededScriptArgs()
         val perWallet = coroutineScope {
             wallets.map { wallet ->
                 async(queryContext) {
@@ -975,7 +986,9 @@ class SyncCoordinator(
                         ?: (syncPreferences.getSyncMode(walletId = wallet.walletId) to
                             syncPreferences.getCustomBlockHeight(walletId = wallet.walletId))
                     // Resume from saved per-wallet progress, or calculate from sync mode if first sync
-                    val savedBlock = ctx.getWalletSyncBlock(wallet.walletId)
+                    // An unseeded script (see unseededScriptArgs) restarts from its
+                    // mode start: its saved progress is above rolled-back cells.
+                    val savedBlock = if (lockScript.args in unseeded) 0L else ctx.getWalletSyncBlock(wallet.walletId)
                     val blockNum: String
                     if (savedBlock > 0) {
                         blockNum = savedBlock.toString()

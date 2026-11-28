@@ -94,7 +94,7 @@ class DaoGatewayUnlockTest {
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        verificationGate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime())
+        verificationGate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         runBlocking { verificationGate.reconcile(epochClient("a"), network) }
         daoSyncManager = DaoSyncManager(
             db.headerCacheDao(),

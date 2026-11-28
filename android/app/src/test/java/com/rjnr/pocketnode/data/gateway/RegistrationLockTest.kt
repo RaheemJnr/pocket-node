@@ -1124,7 +1124,9 @@ class RegistrationLockTest {
             assertEquals("$strategy does not clamp PENDING discovery", 19_800_000L, start("ff"))
             assertEquals(1_234L, db.subAccountCandidateDao().getForParent(ACTIVE).single { it.scriptArgs == script("dd").args }.registeredFromBlock)
         }
-        assertEquals(2, cursorReads)
+        // Per registration: the candidate cursor snapshot and the unseeded-script
+        // check, both inside the lock.
+        assertEquals(4, cursorReads)
     }
 
     @Test

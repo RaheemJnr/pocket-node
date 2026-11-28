@@ -44,7 +44,7 @@ class DaoRecoveryCoordinatorTest {
         db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
             .allowMainThreadQueries().build()
         lifetime = DaoRecoveryLifetime().apply { onStarted() }
-        gate = spyk(VerificationCacheGate(ApplicationProvider.getApplicationContext(), db, lifetime))
+        gate = spyk(VerificationCacheGate(ApplicationProvider.getApplicationContext(), db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(ApplicationProvider.getApplicationContext(), com.rjnr.pocketnode.core.log.NoopLogger)))
         api = mockk(relaxed = true)
         every { api.callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${identity.storeGeneration}"}}"""
         gate.reconcile(api, network)
@@ -601,7 +601,7 @@ class DaoRecoveryCoordinatorTest {
         val isolated = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
             .setTransactionExecutor { task -> executor.execute { task.run(); afterTransaction?.invoke() } }.build()
         try {
-            val isolatedGate = VerificationCacheGate(ApplicationProvider.getApplicationContext(), isolated, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime())
+            val isolatedGate = VerificationCacheGate(ApplicationProvider.getApplicationContext(), isolated, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(ApplicationProvider.getApplicationContext(), com.rjnr.pocketnode.core.log.NoopLogger))
             isolatedGate.reconcile(api, network)
             val ticket = isolatedGate.requireReadyRevision(network.name)
             val operation = async(start = kotlinx.coroutines.CoroutineStart.LAZY) {

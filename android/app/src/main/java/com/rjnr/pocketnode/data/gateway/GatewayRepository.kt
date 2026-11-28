@@ -618,9 +618,12 @@ class GatewayRepository @Inject constructor(
             return@withRegistrationLock
         }
 
-        // Check for existing sync progress to resume from (per-wallet)
-        val savedBlock = getWalletSyncBlock(walletId)
-        val existingScriptBlock = getExistingScriptBlock()
+        // Check for existing sync progress to resume from (per-wallet). A
+        // script the light client reports unseeded restarts from its mode
+        // start: its saved progress is above cells the upgrade rolled back.
+        val unseeded = info.script.args in syncCoordinator.unseededScriptArgs()
+        val savedBlock = if (unseeded) 0L else getWalletSyncBlock(walletId)
+        val existingScriptBlock = if (unseeded) 0L else getExistingScriptBlock()
 
         val blockNum: String = when {
             // If force resync requested, recalculate from sync mode

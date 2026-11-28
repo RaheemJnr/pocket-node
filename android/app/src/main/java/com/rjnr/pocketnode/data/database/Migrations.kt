@@ -668,12 +668,8 @@ val MIGRATION_20_21 = object : Migration(20, 21) {
         db.execSQL("CREATE TABLE IF NOT EXISTS history_recovery_jobs (walletId TEXT NOT NULL, network TEXT NOT NULL, generation TEXT NOT NULL, startBlock INTEGER NOT NULL, previousLightStart INTEGER, previousSavedBlock INTEGER, targetBlock INTEGER, scriptJson TEXT, status TEXT NOT NULL, PRIMARY KEY(walletId, network))")
         db.execSQL("CREATE TABLE IF NOT EXISTS history_recovery_epochs (network TEXT NOT NULL, generation TEXT NOT NULL, PRIMARY KEY(network))")
         db.execSQL("INSERT OR IGNORE INTO history_archive SELECT walletId, network, txHash, CASE WHEN status = 'UNVERIFIED' THEN NULL ELSE blockNumber END, CASE WHEN timestamp > 0 THEN timestamp ELSE NULL END, CASE WHEN status = 'UNVERIFIED' THEN NULL ELSE balanceChange END, NULLIF(direction, ''), CASE WHEN status = 'UNVERIFIED' THEN NULL ELSE fee END FROM transactions WHERE NOT (isLocal = 1 AND status IN ('PENDING', 'FAILED'))")
-        db.execSQL("INSERT OR IGNORE INTO history_recovery_jobs SELECT walletId, network, '', 0, lightStartBlockNumber, localSavedBlockNumber, NULL, NULL, 'PENDING' FROM sync_progress")
-        db.execSQL("INSERT OR IGNORE INTO history_recovery_jobs SELECT DISTINCT walletId, network, '', 0, NULL, NULL, NULL, NULL, 'PENDING' FROM transactions")
-        db.execSQL("INSERT OR IGNORE INTO history_recovery_jobs SELECT DISTINCT walletId, network, '', 0, NULL, NULL, NULL, NULL, 'PENDING' FROM dao_cells")
-        // An inactive wallet may have lost both caches in 1.8.7. Retain its obligation too.
-        for (network in listOf("MAINNET", "TESTNET")) {
-            db.execSQL("INSERT OR IGNORE INTO history_recovery_jobs SELECT walletId, ?, '', 0, NULL, NULL, NULL, NULL, 'PENDING' FROM wallets", arrayOf(network))
-        }
+        // No recovery jobs: an upgrade keeps every wallet's sync point. The
+        // archive copies above are the only data this step writes; a later
+        // chain-cache handoff reads them to find each wallet's own start.
     }
 }

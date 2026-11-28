@@ -57,20 +57,25 @@ class HistoryRecoveryMigrationTest {
                 // Authoritative receipt still exists, so only the already-erased identity is shown.
                 assertEquals(setOf("erased"), archive.keys)
                 assertNull(archive.getValue("erased").blockNumberHint)
-                assertEquals(17_000_000L, database.historyRecovery().job("inactive", "MAINNET")!!.previousSavedBlock)
-                val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime())
+                // The upgrade queues no recovery job.
+                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
                 gate.writeGeneration = { _, _ -> false }
                 try { gate.reconcile(client, NetworkType.MAINNET); fail("accepted failed marker") } catch (_: IllegalStateException) { }
                 assertFalse(gate.isReady("MAINNET"))
             } finally { database.close() }
             database = open()
             try {
-                VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()).reconcile(client, NetworkType.MAINNET)
+                VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger)).reconcile(client, NetworkType.MAINNET)
                 val archive = database.historyRecovery().archive("inactive", "MAINNET").associateBy { it.txHash }
                 assertEquals("0xf42400", archive.getValue("historic").blockNumberHint)
                 assertEquals("42", archive.getValue("historic").balanceChangeHint)
                 assertNull(archive.getValue("erased").timestampHint)
-                assertEquals(0L, database.historyRecovery().job("inactive", "MAINNET")!!.startBlock)
+                // The repeated handoff rebases progress to the wallet's own start
+                // (min of its previous registration start and archived activity),
+                // and queues nothing.
+                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                assertEquals(12_000_000L, database.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
                 assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
                 assertEquals("UNVERIFIED", database.transactionDao().getByTxHash("historic")!!.status)
             } finally { database.close() }
