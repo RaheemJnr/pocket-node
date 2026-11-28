@@ -207,6 +207,14 @@ pub trait LightClientStorage: StorageBackend {
                     ]
                     .concat();
                     batch.put(&segment_key, &registration);
+                    // A registration seeds this script; it is no longer unseeded.
+                    batch.delete(
+                        &[
+                            Key::Meta(super::scan::HISTORY_UNSEEDED).into_vec(),
+                            key[key_prefix.len()..].to_vec(),
+                        ]
+                        .concat(),
+                    );
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -260,6 +268,14 @@ pub trait LightClientStorage: StorageBackend {
                     ]
                     .concat();
                     batch.put(&segment_key, &registration);
+                    // A registration seeds this script; it is no longer unseeded.
+                    batch.delete(
+                        &[
+                            Key::Meta(super::scan::HISTORY_UNSEEDED).into_vec(),
+                            key[key_prefix.len()..].to_vec(),
+                        ]
+                        .concat(),
+                    );
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),

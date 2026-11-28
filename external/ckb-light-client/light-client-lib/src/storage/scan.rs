@@ -16,6 +16,11 @@ use std::collections::HashSet;
 
 pub(crate) const SCAN_STATE: &str = "SCAN_STATE_V2";
 pub(crate) const SCAN_EPOCH: &str = "SCAN_EPOCH_V2";
+/// Per-script marker: a format-2 script with no registration start, which the
+/// format-3 migration had to restart from genesis. Reported by `get_scripts`
+/// so the app registers it from the wallet's own start rather than its saved
+/// progress (whose cells were rolled back). Cleared by the next registration.
+pub(crate) const HISTORY_UNSEEDED: &str = "HISTORY_UNSEEDED_V1";
 
 fn invalid() -> Error {
     Error::runtime("invalid or stale scoped scan work")
@@ -132,10 +137,22 @@ pub(crate) trait ScanStorage: LightClientStorage {
             return Ok(());
         }
         let epoch = rand::random();
+        // A format-2 store (released 1.8.7) carries this gate. Its scripts were
+        // registered by code that already verifies bodies and proofs, so their
+        // coverage is kept rather than restarted from genesis.
+        let from_format_2 = self
+            .get(Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec())?
+            .is_some();
         let mut batch = self.batch();
         let mut minimum = None::<u64>;
         for mut status in self.get_filter_scripts() {
-            let coverage = self.history_segment_coverage(&status);
+            let coverage = self.history_segment_coverage(&status).or_else(|| {
+                if from_format_2 {
+                    self.legacy_registration_coverage(&status)
+                } else {
+                    None
+                }
+            });
             let (floor, through) = coverage.unwrap_or((0, 0));
             status.block_number = through;
             if let Some(first) = through.checked_add(1) {
@@ -169,6 +186,9 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
             if coverage.is_none() {
                 batch.put(&key("HISTORY_GENESIS_PENDING_V1", &suffix), &nonce);
+                if from_format_2 {
+                    batch.put(&key(HISTORY_UNSEEDED, &suffix), &[1u8]);
+                }
             }
             minimum = Some(minimum.map_or(through, |n| n.min(through)));
         }
@@ -194,6 +214,45 @@ pub(crate) trait ScanStorage: LightClientStorage {
         self.finish_scoped_genesis()?;
         self.scan_states()?;
         Ok(())
+    }
+
+    /// Coverage a format-2 (1.8.7) script already holds, from the keys 1.8.7
+    /// wrote: the floor is the start of its last registration
+    /// (`HISTORY_REGISTRATION_V1`), and it is covered through the lowest of its
+    /// cursor, the global filtered height and the block before the earliest
+    /// unindexed matched range. 1.8.7 rewrote the registration on every
+    /// registration, so the floor can only understate coverage, the safe
+    /// direction: it gates provable absence, never which cells exist. A floor
+    /// above `through` is lowered to it; cells above `through` are rolled back
+    /// and rescanned. `None` when the script has no usable registration.
+    fn legacy_registration_coverage(&self, status: &super::ScriptStatus) -> Option<(u64, u64)> {
+        let suffix = [
+            status.script.as_slice(),
+            &[match status.script_type {
+                ScriptType::Lock => 0,
+                ScriptType::Type => 1,
+            }],
+        ]
+        .concat();
+        if self
+            .get(key("HISTORY_GENESIS_PENDING_V1", &suffix))
+            .ok()?
+            .is_some()
+        {
+            return None;
+        }
+        let registration = self.get(key("HISTORY_REGISTRATION_V1", &suffix)).ok()??;
+        if registration.len() != 24 {
+            return None;
+        }
+        let floor = u64::from_be_bytes(registration[..8].try_into().ok()?);
+        let mut through = status
+            .block_number
+            .min(self.get_min_filtered_block_number());
+        if let Some(pending) = self.get_earliest_matched_blocks() {
+            through = through.min(pending.start_number.saturating_sub(1));
+        }
+        Some((floor.min(through), through))
     }
 
     fn finish_scoped_genesis(&self) -> Result<()> {

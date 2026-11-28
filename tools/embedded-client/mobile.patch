@@ -11695,10 +11695,10 @@ index 0000000000000000000000000000000000000000..81ef9d917aad0bfc68cc508a300968d1
 +pub use error::BridgeError;
 diff --git a/light-client-lib/src/bridge_core/query.rs b/light-client-lib/src/bridge_core/query.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a4ce89f531a5b86c497478f27471aaab2a3890f5
+index 0000000000000000000000000000000000000000..90d6afe1bae1c2362d6e0f2d82e1d74802e63f4f
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/query.rs
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1217 @@
 +//! Platform-neutral query APIs
 +//!
 +//! Each function returns the exact JSON string the corresponding JNI export
@@ -12109,21 +12109,52 @@ index 0000000000000000000000000000000000000000..a4ce89f531a5b86c497478f27471aaab
 +        BridgeError::Storage("storage not initialized".to_owned())
 +    })?;
 +
-+    let scripts = swc.storage().get_filter_scripts();
-+    // Convert storage::ScriptStatus to service::ScriptStatus for serialization
-+    let scripts: Vec<ScriptStatus> = scripts
-+        .into_iter()
-+        .map(|s| ScriptStatus {
++    let storage = swc.storage();
++    let scripts = storage.get_filter_scripts();
++    // Convert storage::ScriptStatus to service::ScriptStatus for serialization.
++    // A script the format-3 migration could not seed carries
++    // `"history_unseeded": true` until it is registered again, so the app
++    // registers it from the wallet's own start (see scan::HISTORY_UNSEEDED).
++    let mut out = Vec::with_capacity(scripts.len());
++    for s in scripts {
++        let suffix = [
++            s.script.as_slice(),
++            &[match s.script_type {
++                storage::ScriptType::Lock => 0,
++                storage::ScriptType::Type => 1,
++            }],
++        ]
++        .concat();
++        let unseeded = storage::StorageBackend::get(
++            storage,
++            [
++                Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
++                suffix,
++            ]
++            .concat(),
++        )
++        .ok()
++        .flatten()
++        .is_some();
++        let status = ScriptStatus {
 +            script: s.script.into(),
 +            script_type: match s.script_type {
 +                storage::ScriptType::Lock => ScriptType::Lock,
 +                storage::ScriptType::Type => ScriptType::Type,
 +            },
 +            block_number: s.block_number.into(),
-+        })
-+        .collect();
++        };
++        let mut value =
++            serde_json::to_value(&status).map_err(|e| BridgeError::Internal(e.to_string()))?;
++        if unseeded {
++            if let Some(object) = value.as_object_mut() {
++                object.insert("history_unseeded".to_owned(), serde_json::Value::Bool(true));
++            }
++        }
++        out.push(value);
++    }
 +
-+    to_json(&scripts)
++    to_json(&out)
 +}
 +
 +/// Resolve the iteration direction the JNI/Swift callers pass as `"asc"`/`"desc"`.
@@ -21100,10 +21131,10 @@ index 5ef7fb0d8277467881bd491790401c530b8789b1..725ee4b90bc140717cda75c997867205
      }
 diff --git a/light-client-lib/src/storage/scan.rs b/light-client-lib/src/storage/scan.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829847db132
+index 0000000000000000000000000000000000000000..df44956444c0e53c7bfc16532c9eddfd00110a32
 --- /dev/null
 +++ b/light-client-lib/src/storage/scan.rs
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,650 @@
 +//! Durable, script-scoped scan work. Callers hold the registration/chain write
 +//! guard across reads and commits. A received range is not settled progress.
 +//! Cryptographic filter/proof verification precedes these storage operations;
@@ -21122,6 +21153,11 @@ index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829
 +
 +pub(crate) const SCAN_STATE: &str = "SCAN_STATE_V2";
 +pub(crate) const SCAN_EPOCH: &str = "SCAN_EPOCH_V2";
++/// Per-script marker: a format-2 script with no registration start, which the
++/// format-3 migration had to restart from genesis. Reported by `get_scripts`
++/// so the app registers it from the wallet's own start rather than its saved
++/// progress (whose cells were rolled back). Cleared by the next registration.
++pub(crate) const HISTORY_UNSEEDED: &str = "HISTORY_UNSEEDED_V1";
 +
 +fn invalid() -> Error {
 +    Error::runtime("invalid or stale scoped scan work")
@@ -21238,10 +21274,22 @@ index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829
 +            return Ok(());
 +        }
 +        let epoch = rand::random();
++        // A format-2 store (released 1.8.7) carries this gate. Its scripts were
++        // registered by code that already verifies bodies and proofs, so their
++        // coverage is kept rather than restarted from genesis.
++        let from_format_2 = self
++            .get(Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec())?
++            .is_some();
 +        let mut batch = self.batch();
 +        let mut minimum = None::<u64>;
 +        for mut status in self.get_filter_scripts() {
-+            let coverage = self.history_segment_coverage(&status);
++            let coverage = self.history_segment_coverage(&status).or_else(|| {
++                if from_format_2 {
++                    self.legacy_registration_coverage(&status)
++                } else {
++                    None
++                }
++            });
 +            let (floor, through) = coverage.unwrap_or((0, 0));
 +            status.block_number = through;
 +            if let Some(first) = through.checked_add(1) {
@@ -21275,6 +21323,9 @@ index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829
 +            );
 +            if coverage.is_none() {
 +                batch.put(&key("HISTORY_GENESIS_PENDING_V1", &suffix), &nonce);
++                if from_format_2 {
++                    batch.put(&key(HISTORY_UNSEEDED, &suffix), &[1u8]);
++                }
 +            }
 +            minimum = Some(minimum.map_or(through, |n| n.min(through)));
 +        }
@@ -21300,6 +21351,45 @@ index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829
 +        self.finish_scoped_genesis()?;
 +        self.scan_states()?;
 +        Ok(())
++    }
++
++    /// Coverage a format-2 (1.8.7) script already holds, from the keys 1.8.7
++    /// wrote: the floor is the start of its last registration
++    /// (`HISTORY_REGISTRATION_V1`), and it is covered through the lowest of its
++    /// cursor, the global filtered height and the block before the earliest
++    /// unindexed matched range. 1.8.7 rewrote the registration on every
++    /// registration, so the floor can only understate coverage, the safe
++    /// direction: it gates provable absence, never which cells exist. A floor
++    /// above `through` is lowered to it; cells above `through` are rolled back
++    /// and rescanned. `None` when the script has no usable registration.
++    fn legacy_registration_coverage(&self, status: &super::ScriptStatus) -> Option<(u64, u64)> {
++        let suffix = [
++            status.script.as_slice(),
++            &[match status.script_type {
++                ScriptType::Lock => 0,
++                ScriptType::Type => 1,
++            }],
++        ]
++        .concat();
++        if self
++            .get(key("HISTORY_GENESIS_PENDING_V1", &suffix))
++            .ok()?
++            .is_some()
++        {
++            return None;
++        }
++        let registration = self.get(key("HISTORY_REGISTRATION_V1", &suffix)).ok()??;
++        if registration.len() != 24 {
++            return None;
++        }
++        let floor = u64::from_be_bytes(registration[..8].try_into().ok()?);
++        let mut through = status
++            .block_number
++            .min(self.get_min_filtered_block_number());
++        if let Some(pending) = self.get_earliest_matched_blocks() {
++            through = through.min(pending.start_number.saturating_sub(1));
++        }
++        Some((floor.min(through), through))
 +    }
 +
 +    fn finish_scoped_genesis(&self) -> Result<()> {
@@ -21696,7 +21786,7 @@ index 0000000000000000000000000000000000000000..cf8babdfe363935bae1780da538b3829
 +
 +impl<S: LightClientStorage + ?Sized> ScanStorage for S {}
 diff --git a/light-client-lib/src/storage/storage_trait.rs b/light-client-lib/src/storage/storage_trait.rs
-index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b56e4637e 100644
+index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa8119689a2f98e0 100644
 --- a/light-client-lib/src/storage/storage_trait.rs
 +++ b/light-client-lib/src/storage/storage_trait.rs
 @@ -3,6 +3,7 @@
@@ -21801,7 +21891,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -114,7 +184,38 @@ pub trait LightClientStorage: StorageBackend {
+@@ -114,7 +184,46 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -21828,6 +21918,14 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
 +                    ]
 +                    .concat();
 +                    batch.put(&segment_key, &registration);
++                    // A registration seeds this script; it is no longer unseeded.
++                    batch.delete(
++                        &[
++                            Key::Meta(super::scan::HISTORY_UNSEEDED).into_vec(),
++                            key[key_prefix.len()..].to_vec(),
++                        ]
++                        .concat(),
++                    );
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -21840,7 +21938,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
                  }
              }
              SetScriptsCommand::Partial => {
-@@ -124,7 +225,9 @@ pub trait LightClientStorage: StorageBackend {
+@@ -124,7 +233,9 @@ pub trait LightClientStorage: StorageBackend {
                  let min_script_block_number = scripts.iter().map(|ss| ss.block_number).min();
                  should_filter_genesis_block = min_script_block_number == Some(0);
  
@@ -21851,7 +21949,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -134,7 +237,38 @@ pub trait LightClientStorage: StorageBackend {
+@@ -134,7 +245,46 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -21878,6 +21976,14 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
 +                    ]
 +                    .concat();
 +                    batch.put(&segment_key, &registration);
++                    // A registration seeds this script; it is no longer unseeded.
++                    batch.delete(
++                        &[
++                            Key::Meta(super::scan::HISTORY_UNSEEDED).into_vec(),
++                            key[key_prefix.len()..].to_vec(),
++                        ]
++                        .concat(),
++                    );
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -21890,7 +21996,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
                  }
              }
              SetScriptsCommand::Delete => {
-@@ -152,19 +286,245 @@ pub trait LightClientStorage: StorageBackend {
+@@ -152,19 +302,245 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -22139,7 +22245,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
          }
      }
  
-@@ -252,11 +612,148 @@ pub trait LightClientStorage: StorageBackend {
+@@ -252,11 +628,148 @@ pub trait LightClientStorage: StorageBackend {
          StorageBackend::put(self, key, value).expect("db put matched blocks should be ok");
      }
  
@@ -22290,7 +22396,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
      }
  
      /// Cleanup invalid matched blocks
-@@ -477,22 +974,53 @@ pub trait LightClientStorage: StorageBackend {
+@@ -477,22 +990,53 @@ pub trait LightClientStorage: StorageBackend {
          batch.commit().expect("batch commit should be ok");
      }
  
@@ -22358,7 +22464,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
      }
  
      /// Filter and store block data
-@@ -504,11 +1032,22 @@ pub trait LightClientStorage: StorageBackend {
+@@ -504,11 +1048,22 @@ pub trait LightClientStorage: StorageBackend {
      /// - Records transaction history for matched scripts
      /// - Stores the matched transactions
      fn filter_block(&self, block: Block) {
@@ -22382,7 +22488,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
          let block_number: BlockNumber = block.header().raw().number().unpack();
          let mut filter_matched = false;
          let mut batch = self.batch();
-@@ -674,152 +1213,180 @@ pub trait LightClientStorage: StorageBackend {
+@@ -674,152 +1229,180 @@ pub trait LightClientStorage: StorageBackend {
                  block_hash.as_slice(),
              );
          }
@@ -22569,7 +22675,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
 -                let mut start_key = key_prefix.clone();
 -                start_key.extend_from_slice(BlockNumber::MAX.to_be_bytes().as_ref());
 -                let key_prefix_len = key_prefix.len();
- 
+-
 -                let key_prefix_clone = key_prefix.clone();
 -                let results = self.collect_iterator(
 -                    IteratorStart::From(start_key),
@@ -22667,7 +22773,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
 -                        }
 -                        .into_vec();
 -                        batch.delete(&key);
--
+ 
 -                        // delete tx history
 -                        let key = match ss.script_type {
 -                            ScriptType::Lock => Key::TxLockScript(
@@ -22697,7 +22803,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
                      let mut key = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
                      key.extend_from_slice(script.as_slice());
                      key.extend_from_slice(match ss.script_type {
-@@ -832,6 +1399,10 @@ pub trait LightClientStorage: StorageBackend {
+@@ -832,6 +1415,10 @@ pub trait LightClientStorage: StorageBackend {
              }
          }
  
@@ -22708,7 +22814,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..c2e2f88f0d741a4606485a0e904c969b
          // we should also sync block filters again
          if self.get_min_filtered_block_number() >= to_number {
              batch.put(
-@@ -841,6 +1412,10 @@ pub trait LightClientStorage: StorageBackend {
+@@ -841,6 +1428,10 @@ pub trait LightClientStorage: StorageBackend {
          }
  
          batch.commit().expect("batch commit should be ok");
@@ -25059,7 +25165,7 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +    assert_eq!(peers.matched_blocks().read().await.len(), 1);
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
-index db9e610e8efe9f2330c4ce4a475e002b24399f2d..67680e4e69b8036416cd057092d5a35de71c4283 100644
+index db9e610e8efe9f2330c4ce4a475e002b24399f2d..02084c43db094e2a49cbe28cd3fce2df064d5537 100644
 --- a/light-client-lib/src/tests/storage.rs
 +++ b/light-client-lib/src/tests/storage.rs
 @@ -3,6 +3,348 @@ use ckb_types::packed::Script;
@@ -25411,7 +25517,7 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..67680e4e69b8036416cd057092d5a35d
  #[test]
  fn test_forget_update_min_filtred_number() {
      let (storage, _tmp_dir) = new_storage("forget_update_min_filtred_block");
-@@ -24,3 +366,1198 @@ fn test_forget_update_min_filtred_number() {
+@@ -24,3 +366,1402 @@ fn test_forget_update_min_filtred_number() {
      );
      assert_eq!(storage.get_min_filtered_block_number(), 33);
  }
@@ -26609,6 +26715,210 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..67680e4e69b8036416cd057092d5a35d
 +    assert!(storage
 +        .begin_scan_range(&id, before.epoch, 90, 100, [9; 32], vec![])
 +        .is_err());
++}
++
++/// A store exactly as released 1.8.7 (format 2) leaves it: the script was
++/// registered at 100 (`HISTORY_REGISTRATION_V1`, no `HISTORY_SEGMENT_V1`), its
++/// cursor and the global filtered height are 500, it holds cells at 150 and
++/// 400, and the 2 -> 3 upgrade step stamped the migration gate.
++fn format_2_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script) {
++    use crate::storage::{BatchWriter, Key, ScriptStatus, ScriptType, StorageBackend};
++    use ckb_types::{
++        core::{BlockBuilder, EpochNumberWithFraction, TransactionBuilder},
++        packed::CellOutput,
++        prelude::*,
++    };
++    let (store, dir) = new_storage(name);
++    store.init_genesis_block(BlockBuilder::default().build().data());
++    let script = Script::new_builder().args(vec![7u8].pack()).build();
++    store.update_filter_scripts(
++        vec![ScriptStatus {
++            script: script.clone(),
++            script_type: ScriptType::Lock,
++            block_number: 100,
++        }],
++        Default::default(),
++    );
++    for number in [150u64, 400] {
++        let tx = TransactionBuilder::default()
++            .output(
++                CellOutput::new_builder()
++                    .capacity(number)
++                    .lock(script.clone())
++                    .build(),
++            )
++            .output_data(vec![0u8].pack())
++            .build();
++        store.filter_block(
++            BlockBuilder::default()
++                .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
++                .number(number)
++                .transaction(tx)
++                .build()
++                .data(),
++        );
++    }
++    store.update_block_number(500);
++    store.update_min_filtered_block_number(500);
++    let suffix = [script.as_slice(), &[0u8]].concat();
++    let mut batch = StorageBackend::batch(&store);
++    batch.delete(&[Key::Meta("HISTORY_SEGMENT_V1").into_vec(), suffix.clone()].concat());
++    batch.put(
++        &[Key::Meta("HISTORY_REGISTRATION_V1").into_vec(), suffix].concat(),
++        &[100u64.to_be_bytes().to_vec(), vec![5u8; 16]].concat(),
++    );
++    batch.put(&Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec(), &[1u8]);
++    batch.commit().unwrap();
++    (store, dir, script)
++}
++
++fn has_cell(store: &crate::storage::Storage, script: &Script, number: u64) -> bool {
++    use crate::storage::{Key, StorageBackend};
++    StorageBackend::get(store, Key::CellLockScript(script, number, 0, 0).into_vec())
++        .unwrap()
++        .is_some()
++}
++
++fn genesis_pending(store: &crate::storage::Storage, script: &Script) -> bool {
++    use crate::storage::{Key, StorageBackend};
++    use ckb_types::prelude::Entity;
++    StorageBackend::get(
++        store,
++        [
++            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
++            script.as_slice().to_vec(),
++            vec![0u8],
++        ]
++        .concat(),
++    )
++    .unwrap()
++    .is_some()
++}
++
++/// P1: a 1.8.7 store keeps its sync point: no rewind, no lost cells, no
++/// genesis restart, and its coverage is seeded from the 1.8.7 registration.
++#[test]
++fn format_2_upgrade_keeps_the_sync_point_and_cells() {
++    use crate::storage::scan::{ScanIdentity, ScanStorage};
++    use crate::storage::ScriptType;
++    let (store, _dir, script) = format_2_store("format2-keep");
++    assert!(has_cell(&store, &script, 150) && has_cell(&store, &script, 400));
++
++    store.prepare_scoped_scans().unwrap();
++
++    let status = store
++        .get_filter_scripts()
++        .into_iter()
++        .find(|s| s.script == script)
++        .unwrap();
++    assert_eq!(status.block_number, 500, "cursor kept");
++    assert!(has_cell(&store, &script, 150), "cell at 150 kept");
++    assert!(has_cell(&store, &script, 400), "cell at 400 kept");
++    assert!(!genesis_pending(&store, &script), "no genesis restart");
++    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
++    let state = store.scan_state(&id).unwrap().unwrap();
++    assert_eq!((state.floor, state.settled), (100, 500));
++    assert_eq!(store.get_min_filtered_block_number(), 500);
++}
++
++/// P1b: an unindexed matched range at 300 caps coverage at 299; the cell
++/// above it is rolled back for rescan, the one below is kept.
++#[test]
++fn format_2_upgrade_stops_coverage_before_an_unindexed_matched_range() {
++    use crate::storage::scan::{ScanIdentity, ScanStorage};
++    use crate::storage::ScriptType;
++    let (store, _dir, script) = format_2_store("format2-matched");
++    store.add_matched_blocks(300, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
++
++    store.prepare_scoped_scans().unwrap();
++
++    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
++    let state = store.scan_state(&id).unwrap().unwrap();
++    assert_eq!((state.floor, state.settled), (100, 299));
++    assert!(has_cell(&store, &script, 150));
++    assert!(
++        !has_cell(&store, &script, 400),
++        "above coverage: rolled back for rescan"
++    );
++    assert!(!genesis_pending(&store, &script));
++}
++
++/// P1c: after the seed, a normal (non-recovery) PARTIAL registration at the
++/// saved block loses nothing and keeps the 1.8.7 floor.
++#[test]
++fn format_2_upgrade_then_partial_registration_at_saved_block_keeps_coverage() {
++    use crate::storage::scan::{ScanIdentity, ScanStorage};
++    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
++    let (store, _dir, script) = format_2_store("format2-partial");
++    store.prepare_scoped_scans().unwrap();
++
++    store.update_filter_scripts(
++        vec![ScriptStatus {
++            script: script.clone(),
++            script_type: ScriptType::Lock,
++            block_number: 500,
++        }],
++        SetScriptsCommand::Partial,
++    );
++
++    assert!(has_cell(&store, &script, 150) && has_cell(&store, &script, 400));
++    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
++    let state = store.scan_state(&id).unwrap().unwrap();
++    assert_eq!((state.floor, state.settled), (100, 500));
++}
++
++/// A format-2 script with no registration start still restarts from genesis,
++/// and is reported as unseeded until it is registered again.
++#[test]
++fn format_2_script_without_registration_is_marked_unseeded() {
++    use crate::storage::scan::ScanStorage;
++    use crate::storage::{
++        BatchWriter, Key, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
++    };
++    use ckb_types::prelude::Entity;
++    let (store, _dir, script) = format_2_store("format2-unseeded");
++    let suffix = [script.as_slice(), &[0u8]].concat();
++    let mut batch = StorageBackend::batch(&store);
++    batch.delete(
++        &[
++            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
++            suffix.clone(),
++        ]
++        .concat(),
++    );
++    batch.commit().unwrap();
++    let marker = [
++        Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
++        suffix,
++    ]
++    .concat();
++
++    store.prepare_scoped_scans().unwrap();
++
++    assert!(StorageBackend::get(&store, marker.clone())
++        .unwrap()
++        .is_some());
++    assert_eq!(
++        store
++            .get_filter_scripts()
++            .into_iter()
++            .find(|s| s.script == script)
++            .unwrap()
++            .block_number,
++        0
++    );
++    store.update_filter_scripts(
++        vec![ScriptStatus {
++            script,
++            script_type: ScriptType::Lock,
++            block_number: 120,
++        }],
++        SetScriptsCommand::Partial,
++    );
++    assert!(
++        StorageBackend::get(&store, marker).unwrap().is_none(),
++        "a registration clears it"
++    );
 +}
 diff --git a/light-client-lib/src/tests/utils/chain.rs b/light-client-lib/src/tests/utils/chain.rs
 index fd4a593481bf888d5d2c3a63f721914a1ac5af84..5f0740b2d8f007faca06db36c3aaacb534e1351c 100644

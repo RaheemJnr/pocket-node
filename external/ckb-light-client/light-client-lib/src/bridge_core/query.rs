@@ -408,21 +408,52 @@ pub fn get_scripts() -> Result<String, BridgeError> {
         BridgeError::Storage("storage not initialized".to_owned())
     })?;
 
-    let scripts = swc.storage().get_filter_scripts();
-    // Convert storage::ScriptStatus to service::ScriptStatus for serialization
-    let scripts: Vec<ScriptStatus> = scripts
-        .into_iter()
-        .map(|s| ScriptStatus {
+    let storage = swc.storage();
+    let scripts = storage.get_filter_scripts();
+    // Convert storage::ScriptStatus to service::ScriptStatus for serialization.
+    // A script the format-3 migration could not seed carries
+    // `"history_unseeded": true` until it is registered again, so the app
+    // registers it from the wallet's own start (see scan::HISTORY_UNSEEDED).
+    let mut out = Vec::with_capacity(scripts.len());
+    for s in scripts {
+        let suffix = [
+            s.script.as_slice(),
+            &[match s.script_type {
+                storage::ScriptType::Lock => 0,
+                storage::ScriptType::Type => 1,
+            }],
+        ]
+        .concat();
+        let unseeded = storage::StorageBackend::get(
+            storage,
+            [
+                Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
+                suffix,
+            ]
+            .concat(),
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        let status = ScriptStatus {
             script: s.script.into(),
             script_type: match s.script_type {
                 storage::ScriptType::Lock => ScriptType::Lock,
                 storage::ScriptType::Type => ScriptType::Type,
             },
             block_number: s.block_number.into(),
-        })
-        .collect();
+        };
+        let mut value =
+            serde_json::to_value(&status).map_err(|e| BridgeError::Internal(e.to_string()))?;
+        if unseeded {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("history_unseeded".to_owned(), serde_json::Value::Bool(true));
+            }
+        }
+        out.push(value);
+    }
 
-    to_json(&scripts)
+    to_json(&out)
 }
 
 /// Resolve the iteration direction the JNI/Swift callers pass as `"asc"`/`"desc"`.

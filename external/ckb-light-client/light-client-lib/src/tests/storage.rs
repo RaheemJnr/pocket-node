@@ -1561,3 +1561,207 @@ fn scoped_reorg_rewinds_exclusively_and_rejects_old_epoch_work() {
         .begin_scan_range(&id, before.epoch, 90, 100, [9; 32], vec![])
         .is_err());
 }
+
+/// A store exactly as released 1.8.7 (format 2) leaves it: the script was
+/// registered at 100 (`HISTORY_REGISTRATION_V1`, no `HISTORY_SEGMENT_V1`), its
+/// cursor and the global filtered height are 500, it holds cells at 150 and
+/// 400, and the 2 -> 3 upgrade step stamped the migration gate.
+fn format_2_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script) {
+    use crate::storage::{BatchWriter, Key, ScriptStatus, ScriptType, StorageBackend};
+    use ckb_types::{
+        core::{BlockBuilder, EpochNumberWithFraction, TransactionBuilder},
+        packed::CellOutput,
+        prelude::*,
+    };
+    let (store, dir) = new_storage(name);
+    store.init_genesis_block(BlockBuilder::default().build().data());
+    let script = Script::new_builder().args(vec![7u8].pack()).build();
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: script.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 100,
+        }],
+        Default::default(),
+    );
+    for number in [150u64, 400] {
+        let tx = TransactionBuilder::default()
+            .output(
+                CellOutput::new_builder()
+                    .capacity(number)
+                    .lock(script.clone())
+                    .build(),
+            )
+            .output_data(vec![0u8].pack())
+            .build();
+        store.filter_block(
+            BlockBuilder::default()
+                .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
+                .number(number)
+                .transaction(tx)
+                .build()
+                .data(),
+        );
+    }
+    store.update_block_number(500);
+    store.update_min_filtered_block_number(500);
+    let suffix = [script.as_slice(), &[0u8]].concat();
+    let mut batch = StorageBackend::batch(&store);
+    batch.delete(&[Key::Meta("HISTORY_SEGMENT_V1").into_vec(), suffix.clone()].concat());
+    batch.put(
+        &[Key::Meta("HISTORY_REGISTRATION_V1").into_vec(), suffix].concat(),
+        &[100u64.to_be_bytes().to_vec(), vec![5u8; 16]].concat(),
+    );
+    batch.put(&Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec(), &[1u8]);
+    batch.commit().unwrap();
+    (store, dir, script)
+}
+
+fn has_cell(store: &crate::storage::Storage, script: &Script, number: u64) -> bool {
+    use crate::storage::{Key, StorageBackend};
+    StorageBackend::get(store, Key::CellLockScript(script, number, 0, 0).into_vec())
+        .unwrap()
+        .is_some()
+}
+
+fn genesis_pending(store: &crate::storage::Storage, script: &Script) -> bool {
+    use crate::storage::{Key, StorageBackend};
+    use ckb_types::prelude::Entity;
+    StorageBackend::get(
+        store,
+        [
+            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
+            script.as_slice().to_vec(),
+            vec![0u8],
+        ]
+        .concat(),
+    )
+    .unwrap()
+    .is_some()
+}
+
+/// P1: a 1.8.7 store keeps its sync point: no rewind, no lost cells, no
+/// genesis restart, and its coverage is seeded from the 1.8.7 registration.
+#[test]
+fn format_2_upgrade_keeps_the_sync_point_and_cells() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::ScriptType;
+    let (store, _dir, script) = format_2_store("format2-keep");
+    assert!(has_cell(&store, &script, 150) && has_cell(&store, &script, 400));
+
+    store.prepare_scoped_scans().unwrap();
+
+    let status = store
+        .get_filter_scripts()
+        .into_iter()
+        .find(|s| s.script == script)
+        .unwrap();
+    assert_eq!(status.block_number, 500, "cursor kept");
+    assert!(has_cell(&store, &script, 150), "cell at 150 kept");
+    assert!(has_cell(&store, &script, 400), "cell at 400 kept");
+    assert!(!genesis_pending(&store, &script), "no genesis restart");
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (100, 500));
+    assert_eq!(store.get_min_filtered_block_number(), 500);
+}
+
+/// P1b: an unindexed matched range at 300 caps coverage at 299; the cell
+/// above it is rolled back for rescan, the one below is kept.
+#[test]
+fn format_2_upgrade_stops_coverage_before_an_unindexed_matched_range() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::ScriptType;
+    let (store, _dir, script) = format_2_store("format2-matched");
+    store.add_matched_blocks(300, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
+
+    store.prepare_scoped_scans().unwrap();
+
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (100, 299));
+    assert!(has_cell(&store, &script, 150));
+    assert!(
+        !has_cell(&store, &script, 400),
+        "above coverage: rolled back for rescan"
+    );
+    assert!(!genesis_pending(&store, &script));
+}
+
+/// P1c: after the seed, a normal (non-recovery) PARTIAL registration at the
+/// saved block loses nothing and keeps the 1.8.7 floor.
+#[test]
+fn format_2_upgrade_then_partial_registration_at_saved_block_keeps_coverage() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
+    let (store, _dir, script) = format_2_store("format2-partial");
+    store.prepare_scoped_scans().unwrap();
+
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: script.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 500,
+        }],
+        SetScriptsCommand::Partial,
+    );
+
+    assert!(has_cell(&store, &script, 150) && has_cell(&store, &script, 400));
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (100, 500));
+}
+
+/// A format-2 script with no registration start still restarts from genesis,
+/// and is reported as unseeded until it is registered again.
+#[test]
+fn format_2_script_without_registration_is_marked_unseeded() {
+    use crate::storage::scan::ScanStorage;
+    use crate::storage::{
+        BatchWriter, Key, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
+    };
+    use ckb_types::prelude::Entity;
+    let (store, _dir, script) = format_2_store("format2-unseeded");
+    let suffix = [script.as_slice(), &[0u8]].concat();
+    let mut batch = StorageBackend::batch(&store);
+    batch.delete(
+        &[
+            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
+            suffix.clone(),
+        ]
+        .concat(),
+    );
+    batch.commit().unwrap();
+    let marker = [
+        Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
+        suffix,
+    ]
+    .concat();
+
+    store.prepare_scoped_scans().unwrap();
+
+    assert!(StorageBackend::get(&store, marker.clone())
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store
+            .get_filter_scripts()
+            .into_iter()
+            .find(|s| s.script == script)
+            .unwrap()
+            .block_number,
+        0
+    );
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script,
+            script_type: ScriptType::Lock,
+            block_number: 120,
+        }],
+        SetScriptsCommand::Partial,
+    );
+    assert!(
+        StorageBackend::get(&store, marker).unwrap().is_none(),
+        "a registration clears it"
+    );
+}
