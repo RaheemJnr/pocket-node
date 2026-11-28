@@ -47,23 +47,27 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         }
     }
 
-    func testLegacyErasedWalletRetriesAcrossRoomAndFileHandoffInterruption() async throws {
-        for markerWritten in [false, true] {
-            let fixture = try LifecycleFixture()
-            defer { fixture.close() }
-            fixture.preferences.setSyncMode(mode: .recent, network: .testnet, walletId: wallet.id)
-            let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
-            // Room handoff already committed, but all older progress/history were erased.
-            try await probe.prepare()
-            if markerWritten { try fixture.writeGeneration() }
-            probe.close()
-            let service = fixture.service()
-            service.activate(wallet: wallet)
-            try await service.ensureVerifiedCache()
-            try await waitForRegistration(fixture.api)
-            XCTAssertEqual(fixture.api.lastStart, 0)
-            service.shutdown()
-        }
+    /// P4: the first launch after the database auto-migration over a store
+    /// whose generation was already applied. Only the epoch row is new: it is
+    /// recorded, progress is kept, nothing is invalidated and no job is queued.
+    func testSameGenerationFirstLaunchAfterUpgradeKeepsProgressAndQueuesNothing() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        fixture.preferences.setSyncMode(mode: .recent, network: .testnet, walletId: wallet.id)
+        try fixture.writeGeneration()
+        let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
+        try await probe.seedProgress(walletId: wallet.id, block: 450_000)
+        let service = fixture.service()
+        service.activate(wallet: wallet)
+        try await service.ensureVerifiedCache()
+        try await waitForRegistration(fixture.api)
+        XCTAssertEqual(fixture.api.lastStart, 450_000, "resumes at its saved block")
+        let job = try await probe.job(walletId: wallet.id)
+        XCTAssertNil(job, "no recovery job on upgrade")
+        let epoch = try await probe.epoch()
+        XCTAssertEqual(epoch, RecoveryLifecycleApi.generation)
+        probe.close()
+        service.shutdown()
     }
 
     func testCompletedRecoveryRetainsNormalResume() async throws {
@@ -88,7 +92,9 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         service.shutdown()
     }
 
-    func testMissingMalformedAndStaleProvenanceRepairConfiguredWallet() async throws {
+    /// Missing or stale provenance no longer invents a genesis recovery for a
+    /// configured wallet: it resumes from its chosen start.
+    func testMissingMalformedAndStaleProvenanceDoNotInventRecovery() async throws {
         for replacement in [nil, "broken", "stale", "wrong-network"] as [String?] {
             let fixture = try LifecycleFixture()
             defer { fixture.close() }
@@ -111,7 +117,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             service.activate(wallet: wallet)
             try await service.ensureVerifiedCache()
             try await waitForRegistration(fixture.api)
-            XCTAssertEqual(fixture.api.lastStart, 0)
+            XCTAssertEqual(fixture.api.lastStart, 123)
             service.shutdown()
         }
     }
@@ -137,6 +143,19 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             service.activate(wallet: wallet)
             try await service.ensureVerifiedCache()
             try await waitForRegistration(fixture.api)
+            if newGeneration {
+                // P5: a new generation (a set-aside store) rescans from the
+                // wallet's own start, its previous registration start for the
+                // Recent window (tip 500,000 - 200,000), never genesis, and
+                // queues no job.
+                XCTAssertEqual(fixture.api.lastStart, 300_000)
+                let job = try await probe.job(walletId: wallet.id)
+                XCTAssertNil(job)
+                probe.close()
+                service.shutdown()
+                continue
+            }
+            // An explicit recovery job is still honoured from genesis.
             XCTAssertEqual(fixture.api.lastStart, 0)
             // Native registration precedes the durable Room commit.
             for _ in 0..<200 {
@@ -221,7 +240,16 @@ private final class RecoveryLifecycleDatabase: @unchecked Sendable {
     func job(walletId: String) async throws -> HistoryRecoveryJob? {
         try await database.historyRecovery().job(walletId: walletId, network: "TESTNET")
     }
-    func prepare() async throws { try await database.verificationCache().invalidate(network: "TESTNET", generation: RecoveryLifecycleApi.generation) }
+    /// Records the store's epoch, as a completed handoff leaves it.
+    func prepare() async throws {
+        try await database.historyRecovery().recordEpoch(network: "TESTNET", generation: RecoveryLifecycleApi.generation)
+    }
+    func seedProgress(walletId: String, block: Int64) async throws {
+        try await database.historyRecovery().seedProgress(walletId: walletId, network: "TESTNET", start: block, now: 1)
+    }
+    func epoch() async throws -> String? {
+        try await database.historyRecovery().generation(network: "TESTNET")
+    }
     func seedPending(walletId: String) async throws {
         try await database.historyRecovery().ensureWallet(walletId: walletId, network: "TESTNET", generation: RecoveryLifecycleApi.generation)
     }

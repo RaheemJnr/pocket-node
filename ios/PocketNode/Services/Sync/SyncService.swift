@@ -194,15 +194,22 @@ final class SyncService: SyncStatusProviding {
                 let recovery = HistoryRecoveryBookkeeping(dao: self.database.historyRecovery())
                 let recoveryGeneration = try await recovery.generation(network: self.network.name)
                 guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
-                if previous != generation || recoveryGeneration != generation {
-                    // A balance read in flight described the old store: it must
-                    // not be cached, nor survive the cleanup below.
+                if previous != generation {
+                    // A real handoff: the store's evidence changed (a set-aside
+                    // store, or a wiped older one). A balance read in flight
+                    // described the old store: it must not be cached, nor survive
+                    // the cleanup below. Each wallet keeps its position: progress is
+                    // rebased to its own start, never the tip, never genesis.
                     self.activity.revokeCachedBalances()
                     try await VerificationCacheCleanup(dao: self.database.verificationCache())
                         .invalidate(network: self.network.name, generation: generation)
                     guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
                     // A failed write leaves the gate closed. Repeating cleanup is safe.
                     try Data(generation.utf8).write(to: marker, options: .atomic)
+                } else if recoveryGeneration != generation {
+                    // Same store, first launch after the database upgrade: only the
+                    // epoch row is new. Record it; nothing is wiped or rescanned.
+                    try await recovery.recordEpoch(network: self.network.name, generation: generation)
                 }
                 guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
                 if let wallet {
@@ -211,11 +218,9 @@ final class SyncService: SyncStatusProviding {
                         // Persist before opening the gate: mode persistence happens in
                         // shared registration, so writing after choose would leave a crash gap.
                         try provenance.recordUnconfigured(wallet: wallet, generation: generation)
-                    } else if !provenance.wasUnconfigured(wallet: wallet, generation: generation) {
-                        // Missing/corrupt/stale provenance conservatively repairs legacy
-                        // erased wallets even after an interrupted same-generation handoff.
-                        try await recovery.ensureWallet(walletId: wallet.id, network: self.network.name, generation: generation)
                     }
+                    // No recovery job is queued for a configured wallet: an upgrade
+                    // keeps its sync point, and a handoff rebased its progress above.
                 }
                 guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
                 self.verificationReady = true
@@ -858,7 +863,9 @@ private final class VerificationCacheCleanup: @unchecked Sendable {
     init(dao: any VerificationCacheRoomDao) { self.dao = dao }
 
     func invalidate(network: String, generation: String) async throws {
-        try await dao.invalidate(network: network, generation: generation)
+        // The DAO does not know the wallets' modes; each wallet's own start
+        // comes from its previous registration start and its archived history.
+        try await dao.invalidate(network: network, generation: generation, modeStarts: [:])
     }
 }
 
@@ -874,8 +881,8 @@ private final class HistoryRecoveryBookkeeping: @unchecked Sendable {
         try await dao.generation(network: network)
     }
 
-    func ensureWallet(walletId: String, network: String, generation: String) async throws {
-        try await dao.ensureWallet(walletId: walletId, network: network, generation: generation)
+    func recordEpoch(network: String, generation: String) async throws {
+        try await dao.recordEpoch(network: network, generation: generation)
     }
 }
 
