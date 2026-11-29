@@ -21131,10 +21131,10 @@ index 5ef7fb0d8277467881bd491790401c530b8789b1..725ee4b90bc140717cda75c997867205
      }
 diff --git a/light-client-lib/src/storage/scan.rs b/light-client-lib/src/storage/scan.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9f628dbffc28a94e9f0bf627201428d9cb0fd33
+index 0000000000000000000000000000000000000000..3f4f4e6c3263b6d462907fa6374fbe86c4a48706
 --- /dev/null
 +++ b/light-client-lib/src/storage/scan.rs
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,740 @@
 +//! Durable, script-scoped scan work. Callers hold the registration/chain write
 +//! guard across reads and commits. A received range is not settled progress.
 +//! Cryptographic filter/proof verification precedes these storage operations;
@@ -21308,7 +21308,13 @@ index 0000000000000000000000000000000000000000..a9f628dbffc28a94e9f0bf627201428d
 +                        unseeded = true;
 +                        Some((through, through))
 +                    }
-+                    LegacySeed::Genesis => None,
++                    // A pending genesis registration restarts from genesis. It is
++                    // also reported unseeded (a Full history wallet's own start is
++                    // 0) and its old cursor is fenced below.
++                    LegacySeed::Genesis => {
++                        unseeded = true;
++                        None
++                    }
 +                }
 +            });
 +            let (floor, through) = coverage.unwrap_or((0, 0));
@@ -21316,7 +21322,7 @@ index 0000000000000000000000000000000000000000..a9f628dbffc28a94e9f0bf627201428d
 +            if let Some(first) = through.checked_add(1) {
 +                self.rollback_script_to_block(&status, first, &mut batch);
 +            }
-+            if from_format_2 && coverage.is_some() && through < cursor {
++            if from_format_2 && through < cursor {
 +                // Cells above `through` were rolled back below this script's old
 +                // cursor. A later registration at the app's saved block (that old
 +                // cursor) must not claim the gap: the rewind marker clamps it to
@@ -21451,13 +21457,17 @@ index 0000000000000000000000000000000000000000..a9f628dbffc28a94e9f0bf627201428d
 +        .concat();
 +        let (mut frontier, mut safe_start) = (frontier, safe_start);
 +        if let Some(existing) = self.get(marker.clone())? {
-+            if existing.get(16..) == Some(status.script.as_slice()) {
-+                if let (Some(f), Some(s)) = (existing.get(..8), existing.get(8..16)) {
++            match (existing.get(..8), existing.get(8..16), existing.get(16..)) {
++                (Some(f), Some(s), Some(script)) if script == status.script.as_slice() => {
 +                    frontier =
 +                        frontier.max(u64::from_be_bytes(f.try_into().map_err(|_| invalid())?));
 +                    safe_start =
 +                        safe_start.min(u64::from_be_bytes(s.try_into().map_err(|_| invalid())?));
 +                }
++                // A marker that does not describe this script is corrupt. Keep
++                // it: the registration path preserves corrupt metadata so
++                // availability stays fail-closed.
++                _ => return Ok(()),
 +            }
 +        }
 +        batch.put(
@@ -25245,7 +25255,7 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +    assert_eq!(peers.matched_blocks().read().await.len(), 1);
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
-index db9e610e8efe9f2330c4ce4a475e002b24399f2d..464467a8097ce1ae1743cc7cdb0b94bb3b833828 100644
+index db9e610e8efe9f2330c4ce4a475e002b24399f2d..91c35315ebf5d206dc1ea7edb8f6d20529842d93 100644
 --- a/light-client-lib/src/tests/storage.rs
 +++ b/light-client-lib/src/tests/storage.rs
 @@ -3,6 +3,348 @@ use ckb_types::packed::Script;
@@ -25597,7 +25607,7 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..464467a8097ce1ae1743cc7cdb0b94bb
  #[test]
  fn test_forget_update_min_filtred_number() {
      let (storage, _tmp_dir) = new_storage("forget_update_min_filtred_block");
-@@ -24,3 +366,1562 @@ fn test_forget_update_min_filtred_number() {
+@@ -24,3 +366,1672 @@ fn test_forget_update_min_filtred_number() {
      );
      assert_eq!(storage.get_min_filtered_block_number(), 33);
  }
@@ -27159,6 +27169,116 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..464467a8097ce1ae1743cc7cdb0b94bb
 +    let state = store.scan_state(&id).unwrap().unwrap();
 +    assert_eq!(state.floor, 0, "floor drops to genesis");
 +    assert_eq!(state.settled, 0, "rescans from genesis");
++}
++
++fn rewind_marker(store: &crate::storage::Storage, script: &Script) -> Option<Vec<u8>> {
++    use crate::storage::{Key, KeyPrefix, StorageBackend};
++    StorageBackend::get(
++        store,
++        [
++            Key::Meta("CELL_REWIND_V1").into_vec(),
++            vec![KeyPrefix::CellLockScript as u8],
++            crate::storage::extract_raw_data(script),
++        ]
++        .concat(),
++    )
++    .unwrap()
++}
++
++/// GP (G1): a 1.8.7 script with a pending genesis registration restarts from
++/// genesis. The app must not register it at its saved block above that: it
++/// is reported unseeded and a rewind marker clamps a registration at the
++/// saved block back to genesis.
++#[test]
++fn format_2_pending_genesis_script_is_clamped_to_genesis_on_registration() {
++    use crate::storage::scan::{ScanIdentity, ScanStorage};
++    use crate::storage::{
++        BatchWriter, Key, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
++    };
++    use ckb_types::prelude::Entity;
++    let (store, _dir, script) = format_2_store("format2-gp");
++    let suffix = [script.as_slice(), &[0u8]].concat();
++    let mut batch = StorageBackend::batch(&store);
++    batch.put(
++        &[
++            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
++            suffix.clone(),
++        ]
++        .concat(),
++        &[0u64.to_be_bytes().to_vec(), vec![5u8; 16]].concat(),
++    );
++    batch.put(
++        &[
++            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
++            suffix.clone(),
++        ]
++        .concat(),
++        &[5u8; 16],
++    );
++    batch.commit().unwrap();
++
++    store.prepare_scoped_scans().unwrap();
++
++    let unseeded = [
++        Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
++        suffix,
++    ]
++    .concat();
++    assert!(
++        StorageBackend::get(&store, unseeded).unwrap().is_some(),
++        "reported unseeded"
++    );
++    assert!(
++        rewind_marker(&store, &script).is_some(),
++        "rewind marker staged"
++    );
++
++    store.update_filter_scripts(
++        vec![ScriptStatus {
++            script: script.clone(),
++            script_type: ScriptType::Lock,
++            block_number: 500,
++        }],
++        SetScriptsCommand::All,
++    );
++    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
++    let state = store.scan_state(&id).unwrap().unwrap();
++    assert_eq!(
++        state.settled,
++        0,
++        "clamped to genesis, got {:?}",
++        (state.floor, state.settled)
++    );
++    assert_eq!(status_of(&store, &script), 0);
++}
++
++/// G5: a corrupt rewind marker (its embedded script does not match) is kept,
++/// so availability stays fail-closed; the seed does not overwrite it.
++#[test]
++fn format_2_seed_keeps_a_corrupt_rewind_marker() {
++    use crate::storage::scan::ScanStorage;
++    use crate::storage::{BatchWriter, Key, KeyPrefix, StorageBackend};
++    let (store, _dir, script) = format_2_store("format2-g5");
++    let key = [
++        Key::Meta("CELL_REWIND_V1").into_vec(),
++        vec![KeyPrefix::CellLockScript as u8],
++        crate::storage::extract_raw_data(&script),
++    ]
++    .concat();
++    let corrupt = [
++        900u64.to_be_bytes().to_vec(),
++        10u64.to_be_bytes().to_vec(),
++        b"not this script".to_vec(),
++    ]
++    .concat();
++    let mut batch = StorageBackend::batch(&store);
++    batch.put(&key, &corrupt);
++    batch.commit().unwrap();
++    store.add_matched_blocks(300, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
++
++    store.prepare_scoped_scans().unwrap();
++
++    assert_eq!(rewind_marker(&store, &script), Some(corrupt));
 +}
 diff --git a/light-client-lib/src/tests/utils/chain.rs b/light-client-lib/src/tests/utils/chain.rs
 index fd4a593481bf888d5d2c3a63f721914a1ac5af84..5f0740b2d8f007faca06db36c3aaacb534e1351c 100644

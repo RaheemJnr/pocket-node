@@ -1925,3 +1925,113 @@ fn format_2_upgrade_then_full_history_registration_rescans_from_genesis() {
     assert_eq!(state.floor, 0, "floor drops to genesis");
     assert_eq!(state.settled, 0, "rescans from genesis");
 }
+
+fn rewind_marker(store: &crate::storage::Storage, script: &Script) -> Option<Vec<u8>> {
+    use crate::storage::{Key, KeyPrefix, StorageBackend};
+    StorageBackend::get(
+        store,
+        [
+            Key::Meta("CELL_REWIND_V1").into_vec(),
+            vec![KeyPrefix::CellLockScript as u8],
+            crate::storage::extract_raw_data(script),
+        ]
+        .concat(),
+    )
+    .unwrap()
+}
+
+/// GP (G1): a 1.8.7 script with a pending genesis registration restarts from
+/// genesis. The app must not register it at its saved block above that: it
+/// is reported unseeded and a rewind marker clamps a registration at the
+/// saved block back to genesis.
+#[test]
+fn format_2_pending_genesis_script_is_clamped_to_genesis_on_registration() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::{
+        BatchWriter, Key, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
+    };
+    use ckb_types::prelude::Entity;
+    let (store, _dir, script) = format_2_store("format2-gp");
+    let suffix = [script.as_slice(), &[0u8]].concat();
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(
+        &[
+            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
+            suffix.clone(),
+        ]
+        .concat(),
+        &[0u64.to_be_bytes().to_vec(), vec![5u8; 16]].concat(),
+    );
+    batch.put(
+        &[
+            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
+            suffix.clone(),
+        ]
+        .concat(),
+        &[5u8; 16],
+    );
+    batch.commit().unwrap();
+
+    store.prepare_scoped_scans().unwrap();
+
+    let unseeded = [
+        Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
+        suffix,
+    ]
+    .concat();
+    assert!(
+        StorageBackend::get(&store, unseeded).unwrap().is_some(),
+        "reported unseeded"
+    );
+    assert!(
+        rewind_marker(&store, &script).is_some(),
+        "rewind marker staged"
+    );
+
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: script.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 500,
+        }],
+        SetScriptsCommand::All,
+    );
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!(
+        state.settled,
+        0,
+        "clamped to genesis, got {:?}",
+        (state.floor, state.settled)
+    );
+    assert_eq!(status_of(&store, &script), 0);
+}
+
+/// G5: a corrupt rewind marker (its embedded script does not match) is kept,
+/// so availability stays fail-closed; the seed does not overwrite it.
+#[test]
+fn format_2_seed_keeps_a_corrupt_rewind_marker() {
+    use crate::storage::scan::ScanStorage;
+    use crate::storage::{BatchWriter, Key, KeyPrefix, StorageBackend};
+    let (store, _dir, script) = format_2_store("format2-g5");
+    let key = [
+        Key::Meta("CELL_REWIND_V1").into_vec(),
+        vec![KeyPrefix::CellLockScript as u8],
+        crate::storage::extract_raw_data(&script),
+    ]
+    .concat();
+    let corrupt = [
+        900u64.to_be_bytes().to_vec(),
+        10u64.to_be_bytes().to_vec(),
+        b"not this script".to_vec(),
+    ]
+    .concat();
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(&key, &corrupt);
+    batch.commit().unwrap();
+    store.add_matched_blocks(300, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
+
+    store.prepare_scoped_scans().unwrap();
+
+    assert_eq!(rewind_marker(&store, &script), Some(corrupt));
+}

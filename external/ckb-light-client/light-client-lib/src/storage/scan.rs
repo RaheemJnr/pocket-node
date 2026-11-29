@@ -171,7 +171,13 @@ pub(crate) trait ScanStorage: LightClientStorage {
                         unseeded = true;
                         Some((through, through))
                     }
-                    LegacySeed::Genesis => None,
+                    // A pending genesis registration restarts from genesis. It is
+                    // also reported unseeded (a Full history wallet's own start is
+                    // 0) and its old cursor is fenced below.
+                    LegacySeed::Genesis => {
+                        unseeded = true;
+                        None
+                    }
                 }
             });
             let (floor, through) = coverage.unwrap_or((0, 0));
@@ -179,7 +185,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             if let Some(first) = through.checked_add(1) {
                 self.rollback_script_to_block(&status, first, &mut batch);
             }
-            if from_format_2 && coverage.is_some() && through < cursor {
+            if from_format_2 && through < cursor {
                 // Cells above `through` were rolled back below this script's old
                 // cursor. A later registration at the app's saved block (that old
                 // cursor) must not claim the gap: the rewind marker clamps it to
@@ -314,13 +320,17 @@ pub(crate) trait ScanStorage: LightClientStorage {
         .concat();
         let (mut frontier, mut safe_start) = (frontier, safe_start);
         if let Some(existing) = self.get(marker.clone())? {
-            if existing.get(16..) == Some(status.script.as_slice()) {
-                if let (Some(f), Some(s)) = (existing.get(..8), existing.get(8..16)) {
+            match (existing.get(..8), existing.get(8..16), existing.get(16..)) {
+                (Some(f), Some(s), Some(script)) if script == status.script.as_slice() => {
                     frontier =
                         frontier.max(u64::from_be_bytes(f.try_into().map_err(|_| invalid())?));
                     safe_start =
                         safe_start.min(u64::from_be_bytes(s.try_into().map_err(|_| invalid())?));
                 }
+                // A marker that does not describe this script is corrupt. Keep
+                // it: the registration path preserves corrupt metadata so
+                // availability stays fail-closed.
+                _ => return Ok(()),
             }
         }
         batch.put(
