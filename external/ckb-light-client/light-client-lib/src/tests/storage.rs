@@ -1743,6 +1743,8 @@ fn format_2_script_without_registration_is_marked_unseeded() {
     assert!(StorageBackend::get(&store, marker.clone())
         .unwrap()
         .is_some());
+    // A3: its cells are kept and it is not restarted from genesis; the app
+    // registers it from the wallet's own start.
     assert_eq!(
         store
             .get_filter_scripts()
@@ -1750,11 +1752,13 @@ fn format_2_script_without_registration_is_marked_unseeded() {
             .find(|s| s.script == script)
             .unwrap()
             .block_number,
-        0
+        500
     );
+    assert!(has_cell(&store, &script, 150) && has_cell(&store, &script, 400));
+    assert!(!genesis_pending(&store, &script));
     store.update_filter_scripts(
         vec![ScriptStatus {
-            script,
+            script: script.clone(),
             script_type: ScriptType::Lock,
             block_number: 120,
         }],
@@ -1764,6 +1768,138 @@ fn format_2_script_without_registration_is_marked_unseeded() {
         StorageBackend::get(&store, marker).unwrap().is_none(),
         "a registration clears it"
     );
+    // Registered at its own start, it rescans from there.
+    let id =
+        crate::storage::scan::ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!(state.settled, 120);
+}
+
+/// A 1.8.7 store with a second script registered lower (here a candidate at
+/// 50), so 1.8.7's global MIN_FILTERED is 50 while the main script's own
+/// cursor is 500.
+fn format_2_store_with_low_candidate(
+    name: &str,
+) -> (crate::storage::Storage, tempfile::TempDir, Script, Script) {
+    use crate::storage::{
+        BatchWriter, Key, ScriptStatus, ScriptType, SetScriptsCommand, StorageBackend,
+    };
+    use ckb_types::prelude::*;
+    let (store, dir, main) = format_2_store(name);
+    let candidate = Script::new_builder().args(vec![9u8].pack()).build();
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: candidate.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 50,
+        }],
+        SetScriptsCommand::Partial,
+    );
+    let suffix = [candidate.as_slice(), &[0u8]].concat();
+    let mut batch = StorageBackend::batch(&store);
+    batch.delete(&[Key::Meta("HISTORY_SEGMENT_V1").into_vec(), suffix.clone()].concat());
+    batch.put(
+        &[Key::Meta("HISTORY_REGISTRATION_V1").into_vec(), suffix].concat(),
+        &[50u64.to_be_bytes().to_vec(), vec![6u8; 16]].concat(),
+    );
+    batch.commit().unwrap();
+    store.update_min_filtered_block_number(50);
+    (store, dir, main, candidate)
+}
+
+fn status_of(store: &crate::storage::Storage, script: &Script) -> u64 {
+    store
+        .get_filter_scripts()
+        .into_iter()
+        .find(|s| &s.script == script)
+        .unwrap()
+        .block_number
+}
+
+/// A1: a lower script must not drag another script's coverage down. After
+/// the seed and an ALL registration at the saved blocks, the main script's
+/// cells survive and its coverage is (100, 500), not (500, 500) over a gap.
+#[test]
+fn format_2_seed_is_per_script_and_survives_registration_at_saved_blocks() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
+    let (store, _dir, main, candidate) = format_2_store_with_low_candidate("format2-a1");
+    assert_eq!(status_of(&store, &main), 500);
+    assert_eq!(status_of(&store, &candidate), 50);
+    assert_eq!(store.get_min_filtered_block_number(), 50);
+
+    store.prepare_scoped_scans().unwrap();
+    assert!(has_cell(&store, &main, 150) && has_cell(&store, &main, 400));
+
+    store.update_filter_scripts(
+        vec![
+            ScriptStatus {
+                script: main.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 500,
+            },
+            ScriptStatus {
+                script: candidate.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 50,
+            },
+        ],
+        SetScriptsCommand::All,
+    );
+    assert!(has_cell(&store, &main, 150), "cell at 150 kept");
+    assert!(has_cell(&store, &main, 400), "cell at 400 kept");
+    let id = ScanIdentity::registered(&store, &main, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (100, 500));
+}
+
+/// A2: P1b (an unindexed matched range at 300) followed by a registration at
+/// the saved block. The rolled-back gap must be rescanned: the registration
+/// is clamped to the seeded coverage, never (500, 500).
+#[test]
+fn format_2_seed_below_cursor_clamps_a_later_registration_at_the_saved_block() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType, SetScriptsCommand};
+    let (store, _dir, script) = format_2_store("format2-a2");
+    store.add_matched_blocks(300, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
+    store.prepare_scoped_scans().unwrap();
+    assert!(!has_cell(&store, &script, 400));
+
+    store.update_filter_scripts(
+        vec![ScriptStatus {
+            script: script.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 500,
+        }],
+        SetScriptsCommand::All,
+    );
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert!(
+        state.settled <= 299,
+        "coverage must stop before the gap, got {:?}",
+        (state.floor, state.settled)
+    );
+    assert_eq!(state.floor, 100);
+    assert!(
+        status_of(&store, &script) <= 299,
+        "the cursor rescans the gap"
+    );
+    assert!(has_cell(&store, &script, 150));
+}
+
+/// F6: the floor is never lowered below the script's own registration start.
+#[test]
+fn format_2_seed_never_lowers_the_floor_below_the_registration_start() {
+    use crate::storage::scan::{ScanIdentity, ScanStorage};
+    use crate::storage::ScriptType;
+    let (store, _dir, script) = format_2_store("format2-f6");
+    store.add_matched_blocks(60, 1, vec![(ckb_types::packed::Byte32::default(), false)]);
+    store.prepare_scoped_scans().unwrap();
+    let id = ScanIdentity::registered(&store, &script, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!(state.floor, 100);
+    assert!(state.settled >= state.floor);
 }
 
 /// P7: a user who picks Full history after the upgrade registers from 0; the

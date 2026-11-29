@@ -22,6 +22,16 @@ pub(crate) const SCAN_EPOCH: &str = "SCAN_EPOCH_V2";
 /// progress (whose cells were rolled back). Cleared by the next registration.
 pub(crate) const HISTORY_UNSEEDED: &str = "HISTORY_UNSEEDED_V1";
 
+/// How a format-2 script is seeded on the format-3 upgrade.
+enum LegacySeed {
+    /// Its registration start and the point it is covered through.
+    Covered(u64, u64),
+    /// No usable registration start; its own coverage point.
+    Unseeded(u64),
+    /// A pending genesis registration: restart from genesis.
+    Genesis,
+}
+
 fn invalid() -> Error {
     Error::runtime("invalid or stale scoped scan work")
 }
@@ -146,17 +156,35 @@ pub(crate) trait ScanStorage: LightClientStorage {
         let mut batch = self.batch();
         let mut minimum = None::<u64>;
         for mut status in self.get_filter_scripts() {
+            let cursor = status.block_number;
+            let mut unseeded = false;
             let coverage = self.history_segment_coverage(&status).or_else(|| {
-                if from_format_2 {
-                    self.legacy_registration_coverage(&status)
-                } else {
-                    None
+                if !from_format_2 {
+                    return None;
+                }
+                match self.legacy_registration_coverage(&status) {
+                    LegacySeed::Covered(floor, through) => Some((floor, through)),
+                    // No usable registration start: keep its cells and its own
+                    // coverage point, claim nothing below it, and report it so
+                    // the app registers it from the wallet's own start.
+                    LegacySeed::Unseeded(through) => {
+                        unseeded = true;
+                        Some((through, through))
+                    }
+                    LegacySeed::Genesis => None,
                 }
             });
             let (floor, through) = coverage.unwrap_or((0, 0));
             status.block_number = through;
             if let Some(first) = through.checked_add(1) {
                 self.rollback_script_to_block(&status, first, &mut batch);
+            }
+            if from_format_2 && coverage.is_some() && through < cursor {
+                // Cells above `through` were rolled back below this script's old
+                // cursor. A later registration at the app's saved block (that old
+                // cursor) must not claim the gap: the rewind marker clamps it to
+                // the seeded coverage until the gap is rescanned.
+                self.stage_seed_rewind(&status, cursor, through, &mut batch)?;
             }
             let suffix = [
                 status.script.as_slice(),
@@ -186,9 +214,9 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
             if coverage.is_none() {
                 batch.put(&key("HISTORY_GENESIS_PENDING_V1", &suffix), &nonce);
-                if from_format_2 {
-                    batch.put(&key(HISTORY_UNSEEDED, &suffix), &[1u8]);
-                }
+            }
+            if unseeded {
+                batch.put(&key(HISTORY_UNSEEDED, &suffix), &[1u8]);
             }
             minimum = Some(minimum.map_or(through, |n| n.min(through)));
         }
@@ -217,15 +245,18 @@ pub(crate) trait ScanStorage: LightClientStorage {
     }
 
     /// Coverage a format-2 (1.8.7) script already holds, from the keys 1.8.7
-    /// wrote: the floor is the start of its last registration
-    /// (`HISTORY_REGISTRATION_V1`), and it is covered through the lowest of its
-    /// cursor, the global filtered height and the block before the earliest
-    /// unindexed matched range. 1.8.7 rewrote the registration on every
-    /// registration, so the floor can only understate coverage, the safe
-    /// direction: it gates provable absence, never which cells exist. A floor
-    /// above `through` is lowered to it; cells above `through` are rolled back
-    /// and rescanned. `None` when the script has no usable registration.
-    fn legacy_registration_coverage(&self, status: &super::ScriptStatus) -> Option<(u64, u64)> {
+    /// wrote. Computed per script: its own cursor, capped at the block before
+    /// the earliest unindexed matched range. 1.8.7's global MIN_FILTERED is not
+    /// used: it is the lowest cursor of ALL scripts, so a lower script (a
+    /// candidate, a second wallet mid-scan) would drag every other script down
+    /// below cells it had already indexed. The matched queue is global too, so
+    /// that cap is conservative.
+    ///
+    /// The floor is the script's last registration start
+    /// (`HISTORY_REGISTRATION_V1`; 1.8.7 rewrote it on every registration, so
+    /// it can only understate coverage) and is never lowered: when the cap
+    /// falls below it, the script claims (floor, floor), nothing scanned.
+    fn legacy_registration_coverage(&self, status: &super::ScriptStatus) -> LegacySeed {
         let suffix = [
             status.script.as_slice(),
             &[match status.script_type {
@@ -234,25 +265,74 @@ pub(crate) trait ScanStorage: LightClientStorage {
             }],
         ]
         .concat();
-        if self
-            .get(key("HISTORY_GENESIS_PENDING_V1", &suffix))
-            .ok()?
-            .is_some()
-        {
-            return None;
-        }
-        let registration = self.get(key("HISTORY_REGISTRATION_V1", &suffix)).ok()??;
-        if registration.len() != 24 {
-            return None;
-        }
-        let floor = u64::from_be_bytes(registration[..8].try_into().ok()?);
-        let mut through = status
-            .block_number
-            .min(self.get_min_filtered_block_number());
+        let mut through = status.block_number;
         if let Some(pending) = self.get_earliest_matched_blocks() {
             through = through.min(pending.start_number.saturating_sub(1));
         }
-        Some((floor.min(through), through))
+        // A pending genesis registration (Full history from 0) restarts from
+        // genesis as the user asked.
+        if self
+            .get(key("HISTORY_GENESIS_PENDING_V1", &suffix))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return LegacySeed::Genesis;
+        }
+        let floor = self
+            .get(key("HISTORY_REGISTRATION_V1", &suffix))
+            .ok()
+            .flatten()
+            .filter(|r| r.len() == 24)
+            .and_then(|r| r[..8].try_into().ok().map(u64::from_be_bytes));
+        match floor {
+            Some(floor) => LegacySeed::Covered(floor, through.max(floor)),
+            None => LegacySeed::Unseeded(through),
+        }
+    }
+
+    /// Stage (or widen) the cell rewind marker for a script the seed set below
+    /// its cursor: frontier = the old cursor, safe start = the seeded point.
+    /// The registration path then clamps any registration above the seeded
+    /// coverage until the gap has been rescanned.
+    fn stage_seed_rewind(
+        &self,
+        status: &super::ScriptStatus,
+        frontier: u64,
+        safe_start: u64,
+        batch: &mut Self::Batch,
+    ) -> Result<()> {
+        let prefix = match status.script_type {
+            ScriptType::Lock => super::KeyPrefix::CellLockScript,
+            ScriptType::Type => super::KeyPrefix::CellTypeScript,
+        };
+        let marker = [
+            Key::Meta("CELL_REWIND_V1").into_vec(),
+            vec![prefix as u8],
+            super::extract_raw_data(&status.script),
+        ]
+        .concat();
+        let (mut frontier, mut safe_start) = (frontier, safe_start);
+        if let Some(existing) = self.get(marker.clone())? {
+            if existing.get(16..) == Some(status.script.as_slice()) {
+                if let (Some(f), Some(s)) = (existing.get(..8), existing.get(8..16)) {
+                    frontier =
+                        frontier.max(u64::from_be_bytes(f.try_into().map_err(|_| invalid())?));
+                    safe_start =
+                        safe_start.min(u64::from_be_bytes(s.try_into().map_err(|_| invalid())?));
+                }
+            }
+        }
+        batch.put(
+            &marker,
+            &[
+                frontier.to_be_bytes().to_vec(),
+                safe_start.to_be_bytes().to_vec(),
+                status.script.as_slice().to_vec(),
+            ]
+            .concat(),
+        );
+        Ok(())
     }
 
     fn finish_scoped_genesis(&self) -> Result<()> {
