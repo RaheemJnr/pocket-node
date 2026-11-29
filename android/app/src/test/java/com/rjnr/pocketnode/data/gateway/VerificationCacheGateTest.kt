@@ -171,6 +171,29 @@ class VerificationCacheGateTest {
         assertNull(db.historyRecovery().job("active", "MAINNET"))
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
+    /**
+     * Codex P1: a real handoff sends EMPTY and FOUND candidate verdicts back to
+     * discovery (rescanned from their own start); RESTORED candidates and a
+     * same-generation upgrade leave them alone.
+     */
+    @Test fun `handoff requeues candidate verdicts for rediscovery`() = runTest {
+        val dao = db.subAccountCandidateDao()
+        dao.insertAll(listOf(
+            com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("p", "a1", 1, "0xa1", "EMPTY", 1, 100),
+            com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("p", "a2", 2, "0xa2", "FOUND", 1, 100),
+            com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("p", "a3", 3, "0xa3", "RESTORED", 1, 100),
+        ))
+        val prefs = context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE)
+        prefs.edit().putString("MAINNET", "a".repeat(32)).commit()
+        val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        assertEquals(listOf("EMPTY", "FOUND", "RESTORED"), dao.getForParent("p").map { it.state })
+
+        gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
+        val after = dao.getForParent("p")
+        assertEquals(listOf("PENDING", "PENDING", "RESTORED"), after.map { it.state })
+        assertEquals(listOf(0L, 0L, 100L), after.map { it.registeredFromBlock })
+    }
     /** F3: the own start takes the lower of the registration start and the saved progress (as #631). */
     @Test fun `handoff own start uses the lower of registration start and saved progress`() = runTest {
         db.syncProgressDao().upsert(SyncProgressEntity("rewound", "MAINNET", 5_000, 3_000, 1))

@@ -134,6 +134,12 @@ class VerificationCacheGate @Inject constructor(
                     val db = database.openHelper.writableDatabase
                     db.execSQL("INSERT OR REPLACE INTO dao_history_archive SELECT c.walletId, c.network, c.txHash, c.`index`, c.depositBlockNumber, COALESCE(c.withdrawBlockNumber, a.withdrawBlockHint), c.capacity, c.status FROM dao_cells c LEFT JOIN dao_history_archive a ON a.walletId = c.walletId AND a.network = c.network AND a.txHash = c.txHash AND a.outputIndex = c.`index` WHERE c.network = ?", arrayOf(network.name))
                     recovery.rebaseProgress(network.name, modeStarts, System.currentTimeMillis())
+                    // Candidate verdicts (EMPTY, FOUND) came from the evidence being
+                    // re-verified. Send them back to discovery so they are scanned
+                    // again from their own historical start (candidateScanStart),
+                    // and clear the coverage an EMPTY verdict relied on. Restored
+                    // candidates are wallets now and are left alone.
+                    db.execSQL("UPDATE sub_account_candidates SET state = 'PENDING', registeredFromBlock = 0 WHERE state IN ('EMPTY', 'FOUND')")
                     for (table in listOf("balance_cache", "header_cache")) {
                         db.execSQL("DELETE FROM $table WHERE network = ?", arrayOf(network.name))
                     }
