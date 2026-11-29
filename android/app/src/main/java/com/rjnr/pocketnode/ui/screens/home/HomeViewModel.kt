@@ -669,7 +669,12 @@ class HomeViewModel @Inject constructor(
                 )
             }
 
-            repository.resyncAccount(syncMode, customBlockHeight)
+            val resync = repository.resyncAccount(syncMode, customBlockHeight)
+            // Polling was stopped above so the old registration's progress cannot
+            // leak into the new one. Restart it whatever the outcome, or Home
+            // keeps showing the last status ("Synced") until the app restarts.
+            repository.startSyncPolling()
+            resync
                 .onSuccess {
                     logger.d(TAG, "Resync initiated successfully")
                     // A landed resync may have set the upgrade-scan done flag;
