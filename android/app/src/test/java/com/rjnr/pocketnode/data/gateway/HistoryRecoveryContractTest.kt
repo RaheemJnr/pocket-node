@@ -500,6 +500,29 @@ class HistoryRecoveryContractTest {
      * F8: the flag is matched on the full script, so a same-args script with
      * another hash type does not mark the inactive wallet.
      */
+    /**
+     * A3b (G2): an unseeded own start can sit above the native cursor (no
+     * progress and no hints: the mode start). The registration is capped at
+     * the cursor the light client reports, so nothing above it is skipped.
+     */
+    @Test fun `an unseeded registration never starts above the native cursor`() = runTest {
+        db.historyRecovery().recordEpoch("MAINNET", generation)
+        val payloads = mutableListOf<String>()
+        val api = mockk<LightClientApi>(relaxed = true) {
+            every { getTipHeader() } returns tip()
+            every { getScripts() } returns
+                """[{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x1f4","history_unseeded":true}]"""
+            every { setScripts(capture(payloads), any()) } returns true
+        }
+        val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+            mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
+        coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
+            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 800L }, onScriptsRegistered = {}))
+        val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single()).single { it.script == script }
+        val start = sent.blockNumber.removePrefix("0x").toLong(16)
+        assertTrue("starts at or below the native cursor 500, got $start", start in 1..500)
+    }
+
     @Test fun `an unseeded script registers from the wallet's own start`() = runTest {
         db.historyRecovery().recordEpoch("MAINNET", generation)
         db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('active', 'MAINNET', 'old', '0x${15_000_000L.toString(16)}', NULL, NULL, 'in', NULL)")
@@ -507,7 +530,7 @@ class HistoryRecoveryContractTest {
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
             every { getScripts() } returns "[" +
-                """{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x0","history_unseeded":true},""" +
+                """{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x1312d00","history_unseeded":true},""" +
                 """{"script":${json.encodeToString(inactiveScript.copy(hashType = "data"))},"script_type":"lock","block_number":"0x0","history_unseeded":true}""" +
                 "]"
             every { setScripts(capture(payloads), any()) } returns true

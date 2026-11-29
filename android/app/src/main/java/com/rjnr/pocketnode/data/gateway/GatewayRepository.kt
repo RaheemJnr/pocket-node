@@ -621,11 +621,12 @@ class GatewayRepository @Inject constructor(
         // Check for existing sync progress to resume from (per-wallet). A
         // script the light client reports unseeded registers from the
         // wallet's own start, never the tip.
-        val unseeded = info.script in syncCoordinator.unseededScripts()
-        val savedBlock = if (unseeded) {
+        val unseededCursor = syncCoordinator.unseededScripts()[info.script]
+        val unseeded = unseededCursor != null
+        val savedBlock = if (unseededCursor != null) {
             val mode = if (syncMode == SyncMode.FULL_HISTORY) 0L
                 else historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork)
-            syncCoordinator.unseededOwnStart(walletId, currentNetwork, mode)
+            syncCoordinator.unseededOwnStart(walletId, currentNetwork, mode, unseededCursor)
         } else getWalletSyncBlock(walletId)
         val existingScriptBlock = if (unseeded) 0L else getExistingScriptBlock()
 

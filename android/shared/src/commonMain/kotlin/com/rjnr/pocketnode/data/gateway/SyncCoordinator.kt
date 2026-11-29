@@ -239,6 +239,7 @@ class SyncCoordinator(
     @Serializable
     private data class UnseededFlag(
         val script: Script,
+        @kotlinx.serialization.SerialName("block_number") val blockNumber: String = "0x0",
         @kotlinx.serialization.SerialName("history_unseeded") val historyUnseeded: Boolean = false,
     )
 
@@ -247,20 +248,20 @@ class SyncCoordinator(
      * found no registration start for them, so it kept their cells but claims
      * no coverage below its own point. Such a wallet registers from its own
      * start ([unseededOwnStart]), not its saved progress. Keyed on the full
-     * script (code hash, hash type and args). Empty when unreadable.
+     * script (code hash, hash type and args), with the native cursor it
+     * reports. Empty when unreadable.
      */
-    suspend fun unseededScripts(): Set<Script> {
-        val raw = getScriptsRaw() ?: return emptySet()
+    suspend fun unseededScripts(): Map<Script, Long> {
+        val raw = getScriptsRaw() ?: return emptyMap()
         return try {
             Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
                 .filter { it.historyUnseeded }
-                .map { it.script }
-                .toSet()
+                .associate { it.script to (it.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.w(TAG, "Could not read unseeded scripts", e)
-            emptySet()
+            emptyMap()
         }
     }
 
@@ -269,10 +270,13 @@ class SyncCoordinator(
      * ([walletOwnStarts]), the lowest of its previous registration start, its
      * saved progress, its earliest cached or archived transaction and its
      * earliest archived DAO deposit (each minus the margin), and its mode
-     * start, floored at 0. 0 is returned only for Full history; any other
-     * genesis start is 1, because a saved 0 means "no progress".
+     * start, floored at 0, and never above [nativeCursor]: the light client
+     * holds nothing scanned above its cursor, so a start above it (a mode start
+     * at the tip, with nothing else known) would skip blocks. 0 is returned
+     * only for Full history; any other genesis start is 1, because a saved 0
+     * means "no progress" (the light client's rewind marker still clamps it).
      */
-    suspend fun unseededOwnStart(walletId: String, network: NetworkType, modeStart: Long?): Long {
+    suspend fun unseededOwnStart(walletId: String, network: NetworkType, modeStart: Long?, nativeCursor: Long): Long {
         val progress = syncProgressStore.getAllForNetwork(network.name).firstOrNull { it.walletId == walletId }
         val txHints = historyRecovery?.archiveBlockHints(network.name).orEmpty().filter { it.walletId == walletId } +
             listOfNotNull(earliestCachedTxBlock(walletId, network.name)?.let {
@@ -285,7 +289,8 @@ class SyncCoordinator(
             daoHints = daoHint?.let { mapOf(walletId to it.height) }.orEmpty(),
             modeStarts = modeStart?.let { mapOf(walletId to it) }.orEmpty(),
         )
-        return starts[walletId] ?: 0L
+        val start = minOf(starts[walletId] ?: 0L, nativeCursor)
+        return if (start == 0L && modeStart != 0L) 1L else start
     }
 
     /**
@@ -1012,10 +1017,11 @@ class SyncCoordinator(
                     // Resume from saved per-wallet progress, or calculate from sync mode if first sync.
                     // An unseeded script (see unseededScripts) registers from the
                     // wallet's own start, never the tip.
-                    val savedBlock = if (lockScript in unseeded) {
+                    val unseededCursor = unseeded[lockScript]
+                    val savedBlock = if (unseededCursor != null) {
                         val mode = if (syncMode == SyncMode.FULL_HISTORY) 0L
                             else historicalStartBlock(syncMode, customHeight, tipHeight, ctx.network)
-                        unseededOwnStart(wallet.walletId, ctx.network, mode)
+                        unseededOwnStart(wallet.walletId, ctx.network, mode, unseededCursor)
                     } else ctx.getWalletSyncBlock(wallet.walletId)
                     val blockNum: String
                     if (savedBlock > 0) {

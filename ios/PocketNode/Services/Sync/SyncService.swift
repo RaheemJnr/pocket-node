@@ -203,6 +203,9 @@ final class SyncService: SyncStatusProviding {
                     self.activity.revokeCachedBalances()
                     // A Full history wallet's own start is genesis (0); other
                     // wallets' own starts come from their history and progress.
+                    // Only the active wallet is known here: the iOS app has one
+                    // wallet today. TODO(ios/m4): with multi-wallet, pass 0 for
+                    // every Full history wallet the container knows.
                     var modeStarts: [String: KotlinLong] = [:]
                     if let wallet, self.preferences.getSyncModeOrNull(network: self.network, walletId: wallet.id) == .fullHistory {
                         modeStarts[wallet.id] = KotlinLong(longLong: 0)
