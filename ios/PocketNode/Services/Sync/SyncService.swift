@@ -201,8 +201,14 @@ final class SyncService: SyncStatusProviding {
                     // the cleanup below. Each wallet keeps its position: progress is
                     // rebased to its own start, never the tip, never genesis.
                     self.activity.revokeCachedBalances()
+                    // A Full history wallet's own start is genesis (0); other
+                    // wallets' own starts come from their history and progress.
+                    var modeStarts: [String: KotlinLong] = [:]
+                    if let wallet, self.preferences.getSyncModeOrNull(network: self.network, walletId: wallet.id) == .fullHistory {
+                        modeStarts[wallet.id] = KotlinLong(longLong: 0)
+                    }
                     try await VerificationCacheCleanup(dao: self.database.verificationCache())
-                        .invalidate(network: self.network.name, generation: generation)
+                        .invalidate(network: self.network.name, generation: generation, modeStarts: modeStarts)
                     guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
                     // A failed write leaves the gate closed. Repeating cleanup is safe.
                     try Data(generation.utf8).write(to: marker, options: .atomic)
@@ -862,10 +868,8 @@ private final class VerificationCacheCleanup: @unchecked Sendable {
 
     init(dao: any VerificationCacheRoomDao) { self.dao = dao }
 
-    func invalidate(network: String, generation: String) async throws {
-        // The DAO does not know the wallets' modes; each wallet's own start
-        // comes from its previous registration start and its archived history.
-        try await dao.invalidate(network: network, generation: generation, modeStarts: [:])
+    func invalidate(network: String, generation: String, modeStarts: [String: KotlinLong]) async throws {
+        try await dao.invalidate(network: network, generation: generation, modeStarts: modeStarts)
     }
 }
 
