@@ -171,6 +171,15 @@ class VerificationCacheGateTest {
         assertNull(db.historyRecovery().job("active", "MAINNET"))
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
+    /** F3: the own start takes the lower of the registration start and the saved progress (as #631). */
+    @Test fun `handoff own start uses the lower of registration start and saved progress`() = runTest {
+        db.syncProgressDao().upsert(SyncProgressEntity("rewound", "MAINNET", 5_000, 3_000, 1))
+        VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
+            .reconcile(client(), NetworkType.MAINNET)
+        val progress = db.syncProgressDao().get("rewound", "MAINNET")!!
+        assertEquals(3_000L, progress.localSavedBlockNumber)
+        assertEquals(3_000L, progress.lightStartBlockNumber)
+    }
     @Test fun `malformed epoch leaves gate closed and data untouched`() = runTest {
         seed()
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))

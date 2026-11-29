@@ -619,10 +619,14 @@ class GatewayRepository @Inject constructor(
         }
 
         // Check for existing sync progress to resume from (per-wallet). A
-        // script the light client reports unseeded restarts from its mode
-        // start: its saved progress is above cells the upgrade rolled back.
-        val unseeded = info.script.args in syncCoordinator.unseededScriptArgs()
-        val savedBlock = if (unseeded) 0L else getWalletSyncBlock(walletId)
+        // script the light client reports unseeded registers from the
+        // wallet's own start, never the tip.
+        val unseeded = info.script in syncCoordinator.unseededScripts()
+        val savedBlock = if (unseeded) {
+            val mode = if (syncMode == SyncMode.FULL_HISTORY) 0L
+                else historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork)
+            syncCoordinator.unseededOwnStart(walletId, currentNetwork, mode)
+        } else getWalletSyncBlock(walletId)
         val existingScriptBlock = if (unseeded) 0L else getExistingScriptBlock()
 
         val blockNum: String = when {

@@ -493,13 +493,23 @@ class HistoryRecoveryContractTest {
         assertTrue(db.historyRecovery().pending("MAINNET").isEmpty())
     }
 
-    /** A script the light client reports unseeded registers from its mode start, not its saved block. */
-    @Test fun `an unseeded script registers from its mode start`() = runTest {
+    /**
+     * F2/A3: a script the light client reports unseeded registers from the
+     * wallet's own start (here its earliest archived transaction minus the
+     * margin), never its saved block and never the tip-relative mode start.
+     * F8: the flag is matched on the full script, so a same-args script with
+     * another hash type does not mark the inactive wallet.
+     */
+    @Test fun `an unseeded script registers from the wallet's own start`() = runTest {
         db.historyRecovery().recordEpoch("MAINNET", generation)
+        db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('active', 'MAINNET', 'old', '0x${15_000_000L.toString(16)}', NULL, NULL, 'in', NULL)")
         val payloads = mutableListOf<String>()
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
-            every { getScripts() } returns """[{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x0","history_unseeded":true}]"""
+            every { getScripts() } returns "[" +
+                """{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x0","history_unseeded":true},""" +
+                """{"script":${json.encodeToString(inactiveScript.copy(hashType = "data"))},"script_type":"lock","block_number":"0x0","history_unseeded":true}""" +
+                "]"
             every { setScripts(capture(payloads), any()) } returns true
         }
         val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
@@ -507,8 +517,7 @@ class HistoryRecoveryContractTest {
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
             activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 19_100_000L }, onScriptsRegistered = {}))
         val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single())
-        val mode = historicalStartBlock(SyncMode.RECENT, null, 0x14, NetworkType.MAINNET)
-        assertEquals("0x" + mode.toString(16), sent.single { it.script == script }.blockNumber)
+        assertEquals("0x" + (15_000_000L - 1_000L).toString(16), sent.single { it.script == script }.blockNumber)
         assertEquals("0x" + 19_100_000L.toString(16), sent.single { it.script == inactiveScript }.blockNumber)
     }
 }

@@ -63,6 +63,7 @@ const val OWN_START_MARGIN = 1_000L
  * no entry and registers from its mode start.
  */
 fun walletOwnStarts(
+    /** Per wallet: the lower of its registration start and its saved progress. */
     progressStarts: Map<String, Long>,
     archiveHints: List<WalletBlockHint>,
     daoHints: Map<String, Long>,
@@ -167,7 +168,8 @@ interface HistoryRecoveryRoomDao {
     @Query("SELECT walletId, MIN(depositBlockHint) AS height FROM dao_history_archive WHERE network = :network AND depositBlockHint IS NOT NULL GROUP BY walletId")
     suspend fun daoDepositHints(network: String): List<WalletHeight>
 
-    @Query("SELECT walletId, lightStartBlockNumber AS height FROM sync_progress WHERE network = :network")
+    /** The lower of each wallet's registration start and its saved progress. */
+    @Query("SELECT walletId, MIN(lightStartBlockNumber, localSavedBlockNumber) AS height FROM sync_progress WHERE network = :network")
     suspend fun progressStarts(network: String): List<WalletHeight>
 
     @Query("DELETE FROM sync_progress WHERE network = :network")
@@ -184,6 +186,13 @@ interface HistoryRecoveryRoomDao {
      * never from the tip and never from genesis unless Full history. Call
      * after [captureArchive] so the archived hints are current. [modeStarts]
      * is each wallet's mode-derived start where known (0 for Full history).
+     *
+     * Limit (as in #631): this runs before the light client starts, so the
+     * tip is usually unknown and tip-relative mode starts (New wallet,
+     * Recent) are not available. Those wallets fall back to the lowest of
+     * their registration start, saved progress and archived history; a wallet
+     * with none of these gets no row and registers from its mode start once
+     * the tip is known.
      */
     @Transaction
     suspend fun rebaseProgress(network: String, modeStarts: Map<String, Long>, now: Long) {
