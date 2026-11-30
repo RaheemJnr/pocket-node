@@ -145,6 +145,15 @@ internal const val UPGRADE_LOOKUP_POLL_MS = 2_000L
  */
 internal const val UPGRADE_COMPLETE_CACHE_MAX_ROWS = 2_000
 
+/**
+ * 2026-07-07 UTC, the date of #388 (first shipped in 1.7.8). Before it the
+ * history walk cached only the newest page of 100 interactions, so a wallet
+ * whose rows were last written before then may be missing its older
+ * transactions from the cache. Erring early is harmless: it only sends more
+ * wallets to the full-history fallback.
+ */
+internal const val UPGRADE_FULL_WALK_SINCE_MS = 1_783_382_400_000L
+
 /** What the banner's Scan registers. */
 sealed interface UpgradeScanPlan {
     /** CUSTOM from [start]: every leftover row's block was proven by the light client. */
@@ -337,16 +346,29 @@ class UpgradeRescanAdvisor @Inject constructor(
         val db = database.openHelper.readableDatabase
         val hashes = mutableListOf<String>()
         var cachedRows = 0
+        // The last time the pre-1.8.7 app walked this wallet's history: the
+        // walk rewrites every row it sees, and 1.8.7 left the quarantined
+        // rows' cachedAt alone.
+        var lastWalk = 0L
         db.query(
-            "SELECT txHash, status FROM transactions WHERE walletId = ? AND network = ? AND isLocal = 0",
+            "SELECT txHash, status, cachedAt FROM transactions WHERE walletId = ? AND network = ? AND isLocal = 0",
             arrayOf<Any?>(walletId, net),
         ).use { c ->
             while (c.moveToNext()) {
                 cachedRows++
-                if (c.getString(1) == "UNVERIFIED") hashes += c.getString(0)
+                if (c.getString(1) == "UNVERIFIED") {
+                    hashes += c.getString(0)
+                    lastWalk = maxOf(lastWalk, c.getLong(2))
+                }
             }
         }
-        if (hashes.isEmpty() || cachedRows >= UPGRADE_COMPLETE_CACHE_MAX_ROWS) return UpgradeScanPlan.FullHistory
+        // The cached history is the evidence of what the old scan saw, and
+        // only a complete cache bounds it: none, possibly capped (1.8.6's
+        // 200-page walk) or written before the full walk existed (1.7.8)
+        // means older funds may be missing from it.
+        if (hashes.isEmpty() || cachedRows >= UPGRADE_COMPLETE_CACHE_MAX_ROWS ||
+            lastWalk < UPGRADE_FULL_WALK_SINCE_MS
+        ) return UpgradeScanPlan.FullHistory
         val daoHints = mutableListOf<Long>()
         db.query(
             "SELECT depositBlockNumber FROM dao_cells WHERE walletId = ? AND network = ? AND depositBlockNumber > 0",

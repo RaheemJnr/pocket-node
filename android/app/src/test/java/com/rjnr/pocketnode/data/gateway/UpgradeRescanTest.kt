@@ -310,7 +310,7 @@ class UpgradeRescanTest {
     /** Two leftover rows whose transactions sit in blocks 18,500,000 and 18,700,000. */
     private suspend fun seedLookup() {
         seed187()
-        tx("older", "w", 0, status = "UNVERIFIED")
+        tx("older", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
         every { light.fetchTransaction("old") } returns committed("0xb2")
         every { light.fetchTransaction("older") } returns committed("0xb1")
         every { light.fetchHeader("0xb1") } returns header(18_500_000L)
@@ -364,6 +364,13 @@ class UpgradeRescanTest {
     @Test fun `a possibly capped 1_8_6 cache falls back to full history`() = runTest {
         seedLookup()
         repeat(UPGRADE_COMPLETE_CACHE_MAX_ROWS) { tx("c$it", "w", 1_000L + it) }
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `a cache last written before the full history walk falls back to full history`() = runTest {
+        seedLookup()
+        db.transactionDao().updateStatusOnly("old", "UNVERIFIED", cachedAt = UPGRADE_FULL_WALK_SINCE_MS - 1)
+        db.transactionDao().updateStatusOnly("older", "UNVERIFIED", cachedAt = UPGRADE_FULL_WALK_SINCE_MS - 1)
         assertEquals(UpgradeScanPlan.FullHistory, plan())
     }
 

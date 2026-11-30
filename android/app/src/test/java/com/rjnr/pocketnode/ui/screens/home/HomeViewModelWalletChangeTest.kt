@@ -77,6 +77,7 @@ class HomeViewModelWalletChangeTest {
     private val refreshes = AtomicInteger()
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
     private val gatewayLight = mockk<LightClientReadOnly>(relaxed = true)
+    private val coordinator = mockk<SyncCoordinator>(relaxed = true)
 
     private fun script(byte: String) = Script(
         codeHash = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
@@ -128,7 +129,6 @@ class HomeViewModelWalletChangeTest {
         coEvery { nodeLifecycle.initializeNode(any(), any()) } answers { startupReachedNode.complete(Unit) }
         coEvery { upgradeRescan.shouldOffer(any(), any(), any(), any()) } returns false
         coEvery { upgradeRescan.planScan(any(), any()) } returns com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FullHistory
-        val coordinator = mockk<SyncCoordinator>(relaxed = true)
         every { coordinator.registeredActiveWalletId } returns null
         val syncEngine = mockk<SyncEngine>(relaxed = true)
         every { syncEngine.syncProgress } returns MutableStateFlow(SyncProgress())
@@ -231,10 +231,18 @@ class HomeViewModelWalletChangeTest {
         |"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0",
         |"dao":"0x0","nonce":"0x0"}""".trimMargin()
 
+    /** The resync's set lands: the coordinator runs the landing callback, as the real one does. */
+    private fun setsLand() {
+        coEvery { coordinator.registerAllWalletScripts(any(), any()) } answers {
+            firstArg<SyncCoordinator.SyncContext>().onScriptsRegistered()
+        }
+    }
+
     /** 1.8.7.1: Scan resyncs CUSTOM from the start the lookup proved. */
     @Test
     fun `upgrade scan banner action resyncs CUSTOM from the looked-up start`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
         coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
         coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } returns
             com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FromBlock(4_242L)
@@ -258,6 +266,7 @@ class HomeViewModelWalletChangeTest {
     @Test
     fun `upgrade scan banner action resyncs the wallet from full history`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
         coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, 0x2000L, 0x1000L) } returns true
         val vm = newViewModel()
         vm.started()
@@ -275,6 +284,7 @@ class HomeViewModelWalletChangeTest {
     @Test
     fun `upgrade scan lookup that finishes after not now is discarded`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } coAnswers {
@@ -293,6 +303,7 @@ class HomeViewModelWalletChangeTest {
     @Test
     fun `upgrade scan banner not now hides it for this launch`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
         coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
         val vm = newViewModel()
         vm.started()

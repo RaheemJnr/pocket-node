@@ -681,7 +681,7 @@ class HomeViewModel @Inject constructor(
                     // A landed resync may have set the upgrade-scan done flag;
                     // an offer looked up before it is stale (#631 review).
                     upgradeRescanGeneration++
-                    _uiState.update { it.copy(isLoading = false, showUpgradeRescanBanner = false) }
+                    _uiState.update { it.copy(isLoading = false, showUpgradeRescanBanner = false, upgradeRescanLookingUp = false) }
                     checkSyncStatusAndRefresh()
                 }
                 .onFailure { error ->
@@ -1040,11 +1040,9 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(upgradeRescanLookingUp = true) }
         viewModelScope.launch {
             val plan = repository.planUpgradeRescan()
-            // A wallet switch while looking up: the plan is for the old wallet.
-            if (generation != upgradeRescanGeneration || wallet != _uiState.value.walletInfo) {
-                _uiState.update { it.copy(upgradeRescanLookingUp = false) }
-                return@launch
-            }
+            // Superseded (wallet switch, landed resync): the plan is stale. Leave
+            // the looking-up state to whoever superseded it, which resets it.
+            if (generation != upgradeRescanGeneration || wallet != _uiState.value.walletInfo) return@launch
             _uiState.update { it.copy(showUpgradeRescanBanner = false, upgradeRescanLookingUp = false) }
             when (plan) {
                 is UpgradeScanPlan.FromBlock -> changeSyncMode(SyncMode.CUSTOM, plan.start)

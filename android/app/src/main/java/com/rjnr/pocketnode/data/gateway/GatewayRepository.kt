@@ -737,11 +737,17 @@ class GatewayRepository @Inject constructor(
         // Snapshot for the rollbacks below, taken under the registration
         // lock right before the progress is zeroed (#539).
         var previousSyncBlock = 0L
+        // 1.8.7.1: the upgrade-scan done flag follows the order sets land in.
+        // Called from the landing callbacks below, under the registration
+        // lock, so two overlapping resyncs cannot record out of order.
+        val network = currentNetwork
+        fun recordUpgradeResyncLanded() {
+            upgradeRescan?.recordResync(walletId, network, syncMode, customBlockHeight)
+        }
         // Re-arm the zero-cell rescue rescan: an explicit resync is the user
         // deliberately asking us to look again (knmo).
         walletPreferences.clearZeroCellRescanDone(walletId)
         balanceRescanAttempted.remove(walletId)
-        val network = currentNetwork
         return when (walletPreferences.getSyncStrategy()) {
             // registerAccount issues CMD_SET_SCRIPTS_ALL with only the active
             // wallet's scripts, which under ALL_WALLETS / BALANCED unregistered
@@ -770,6 +776,7 @@ class GatewayRepository @Inject constructor(
                                 // Supersede the old epoch before its normal registration
                                 // callback can emit an intermediate readiness stage.
                                 countResyncLanded()
+                                recordUpgradeResyncLanded()
                                 context.onScriptsRegistered()
                             },
                             getWalletSyncBlock = { id ->
@@ -834,14 +841,15 @@ class GatewayRepository @Inject constructor(
                         setWalletSyncBlock(walletId, 0L)
                         bindCountResync()
                     },
-                    onSetLanded = ::countResyncLanded,
+                    onSetLanded = {
+                        countResyncLanded()
+                        recordUpgradeResyncLanded()
+                    },
                     onNotLanded = {
                         if (zeroed) setWalletSyncBlock(walletId, previousSyncBlock)
                     },
                 )
             }
-        }.onSuccess {
-            upgradeRescan?.recordResync(walletId, network, syncMode, customBlockHeight)
         }
     }
 
