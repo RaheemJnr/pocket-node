@@ -127,6 +127,7 @@ class HomeViewModelWalletChangeTest {
         val startupReachedNode = CompletableDeferred<Unit>()
         coEvery { nodeLifecycle.initializeNode(any(), any()) } answers { startupReachedNode.complete(Unit) }
         coEvery { upgradeRescan.shouldOffer(any(), any(), any(), any()) } returns false
+        coEvery { upgradeRescan.planScan(any(), any()) } returns com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FullHistory
         val coordinator = mockk<SyncCoordinator>(relaxed = true)
         every { coordinator.registeredActiveWalletId } returns null
         val syncEngine = mockk<SyncEngine>(relaxed = true)
@@ -230,7 +231,30 @@ class HomeViewModelWalletChangeTest {
         |"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0",
         |"dao":"0x0","nonce":"0x0"}""".trimMargin()
 
-    /** 1.8.7.1: the banner's Scan is the full-history resync. */
+    /** 1.8.7.1: Scan resyncs CUSTOM from the start the lookup proved. */
+    @Test
+    fun `upgrade scan banner action resyncs CUSTOM from the looked-up start`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } returns
+            com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FromBlock(4_242L)
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle {
+            runCatching {
+                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.CUSTOM, 4_242L) }
+            }.isSuccess
+        }
+        // The banner's return after a landed scan is the advisor's done flag,
+        // covered in UpgradeRescanTest; this mock keeps offering.
+        assertEquals(false, vm.uiState.value.upgradeRescanLookingUp)
+        assertEquals(SyncMode.CUSTOM, vm.uiState.value.currentSyncMode)
+        assertEquals(4_242L, vm.uiState.value.savedCustomBlockHeight)
+    }
+
+    /** 1.8.7.1: when the lookup cannot prove every row, Scan is the full-history resync. */
     @Test
     fun `upgrade scan banner action resyncs the wallet from full history`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
@@ -239,10 +263,9 @@ class HomeViewModelWalletChangeTest {
         vm.started()
         settle { vm.uiState.value.showUpgradeRescanBanner }
         vm.startUpgradeRescan()
-        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
         settle {
             runCatching {
-                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.FULL_HISTORY) }
+                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.FULL_HISTORY, null) }
             }.isSuccess
         }
         assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)

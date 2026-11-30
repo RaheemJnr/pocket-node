@@ -21,6 +21,7 @@ import com.rjnr.pocketnode.data.wallet.AddressUtils
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -221,7 +222,13 @@ class UpgradeRescanTest {
     private val tipTs = 1_800_000_000_000L
     private val day = 86_400_000L
 
-    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs)
+    private val light = mockk<LightClientApi>(relaxed = true)
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs, light, json).apply {
+        // Virtual time: delays and the budget run on the test scheduler.
+        lookupContext = EmptyCoroutineContext
+    }
     private suspend fun offered() = advisor().shouldOffer("w", NetworkType.TESTNET, tip, tipTs)
 
     /** What the 1.8.7 reconcile plus a NEW_WALLET restart at the tip leave behind. */
@@ -291,13 +298,117 @@ class UpgradeRescanTest {
         assertFalse(offered())
     }
 
-    @Test fun `only a landed full history resync sets the done flag`() = runTest {
+    // ---- Part A: Scan looks up the hidden rows' real blocks ----
+
+    private fun committed(blockHash: String) =
+        """{"status":"fetched","data":{"transaction":null,"cycles":null,"tx_status":{"status":"committed","block_hash":"$blockHash"}}}"""
+
+    private fun header(block: Long) =
+        """{"status":"fetched","data":{"hash":"0x0","number":"0x${block.toString(16)}","epoch":"0x0","timestamp":"0x0",""" +
+            """"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0","dao":"0x0","nonce":"0x0"}}"""
+
+    /** Two leftover rows whose transactions sit in blocks 18,500,000 and 18,700,000. */
+    private suspend fun seedLookup() {
+        seed187()
+        tx("older", "w", 0, status = "UNVERIFIED")
+        every { light.fetchTransaction("old") } returns committed("0xb2")
+        every { light.fetchTransaction("older") } returns committed("0xb1")
+        every { light.fetchHeader("0xb1") } returns header(18_500_000L)
+        every { light.fetchHeader("0xb2") } returns header(18_700_000L)
+    }
+
+    private suspend fun plan() = advisor().planScan("w", NetworkType.TESTNET)
+
+    @Test fun `all hashes resolve gives CUSTOM just below the oldest block`() = runTest {
+        seedLookup()
+        assertEquals(UpgradeScanPlan.FromBlock(18_499_000L), plan())
+        assertEquals(18_499_000L, UpgradeRescanFlags(context).planned("w", "TESTNET"))
+    }
+
+    @Test fun `lookups still being fetched are polled until they resolve`() = runTest {
+        seedLookup()
+        every { light.fetchTransaction("older") } returnsMany listOf(
+            """{"status":"added","timestamp":"0x1"}""",
+            """{"status":"fetching","first_sent":"0x1"}""",
+            committed("0xb1"),
+        )
+        every { light.fetchHeader("0xb1") } returnsMany listOf("""{"status":"added","timestamp":"0x1"}""", header(18_500_000L))
+        assertEquals(UpgradeScanPlan.FromBlock(18_499_000L), plan())
+    }
+
+    @Test fun `one unresolved hash falls back to full history`() = runTest {
+        seedLookup()
+        every { light.fetchTransaction("older") } returns """{"status":"not_found"}"""
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+        assertNull(UpgradeRescanFlags(context).planned("w", "TESTNET"))
+    }
+
+    @Test fun `a transaction that is not committed falls back to full history`() = runTest {
+        seedLookup()
+        every { light.fetchTransaction("older") } returns
+            """{"status":"fetched","data":{"transaction":null,"cycles":null,"tx_status":{"status":"pending","block_hash":null}}}"""
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `lookup timeout falls back to full history`() = runTest {
+        seedLookup()
+        every { light.fetchTransaction("older") } returns """{"status":"fetching","first_sent":"0x1"}"""
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `no leftover hashes falls back to full history`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `a possibly capped 1_8_6 cache falls back to full history`() = runTest {
+        seedLookup()
+        repeat(UPGRADE_COMPLETE_CACHE_MAX_ROWS) { tx("c$it", "w", 1_000L + it) }
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `a DAO deposit older than every transaction sets the start`() = runTest {
+        seedLookup()
+        db.daoCellDao().upsert(
+            DaoCellEntity(
+                txHash = "d1", index = "0x0", capacity = 10_000_000_000, status = "DEPOSITING",
+                depositBlockNumber = 18_000_000, depositBlockHash = "0xb", depositEpochHex = null,
+                withdrawBlockNumber = null, withdrawBlockHash = null, withdrawEpochHex = null,
+                compensation = 0, unlockEpochHex = null, depositTimestamp = 0, network = "TESTNET",
+                lastUpdatedAt = 1, walletId = "w",
+            )
+        )
+        assertEquals(UpgradeScanPlan.FromBlock(17_999_000L), plan())
+    }
+
+    @Test fun `plan floors at block 1 and needs every lookup`() {
+        assertEquals(UpgradeScanPlan.FromBlock(1L), planUpgradeScan(listOf(400L), emptyList()))
+        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(null, listOf(5_000L)))
+        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(emptyList(), emptyList()))
+    }
+
+    @Test fun `done flag after CUSTOM landing at or below the planned start, not above`() = runTest {
+        seedLookup()
+        val advisor = advisor()
+        assertEquals(UpgradeScanPlan.FromBlock(18_499_000L), advisor.planScan("w", NetworkType.TESTNET))
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM, 18_499_001L)
+        assertFalse(advisor.isDone("w", NetworkType.TESTNET))
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM, 18_499_000L)
+        assertTrue(advisor.isDone("w", NetworkType.TESTNET))
+        assertFalse(offered())
+        // A later start above the hidden rows clears it: the banner can return.
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.NEW_WALLET, null)
+        assertFalse(advisor.isDone("w", NetworkType.TESTNET))
+        assertTrue(offered())
+    }
+
+    @Test fun `a landed full history resync sets the done flag`() = runTest {
         seed187()
         val advisor = advisor()
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM)
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.RECENT)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.CUSTOM, 5L)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.RECENT, null)
         assertFalse(advisor.isDone("w", NetworkType.TESTNET))
-        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.FULL_HISTORY)
+        advisor.recordResync("w", NetworkType.TESTNET, SyncMode.FULL_HISTORY, null)
         assertTrue(advisor.isDone("w", NetworkType.TESTNET))
         assertFalse(offered())
     }

@@ -12,6 +12,7 @@ import com.rjnr.pocketnode.data.sync.SyncStallDetector
 import com.rjnr.pocketnode.data.wallet.GapLimitResolution
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
+import com.rjnr.pocketnode.data.gateway.UpgradeScanPlan
 import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.auth.AuthManager
@@ -788,6 +789,7 @@ class HomeViewModel @Inject constructor(
                 syncStallMinutes = 0L,
                 showGapLimitBanner = false,
                 showUpgradeRescanBanner = false,
+                upgradeRescanLookingUp = false,
                 transactions = emptyList(),
                 currentSyncMode = repository.getSavedSyncMode(),
                 savedCustomBlockHeight = repository.getSavedCustomBlockHeight(),
@@ -811,7 +813,7 @@ class HomeViewModel @Inject constructor(
             try {
                 syncStallDetector.reset()
                 stallBannerDismissed = false
-                _uiState.update { it.copy(isSwitchingWallet = true, showSyncStallBanner = false, syncStallMinutes = 0L, showGapLimitBanner = false, showUpgradeRescanBanner = false) }
+                _uiState.update { it.copy(isSwitchingWallet = true, showSyncStallBanner = false, syncStallMinutes = 0L, showGapLimitBanner = false, showUpgradeRescanBanner = false, upgradeRescanLookingUp = false) }
                 walletRepository.switchActiveWallet(walletId)
                 val wallet = walletRepository.getById(walletId) ?: return@launch
                 repository.onActiveWalletChanged(wallet)
@@ -1024,15 +1026,31 @@ class HomeViewModel @Inject constructor(
     }
 
     /**
-     * 1.8.7.1 upgrade-scan banner, "Scan": the same full-history resync the
-     * sync options sheet runs. The repository writes the done flag once the
-     * resync lands.
+     * 1.8.7.1 upgrade-scan banner, "Scan". Looks up the leftover rows'
+     * blocks first (the banner shows "Looking up your transactions..."),
+     * then runs the same resync the sync options sheet runs: CUSTOM from just
+     * below the oldest proven block, or full history when anything could not
+     * be proven. The repository writes the done flag once the resync lands.
      */
     fun startUpgradeRescan() {
-        if (!_uiState.value.showUpgradeRescanBanner) return
-        upgradeRescanGeneration++
-        _uiState.update { it.copy(showUpgradeRescanBanner = false) }
-        changeSyncMode(SyncMode.FULL_HISTORY)
+        val state = _uiState.value
+        if (!state.showUpgradeRescanBanner || state.upgradeRescanLookingUp) return
+        val generation = ++upgradeRescanGeneration
+        val wallet = state.walletInfo
+        _uiState.update { it.copy(upgradeRescanLookingUp = true) }
+        viewModelScope.launch {
+            val plan = repository.planUpgradeRescan()
+            // A wallet switch while looking up: the plan is for the old wallet.
+            if (generation != upgradeRescanGeneration || wallet != _uiState.value.walletInfo) {
+                _uiState.update { it.copy(upgradeRescanLookingUp = false) }
+                return@launch
+            }
+            _uiState.update { it.copy(showUpgradeRescanBanner = false, upgradeRescanLookingUp = false) }
+            when (plan) {
+                is UpgradeScanPlan.FromBlock -> changeSyncMode(SyncMode.CUSTOM, plan.start)
+                UpgradeScanPlan.FullHistory -> changeSyncMode(SyncMode.FULL_HISTORY)
+            }
+        }
     }
 
     /** #382 banner: per-wallet permanent dismissal; the Tier 2 deep scan will re-surface via its own flow. */
@@ -1355,8 +1373,10 @@ data class HomeUiState(
     val showBgSyncStalePill: Boolean = false,
     // #382: history shows change that left to addresses this app never derived
     val showGapLimitBanner: Boolean = false,
-    /** 1.8.7.1: offer a full-history scan for history the 1.8.7 upgrade hid. */
+    /** 1.8.7.1: offer a scan for history the 1.8.7 upgrade hid. */
     val showUpgradeRescanBanner: Boolean = false,
+    /** 1.8.7.1: Scan is looking up the hidden rows' blocks. */
+    val upgradeRescanLookingUp: Boolean = false,
     // #382 Tier 2: chain-axis scan state for the active wallet
     val gapLimitScanAvailable: Boolean = false,
     val gapLimitScanning: Boolean = false,

@@ -3,11 +3,19 @@ package com.rjnr.pocketnode.data.gateway
 import android.content.Context
 import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.data.database.AppDatabase
+import com.rjnr.pocketnode.data.gateway.models.JniFetchHeaderResponse
+import com.rjnr.pocketnode.data.gateway.models.JniFetchTransactionResponse
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.CoroutineContext
 
 /**
  * 1.8.7.1 hotfix: the 1.8.6 -> 1.8.7 upgrade wiped the native scan data and,
@@ -20,8 +28,10 @@ import javax.inject.Singleton
  *    verification generation, keep each wallet's sync position at its own
  *    start (its earliest known block minus a margin) instead of dropping it.
  *  - Part A ([UpgradeRescanAdvisor]): a wallet that already went through
- *    1.8.7 has lost those block hints. Home offers a one-time full-history
- *    scan. Never automatic, never deletes anything.
+ *    1.8.7 has lost those block hints. Home offers a one-time scan. On Scan
+ *    the light client looks up the leftover rows' real blocks by hash and the
+ *    scan starts just below the oldest; anything it cannot prove falls back
+ *    to full history. Never automatic, never deletes anything.
  */
 
 /** Blocks kept below the earliest known block when seeding a wallet's own start. */
@@ -117,6 +127,100 @@ internal fun leftoverBelowStart(
     else -> true
 }
 
+/** Blocks kept below the oldest looked-up block when the banner scan starts. */
+internal const val UPGRADE_SCAN_MARGIN_BLOCKS = 1_000L
+
+/** Total time Scan may spend looking up blocks before it falls back to full history. */
+internal const val UPGRADE_LOOKUP_BUDGET_MS = 120_000L
+
+/** Pause between polls while the light client fetches from peers. */
+internal const val UPGRADE_LOOKUP_POLL_MS = 2_000L
+
+/**
+ * A wallet with this many cached rows on a network may have hit 1.8.6's
+ * history walk cap (`LedgerReader.MAX_TX_PAGES` = 200 pages of 100 cell
+ * interactions, newest first), so its oldest transactions may be missing
+ * from the cache. Reaching the cap with fewer rows needs more than ten
+ * interactions per transaction on average.
+ */
+internal const val UPGRADE_COMPLETE_CACHE_MAX_ROWS = 2_000
+
+/** What the banner's Scan registers. */
+sealed interface UpgradeScanPlan {
+    /** CUSTOM from [start]: every leftover row's block was proven by the light client. */
+    data class FromBlock(val start: Long) : UpgradeScanPlan
+
+    /** Genesis: something could not be proven, so nothing narrower is safe. */
+    data object FullHistory : UpgradeScanPlan
+}
+
+/**
+ * The scan plan from looked-up blocks. [blocks] is null when any lookup
+ * failed, timed out or there was nothing to look up: then full history.
+ * Otherwise the start is the lowest of [blocks] and [daoHints] minus
+ * [UPGRADE_SCAN_MARGIN_BLOCKS], floored at 1 (a CUSTOM height of 0 turns
+ * into the network checkpoint at registration).
+ */
+internal fun planUpgradeScan(blocks: List<Long>?, daoHints: List<Long>): UpgradeScanPlan {
+    if (blocks.isNullOrEmpty()) return UpgradeScanPlan.FullHistory
+    val oldest = (blocks + daoHints.filter { it > 0L }).min()
+    return UpgradeScanPlan.FromBlock((oldest - UPGRADE_SCAN_MARGIN_BLOCKS).coerceAtLeast(1L))
+}
+
+/**
+ * Looks up the block number of every hash through the light client:
+ * `fetch_transaction` for the block hash, then `fetch_header` for the
+ * number. Both answer "added" or "fetching" while peers are asked, so
+ * unresolved hashes are polled every [pollMs]. Returns null as soon as any
+ * hash is not found, is not committed, or answers malformed; the caller
+ * bounds the total time.
+ */
+internal suspend fun resolveTxBlocks(
+    hashes: Collection<String>,
+    lightClient: LightClientApi,
+    json: Json,
+    pollMs: Long = UPGRADE_LOOKUP_POLL_MS,
+): List<Long>? {
+    val blockHashes = mutableMapOf<String, String>()
+    var pending = hashes.toSet()
+    while (pending.isNotEmpty()) {
+        val retry = mutableSetOf<String>()
+        for (hash in pending) {
+            val raw = lightClient.fetchTransaction(hash) ?: return null
+            val response = runCatching { json.decodeFromString<JniFetchTransactionResponse>(raw) }.getOrNull() ?: return null
+            when (response.status) {
+                "fetched" -> {
+                    val status = response.data?.txStatus ?: return null
+                    if (status.status != "committed") return null
+                    blockHashes[hash] = status.blockHash ?: return null
+                }
+                "added", "fetching" -> retry += hash
+                else -> return null
+            }
+        }
+        pending = retry
+        if (pending.isNotEmpty()) delay(pollMs)
+    }
+    val numbers = mutableMapOf<String, Long>()
+    var headers = blockHashes.values.toSet()
+    while (headers.isNotEmpty()) {
+        val retry = mutableSetOf<String>()
+        for (blockHash in headers) {
+            val raw = lightClient.fetchHeader(blockHash) ?: return null
+            val response = runCatching { json.decodeFromString<JniFetchHeaderResponse>(raw) }.getOrNull() ?: return null
+            when (response.status) {
+                "fetched" -> numbers[blockHash] =
+                    response.data?.number?.removePrefix("0x")?.toLongOrNull(16) ?: return null
+                "added", "fetching" -> retry += blockHash
+                else -> return null
+            }
+        }
+        headers = retry
+        if (headers.isNotEmpty()) delay(pollMs)
+    }
+    return blockHashes.values.map { numbers.getValue(it) }
+}
+
 /** Per wallet + network persistence for the 1.8.7.1 upgrade scan. */
 class UpgradeRescanFlags(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -127,7 +231,20 @@ class UpgradeRescanFlags(context: Context) {
         prefs.edit().putBoolean(doneKey(walletId, network), true).apply()
     }
 
+    fun clearDone(walletId: String, network: String) {
+        prefs.edit().remove(doneKey(walletId, network)).apply()
+    }
+
+    /** The CUSTOM start the banner's Scan chose, or null. */
+    fun planned(walletId: String, network: String): Long? =
+        prefs.getLong(plannedKey(walletId, network), -1L).takeIf { it >= 0L }
+
+    fun recordPlanned(walletId: String, network: String, start: Long) {
+        prefs.edit().putLong(plannedKey(walletId, network), start).apply()
+    }
+
     private fun doneKey(walletId: String, network: String) = "done_${network}_$walletId"
+    private fun plannedKey(walletId: String, network: String) = "planned_${network}_$walletId"
 
     companion object {
         const val PREFS = "upgrade_rescan_1871"
@@ -150,22 +267,29 @@ class UpgradeRescanFlags(context: Context) {
  * Fresh installs have no UNVERIFIED rows; part B marks every wallet it seeds
  * from clean (pre-1.8.7) data as done.
  *
- * The offer is always a full-history scan. 1.8.7 cleared the rows' block
- * numbers and block timestamps, and nothing on the device bounds how old a
- * wallet's funds are: an imported or restored seed can hold funds years older
- * than its `createdAt` or the app install. Any later start could stop above
- * the hidden funds, and the done flag would then hide the banner for good.
- * Genesis is the only start that is certain to cover them. A CUSTOM height of
- * 0 is not used either: registration turns it into the mainnet checkpoint.
+ * Scan ([planScan]) looks up the leftover rows' real blocks by transaction
+ * hash; the hashes survived 1.8.7, the block numbers and timestamps did not.
+ * The light client proves each answer (the transaction against its block's
+ * transactions root, the header by PoW and the MMR proof). Nothing else on
+ * the device bounds how old an imported or restored seed's funds are, so
+ * when any row cannot be proven in time, or the 1.8.6 cache may have been
+ * capped, the scan falls back to full history. Never a guessed start.
  */
 @Singleton
 class UpgradeRescanAdvisor @Inject constructor(
     @ApplicationContext context: Context,
     private val database: AppDatabase,
     private val syncPreferences: SyncPreferences,
+    private val lightClient: LightClientApi,
+    private val json: Json,
 ) {
     private val flags = UpgradeRescanFlags(context)
     private val dismissed = mutableSetOf<Pair<String, String>>()
+
+    // Test seams: the light-client calls block, so production runs them on IO.
+    internal var lookupContext: CoroutineContext = Dispatchers.IO
+    internal var lookupBudgetMs: Long = UPGRADE_LOOKUP_BUDGET_MS
+    internal var lookupPollMs: Long = UPGRADE_LOOKUP_POLL_MS
 
     /** True when Home should offer the full-history scan for this wallet. */
     suspend fun shouldOffer(walletId: String, network: NetworkType, tipNumber: Long, tipTimestampMs: Long): Boolean {
@@ -203,13 +327,53 @@ class UpgradeRescanAdvisor @Inject constructor(
     }
 
     /**
-     * Called after a resync landed. Only a full-history scan is certain to
-     * reach the hidden rows (see the class comment), from the banner or from
-     * the user's own choice in the sync options.
+     * The banner's Scan: look up every leftover row's block and plan the
+     * resync. Records a CUSTOM start so [recordResync] can tell whether a
+     * landed resync covers it.
      */
-    fun recordResync(walletId: String, network: NetworkType, syncMode: SyncMode) {
+    suspend fun planScan(walletId: String, network: NetworkType): UpgradeScanPlan {
+        if (walletId.isEmpty()) return UpgradeScanPlan.FullHistory
+        val net = network.name
+        val db = database.openHelper.readableDatabase
+        val hashes = mutableListOf<String>()
+        var cachedRows = 0
+        db.query(
+            "SELECT txHash, status FROM transactions WHERE walletId = ? AND network = ? AND isLocal = 0",
+            arrayOf<Any?>(walletId, net),
+        ).use { c ->
+            while (c.moveToNext()) {
+                cachedRows++
+                if (c.getString(1) == "UNVERIFIED") hashes += c.getString(0)
+            }
+        }
+        if (hashes.isEmpty() || cachedRows >= UPGRADE_COMPLETE_CACHE_MAX_ROWS) return UpgradeScanPlan.FullHistory
+        val daoHints = mutableListOf<Long>()
+        db.query(
+            "SELECT depositBlockNumber FROM dao_cells WHERE walletId = ? AND network = ? AND depositBlockNumber > 0",
+            arrayOf<Any?>(walletId, net),
+        ).use { c -> while (c.moveToNext()) daoHints += c.getLong(0) }
+
+        val blocks = withTimeoutOrNull(lookupBudgetMs) {
+            withContext(lookupContext) { resolveTxBlocks(hashes, lightClient, json, lookupPollMs) }
+        }
+        val plan = planUpgradeScan(blocks, daoHints)
+        if (plan is UpgradeScanPlan.FromBlock) flags.recordPlanned(walletId, net, plan.start)
+        return plan
+    }
+
+    /**
+     * Called after a resync landed. Full history, or a CUSTOM start at or
+     * below the start [planScan] chose, covers the hidden rows and sets the
+     * done flag. Any other landed setting clears it, so a later start above
+     * hidden rows brings the banner back once its scan completes.
+     */
+    fun recordResync(walletId: String, network: NetworkType, syncMode: SyncMode, customHeight: Long?) {
         if (walletId.isEmpty()) return
-        if (syncMode == SyncMode.FULL_HISTORY) flags.markDone(walletId, network.name)
+        val net = network.name
+        val planned = flags.planned(walletId, net)
+        val covers = syncMode == SyncMode.FULL_HISTORY ||
+            (syncMode == SyncMode.CUSTOM && customHeight != null && planned != null && customHeight <= planned)
+        if (covers) flags.markDone(walletId, net) else flags.clearDone(walletId, net)
     }
 
     fun isDone(walletId: String, network: NetworkType): Boolean = flags.isDone(walletId, network.name)

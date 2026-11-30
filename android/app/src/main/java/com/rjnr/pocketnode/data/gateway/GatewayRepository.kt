@@ -841,7 +841,7 @@ class GatewayRepository @Inject constructor(
                 )
             }
         }.onSuccess {
-            upgradeRescan?.recordResync(walletId, network, syncMode)
+            upgradeRescan?.recordResync(walletId, network, syncMode, customBlockHeight)
         }
     }
 
@@ -870,6 +870,14 @@ class GatewayRepository @Inject constructor(
             false
         }
     }
+
+    /**
+     * 1.8.7.1: the banner's Scan, step one. Looks up the leftover rows'
+     * blocks for the active wallet and returns what to resync from. See
+     * [UpgradeRescanAdvisor.planScan].
+     */
+    suspend fun planUpgradeRescan(): UpgradeScanPlan =
+        upgradeRescan?.planScan(activeWalletId, currentNetwork) ?: UpgradeScanPlan.FullHistory
 
     /** "Not now" on the upgrade-scan banner: hidden for this launch only. */
     fun dismissUpgradeRescan() {
