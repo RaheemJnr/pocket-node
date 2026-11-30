@@ -2,7 +2,7 @@
   "upstream_repository": "nervosnetwork/ckb-light-client",
   "upstream_commit": "9ce5fc6507ce1379dd8bd4b947426078bb2062e8",
   "archive_sha256": "24cb4a3043a96b42de717e8db4f60dcc6b5b2056265102960a97a9a3cad85f0f",
-  "mobile_patch_sha256": "989c7cd5d8f5b94be81a0d7fb7b43c497c8189b9ae7e94506be70947613893fa",
+  "mobile_patch_sha256": "eb70d2a6b2a4758daba4842994844179063ee0dfe3c1a3b96404ec771453f510",
   "upstream_files": {
     ".github/codecov.yaml": "35efb16290fe39a272f173155117104119f4de0d46725bf21a4fcb201f873abe",
     ".github/workflows/ci.yaml": "28eb6793d401496217141e70079ad646d23766aadd16e8ea63a63f813eef3399",
@@ -126,7 +126,7 @@
     "wasm/light-client-wasm/webpack.config.js": "2099e1574148abef336ec5eb0836e4f290e75662b0533a7f2c47d7bf0d6196c7"
   },
   "vendor_files": {
-    ".cargo/audit.toml": "cc91a608ccbbf42ea3e54e9cc4b7d808f4ca9ffaebe2c419b3012a011f02c28a",
+    ".cargo/audit.toml": "1d39070a1e32dd115c6522b5f4d2890caadac9a7e4c613326bb29915180828f3",
     ".cargo/config.toml": "33353ac257db007afc0f109c5d5d8f91bcbbe71e2b8bdfc422f6c9ff0bb14ecc",
     ".gitignore": "8d1cd8356702739cf5d6f6da84015ae13d95df30cdfa25200fc91d2b15a05acb",
     "Cargo.lock": "512828ce6ce059d700894e1d4c3438d0478f87a02728818610c383af115dc3f9",
@@ -137,7 +137,7 @@
     "build-android-jni.sh": "f5c3c86f6adbcd81deef3bfb31dd9f0230a9b5ae3c1e48d955801ee4b50d3799",
     "build-android.sh": "0d64542dc11718d258f7bfeb80983ad7dc6279a806c2ee39017f078dbe2edb5d",
     "build-ios.sh": "8fb415a230fd2b487d2380694862b3fa5bda938df8d1f0437301aca1e2141ee3",
-    "deny.toml": "a1f3163950088b049617701b1ae2946731b5eb5e6462df04e0a9d965bb6ede4f",
+    "deny.toml": "947de94aaa6be71b8cb0a91f1bcfff4be4dba8ba1c0a73a0f30690fef880fbbf",
     "light-client-lib/Cargo.toml": "74f946f369661662aa7c6ad846b672e739b0b02ae57c5fba4fcb51ecdaaec978",
     "light-client-lib/src/bin/uniffi-bindgen.rs": "e1fe9ad83193b54180a44f8b0728ea479c4bcdea83e2c33a12111c4bffc23cc1",
     "light-client-lib/src/bridge_core/cell_read.rs": "075c41d00d0cfb38dfb12919b23df0f255621c67a4913d6d1d3cc66ecd891849",
