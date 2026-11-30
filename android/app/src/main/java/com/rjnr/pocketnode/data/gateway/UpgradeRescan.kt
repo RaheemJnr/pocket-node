@@ -5,8 +5,11 @@ import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.gateway.models.JniFetchHeaderResponse
 import com.rjnr.pocketnode.data.gateway.models.JniFetchTransactionResponse
+import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
+import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
+import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -137,13 +140,14 @@ internal const val UPGRADE_LOOKUP_BUDGET_MS = 120_000L
 internal const val UPGRADE_LOOKUP_POLL_MS = 2_000L
 
 /**
- * A wallet with this many cached rows on a network may have hit 1.8.6's
- * history walk cap (`LedgerReader.MAX_TX_PAGES` = 200 pages of 100 cell
- * interactions, newest first), so its oldest transactions may be missing
- * from the cache. Reaching the cap with fewer rows needs more than ten
- * interactions per transaction on average.
+ * The history walk's runaway cap, in cell interactions: `walkAllPages(pageLimit
+ * = 100, maxPages = MAX_TX_PAGES = 200)` over `get_transactions` with an
+ * ungrouped search key, so every page item is one input or output cell of the
+ * wallet's lock. The same 200 x 100 from 1.7.8 through 1.8.7. A walk that hit
+ * it returned exactly this many interactions, newest first, and cached the
+ * transactions they belong to; anything older was left out.
  */
-internal const val UPGRADE_COMPLETE_CACHE_MAX_ROWS = 2_000
+internal const val UPGRADE_WALK_CAP_INTERACTIONS = 200 * 100
 
 /**
  * 2026-07-07 UTC, the date of #388 (first shipped in 1.7.8). Before it the
@@ -156,41 +160,69 @@ internal const val UPGRADE_FULL_WALK_SINCE_MS = 1_783_382_400_000L
 
 /** What the banner's Scan registers. */
 sealed interface UpgradeScanPlan {
-    /** CUSTOM from [start]: every leftover row's block was proven by the light client. */
+    /** CUSTOM from [start]: the cache is proven complete and every row's block proven. */
     data class FromBlock(val start: Long) : UpgradeScanPlan
 
     /** Genesis: something could not be proven, so nothing narrower is safe. */
     data object FullHistory : UpgradeScanPlan
 }
 
+/** One cached transaction as the light client proved it. */
+internal data class ResolvedTx(val block: Long, val transaction: JniTransactionView)
+
 /**
- * The scan plan from looked-up blocks. [blocks] is null when any lookup
- * failed, timed out or there was nothing to look up: then full history.
- * Otherwise the start is the lowest of [blocks] and [daoHints] minus
- * [UPGRADE_SCAN_MARGIN_BLOCKS], floored at 1 (a CUSTOM height of 0 turns
- * into the network checkpoint at registration).
+ * An upper bound on how many cell interactions [tx] added to a history walk
+ * of [lock]: every output whose lock could match the walk's prefix search
+ * (same code hash and hash type, args starting with the wallet's args), plus
+ * ALL inputs. Inputs are counted without resolving the cells they spend, so
+ * an input of someone else's still counts: the bound can only be too high.
  */
-internal fun planUpgradeScan(blocks: List<Long>?, daoHints: List<Long>): UpgradeScanPlan {
-    if (blocks.isNullOrEmpty()) return UpgradeScanPlan.FullHistory
-    val oldest = (blocks + daoHints.filter { it > 0L }).min()
+internal fun interactionUpperBound(tx: JniTransactionView, lock: Script): Int {
+    val args = lock.args.lowercase()
+    val outputs = tx.outputs.count { output ->
+        output.lock.codeHash.equals(lock.codeHash, ignoreCase = true) &&
+            output.lock.hashType == lock.hashType &&
+            output.lock.args.lowercase().startsWith(args)
+    }
+    return outputs + tx.inputs.size
+}
+
+/**
+ * The scan plan from the proven transactions. [resolved] is null when any
+ * lookup failed, timed out, or returned no transaction body: then full history.
+ *
+ * Completeness proof: a walk that hit the cap cached transactions holding at
+ * least [UPGRADE_WALK_CAP_INTERACTIONS] interactions, and the app never
+ * prunes cached rows (only a full wipe or a deleted wallet removes them). So
+ * if the interaction upper bounds over every cached transaction add up to
+ * less than the cap, no walk was ever capped and the cache holds the old
+ * scan's whole history. Then the start is the lowest proven block (or an
+ * older DAO deposit hint) minus [UPGRADE_SCAN_MARGIN_BLOCKS], floored at 1
+ * (a CUSTOM height of 0 turns into the network checkpoint at registration).
+ */
+internal fun planUpgradeScan(resolved: List<ResolvedTx>?, lock: Script, daoHints: List<Long>): UpgradeScanPlan {
+    if (resolved.isNullOrEmpty()) return UpgradeScanPlan.FullHistory
+    val interactions = resolved.sumOf { interactionUpperBound(it.transaction, lock).toLong() }
+    if (interactions >= UPGRADE_WALK_CAP_INTERACTIONS) return UpgradeScanPlan.FullHistory
+    val oldest = (resolved.map { it.block } + daoHints.filter { it > 0L }).min()
     return UpgradeScanPlan.FromBlock((oldest - UPGRADE_SCAN_MARGIN_BLOCKS).coerceAtLeast(1L))
 }
 
 /**
- * Looks up the block number of every hash through the light client:
- * `fetch_transaction` for the block hash, then `fetch_header` for the
+ * Looks up every hash through the light client: `fetch_transaction` for the
+ * transaction body and its block hash, then `fetch_header` for the block
  * number. Both answer "added" or "fetching" while peers are asked, so
  * unresolved hashes are polled every [pollMs]. Returns null as soon as any
- * hash is not found, is not committed, or answers malformed; the caller
- * bounds the total time.
+ * hash is not found, is not committed, has no body, or answers malformed;
+ * the caller bounds the total time.
  */
 internal suspend fun resolveTxBlocks(
     hashes: Collection<String>,
     lightClient: LightClientApi,
     json: Json,
     pollMs: Long = UPGRADE_LOOKUP_POLL_MS,
-): List<Long>? {
-    val blockHashes = mutableMapOf<String, String>()
+): List<ResolvedTx>? {
+    val fetched = mutableMapOf<String, Pair<String, JniTransactionView>>()
     var pending = hashes.toSet()
     while (pending.isNotEmpty()) {
         val retry = mutableSetOf<String>()
@@ -199,9 +231,9 @@ internal suspend fun resolveTxBlocks(
             val response = runCatching { json.decodeFromString<JniFetchTransactionResponse>(raw) }.getOrNull() ?: return null
             when (response.status) {
                 "fetched" -> {
-                    val status = response.data?.txStatus ?: return null
-                    if (status.status != "committed") return null
-                    blockHashes[hash] = status.blockHash ?: return null
+                    val data = response.data ?: return null
+                    if (data.txStatus.status != "committed") return null
+                    fetched[hash] = (data.txStatus.blockHash ?: return null) to (data.transaction ?: return null)
                 }
                 "added", "fetching" -> retry += hash
                 else -> return null
@@ -211,7 +243,7 @@ internal suspend fun resolveTxBlocks(
         if (pending.isNotEmpty()) delay(pollMs)
     }
     val numbers = mutableMapOf<String, Long>()
-    var headers = blockHashes.values.toSet()
+    var headers = fetched.values.map { it.first }.toSet()
     while (headers.isNotEmpty()) {
         val retry = mutableSetOf<String>()
         for (blockHash in headers) {
@@ -227,7 +259,7 @@ internal suspend fun resolveTxBlocks(
         headers = retry
         if (headers.isNotEmpty()) delay(pollMs)
     }
-    return blockHashes.values.map { numbers.getValue(it) }
+    return fetched.values.map { (blockHash, tx) -> ResolvedTx(numbers.getValue(blockHash), tx) }
 }
 
 /** Per wallet + network persistence for the 1.8.7.1 upgrade scan. */
@@ -276,8 +308,9 @@ class UpgradeRescanFlags(context: Context) {
  * Fresh installs have no UNVERIFIED rows; part B marks every wallet it seeds
  * from clean (pre-1.8.7) data as done.
  *
- * Scan ([planScan]) looks up the leftover rows' real blocks by transaction
- * hash; the hashes survived 1.8.7, the block numbers and timestamps did not.
+ * Scan ([planScan]) looks up the cached transactions by hash (the hashes
+ * survived 1.8.7, the block numbers and timestamps did not), proves the cache
+ * complete from their bodies ([planUpgradeScan]) and starts below the oldest.
  * The light client proves each answer (the transaction against its block's
  * transactions root, the header by PoW and the MMR proof). Nothing else on
  * the device bounds how old an imported or restored seed's funds are, so
@@ -343,42 +376,47 @@ class UpgradeRescanAdvisor @Inject constructor(
     suspend fun planScan(walletId: String, network: NetworkType): UpgradeScanPlan {
         if (walletId.isEmpty()) return UpgradeScanPlan.FullHistory
         val net = network.name
+        val wallet = database.walletDao().getById(walletId) ?: return UpgradeScanPlan.FullHistory
+        val lock = runCatching {
+            WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress })
+        }.getOrNull() ?: return UpgradeScanPlan.FullHistory
         val db = database.openHelper.readableDatabase
+        // Every cached transaction on the network, whichever wallet owns the
+        // row: the row key is the hash alone, so a transfer between two of
+        // the user's wallets is cached under whichever walked it last. All of
+        // them count toward the bound and the oldest block.
         val hashes = mutableListOf<String>()
-        var cachedRows = 0
+        db.query(
+            "SELECT txHash FROM transactions WHERE network = ? AND isLocal = 0",
+            arrayOf<Any?>(net),
+        ).use { c -> while (c.moveToNext()) hashes += c.getString(0) }
         // The last time the pre-1.8.7 app walked this wallet's history: the
         // walk rewrites every row it sees, and 1.8.7 left the quarantined
         // rows' cachedAt alone.
+        var ownLeftovers = 0
         var lastWalk = 0L
         db.query(
-            "SELECT txHash, status, cachedAt FROM transactions WHERE walletId = ? AND network = ? AND isLocal = 0",
+            "SELECT cachedAt FROM transactions WHERE walletId = ? AND network = ? AND isLocal = 0 AND status = 'UNVERIFIED'",
             arrayOf<Any?>(walletId, net),
         ).use { c ->
             while (c.moveToNext()) {
-                cachedRows++
-                if (c.getString(1) == "UNVERIFIED") {
-                    hashes += c.getString(0)
-                    lastWalk = maxOf(lastWalk, c.getLong(2))
-                }
+                ownLeftovers++
+                lastWalk = maxOf(lastWalk, c.getLong(0))
             }
         }
-        // The cached history is the evidence of what the old scan saw, and
-        // only a complete cache bounds it: none, possibly capped (1.8.6's
-        // 200-page walk) or written before the full walk existed (1.7.8)
-        // means older funds may be missing from it.
-        if (hashes.isEmpty() || cachedRows >= UPGRADE_COMPLETE_CACHE_MAX_ROWS ||
-            lastWalk < UPGRADE_FULL_WALK_SINCE_MS
-        ) return UpgradeScanPlan.FullHistory
+        // No leftovers, or rows last written before the full walk existed
+        // (1.7.8): the cache cannot bound the old scan.
+        if (ownLeftovers == 0 || lastWalk < UPGRADE_FULL_WALK_SINCE_MS) return UpgradeScanPlan.FullHistory
         val daoHints = mutableListOf<Long>()
         db.query(
-            "SELECT depositBlockNumber FROM dao_cells WHERE walletId = ? AND network = ? AND depositBlockNumber > 0",
-            arrayOf<Any?>(walletId, net),
+            "SELECT depositBlockNumber FROM dao_cells WHERE network = ? AND depositBlockNumber > 0",
+            arrayOf<Any?>(net),
         ).use { c -> while (c.moveToNext()) daoHints += c.getLong(0) }
 
-        val blocks = withTimeoutOrNull(lookupBudgetMs) {
+        val resolved = withTimeoutOrNull(lookupBudgetMs) {
             withContext(lookupContext) { resolveTxBlocks(hashes, lightClient, json, lookupPollMs) }
         }
-        val plan = planUpgradeScan(blocks, daoHints)
+        val plan = planUpgradeScan(resolved, lock, daoHints)
         if (plan is UpgradeScanPlan.FromBlock) flags.recordPlanned(walletId, net, plan.start)
         return plan
     }

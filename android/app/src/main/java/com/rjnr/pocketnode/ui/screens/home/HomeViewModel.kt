@@ -1039,7 +1039,18 @@ class HomeViewModel @Inject constructor(
         val wallet = state.walletInfo
         _uiState.update { it.copy(upgradeRescanLookingUp = true) }
         viewModelScope.launch {
-            val plan = repository.planUpgradeRescan()
+            val plan = try {
+                repository.planUpgradeRescan()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Leave the banner actionable so the user can try again.
+                logger.w(TAG, "Upgrade scan lookup failed: ${e.javaClass.simpleName}")
+                if (generation == upgradeRescanGeneration) {
+                    _uiState.update { it.copy(upgradeRescanLookingUp = false) }
+                }
+                return@launch
+            }
             // Superseded (wallet switch, landed resync): the plan is stale. Leave
             // the looking-up state to whoever superseded it, which resets it.
             if (generation != upgradeRescanGeneration || wallet != _uiState.value.walletInfo) return@launch

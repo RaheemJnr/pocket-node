@@ -280,6 +280,22 @@ class HomeViewModelWalletChangeTest {
         assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)
     }
 
+    /** #631 review (Codex P2): a failed lookup leaves the banner actionable. */
+    @Test
+    fun `upgrade scan lookup failure leaves the banner actionable`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } throws IllegalStateException("db closed")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle { !vm.uiState.value.upgradeRescanLookingUp }
+        assertEquals(true, vm.uiState.value.showUpgradeRescanBanner)
+        io.mockk.verify(exactly = 0) { upgradeRescan.recordResync(any(), any(), any(), any()) }
+    }
+
     /** #631 review: a lookup that finishes after "Not now" must not bring the banner back. */
     @Test
     fun `upgrade scan lookup that finishes after not now is discarded`() {

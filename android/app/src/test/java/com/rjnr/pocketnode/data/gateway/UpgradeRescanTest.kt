@@ -11,7 +11,14 @@ import com.rjnr.pocketnode.data.database.entity.DaoCellEntity
 import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.TransactionEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
+import com.rjnr.pocketnode.data.gateway.models.CellInput
+import com.rjnr.pocketnode.data.gateway.models.CellOutput
+import com.rjnr.pocketnode.data.gateway.models.JniFetchTransactionResponse
+import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
+import com.rjnr.pocketnode.data.gateway.models.JniTransactionWithStatus
+import com.rjnr.pocketnode.data.gateway.models.JniTxStatus
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
+import com.rjnr.pocketnode.data.gateway.models.OutPoint
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
@@ -300,8 +307,21 @@ class UpgradeRescanTest {
 
     // ---- Part A: Scan looks up the hidden rows' real blocks ----
 
-    private fun committed(blockHash: String) =
-        """{"status":"fetched","data":{"transaction":null,"cycles":null,"tx_status":{"status":"committed","block_hash":"$blockHash"}}}"""
+    /** A transaction body: [inputs] inputs and [ownOutputs] outputs to the wallet's lock, plus [otherOutputs]. */
+    private fun body(hash: String, inputs: Int = 1, ownOutputs: Int = 1, otherOutputs: Int = 1) = JniTransactionView(
+        hash = hash, version = "0x0", cellDeps = emptyList(), headerDeps = emptyList(),
+        inputs = List(inputs) { CellInput(previousOutput = OutPoint("0x" + "11".repeat(32), "0x${it.toString(16)}")) },
+        outputs = List(ownOutputs) { CellOutput("0x1", script("aa")) } +
+            List(otherOutputs) { CellOutput("0x1", script("ee")) },
+        outputsData = emptyList(), witnesses = emptyList(),
+    )
+
+    private fun committed(blockHash: String, hash: String = "0x00", inputs: Int = 1) = json.encodeToString(
+        JniFetchTransactionResponse(
+            status = "fetched",
+            data = JniTransactionWithStatus(transaction = body(hash, inputs), txStatus = JniTxStatus("committed", blockHash)),
+        )
+    )
 
     private fun header(block: Long) =
         """{"status":"fetched","data":{"hash":"0x0","number":"0x${block.toString(16)}","epoch":"0x0","timestamp":"0x0",""" +
@@ -361,10 +381,50 @@ class UpgradeRescanTest {
         assertEquals(UpgradeScanPlan.FullHistory, plan())
     }
 
-    @Test fun `a possibly capped 1_8_6 cache falls back to full history`() = runTest {
+    @Test fun `a transaction that cannot be read falls back to full history`() = runTest {
         seedLookup()
-        repeat(UPGRADE_COMPLETE_CACHE_MAX_ROWS) { tx("c$it", "w", 1_000L + it) }
+        every { light.fetchTransaction("older") } returns
+            """{"status":"fetched","data":{"transaction":null,"cycles":null,"tx_status":{"status":"committed","block_hash":"0xb1"}}}"""
         assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `interaction bound at or over the 1_8_6 walk cap falls back to full history`() = runTest {
+        seedLookup()
+        // "old" holds 1 input and 1 own output (2); "older" brings the sum to the cap.
+        every { light.fetchTransaction("older") } returns
+            committed("0xb1", inputs = UPGRADE_WALK_CAP_INTERACTIONS - 3)
+        assertEquals(UpgradeScanPlan.FullHistory, plan())
+    }
+
+    @Test fun `interaction bound just under the cap gives CUSTOM`() = runTest {
+        seedLookup()
+        every { light.fetchTransaction("older") } returns
+            committed("0xb1", inputs = UPGRADE_WALK_CAP_INTERACTIONS - 4)
+        assertEquals(UpgradeScanPlan.FromBlock(18_499_000L), plan())
+    }
+
+    @Test fun `rows cached under another wallet count toward the bound and the oldest block`() = runTest {
+        seedLookup()
+        // A transfer between two of the user's wallets, last walked by the other one.
+        tx("shared", "other", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
+        every { light.fetchTransaction("shared") } returns committed("0xb0")
+        every { light.fetchHeader("0xb0") } returns header(18_100_000L)
+        assertEquals(UpgradeScanPlan.FromBlock(18_099_000L), plan())
+    }
+
+    @Test fun `the bound counts every input and only outputs the walk could match`() {
+        val lock = script("aa")
+        // 3 inputs (whoever's cells they spend) + 2 own outputs; 5 outputs to someone else do not count.
+        assertEquals(5, interactionUpperBound(body("0x01", inputs = 3, ownOutputs = 2, otherOutputs = 5), lock))
+        // The walk's prefix search also matches longer args that start with the wallet's.
+        val longer = body("0x02", inputs = 0, ownOutputs = 0, otherOutputs = 0).copy(
+            outputs = listOf(CellOutput("0x1", lock.copy(args = lock.args + "00")))
+        )
+        assertEquals(1, interactionUpperBound(longer, lock))
+        val under = ResolvedTx(10_000L, body("0x03", inputs = UPGRADE_WALK_CAP_INTERACTIONS - 2, ownOutputs = 1))
+        assertEquals(UpgradeScanPlan.FromBlock(9_000L), planUpgradeScan(listOf(under), lock, emptyList()))
+        val at = ResolvedTx(10_000L, body("0x04", inputs = UPGRADE_WALK_CAP_INTERACTIONS - 1, ownOutputs = 1))
+        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(listOf(at), lock, emptyList()))
     }
 
     @Test fun `a cache last written before the full history walk falls back to full history`() = runTest {
@@ -389,9 +449,10 @@ class UpgradeRescanTest {
     }
 
     @Test fun `plan floors at block 1 and needs every lookup`() {
-        assertEquals(UpgradeScanPlan.FromBlock(1L), planUpgradeScan(listOf(400L), emptyList()))
-        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(null, listOf(5_000L)))
-        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(emptyList(), emptyList()))
+        val lock = script("aa")
+        assertEquals(UpgradeScanPlan.FromBlock(1L), planUpgradeScan(listOf(ResolvedTx(400L, body("0x05"))), lock, emptyList()))
+        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(null, lock, listOf(5_000L)))
+        assertEquals(UpgradeScanPlan.FullHistory, planUpgradeScan(emptyList(), lock, emptyList()))
     }
 
     @Test fun `done flag after CUSTOM landing at or below the planned start, not above`() = runTest {
