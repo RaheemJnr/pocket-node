@@ -135,9 +135,20 @@ class VerificationCacheGate @Inject constructor(
                     )
                     seeds
                 }
-                // A wallet re-verified from its own start out of clean
-                // (never quarantined) history needs no upgrade-scan banner.
-                for (seed in seeded) if (seed.clean) upgradeFlags.markDone(seed.walletId, network.name)
+                // Clean (never quarantined) history: nothing to seed means
+                // nothing to recover (a fresh install). A seed above genesis
+                // owes the background proof that the old cache was complete
+                // (UpgradeRescanAdvisor.runBackgroundChecks); until then no
+                // banner, and the proof decides.
+                for (seed in seeded) {
+                    if (!seed.clean) continue
+                    val block = seed.savedBlock
+                    if (block == null || block <= 1L) {
+                        upgradeFlags.markDone(seed.walletId, network.name)
+                    } else {
+                        upgradeFlags.setProofPending(seed.walletId, network.name, block)
+                    }
+                }
             }
             // A crash or failed durable marker leaves cleanup retryable even if
             // SharedPreferences already exposed the generation in its memory map.

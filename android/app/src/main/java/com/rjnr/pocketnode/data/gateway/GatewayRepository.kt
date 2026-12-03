@@ -869,6 +869,17 @@ class GatewayRepository @Inject constructor(
                     ?: return@withContext false
                 val number = tip.number.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
                 val timestampMs = tip.timestamp.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
+                // Network lookups (part B's proof, shared rows) run on their
+                // own, once per launch; the next refresh reads their result.
+                scope.launch {
+                    try {
+                        advisor.runBackgroundChecks(walletId, network, number)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.w(TAG, "upgrade-scan background check failed: ${e.javaClass.simpleName}")
+                    }
+                }
                 advisor.shouldOffer(walletId, network, number, timestampMs)
             }
         } catch (e: CancellationException) {

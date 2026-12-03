@@ -78,6 +78,7 @@ class HomeViewModelWalletChangeTest {
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
     private val gatewayLight = mockk<LightClientReadOnly>(relaxed = true)
     private val coordinator = mockk<SyncCoordinator>(relaxed = true)
+    private val switching = MutableStateFlow(false)
 
     private fun script(byte: String) = Script(
         codeHash = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
@@ -123,7 +124,7 @@ class HomeViewModelWalletChangeTest {
         val nodeLifecycle = mockk<NodeLifecycle>(relaxed = true)
         every { nodeLifecycle.currentNetwork } returns NetworkType.TESTNET
         every { nodeLifecycle.network } returns MutableStateFlow(NetworkType.TESTNET)
-        every { nodeLifecycle.isSwitchingNetwork } returns MutableStateFlow(false)
+        every { nodeLifecycle.isSwitchingNetwork } returns switching
         coEvery { nodeLifecycle.awaitNodeReady() } returns true
         val startupReachedNode = CompletableDeferred<Unit>()
         coEvery { nodeLifecycle.initializeNode(any(), any()) } answers { startupReachedNode.complete(Unit) }
@@ -278,6 +279,26 @@ class HomeViewModelWalletChangeTest {
             }.isSuccess
         }
         assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)
+    }
+
+    /** #631 review: a plan computed before a network switch is dropped. */
+    @Test
+    fun `upgrade scan plan is dropped when the network switches during the lookup`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } coAnswers {
+            switching.value = true
+            com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FromBlock(4_242L)
+        }
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle { !vm.uiState.value.upgradeRescanLookingUp }
+        // No resync ran: setsLand() would have recorded it.
+        io.mockk.verify(exactly = 0) { upgradeRescan.recordResync(any(), any(), any(), any()) }
+        assertEquals(false, vm.uiState.value.currentSyncMode == SyncMode.CUSTOM)
     }
 
     /** #631 review (Codex P2): a failed lookup leaves the banner actionable. */

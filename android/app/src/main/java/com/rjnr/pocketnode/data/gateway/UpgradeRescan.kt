@@ -177,15 +177,24 @@ internal data class ResolvedTx(val block: Long, val transaction: JniTransactionV
  * ALL inputs. Inputs are counted without resolving the cells they spend, so
  * an input of someone else's still counts: the bound can only be too high.
  */
-internal fun interactionUpperBound(tx: JniTransactionView, lock: Script): Int {
-    val args = lock.args.lowercase()
-    val outputs = tx.outputs.count { output ->
-        output.lock.codeHash.equals(lock.codeHash, ignoreCase = true) &&
-            output.lock.hashType == lock.hashType &&
-            output.lock.args.lowercase().startsWith(args)
-    }
-    return outputs + tx.inputs.size
-}
+internal fun interactionUpperBound(tx: JniTransactionView, lock: Script): Int =
+    tx.outputs.count { walkMatches(it.lock, lock) } + tx.inputs.size
+
+/**
+ * Whether the 1.8.6 history walk of [lock] would see a cell locked by
+ * [cellLock]: the light client's `get_transactions` searches by prefix (same
+ * code hash and hash type, args starting with the wallet's args).
+ */
+internal fun walkMatches(cellLock: Script, lock: Script): Boolean =
+    cellLock.codeHash.equals(lock.codeHash, ignoreCase = true) &&
+        cellLock.hashType == lock.hashType &&
+        cellLock.args.lowercase().startsWith(lock.args.lowercase())
+
+/** Attempts at the part B proof before the full-history banner is offered. */
+internal const val UPGRADE_PROOF_MAX_ATTEMPTS = 3
+
+/** The null out point a cellbase input spends. */
+private const val NULL_TX_HASH = "0x0000000000000000000000000000000000000000000000000000000000000000"
 
 /**
  * The scan plan from the proven transactions. [resolved] is null when any
@@ -222,6 +231,38 @@ internal suspend fun resolveTxBlocks(
     json: Json,
     pollMs: Long = UPGRADE_LOOKUP_POLL_MS,
 ): List<ResolvedTx>? {
+    val fetched = fetchTxBodies(hashes, lightClient, json, pollMs) ?: return null
+    val numbers = mutableMapOf<String, Long>()
+    var headers = fetched.values.map { it.first }.toSet()
+    while (headers.isNotEmpty()) {
+        val retry = mutableSetOf<String>()
+        for (blockHash in headers) {
+            val raw = lightClient.fetchHeader(blockHash) ?: return null
+            val response = runCatching { json.decodeFromString<JniFetchHeaderResponse>(raw) }.getOrNull() ?: return null
+            when (response.status) {
+                "fetched" -> numbers[blockHash] =
+                    response.data?.number?.removePrefix("0x")?.toLongOrNull(16) ?: return null
+                "added", "fetching" -> retry += blockHash
+                else -> return null
+            }
+        }
+        headers = retry
+        if (headers.isNotEmpty()) delay(pollMs)
+    }
+    return fetched.values.map { (blockHash, tx) -> ResolvedTx(numbers.getValue(blockHash), tx) }
+}
+
+/**
+ * `fetch_transaction` for every hash, polled while peers are asked. Each
+ * value is (block hash, body). Null as soon as any hash is not found, not
+ * committed, has no body or answers malformed.
+ */
+internal suspend fun fetchTxBodies(
+    hashes: Collection<String>,
+    lightClient: LightClientApi,
+    json: Json,
+    pollMs: Long = UPGRADE_LOOKUP_POLL_MS,
+): Map<String, Pair<String, JniTransactionView>>? {
     val fetched = mutableMapOf<String, Pair<String, JniTransactionView>>()
     var pending = hashes.toSet()
     while (pending.isNotEmpty()) {
@@ -242,24 +283,7 @@ internal suspend fun resolveTxBlocks(
         pending = retry
         if (pending.isNotEmpty()) delay(pollMs)
     }
-    val numbers = mutableMapOf<String, Long>()
-    var headers = fetched.values.map { it.first }.toSet()
-    while (headers.isNotEmpty()) {
-        val retry = mutableSetOf<String>()
-        for (blockHash in headers) {
-            val raw = lightClient.fetchHeader(blockHash) ?: return null
-            val response = runCatching { json.decodeFromString<JniFetchHeaderResponse>(raw) }.getOrNull() ?: return null
-            when (response.status) {
-                "fetched" -> numbers[blockHash] =
-                    response.data?.number?.removePrefix("0x")?.toLongOrNull(16) ?: return null
-                "added", "fetching" -> retry += blockHash
-                else -> return null
-            }
-        }
-        headers = retry
-        if (headers.isNotEmpty()) delay(pollMs)
-    }
-    return fetched.values.map { (blockHash, tx) -> ResolvedTx(numbers.getValue(blockHash), tx) }
+    return fetched
 }
 
 /** Per wallet + network persistence for the 1.8.7.1 upgrade scan. */
@@ -284,8 +308,50 @@ class UpgradeRescanFlags(context: Context) {
         prefs.edit().putLong(plannedKey(walletId, network), start).apply()
     }
 
+    /**
+     * Part B: the start the handoff seeded, while the background proof that
+     * the old cache was complete is still owed; null once it has run.
+     */
+    fun proofSeed(walletId: String, network: String): Long? =
+        prefs.getLong(proofKey(walletId, network), -1L).takeIf { it >= 0L }
+
+    fun setProofPending(walletId: String, network: String, seed: Long) {
+        prefs.edit().putLong(proofKey(walletId, network), seed).remove(attemptsKey(walletId, network)).apply()
+    }
+
+    fun clearProofPending(walletId: String, network: String) {
+        prefs.edit().remove(proofKey(walletId, network)).remove(attemptsKey(walletId, network)).apply()
+    }
+
+    fun proofAttempts(walletId: String, network: String): Int = prefs.getInt(attemptsKey(walletId, network), 0)
+
+    fun recordProofAttempt(walletId: String, network: String): Int {
+        val attempts = proofAttempts(walletId, network) + 1
+        prefs.edit().putInt(attemptsKey(walletId, network), attempts).apply()
+        return attempts
+    }
+
+    /** The proof failed: offer the banner, and its Scan is full history only. */
+    fun needsFullHistory(walletId: String, network: String): Boolean = prefs.getBoolean(fullKey(walletId, network), false)
+
+    fun requireFullHistory(walletId: String, network: String) {
+        prefs.edit().putBoolean(fullKey(walletId, network), true).apply()
+    }
+
+    /** Part A: whether another wallet's leftover rows involve this wallet; null while unknown. */
+    fun sharedInvolvement(walletId: String, network: String): Boolean? =
+        if (prefs.contains(sharedKey(walletId, network))) prefs.getBoolean(sharedKey(walletId, network), false) else null
+
+    fun recordSharedInvolvement(walletId: String, network: String, involved: Boolean) {
+        prefs.edit().putBoolean(sharedKey(walletId, network), involved).apply()
+    }
+
     private fun doneKey(walletId: String, network: String) = "done_${network}_$walletId"
     private fun plannedKey(walletId: String, network: String) = "planned_${network}_$walletId"
+    private fun proofKey(walletId: String, network: String) = "proof_seed_${network}_$walletId"
+    private fun attemptsKey(walletId: String, network: String) = "proof_attempts_${network}_$walletId"
+    private fun fullKey(walletId: String, network: String) = "full_only_${network}_$walletId"
+    private fun sharedKey(walletId: String, network: String) = "shared_${network}_$walletId"
 
     companion object {
         const val PREFS = "upgrade_rescan_1871"
@@ -305,8 +371,18 @@ class UpgradeRescanFlags(context: Context) {
  *  - one of them lies below the wallet's current start ([leftoverBelowStart]).
  *    A start that already covered the history (full history from 0, a custom
  *    start below the rows) gets no banner, even with stale rows left over.
- * Fresh installs have no UNVERIFIED rows; part B marks every wallet it seeds
- * from clean (pre-1.8.7) data as done.
+ * Rows are keyed by hash, so a transfer between two of the user's wallets may
+ * be cached under the other wallet: when this wallet has no leftover rows of
+ * its own, [runBackgroundChecks] fetches the network's leftover bodies once
+ * and records whether any input or output is this wallet's.
+ *
+ * Part B wallets (seeded on the 1.8.6 -> 1.8.7.1 handoff) are not done at
+ * once: [runBackgroundChecks] proves, once synced, that the old cache was
+ * complete (the same interaction bound as [planUpgradeScan]) and that no
+ * transaction paying this wallet sits below the seed. Proven: done, no
+ * banner. Not proven (over the cap, an older payment, or still unreadable
+ * after [UPGRADE_PROOF_MAX_ATTEMPTS] launches): the banner, full history only.
+ * Fresh installs have nothing to seed and are done at the handoff.
  *
  * Scan ([planScan]) looks up the cached transactions by hash (the hashes
  * survived 1.8.7, the block numbers and timestamps did not), proves the cache
@@ -327,6 +403,8 @@ class UpgradeRescanAdvisor @Inject constructor(
 ) {
     private val flags = UpgradeRescanFlags(context)
     private val dismissed = mutableSetOf<Pair<String, String>>()
+    // Background checks already run this launch, per wallet and network.
+    private val checkedThisLaunch = mutableSetOf<Pair<String, String>>()
 
     // Test seams: the light-client calls block, so production runs them on IO.
     internal var lookupContext: CoroutineContext = Dispatchers.IO
@@ -338,29 +416,135 @@ class UpgradeRescanAdvisor @Inject constructor(
         if (walletId.isEmpty() || tipNumber <= 0L) return false
         val net = network.name
         if (flags.isDone(walletId, net) || synchronized(dismissed) { (walletId to net) in dismissed }) return false
+        // Part B: the proof is still owed; it decides.
+        if (flags.proofSeed(walletId, net) != null) return false
         val mode = syncPreferences.getSyncMode(network, walletId)
         if (mode == SyncMode.FULL_HISTORY) return false
+        if (flags.needsFullHistory(walletId, net)) return true
         val customHeight = syncPreferences.getCustomBlockHeight(network, walletId)
         val progress = database.syncProgressDao().get(walletId, net) ?: return false
         if (progress.localSavedBlockNumber < tipNumber - SYNCED_TOLERANCE_BLOCKS) return false
 
-        val latestTimes = mutableListOf<Long>()
-        val hints = mutableListOf<Long>()
-        var unverified = 0
+        var leftovers = leftoverRows(walletId, net)
+        if (leftovers.isEmpty()) {
+            // Only rows cached under another wallet: count them once the
+            // background check has shown this wallet is in them.
+            if (flags.sharedInvolvement(walletId, net) != true) return false
+            leftovers = leftoverRows(null, net)
+            if (leftovers.isEmpty()) return false
+        }
+        return leftoverBelowStart(
+            mode, customHeight, leftovers.mapNotNull { it.latestTimeMs }, leftovers.mapNotNull { it.block },
+            tipNumber, tipTimestampMs,
+        )
+    }
+
+    private class LeftoverRow(val hash: String, val block: Long?, val latestTimeMs: Long?)
+
+    /** Non-local UNVERIFIED rows of [walletId], or of every wallet when null. */
+    private fun leftoverRows(walletId: String?, net: String): List<LeftoverRow> {
+        val rows = mutableListOf<LeftoverRow>()
+        val (where, args) = if (walletId != null) {
+            "walletId = ? AND network = ?" to arrayOf<Any?>(walletId, net)
+        } else {
+            "network = ?" to arrayOf<Any?>(net)
+        }
         database.openHelper.readableDatabase.query(
-            "SELECT timestamp, blockNumber, cachedAt FROM transactions " +
-                "WHERE walletId = ? AND network = ? AND status = 'UNVERIFIED' AND isLocal = 0",
-            arrayOf<Any?>(walletId, net),
+            "SELECT txHash, timestamp, blockNumber, cachedAt FROM transactions " +
+                "WHERE $where AND status = 'UNVERIFIED' AND isLocal = 0",
+            args,
         ).use { c ->
             while (c.moveToNext()) {
-                unverified++
-                parseBlock(c.getString(1))?.let(hints::add)
-                listOfNotNull(c.getLong(0).takeIf { it > 0L }, c.getLong(2).takeIf { it > 0L })
-                    .minOrNull()?.let(latestTimes::add)
+                rows += LeftoverRow(
+                    hash = c.getString(0),
+                    block = parseBlock(c.getString(2)),
+                    latestTimeMs = listOfNotNull(c.getLong(1).takeIf { it > 0L }, c.getLong(3).takeIf { it > 0L }).minOrNull(),
+                )
             }
         }
-        if (unverified == 0) return false
-        return leftoverBelowStart(mode, customHeight, latestTimes, hints, tipNumber, tipTimestampMs)
+        return rows
+    }
+
+    private suspend fun walletLock(walletId: String): Script? {
+        val wallet = database.walletDao().getById(walletId) ?: return null
+        return runCatching {
+            WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress })
+        }.getOrNull()
+    }
+
+    /**
+     * The checks that need the network, run once per wallet and network per
+     * launch, in the background, once the wallet is synced near the tip:
+     *  - part B's proof, if the handoff left it owed;
+     *  - otherwise, if the wallet has no leftover rows of its own but the
+     *    network has some, whether those rows involve it.
+     * Never scans and never deletes; it only records what the banner shows.
+     */
+    suspend fun runBackgroundChecks(walletId: String, network: NetworkType, tipNumber: Long) {
+        if (walletId.isEmpty() || tipNumber <= 0L) return
+        val net = network.name
+        if (flags.isDone(walletId, net)) return
+        val progress = database.syncProgressDao().get(walletId, net) ?: return
+        if (progress.localSavedBlockNumber < tipNumber - SYNCED_TOLERANCE_BLOCKS) return
+        val seed = flags.proofSeed(walletId, net)
+        val sharedOwed = seed == null && !flags.needsFullHistory(walletId, net) &&
+            flags.sharedInvolvement(walletId, net) == null &&
+            leftoverRows(walletId, net).isEmpty() && leftoverRows(null, net).isNotEmpty()
+        if (seed == null && !sharedOwed) return
+        if (!synchronized(checkedThisLaunch) { checkedThisLaunch.add(walletId to net) }) return
+        val lock = walletLock(walletId) ?: return
+        if (seed != null) proveSeed(walletId, net, lock, seed) else checkSharedInvolvement(walletId, net, lock)
+    }
+
+    private suspend fun proveSeed(walletId: String, net: String, lock: Script, seed: Long) {
+        val hashes = mutableListOf<String>()
+        database.openHelper.readableDatabase.query(
+            "SELECT txHash FROM transactions WHERE network = ? AND isLocal = 0",
+            arrayOf<Any?>(net),
+        ).use { c -> while (c.moveToNext()) hashes += c.getString(0) }
+        val resolved = if (hashes.isEmpty()) emptyList() else withTimeoutOrNull(lookupBudgetMs) {
+            withContext(lookupContext) { resolveTxBlocks(hashes, lightClient, json, lookupPollMs) }
+        }
+        if (resolved == null) {
+            // Unreadable or timed out: try again on a later launch, then give up to full history.
+            if (flags.recordProofAttempt(walletId, net) >= UPGRADE_PROOF_MAX_ATTEMPTS) {
+                flags.requireFullHistory(walletId, net)
+                flags.clearProofPending(walletId, net)
+            }
+            return
+        }
+        val bound = resolved.sumOf { interactionUpperBound(it.transaction, lock).toLong() }
+        // A payment to this wallet below the seed: a row cached under another
+        // wallet that the seed (from this wallet's own rows) did not see.
+        val olderPayment = resolved.any { tx -> tx.block < seed && tx.transaction.outputs.any { walkMatches(it.lock, lock) } }
+        if (bound >= UPGRADE_WALK_CAP_INTERACTIONS || olderPayment) {
+            flags.requireFullHistory(walletId, net)
+        } else {
+            flags.markDone(walletId, net)
+        }
+        flags.clearProofPending(walletId, net)
+    }
+
+    private suspend fun checkSharedInvolvement(walletId: String, net: String, lock: Script) {
+        val involved = withTimeoutOrNull(lookupBudgetMs) {
+            withContext(lookupContext) {
+                val bodies = fetchTxBodies(leftoverRows(null, net).map { it.hash }, lightClient, json, lookupPollMs)
+                    ?: return@withContext null
+                val txs = bodies.values.map { it.second }
+                if (txs.any { tx -> tx.outputs.any { walkMatches(it.lock, lock) } }) return@withContext true
+                // Inputs: the cells they spend, read from the transactions that created them.
+                val spent = txs.flatMap { it.inputs }.map { it.previousOutput }
+                    .filter { !it.txHash.equals(NULL_TX_HASH, ignoreCase = true) }
+                val creators = fetchTxBodies(spent.map { it.txHash }.toSet(), lightClient, json, lookupPollMs)
+                    ?: return@withContext null
+                spent.any { outPoint ->
+                    val index = outPoint.index.removePrefix("0x").toIntOrNull(16) ?: return@any false
+                    creators[outPoint.txHash]?.second?.outputs?.getOrNull(index)?.let { walkMatches(it.lock, lock) } == true
+                }
+            }
+        }
+        // Unknown (unreadable or timed out): leave it for a later launch.
+        if (involved != null) flags.recordSharedInvolvement(walletId, net, involved)
     }
 
     /** "Not now": hidden until the next launch. */
@@ -376,10 +560,10 @@ class UpgradeRescanAdvisor @Inject constructor(
     suspend fun planScan(walletId: String, network: NetworkType): UpgradeScanPlan {
         if (walletId.isEmpty()) return UpgradeScanPlan.FullHistory
         val net = network.name
-        val wallet = database.walletDao().getById(walletId) ?: return UpgradeScanPlan.FullHistory
-        val lock = runCatching {
-            WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress })
-        }.getOrNull() ?: return UpgradeScanPlan.FullHistory
+        // Part B's proof failed: the rows sit above the seeded start, so a
+        // lookup of them cannot bound what is missing.
+        if (flags.needsFullHistory(walletId, net)) return UpgradeScanPlan.FullHistory
+        val lock = walletLock(walletId) ?: return UpgradeScanPlan.FullHistory
         val db = database.openHelper.readableDatabase
         // Every cached transaction on the network, whichever wallet owns the
         // row: the row key is the hash alone, so a transfer between two of

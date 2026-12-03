@@ -1037,6 +1037,7 @@ class HomeViewModel @Inject constructor(
         if (!state.showUpgradeRescanBanner || state.upgradeRescanLookingUp) return
         val generation = ++upgradeRescanGeneration
         val wallet = state.walletInfo
+        val network = repository.currentNetwork
         _uiState.update { it.copy(upgradeRescanLookingUp = true) }
         viewModelScope.launch {
             val plan = try {
@@ -1054,6 +1055,12 @@ class HomeViewModel @Inject constructor(
             // Superseded (wallet switch, landed resync): the plan is stale. Leave
             // the looking-up state to whoever superseded it, which resets it.
             if (generation != upgradeRescanGeneration || wallet != _uiState.value.walletInfo) return@launch
+            // A network switch while looking up: the plan's heights belong to
+            // the other chain (#631 review). The switch restarts the app.
+            if (repository.currentNetwork != network || repository.isSwitchingNetwork.value) {
+                _uiState.update { it.copy(upgradeRescanLookingUp = false) }
+                return@launch
+            }
             _uiState.update { it.copy(showUpgradeRescanBanner = false, upgradeRescanLookingUp = false) }
             when (plan) {
                 is UpgradeScanPlan.FromBlock -> changeSyncMode(SyncMode.CUSTOM, plan.start)

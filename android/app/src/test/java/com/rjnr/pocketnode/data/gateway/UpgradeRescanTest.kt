@@ -163,10 +163,14 @@ class UpgradeRescanTest {
         // History is still quarantined: the native cells are re-verified, not trusted.
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("n1")!!.status)
         assertEquals("0x0", db.transactionDao().getByTxHash("n1")!!.blockNumber)
-        // Clean 1.8.6 data: no upgrade-scan banner for these wallets.
+        // Clean 1.8.6 data: the seeded wallets owe the background proof
+        // (not done yet, no banner); genesis and no-history wallets are done.
         val flags = UpgradeRescanFlags(context)
-        assertTrue(flags.isDone("new", "TESTNET"))
-        assertTrue(flags.isDone("recent", "TESTNET"))
+        assertFalse(flags.isDone("new", "TESTNET"))
+        assertEquals(18_499_000L, flags.proofSeed("new", "TESTNET"))
+        assertEquals(18_799_000L, flags.proofSeed("recent", "TESTNET"))
+        assertTrue(flags.isDone("full", "TESTNET"))
+        assertTrue(flags.isDone("empty", "TESTNET"))
     }
 
     @Test fun `a second handoff over quarantined history neither moves the start up nor marks it done`() = runTest {
@@ -236,7 +240,7 @@ class UpgradeRescanTest {
         // Virtual time: delays and the budget run on the test scheduler.
         lookupContext = EmptyCoroutineContext
     }
-    private suspend fun offered() = advisor().shouldOffer("w", NetworkType.TESTNET, tip, tipTs)
+    private suspend fun offered(walletId: String = "w") = advisor().shouldOffer(walletId, NetworkType.TESTNET, tip, tipTs)
 
     /** What the 1.8.7 reconcile plus a NEW_WALLET restart at the tip leave behind. */
     private suspend fun seed187(mode: SyncMode = SyncMode.NEW_WALLET) {
@@ -479,5 +483,143 @@ class UpgradeRescanTest {
         advisor.recordResync("w", NetworkType.TESTNET, SyncMode.FULL_HISTORY, null)
         assertTrue(advisor.isDone("w", NetworkType.TESTNET))
         assertFalse(offered())
+    }
+
+    // ---- Part B: the background proof that the old cache was complete ----
+
+    /** seed186 after the handoff, with every wallet's rescan caught up to the tip. */
+    private suspend fun handedOff() {
+        seed186()
+        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        for (id in listOf("new", "recent", "full")) {
+            db.syncProgressDao().upsert(SyncProgressEntity(id, "TESTNET", tip - 50, tip, 1))
+        }
+        every { light.fetchTransaction(any()) } answers { committed("0xb6") }
+        every { light.fetchHeader("0xb6") } returns header(18_600_000L)
+    }
+
+    private suspend fun background(walletId: String = "new", advisor: UpgradeRescanAdvisor = advisor()) =
+        advisor.runBackgroundChecks(walletId, NetworkType.TESTNET, tip)
+
+    @Test fun `part B proof under the cap marks the wallet done with no banner`() = runTest {
+        handedOff()
+        assertFalse(offered("new"))
+        background()
+        val flags = UpgradeRescanFlags(context)
+        assertTrue(flags.isDone("new", "TESTNET"))
+        assertNull(flags.proofSeed("new", "TESTNET"))
+        assertFalse(offered("new"))
+    }
+
+    @Test fun `part B proof over the cap offers the banner with full history only`() = runTest {
+        handedOff()
+        every { light.fetchTransaction("n2") } returns committed("0xb6", inputs = UPGRADE_WALK_CAP_INTERACTIONS)
+        background()
+        assertFalse(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
+        assertTrue(offered("new"))
+        // The lookups would succeed, but the rows sit above the seed: never CUSTOM.
+        assertEquals(UpgradeScanPlan.FullHistory, advisor().planScan("new", NetworkType.TESTNET))
+    }
+
+    @Test fun `part B proof fails on an older payment cached under another wallet`() = runTest {
+        handedOff()
+        tx("s1", "other", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
+        every { light.fetchTransaction("s1") } returns committed("0xb0")
+        every { light.fetchHeader("0xb0") } returns header(18_000_000L)
+        background()
+        assertTrue(offered("new"))
+    }
+
+    @Test fun `part B proof retries an unreadable body, then offers full history after the cap`() = runTest {
+        handedOff()
+        every { light.fetchTransaction("n1") } returns """{"status":"not_found"}"""
+        val flags = UpgradeRescanFlags(context)
+        val first = advisor()
+        background(advisor = first)
+        background(advisor = first) // same launch: not retried
+        assertEquals(1, flags.proofAttempts("new", "TESTNET"))
+        assertFalse(offered("new"))
+        repeat(UPGRADE_PROOF_MAX_ATTEMPTS - 1) { background() } // later launches
+        assertTrue(flags.needsFullHistory("new", "TESTNET"))
+        assertNull(flags.proofSeed("new", "TESTNET"))
+        assertTrue(offered("new"))
+        assertEquals(UpgradeScanPlan.FullHistory, advisor().planScan("new", NetworkType.TESTNET))
+    }
+
+    @Test fun `part B proof waits until the wallet is synced`() = runTest {
+        handedOff()
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        background()
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        assertEquals(18_499_000L, UpgradeRescanFlags(context).proofSeed("new", "TESTNET"))
+    }
+
+    @Test fun `a fresh install never runs the proof`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        assertTrue(UpgradeRescanFlags(context).isDone("w", "TESTNET"))
+        background("w")
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        assertFalse(offered("w"))
+    }
+
+    // ---- Part A: leftover rows cached under another wallet ----
+
+    /** Wallet "w" restarted at the tip by 1.8.7; its only leftover row sits under "other". */
+    private suspend fun sharedOnly(body: JniTransactionView) {
+        wallet("w", "aa", SyncMode.NEW_WALLET, createdAt = tipTs - 90 * day)
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        tx("x", "other", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
+        every { light.fetchTransaction("x") } returns json.encodeToString(
+            JniFetchTransactionResponse("fetched", JniTransactionWithStatus(transaction = body, txStatus = JniTxStatus("committed", "0xb1")))
+        )
+    }
+
+    private fun creatorPaying(byte: String) = json.encodeToString(
+        JniFetchTransactionResponse(
+            "fetched",
+            JniTransactionWithStatus(
+                transaction = body("0x" + "11".repeat(32), inputs = 0, ownOutputs = 0, otherOutputs = 0)
+                    .copy(outputs = listOf(CellOutput("0x1", script(byte)))),
+                txStatus = JniTxStatus("committed", "0xb0"),
+            ),
+        )
+    )
+
+    @Test fun `a shared row paying this wallet offers the banner`() = runTest {
+        sharedOnly(body("x", inputs = 0, ownOutputs = 1, otherOutputs = 1))
+        assertFalse(offered("w")) // unknown until checked
+        background("w")
+        assertEquals(true, UpgradeRescanFlags(context).sharedInvolvement("w", "TESTNET"))
+        assertTrue(offered("w"))
+    }
+
+    @Test fun `a shared row spending this wallet's cell offers the banner`() = runTest {
+        sharedOnly(body("x", inputs = 1, ownOutputs = 0, otherOutputs = 1))
+        every { light.fetchTransaction("0x" + "11".repeat(32)) } returns creatorPaying("aa")
+        background("w")
+        assertTrue(offered("w"))
+    }
+
+    @Test fun `a shared row not involving this wallet gives no banner and is not fetched again`() = runTest {
+        sharedOnly(body("x", inputs = 1, ownOutputs = 0, otherOutputs = 1))
+        every { light.fetchTransaction("0x" + "11".repeat(32)) } returns creatorPaying("ee")
+        background("w")
+        assertEquals(false, UpgradeRescanFlags(context).sharedInvolvement("w", "TESTNET"))
+        assertFalse(offered("w"))
+        background("w") // a later launch: the result is remembered
+        io.mockk.verify(exactly = 1) { light.fetchTransaction("x") }
+    }
+
+    @Test fun `an unreadable shared row is retried on a later launch`() = runTest {
+        sharedOnly(body("x"))
+        every { light.fetchTransaction("x") } returns """{"status":"not_found"}"""
+        background("w")
+        assertNull(UpgradeRescanFlags(context).sharedInvolvement("w", "TESTNET"))
+        assertFalse(offered("w"))
+        every { light.fetchTransaction("x") } returns committed("0xb1")
+        background("w")
+        assertEquals(true, UpgradeRescanFlags(context).sharedInvolvement("w", "TESTNET"))
     }
 }
