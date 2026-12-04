@@ -81,6 +81,8 @@ class GatewayRepository @Inject constructor(
     // No default: a private instance would never see the app singleton's
     // invalidations (VerificationCacheGate, WalletRepository).
     private val recoveryLifetime: DaoRecoveryLifetime,
+    // 1.8.7.1: Home's one-time scan offer for funds the 1.8.7 upgrade hid.
+    private val upgradeRescan: UpgradeRescanAdvisor? = null,
 ) : TipSource, SyncPollSource {
 
     /** Read-only unverified history and durable revalidation state for presentation. */
@@ -768,6 +770,13 @@ class GatewayRepository @Inject constructor(
         // Snapshot for the rollbacks below, taken under the registration
         // lock right before the progress is zeroed (#539).
         var previousSyncBlock = 0L
+        // 1.8.7.1: the upgrade-scan done flag follows the order sets land in.
+        // Called from the landing callbacks below, under the registration
+        // lock, so two overlapping resyncs cannot record out of order.
+        val network = currentNetwork
+        fun recordUpgradeResyncLanded() {
+            upgradeRescan?.recordResync(walletId, network, syncMode, customBlockHeight)
+        }
         // Re-arm the zero-cell rescue rescan: an explicit resync is the user
         // deliberately asking us to look again (knmo).
         walletPreferences.clearZeroCellRescanDone(walletId)
@@ -800,6 +809,7 @@ class GatewayRepository @Inject constructor(
                                 // Supersede the old epoch before its normal registration
                                 // callback can emit an intermediate readiness stage.
                                 countResyncLanded()
+                                recordUpgradeResyncLanded()
                                 context.onScriptsRegistered()
                             },
                             getWalletSyncBlock = { id ->
@@ -864,13 +874,66 @@ class GatewayRepository @Inject constructor(
                         setWalletSyncBlock(walletId, 0L)
                         bindCountResync()
                     },
-                    onSetLanded = ::countResyncLanded,
+                    onSetLanded = {
+                        countResyncLanded()
+                        recordUpgradeResyncLanded()
+                    },
                     onNotLanded = {
                         if (zeroed) setWalletSyncBlock(walletId, previousSyncBlock)
                     },
                 )
             }
         }
+    }
+
+    /**
+     * 1.8.7.1: true when Home should offer a full-history scan for the active
+     * wallet because the 1.8.6 -> 1.8.7 upgrade left older history out of its
+     * scan range. Read-only: the scan only starts from the banner, through
+     * [resyncAccount]. See [UpgradeRescanAdvisor].
+     */
+    suspend fun upgradeRescanOffer(): Boolean {
+        val advisor = upgradeRescan ?: return false
+        val walletId = activeWalletId
+        val network = currentNetwork
+        return try {
+            withContext(Dispatchers.IO) {
+                val tip = lightClient.getTipHeader()?.let { json.decodeFromString<JniHeaderView>(it) }
+                    ?: return@withContext false
+                val number = tip.number.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
+                val timestampMs = tip.timestamp.removePrefix("0x").toLongOrNull(16) ?: return@withContext false
+                // Network lookups (part B's proof, shared rows) run on their
+                // own, once per launch; the next refresh reads their result.
+                scope.launch {
+                    try {
+                        advisor.runBackgroundChecks(walletId, network, number)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logger.w(TAG, "upgrade-scan background check failed: ${e.javaClass.simpleName}")
+                    }
+                }
+                advisor.shouldOffer(walletId, network, number, timestampMs)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "upgradeRescanOffer failed", e)
+            false
+        }
+    }
+
+    /**
+     * 1.8.7.1: the banner's Scan, step one. Looks up the leftover rows'
+     * blocks for the active wallet and returns what to resync from. See
+     * [UpgradeRescanAdvisor.planScan].
+     */
+    suspend fun planUpgradeRescan(): UpgradeScanPlan =
+        upgradeRescan?.planScan(activeWalletId, currentNetwork) ?: UpgradeScanPlan.FullHistory
+
+    /** "Not now" on the upgrade-scan banner: hidden for this launch only. */
+    fun dismissUpgradeRescan() {
+        upgradeRescan?.dismissForLaunch(activeWalletId, currentNetwork)
     }
 
     /**

@@ -29,7 +29,6 @@ import com.rjnr.pocketnode.data.wallet.WalletPreferences
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.spyk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
@@ -62,6 +61,8 @@ class GatewayRepositoryRecoveryLifetimeTest {
     private val lifetime = DaoRecoveryLifetime()
     /** The verification gate's handoff counter; bumped when the gate closes. */
     @Volatile private var gateLifecycle = 0L
+    /** Runs after each balance cache write; a test can invalidate coverage here. */
+    private var afterBalanceWrite: () -> Unit = {}
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val script = Script(
         codeHash = Script.SECP256K1_CODE_HASH,
@@ -88,7 +89,17 @@ class GatewayRepositoryRecoveryLifetimeTest {
         prefs.setSyncStrategy(SyncStrategy.ALL_WALLETS)
         prefs.setActiveWalletId("A")
         runBlocking { db.walletDao().insert(wallet) }
-        cacheManager = spyk(CacheManager(db.transactionDao(), db.balanceCacheDao(), NoopLogger, readyVerificationGate { gateLifecycle }))
+        // A real DAO with a hook after each balance write. Not a MockK spy with
+        // coAnswers + callOriginal: that double-resumed the suspend call under
+        // Robolectric and leaked a fatal coroutine error into later tests (F9).
+        val dao = db.balanceCacheDao()
+        val hooked = object : com.rjnr.pocketnode.data.database.dao.BalanceCacheDao by dao {
+            override suspend fun upsert(entity: com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity) {
+                dao.upsert(entity)
+                afterBalanceWrite()
+            }
+        }
+        cacheManager = CacheManager(db.transactionDao(), hooked, NoopLogger, readyVerificationGate { gateLifecycle })
     }
 
     @After
@@ -150,6 +161,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
             startupReconciler = mockk(relaxed = true),
             logger = NoopLogger,
             recoveryLifetime = lifetime,
+            upgradeRescan = mockk(relaxed = true),
         )
         runBlocking { withTimeout(10_000) { startupReachedNode.await() } }
         return repository
@@ -175,8 +187,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
     @Test
     fun `balance written across a chain-cache handoff does not stay cached`() {
         val repository = provided()
-        coEvery { cacheManager.cacheBalance(any(), any(), any()) } coAnswers {
-            callOriginal()
+        afterBalanceWrite = {
             // A handoff landing while the cache write runs, after the
             // repository's own pre-write revision check: the gate closes
             // (its lifecycle moves) and invalidates the lifetime.
@@ -196,8 +207,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
     @Test
     fun `wallet switch or backgrounding mid write keeps the last good cached balance`() {
         val repository = provided()
-        coEvery { cacheManager.cacheBalance(any(), any(), any()) } coAnswers {
-            callOriginal()
+        afterBalanceWrite = {
             // A wallet switch or onStopped: the lifetime moves, the gate does not.
             lifetime.invalidate()
         }

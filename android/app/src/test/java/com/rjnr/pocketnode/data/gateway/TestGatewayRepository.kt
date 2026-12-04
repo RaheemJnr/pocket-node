@@ -37,6 +37,7 @@ internal fun testGatewayRepository(
     syncProgressDao: SyncProgressDao = db.syncProgressDao(),
     walletMigrationHelper: WalletMigrationHelper = mockk(relaxed = true),
     recoveryLifetime: DaoRecoveryLifetime = DaoRecoveryLifetime(),
+    upgradeRescan: UpgradeRescanAdvisor? = null,
 ): GatewayRepository = GatewayRepository(
     keyManager = keyManager,
     walletPreferences = walletPreferences,
@@ -59,4 +60,5 @@ internal fun testGatewayRepository(
     startupReconciler = mockk(relaxed = true),
     logger = NoopLogger,
     recoveryLifetime = recoveryLifetime,
+    upgradeRescan = upgradeRescan,
 )

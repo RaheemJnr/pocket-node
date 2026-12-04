@@ -2,8 +2,11 @@ package com.rjnr.pocketnode.data.gateway
 
 import android.content.Context
 import androidx.room.withTransaction
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
+import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.VerificationEpoch
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.currentCoroutineContext
@@ -21,8 +24,12 @@ class VerificationCacheGate @Inject constructor(
     @ApplicationContext context: Context,
     private val database: AppDatabase,
     private val recoveryLifetime: DaoRecoveryLifetime,
-    private val syncPreferences: com.rjnr.pocketnode.core.prefs.SyncPreferences,
+    // 1.8.7.1: the wallet's sync mode decides its own start on a handoff.
+    // Required (no default), like the lifetime: a manual construction must
+    // pass the real preferences.
+    private val syncPreferences: SyncPreferences,
 ) {
+    private val upgradeFlags = UpgradeRescanFlags(context)
     private val applied = context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE)
     internal var writeGeneration: suspend (String, String) -> Boolean = { network, generation ->
         applied.edit().putString(network, generation).commit()
@@ -95,13 +102,16 @@ class VerificationCacheGate @Inject constructor(
      * applied. Two different situations:
      *
      * - The same generation, with only the recovery epoch row missing: the
-     *   first launch after the database upgrade over a 1.8.7 store. Nothing is
-     *   wiped and nothing is rescanned; the epoch is recorded.
+     *   first launch after the database upgrade over a 1.8.7 or 1.8.7.1
+     *   store. Nothing is wiped and nothing is rescanned; the epoch is
+     *   recorded. 1.8.7.1's upgrade-scan flags are untouched, so its banner
+     *   (for rows the 1.8.6 -> 1.8.7 wipe hid) and its done flags still apply.
      * - A new generation (a 1.8.6 store whose evidence the light client wiped,
      *   or a store it set aside): cached chain claims go, history is
-     *   quarantined, and each wallet keeps its POSITION. Its progress is
-     *   rebased to its own start ([walletOwnStarts]) so it rescans from there,
-     *   never from the tip and never from genesis unless Full history.
+     *   quarantined, and each wallet keeps its POSITION. This is the 1.8.7.1
+     *   part B handoff ([ownStarts], [upgradeOwnStart]): progress is reseeded
+     *   at the wallet's own start, and a seeded wallet owes the background
+     *   proof. Never from the tip and never from genesis unless Full history.
      */
     suspend fun reconcile(client: LightClientApi, network: NetworkType) = reconciliation.withLock {
         val ticket = close()
@@ -116,33 +126,39 @@ class VerificationCacheGate @Inject constructor(
             }
         }
         if (handoff) {
-            val tip = runCatching {
-                client.getTipHeader()?.let {
-                    kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        .decodeFromString<com.rjnr.pocketnode.data.gateway.models.JniHeaderView>(it)
-                        .number.removePrefix("0x").toLongOrNull(16)
-                }
-            }.getOrNull()?.takeIf { it > 0 }
             state.withLock {
                 check(ticket == currentRevision()) { "Verification superseded by a network change" }
-                val modeStarts = database.walletDao().getAll().mapNotNull { wallet ->
-                    modeStart(wallet.walletId, network, tip)?.let { wallet.walletId to it }
-                }.toMap()
-                database.withTransaction {
+                val seeded = database.withTransaction {
                     val recovery = database.historyRecovery()
+                    // #627: keep the history that is about to be quarantined
+                    // as display-only hints (read-only, never evidence).
                     recovery.captureArchive(network.name)
                     val db = database.openHelper.writableDatabase
                     db.execSQL("INSERT OR REPLACE INTO dao_history_archive SELECT c.walletId, c.network, c.txHash, c.`index`, c.depositBlockNumber, COALESCE(c.withdrawBlockNumber, a.withdrawBlockHint), c.capacity, c.status FROM dao_cells c LEFT JOIN dao_history_archive a ON a.walletId = c.walletId AND a.network = c.network AND a.txHash = c.txHash AND a.outputIndex = c.`index` WHERE c.network = ?", arrayOf(network.name))
-                    recovery.rebaseProgress(network.name, modeStarts, System.currentTimeMillis())
-                    // Candidate verdicts (EMPTY, FOUND) came from the evidence being
-                    // re-verified. Send them back to discovery so they are scanned
-                    // again from their own historical start (candidateScanStart),
-                    // and clear the coverage an EMPTY verdict relied on. Restored
-                    // candidates are wallets now and are left alone.
-                    db.execSQL("UPDATE sub_account_candidates SET state = 'PENDING', registeredFromBlock = 0 WHERE state IN ('EMPTY', 'FOUND')")
-                    for (table in listOf("balance_cache", "header_cache")) {
+                    // 1.8.7.1: read each wallet's own start BEFORE the rows
+                    // below lose their block numbers. 1.8.7 dropped
+                    // sync_progress here, so registration restarted from the
+                    // mode start (the tip for NEW_WALLET) and older funds never
+                    // came back. The native cells are still gone (that is the
+                    // trust boundary); only the position to rescan from is kept.
+                    val seeds = ownStarts(db, network)
+                    for (table in listOf("sync_progress", "balance_cache", "header_cache")) {
                         db.execSQL("DELETE FROM $table WHERE network = ?", arrayOf(network.name))
                     }
+                    val now = System.currentTimeMillis()
+                    for (seed in seeds) {
+                        val block = seed.savedBlock ?: continue
+                        db.execSQL(
+                            "INSERT OR REPLACE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (?, ?, ?, ?, ?)",
+                            arrayOf<Any?>(seed.walletId, network.name, block, block, now),
+                        )
+                    }
+                    // #627: candidate verdicts (EMPTY, FOUND) came from the
+                    // evidence being re-verified. Send them back to discovery so
+                    // they are scanned again from their own historical start
+                    // (candidateScanStart), and clear the coverage an EMPTY
+                    // verdict relied on. Restored candidates are wallets now.
+                    db.execSQL("UPDATE sub_account_candidates SET state = 'PENDING', registeredFromBlock = 0 WHERE state IN ('EMPTY', 'FOUND')")
                     // Pending DAO broadcasts are separate durable tables and survive.
                     // A pending deposit cell is locally created; retain it for reconciliation.
                     db.execSQL("DELETE FROM dao_cells WHERE network = ? AND NOT (status = 'DEPOSITING' AND (txHash IN (SELECT txHash FROM transactions WHERE isLocal = 1 AND network = dao_cells.network) OR txHash IN (SELECT txHash FROM pending_broadcasts WHERE network = dao_cells.network)))", arrayOf(network.name))
@@ -154,6 +170,24 @@ class VerificationCacheGate @Inject constructor(
                         arrayOf(network.name),
                     )
                     recovery.recordEpoch(network.name, generation)
+                    seeds
+                }
+                // Clean (never quarantined) history: nothing to seed means
+                // nothing to recover (a fresh install). A seed above genesis
+                // owes the background proof that the old cache was complete
+                // (UpgradeRescanAdvisor.runBackgroundChecks); until then no
+                // banner, and the proof decides. A cache last written before
+                // the full walk (1.7.8) cannot be proven complete: the banner,
+                // full history only. Decided here, while the rows still carry
+                // the old app's cachedAt; the seeded rescan rewrites them.
+                for (seed in seeded) {
+                    if (!seed.clean) continue
+                    val block = seed.savedBlock
+                    when {
+                        block == null || block <= 1L -> upgradeFlags.markDone(seed.walletId, network.name)
+                        !seed.fullWalk -> upgradeFlags.requireFullHistory(seed.walletId, network.name)
+                        else -> upgradeFlags.setProofPending(seed.walletId, network.name, block)
+                    }
                 }
             }
             // A crash or failed durable marker leaves cleanup retryable even if
@@ -172,19 +206,48 @@ class VerificationCacheGate @Inject constructor(
     }
 
     /**
-     * A wallet's mode-derived start on [network]: 0 for Full history, the
-     * custom height for Custom, and for the tip-relative modes only when the
-     * tip is known. Null when unknown; the wallet then registers from its mode
-     * start once the tip is, unless its history gives a lower own start.
+     * [fullWalk]: the wallet's cache on this network was last written by a
+     * full history walk (1.7.8 or later), or holds no rows at all; see
+     * UPGRADE_FULL_WALK_SINCE_MS.
      */
-    private fun modeStart(walletId: String, network: NetworkType, tip: Long?): Long? {
-        val mode = syncPreferences.getSyncMode(network, walletId)
-        val custom = syncPreferences.getCustomBlockHeight(network, walletId)
-        return when {
-            mode == com.rjnr.pocketnode.data.gateway.models.SyncMode.FULL_HISTORY -> 0L
-            tip != null -> historicalStartBlock(mode, custom, tip, network)
-            mode == com.rjnr.pocketnode.data.gateway.models.SyncMode.CUSTOM -> custom
-            else -> null
+    private class OwnStartSeed(val walletId: String, val savedBlock: Long?, val clean: Boolean, val fullWalk: Boolean)
+
+    /** Part B of the 1.8.7.1 hotfix; see [upgradeOwnStart]. Runs inside the handoff transaction. */
+    private fun ownStarts(db: SupportSQLiteDatabase, network: NetworkType): List<OwnStartSeed> {
+        val net = network.name
+        val previous = mutableMapOf<String, Long>()
+        db.query("SELECT walletId, lightStartBlockNumber, localSavedBlockNumber FROM sync_progress WHERE network = ?", arrayOf<Any?>(net)).use { c ->
+            while (c.moveToNext()) previous[c.getString(0)] = minOf(c.getLong(1), c.getLong(2)).coerceAtLeast(0L)
+        }
+        val walletIds = linkedSetOf<String>()
+        db.query("SELECT walletId FROM wallets").use { c -> while (c.moveToNext()) walletIds += c.getString(0) }
+        walletIds += previous.keys
+        return walletIds.filter { it.isNotEmpty() }.map { walletId ->
+            var earliestTx: Long? = null
+            var quarantined = false
+            var walkedRows = 0
+            var lastWalk = 0L
+            db.query("SELECT blockNumber, status, isLocal, cachedAt FROM transactions WHERE walletId = ? AND network = ?", arrayOf<Any?>(walletId, net)).use { c ->
+                while (c.moveToNext()) {
+                    if (c.getString(1) == "UNVERIFIED" && c.getInt(2) == 0) quarantined = true
+                    if (c.getInt(2) == 0) {
+                        walkedRows++
+                        lastWalk = maxOf(lastWalk, c.getLong(3))
+                    }
+                    val block = c.getString(0)?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0L } ?: continue
+                    earliestTx = minOf(earliestTx ?: block, block)
+                }
+            }
+            val earliestDao = db.query("SELECT MIN(depositBlockNumber) FROM dao_cells WHERE walletId = ? AND network = ? AND depositBlockNumber > 0", arrayOf<Any?>(walletId, net)).use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+            }
+            val mode = syncPreferences.getSyncMode(network, walletId)
+            val customHeight = syncPreferences.getCustomBlockHeight(network, walletId)
+            val own = upgradeOwnStart(previous[walletId], earliestTx, earliestDao, mode, customHeight)
+            OwnStartSeed(
+                walletId, own?.let { ownStartSavedBlock(it, mode) }, clean = !quarantined,
+                fullWalk = walkedRows == 0 || lastWalk >= UPGRADE_FULL_WALK_SINCE_MS,
+            )
         }
     }
 }

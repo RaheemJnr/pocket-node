@@ -78,6 +78,10 @@ class HomeViewModelWalletChangeTest {
     private var afterBalanceCacheRead: suspend () -> Unit = {}
     private val refreshes = AtomicInteger()
     private val recoveryLifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
+    private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
+    private val gatewayLight = mockk<LightClientReadOnly>(relaxed = true)
+    private val coordinator = mockk<SyncCoordinator>(relaxed = true)
+    private val switching = MutableStateFlow(false)
 
     private fun script(byte: String) = Script(
         codeHash = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
@@ -123,12 +127,13 @@ class HomeViewModelWalletChangeTest {
         val nodeLifecycle = mockk<NodeLifecycle>(relaxed = true)
         every { nodeLifecycle.currentNetwork } returns NetworkType.TESTNET
         every { nodeLifecycle.network } returns MutableStateFlow(NetworkType.TESTNET)
-        every { nodeLifecycle.isSwitchingNetwork } returns MutableStateFlow(false)
         every { nodeLifecycle.storeReset } returns MutableStateFlow(false)
+        every { nodeLifecycle.isSwitchingNetwork } returns switching
         coEvery { nodeLifecycle.awaitNodeReady() } returns true
         val startupReachedNode = CompletableDeferred<Unit>()
         coEvery { nodeLifecycle.initializeNode(any(), any()) } answers { startupReachedNode.complete(Unit) }
-        val coordinator = mockk<SyncCoordinator>(relaxed = true)
+        coEvery { upgradeRescan.shouldOffer(any(), any(), any(), any()) } returns false
+        coEvery { upgradeRescan.planScan(any(), any()) } returns com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FullHistory
         every { coordinator.registeredActiveWalletId } returns null
         val syncEngine = mockk<SyncEngine>(relaxed = true)
         every { syncEngine.syncProgress } returns MutableStateFlow(SyncProgress())
@@ -137,6 +142,7 @@ class HomeViewModelWalletChangeTest {
             db = db, appDatabase = db, walletPreferences = prefs, recoveryLifetime = recoveryLifetime,
             cacheManager = realCache, nodeLifecycle = nodeLifecycle, keyManager = keyManager,
             syncCoordinator = coordinator, syncEngine = syncEngine,
+            lightClient = gatewayLight, upgradeRescan = upgradeRescan,
             // A real reader over relaxed stores: its reads fail into a real
             // Result.failure, which a MockK stub cannot return.
             ledgerReader = LedgerReader(
@@ -234,6 +240,128 @@ class HomeViewModelWalletChangeTest {
      * read the active wallet id once, so after a wallet change Home kept the
      * old wallet's in-flight sends and never showed the new wallet's.
      */
+    private val TIP_HEADER = """{"hash":"0x1","number":"0x2000","epoch":"0x0","timestamp":"0x1000",
+        |"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0",
+        |"dao":"0x0","nonce":"0x0"}""".trimMargin()
+
+    /** The resync's set lands: the coordinator runs the landing callback, as the real one does. */
+    private fun setsLand() {
+        coEvery { coordinator.registerAllWalletScripts(any(), any()) } answers {
+            firstArg<SyncCoordinator.SyncContext>().onScriptsRegistered()
+        }
+    }
+
+    /** 1.8.7.1: Scan resyncs CUSTOM from the start the lookup proved. */
+    @Test
+    fun `upgrade scan banner action resyncs CUSTOM from the looked-up start`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } returns
+            com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FromBlock(4_242L)
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle {
+            runCatching {
+                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.CUSTOM, 4_242L) }
+            }.isSuccess
+        }
+        // The banner's return after a landed scan is the advisor's done flag,
+        // covered in UpgradeRescanTest; this mock keeps offering.
+        assertEquals(false, vm.uiState.value.upgradeRescanLookingUp)
+        assertEquals(SyncMode.CUSTOM, vm.uiState.value.currentSyncMode)
+        assertEquals(4_242L, vm.uiState.value.savedCustomBlockHeight)
+    }
+
+    /** 1.8.7.1: when the lookup cannot prove every row, Scan is the full-history resync. */
+    @Test
+    fun `upgrade scan banner action resyncs the wallet from full history`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, 0x2000L, 0x1000L) } returns true
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle {
+            runCatching {
+                io.mockk.verify { upgradeRescan.recordResync("A", NetworkType.TESTNET, SyncMode.FULL_HISTORY, null) }
+            }.isSuccess
+        }
+        assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)
+    }
+
+    /** #631 review: a plan computed before a network switch is dropped. */
+    @Test
+    fun `upgrade scan plan is dropped when the network switches during the lookup`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } coAnswers {
+            switching.value = true
+            com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FromBlock(4_242L)
+        }
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle { !vm.uiState.value.upgradeRescanLookingUp }
+        // No resync ran: setsLand() would have recorded it.
+        io.mockk.verify(exactly = 0) { upgradeRescan.recordResync(any(), any(), any(), any()) }
+        assertEquals(false, vm.uiState.value.currentSyncMode == SyncMode.CUSTOM)
+    }
+
+    /** #631 review (Codex P2): a failed lookup leaves the banner actionable. */
+    @Test
+    fun `upgrade scan lookup failure leaves the banner actionable`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        coEvery { upgradeRescan.planScan("A", NetworkType.TESTNET) } throws IllegalStateException("db closed")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.startUpgradeRescan()
+        settle { !vm.uiState.value.upgradeRescanLookingUp }
+        assertEquals(true, vm.uiState.value.showUpgradeRescanBanner)
+        io.mockk.verify(exactly = 0) { upgradeRescan.recordResync(any(), any(), any(), any()) }
+    }
+
+    /** #631 review: a lookup that finishes after "Not now" must not bring the banner back. */
+    @Test
+    fun `upgrade scan lookup that finishes after not now is discarded`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } coAnswers {
+            entered.complete(Unit)
+            release.await()
+            true
+        }
+        val vm = newViewModel()
+        settle { entered.isCompleted }
+        vm.dismissUpgradeRescan()
+        release.complete(Unit)
+        settle()
+        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
+    }
+
+    @Test
+    fun `upgrade scan banner not now hides it for this launch`() {
+        coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
+        setsLand()
+        coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showUpgradeRescanBanner }
+        vm.dismissUpgradeRescan()
+        assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
+        io.mockk.verify { upgradeRescan.dismissForLaunch("A", NetworkType.TESTNET) }
+    }
+
     @Test
     fun `scan and sweep require authenticated seed even without V2 metadata`() {
         coEvery { seedAuthorizer.authorize(any(), "A", any(), any()) } returns
