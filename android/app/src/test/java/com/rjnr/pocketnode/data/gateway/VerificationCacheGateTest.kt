@@ -172,11 +172,11 @@ class VerificationCacheGateTest {
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
     /**
-     * Codex P1: a real handoff sends EMPTY and FOUND candidate verdicts back to
-     * discovery (rescanned from their own start); RESTORED candidates and a
-     * same-generation upgrade leave them alone.
+     * Codex P1: a real handoff sends EMPTY candidate verdicts back to discovery
+     * (rescanned from their own start); FOUND and RESTORED candidates and a
+     * same-generation upgrade are left alone.
      */
-    @Test fun `handoff requeues candidate verdicts for rediscovery`() = runTest {
+    @Test fun `handoff requeues empty candidate verdicts for rediscovery`() = runTest {
         val dao = db.subAccountCandidateDao()
         dao.insertAll(listOf(
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("p", "a1", 1, "0xa1", "EMPTY", 1, 100),
@@ -191,8 +191,11 @@ class VerificationCacheGateTest {
 
         gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
         val after = dao.getForParent("p")
-        assertEquals(listOf("PENDING", "PENDING", "RESTORED"), after.map { it.state })
-        assertEquals(listOf(0L, 0L, 100L), after.map { it.registeredFromBlock })
+        // FOUND stays: candidates have no network column, and a FOUND reset on
+        // another network's handoff could be judged EMPTY there and lose its
+        // restore prompt (Codex review).
+        assertEquals(listOf("PENDING", "FOUND", "RESTORED"), after.map { it.state })
+        assertEquals(listOf(0L, 100L, 100L), after.map { it.registeredFromBlock })
     }
     /** F3: the own start takes the lower of the registration start and the saved progress (as #631). */
     @Test fun `handoff own start uses the lower of registration start and saved progress`() = runTest {

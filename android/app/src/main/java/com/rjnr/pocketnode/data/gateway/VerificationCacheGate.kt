@@ -153,12 +153,15 @@ class VerificationCacheGate @Inject constructor(
                             arrayOf<Any?>(seed.walletId, network.name, block, block, now),
                         )
                     }
-                    // #627: candidate verdicts (EMPTY, FOUND) came from the
-                    // evidence being re-verified. Send them back to discovery so
-                    // they are scanned again from their own historical start
-                    // (candidateScanStart), and clear the coverage an EMPTY
-                    // verdict relied on. Restored candidates are wallets now.
-                    db.execSQL("UPDATE sub_account_candidates SET state = 'PENDING', registeredFromBlock = 0 WHERE state IN ('EMPTY', 'FOUND')")
+                    // #627: an EMPTY verdict came from evidence being re-verified,
+                    // so it goes back to discovery (rescanned from its own
+                    // historical start, candidateScanStart) with the coverage it
+                    // relied on cleared. Only EMPTY: candidates have no network
+                    // column, so this runs for whichever network hands off, and a
+                    // FOUND sent back to PENDING could be judged EMPTY on the other
+                    // network and lose its restore prompt. Re-checking an EMPTY can
+                    // only bring a prompt back, never hide one.
+                    db.execSQL("UPDATE sub_account_candidates SET state = 'PENDING', registeredFromBlock = 0 WHERE state = 'EMPTY'")
                     // Pending DAO broadcasts are separate durable tables and survive.
                     // A pending deposit cell is locally created; retain it for reconciliation.
                     db.execSQL("DELETE FROM dao_cells WHERE network = ? AND NOT (status = 'DEPOSITING' AND (txHash IN (SELECT txHash FROM transactions WHERE isLocal = 1 AND network = dao_cells.network) OR txHash IN (SELECT txHash FROM pending_broadcasts WHERE network = dao_cells.network)))", arrayOf(network.name))
