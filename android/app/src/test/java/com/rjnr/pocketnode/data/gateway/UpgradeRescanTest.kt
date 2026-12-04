@@ -90,7 +90,8 @@ class UpgradeRescanTest {
         modes[id] = mode
     }
 
-    private suspend fun tx(hash: String, walletId: String, block: Long, status: String = "CONFIRMED", timestamp: Long = 0L, cachedAt: Long = 1L) =
+    // Default cachedAt: a walk after 1.7.8 (the full history walk), as a 1.8.6 cache is.
+    private suspend fun tx(hash: String, walletId: String, block: Long, status: String = "CONFIRMED", timestamp: Long = 0L, cachedAt: Long = UPGRADE_FULL_WALK_SINCE_MS + 86_400_000L) =
         db.transactionDao().insert(
             TransactionEntity(hash, "0x${block.toString(16)}", "0xhash", timestamp, "100", "in", "0x0", 10,
                 "0x1", "TESTNET", status, false, cachedAt, walletId)
@@ -171,6 +172,32 @@ class UpgradeRescanTest {
         assertEquals(18_799_000L, flags.proofSeed("recent", "TESTNET"))
         assertTrue(flags.isDone("full", "TESTNET"))
         assertTrue(flags.isDone("empty", "TESTNET"))
+        // Caches written by a full walk keep the proof path.
+        assertFalse(flags.needsFullHistory("new", "TESTNET"))
+        assertFalse(flags.needsFullHistory("recent", "TESTNET"))
+    }
+
+    @Test fun `a pre-1_7_8 cache at the handoff requires full history and is never marked done`() = runTest {
+        seed186()
+        // The new wallet's rows were last written before the full walk existed.
+        for (hash in listOf("n1", "n2")) {
+            db.transactionDao().updateStatusOnly(hash, "CONFIRMED", cachedAt = UPGRADE_FULL_WALK_SINCE_MS - 1)
+        }
+        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        val flags = UpgradeRescanFlags(context)
+        assertTrue(flags.needsFullHistory("new", "TESTNET"))
+        assertNull(flags.proofSeed("new", "TESTNET"))
+        // The seeded rescan refreshes the rows; the background proof must not run on them.
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", tip - 50, tip, 1))
+        db.transactionDao().updateStatusOnly("n1", "CONFIRMED", cachedAt = tipTs)
+        every { light.fetchTransaction(any()) } answers { committed("0xb6") }
+        every { light.fetchHeader("0xb6") } returns header(18_600_000L)
+        advisor().runBackgroundChecks("new", NetworkType.TESTNET, tip)
+        assertFalse(flags.isDone("new", "TESTNET"))
+        assertTrue(offered("new"))
+        assertEquals(UpgradeScanPlan.FullHistory, advisor().planScan("new", NetworkType.TESTNET))
+        // The recent wallet's cache was a full walk: its proof is still owed.
+        assertEquals(18_799_000L, flags.proofSeed("recent", "TESTNET"))
     }
 
     @Test fun `a second handoff over quarantined history neither moves the start up nor marks it done`() = runTest {
