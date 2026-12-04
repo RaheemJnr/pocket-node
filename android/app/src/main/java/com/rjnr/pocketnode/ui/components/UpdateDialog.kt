@@ -11,6 +11,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.update.UpdateInfo
@@ -35,10 +36,14 @@ fun UpdateDialog(
     }
 
     val versionLine = stringResource(R.string.update_dialog_version_available, updateInfo.latestVersion)
-    val notesLine = if (updateInfo.releaseNotes.isNotBlank()) {
-        "\n\n${updateInfo.releaseNotes}"
-    } else ""
-    val messageText = versionLine + notesLine + sizeText
+    val messageText = buildAnnotatedString {
+        append(versionLine)
+        if (updateInfo.releaseNotes.isNotBlank()) {
+            append("\n\n")
+            append(formatReleaseNotes(updateInfo.releaseNotes.trim()))
+        }
+        append(sizeText)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
