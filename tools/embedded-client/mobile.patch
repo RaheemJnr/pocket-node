@@ -8327,10 +8327,10 @@ index 0000000000000000000000000000000000000000..02fbd4011c922bbdfd7fbc8888949ab3
 +}
 diff --git a/light-client-lib/src/bridge_core/history.rs b/light-client-lib/src/bridge_core/history.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f41bd7362
+index 0000000000000000000000000000000000000000..26d865baf10c89752281bada430830e6c806cd49
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history.rs
-@@ -0,0 +1,1351 @@
+@@ -0,0 +1,1356 @@
 +//! Bounded authoritative history from a consistent SQLite read under the chain guard.
 +use super::{types::*, BridgeError};
 +use crate::{
@@ -8396,7 +8396,7 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +    prefix: &[u8],
 +    tip: u64,
 +    markers: &[(Vec<u8>, Vec<u8>)],
-+) -> Result<(), BridgeError> {
++) -> Result<u64, BridgeError> {
 +    let kind = match prefix.first() {
 +        Some(p) if *p == KeyPrefix::CellLockScript as u8 => 0,
 +        Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
@@ -8504,7 +8504,9 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +            return Err(unavailable());
 +        }
 +    }
-+    Ok(())
++    // The height the served set is complete to: the lowest settled filter
++    // across the queried scripts, never above the tip.
++    Ok(covered.values().copied().min().unwrap_or(tip).min(tip))
 +}
 +
 +fn prefixed(
@@ -8604,7 +8606,7 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +    storage: &Storage,
 +    cell_prefix: &[u8],
 +    chain: &ChainSnapshot,
-+) -> Result<(), BridgeError> {
++) -> Result<u64, BridgeError> {
 +    let conn = storage.conn.lock().map_err(|_| unavailable())?;
 +    let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
 +    let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
@@ -8631,7 +8633,7 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +    }
 +    // Fresh/reset stores have no rewind markers, but genesis is not a verified empty wallet.
 +    if markers.is_empty() {
-+        return Ok(());
++        return Ok(tip);
 +    }
 +    let filtered = read(&conn, Key::Meta("MIN_FILTERED_NUMBER").into_vec())?;
 +    let filtered = u64::from_le_bytes(filtered.as_slice().try_into().map_err(|_| unavailable())?);
@@ -8688,7 +8690,7 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +        conn.execute("DELETE FROM kv WHERE key = ?1", [key])
 +            .map_err(|_| unavailable())?;
 +    }
-+    Ok(())
++    Ok(tip)
 +}
 +
 +pub(crate) fn snapshot(
@@ -8923,6 +8925,9 @@ index 0000000000000000000000000000000000000000..8ba26461208ba6497008a3a9282eb40f
 +    fn scoped_cells_serve_settled_script_while_filters_trail_tip() {
 +        let (conn, prefix) = scoped_cell_fixture(20);
 +        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
++        // N1: the reported height is the settled one, not the tip.
++        assert_eq!(scoped_cells_ready(&conn, &prefix, 22, &[]).unwrap(), 20);
++        assert_eq!(scoped_cells_ready(&conn, &prefix, 20, &[]).unwrap(), 20);
 +        assert!(scoped_cells_ready(&conn, &prefix, 20 + SCOPED_FILTER_LAG, &[]).is_ok());
 +        // A script still rescanning far behind the tip stays unavailable.
 +        assert!(scoped_cells_ready(&conn, &prefix, 21 + SCOPED_FILTER_LAG, &[]).is_err());
@@ -11751,10 +11756,10 @@ index 0000000000000000000000000000000000000000..81ef9d917aad0bfc68cc508a300968d1
 +pub use error::BridgeError;
 diff --git a/light-client-lib/src/bridge_core/query.rs b/light-client-lib/src/bridge_core/query.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..90d6afe1bae1c2362d6e0f2d82e1d74802e63f4f
+index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788f02ccde2
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/query.rs
-@@ -0,0 +1,1217 @@
+@@ -0,0 +1,1225 @@
 +//! Platform-neutral query APIs
 +//!
 +//! Each function returns the exact JSON string the corresponding JNI export
@@ -12353,8 +12358,9 @@ index 0000000000000000000000000000000000000000..90d6afe1bae1c2362d6e0f2d82e1d748
 +        KeyPrefix::CellLockScript,
 +        KeyPrefix::CellTypeScript,
 +    );
-+    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain|
-+        super::history::cells_ready(swc.storage(), &prefix, chain))?;
++    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
++        super::history::cells_ready(swc.storage(), &prefix, chain).map(|_| ())
++    })?;
 +
 +    // Determine from_key based on cursor
 +    let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
@@ -12621,8 +12627,13 @@ index 0000000000000000000000000000000000000000..90d6afe1bae1c2362d6e0f2d82e1d748
 +        KeyPrefix::CellLockScript,
 +        KeyPrefix::CellTypeScript,
 +    );
-+    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain|
-+        super::history::cells_ready(swc.storage(), &prefix, chain))?;
++    // N1: the capacity is complete only to the settled height, which can trail
++    // the tip by up to SCOPED_FILTER_LAG blocks. Report that height.
++    let mut settled = 0u64;
++    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
++        settled = super::history::cells_ready(swc.storage(), &prefix, chain)?;
++        Ok(())
++    })?;
 +
 +    // Iterate over cells and sum capacity
 +    let mode = IteratorMode::From(prefix.as_ref(), Direction::Forward);
@@ -12661,10 +12672,12 @@ index 0000000000000000000000000000000000000000..90d6afe1bae1c2362d6e0f2d82e1d748
 +    let tip_header = swc.storage().get_tip_header();
 +    let tip_view = tip_header.into_view();
 +
++    // block_number is the settled height (never above the tip); block_hash
++    // stays the tip's, as before.
 +    let result = CellsCapacity {
 +        capacity: capacity.into(),
 +        block_hash: tip_view.hash().unpack(),
-+        block_number: tip_view.number().into(),
++        block_number: settled.min(tip_view.number()).into(),
 +    };
 +
 +    to_json(&result)

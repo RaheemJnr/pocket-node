@@ -953,7 +953,7 @@ class SendPipeline(
         return sessionMutex.withLock {
             for (row in active) {
                 val inputs = runCatching { json.decodeFromString<List<OutPoint>>(row.reservedInputs).toSet() }.getOrNull() ?: continue
-                heldInputs.putIfAbsent(row.txHash, HeldInputs(walletId, network, inputs, row.submittedAtTipBlock))
+                if (row.txHash !in heldInputs) heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock)
             }
             // Read the tip only when something is held, so an ordinary send is unchanged.
             var tip: Long? = null
