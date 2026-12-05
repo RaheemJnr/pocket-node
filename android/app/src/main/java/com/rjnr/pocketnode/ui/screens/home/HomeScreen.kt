@@ -724,7 +724,7 @@ fun HomeScreenUI(
                 )
             }
 
-            if (uiState.recovery.isVisible) {
+            if (uiState.showRecoveryPanel) {
                 item {
                     com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(uiState.recovery)
                 }

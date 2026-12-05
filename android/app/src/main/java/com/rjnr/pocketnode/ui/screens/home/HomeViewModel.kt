@@ -1444,4 +1444,7 @@ data class HomeUiState(
     val sweepPreview: com.rjnr.pocketnode.data.wallet.GapLimitSweepPreview? = null,
     val sweepInProgress: Boolean = false,
     val bgSyncEnabledAtOpen: Boolean = false,
-)
+) {
+    // One clear action: while the Scan banner is up, the retained-records panel waits.
+    val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner
+}
