@@ -9,6 +9,7 @@ class DaoRecoveryLifetime @Inject constructor() {
     private var foreground = false
     private var revision = 0L
     private val invalidators = mutableListOf<() -> Unit>()
+    private val cacheResetObservers = mutableListOf<(String) -> Unit>()
 
     @Synchronized fun onStarted() { foreground = true }
 
@@ -26,6 +27,19 @@ class DaoRecoveryLifetime @Inject constructor() {
         invalidators.forEach { it() }
     }
 
+    /**
+     * A new native store generation (the light client wiped its evidence, or
+     * set an unreadable store aside) replaced the chain data cached for
+     * [network]. Called by [VerificationCacheGate] once its handoff has
+     * deleted that network's cached balances. Unlike [invalidate] (wallet
+     * switch, backgrounding, an ordinary gate close), the last saved balance
+     * can no longer be trusted and must not stay on screen.
+     */
+    @Synchronized fun cacheReset(network: String) {
+        revision++
+        cacheResetObservers.forEach { it(network) }
+    }
+
     @Synchronized internal fun currentRevision(): Long = revision
     /** Publication and invalidation share the lock, including suspended read results. */
     @Synchronized internal fun ifCurrent(ticket: Long, publish: () -> Unit) {
@@ -33,6 +47,7 @@ class DaoRecoveryLifetime @Inject constructor() {
     }
 
     @Synchronized internal fun observeInvalidation(invalidate: () -> Unit) { invalidators += invalidate }
+    @Synchronized internal fun observeCacheReset(observer: (String) -> Unit) { cacheResetObservers += observer }
     @Synchronized internal fun capture(): Long { check(foreground) { "App is not foreground" }; return revision }
     @Synchronized internal fun requireCurrent(ticket: Long) {
         check(foreground && revision == ticket) { "Recovery context changed" }

@@ -126,9 +126,34 @@ class GatewayRepository @Inject constructor(
     private val _walletInfo = MutableStateFlow<WalletInfo?>(null)
     val walletInfo: StateFlow<WalletInfo?> = _walletInfo.asStateFlow()
 
+    // False only after a native store reset (a new generation) until a live
+    // read succeeds; an ordinary invalidation keeps the saved balance usable.
     private var balanceCacheUsable = true
     private val _balance = MutableStateFlow<BalanceResponse?>(null)
     val balance: StateFlow<BalanceResponse?> = _balance.asStateFlow()
+
+    /**
+     * True once [balance] holds a live read for the active wallet. False while
+     * it shows the saved (Room) balance, which Home labels as updating. Display
+     * only: sends always select from live cells.
+     */
+    private val _balanceIsLive = MutableStateFlow(false)
+    val balanceIsLive: StateFlow<Boolean> = _balanceIsLive.asStateFlow()
+
+    /** The wallet and network [_balance] belongs to; never shown for another. */
+    private var balanceOwner: Pair<String, NetworkType>? = null
+
+    private fun publishBalance(value: BalanceResponse, walletId: String, network: NetworkType, live: Boolean) {
+        balanceOwner = walletId to network
+        _balance.value = value
+        _balanceIsLive.value = live
+    }
+
+    private fun clearBalance() {
+        balanceOwner = null
+        _balance.value = null
+        _balanceIsLive.value = false
+    }
 
     private val cellCountReadinessTracker = CellCountReadinessTracker()
     val cellCountReadiness = cellCountReadinessTracker.readiness
@@ -177,7 +202,19 @@ class GatewayRepository @Inject constructor(
     val syncProgress: StateFlow<SyncProgress> get() = syncEngine.syncProgress
 
     init {
-        recoveryLifetime.observeInvalidation { balanceCacheUsable = false; _balance.value = null }
+        // An ordinary invalidation (launch-time gate close, wallet switch,
+        // backgrounding) keeps the saved balance on screen, marked as updating,
+        // as 1.8.7.1 did. Only a native store reset clears it (review P2).
+        recoveryLifetime.observeInvalidation {
+            _balanceIsLive.value = false
+            if (balanceOwner != activeWalletId to currentNetwork) clearBalance()
+        }
+        recoveryLifetime.observeCacheReset { network ->
+            if (network == currentNetwork.name) {
+                balanceCacheUsable = false
+                clearBalance()
+            }
+        }
         // Migrate old flat data/ directory to data/mainnet/ on first run
         nodeLifecycle.migrateDataDirectoryIfNeeded()
 
@@ -280,7 +317,7 @@ class GatewayRepository @Inject constructor(
         val info = keyManager.deriveWalletInfoFromEntity(wallet)
         cellCountReadinessTracker.activate(wallet.walletId, currentNetwork, info)
         _walletInfo.value = info
-        _balance.value = null  // Clear old wallet's balance immediately
+        clearBalance()  // Clear old wallet's balance immediately
         _isRegistered.value = false
         // Drop the previous wallet's sync samples so the new wallet's progress
         // starts from its own baseline. Otherwise ACTIVE_ONLY switches can spuriously
@@ -346,7 +383,9 @@ class GatewayRepository @Inject constructor(
         // Emit cached data immediately
         cacheManager.getCachedBalance(currentNetwork.name, walletId = activeWalletId)?.let { cached ->
             recoveryLifetime.ifCurrent(balanceRevision) {
-                if (balanceCacheUsable && activeWalletId == wallet.walletId) _balance.value = cached
+                if (balanceCacheUsable && activeWalletId == wallet.walletId) {
+                    publishBalance(cached, wallet.walletId, currentNetwork, live = false)
+                }
             }
         }
     }
@@ -1029,7 +1068,12 @@ class GatewayRepository @Inject constructor(
             // The cached balance paints the UI before the walk finishes; the
             // stream itself stays repository-owned.
             emitCached = { cached -> recoveryLifetime.ifCurrent(balanceRevision) {
-                if (balanceCacheUsable && activeWalletId == wId && currentNetwork == network) _balance.value = cached
+                // A live value already on screen for this wallet stays live;
+                // repainting the saved copy would flash the updating label.
+                if (balanceCacheUsable && activeWalletId == wId && currentNetwork == network &&
+                    !(_balanceIsLive.value && balanceOwner == wId to network)) {
+                    publishBalance(cached, wId, network, live = false)
+                }
             } },
             requestPartialRescan = { statuses ->
                 setScriptsAndRecord(
@@ -1046,7 +1090,7 @@ class GatewayRepository @Inject constructor(
         recoveryLifetime.ifCurrent(balanceRevision) {
             if (activeWalletId == wId && currentNetwork == network) {
                 balanceCacheUsable = true
-                _balance.value = resp
+                publishBalance(resp, wId, network, live = true)
             }
         }
 
@@ -1596,6 +1640,7 @@ class GatewayRepository @Inject constructor(
     private fun reassignActiveWallet(walletId: String) {
         val previous = activeWalletId
         activeWalletId = walletId
+        if (walletId != previous) clearBalance()
         if (walletId == previous || walletId.isEmpty()) return
         if (previous.isEmpty() && syncCoordinator.registeredActiveWalletId == null) return
         ensureRegistration = scope.launch { ensureActiveWalletRegistered() }

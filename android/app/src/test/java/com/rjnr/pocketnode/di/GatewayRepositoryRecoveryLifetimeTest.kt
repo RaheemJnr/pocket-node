@@ -36,6 +36,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -107,16 +108,16 @@ class GatewayRepositoryRecoveryLifetimeTest {
         db.close()
     }
 
-    /** Light client answering a fixed capacity and no cells or transactions. */
-    private fun lightClient(): LightClientApi = mockk(relaxed = true) {
+    /** Light client answering a fixed capacity (null: offline) and no cells or transactions. */
+    private fun lightClient(online: Boolean = true): LightClientApi = mockk(relaxed = true) {
         every { getCellsCapacity(any()) } returns
-            """{"block_hash":"0x${"11".repeat(32)}","block_number":"0x20","capacity":"0x5f5e100"}"""
+            if (online) """{"block_hash":"0x${"11".repeat(32)}","block_number":"0x20","capacity":"0x5f5e100"}""" else null
         every { getCells(any(), any(), any(), any()) } returns """{"objects":[],"last_cursor":""}"""
         every { getTransactions(any(), any(), any(), any()) } returns """{"objects":[],"last_cursor":""}"""
     }
 
     /** Builds the repository exactly as the app does, through the Hilt provider. */
-    private fun provided(): GatewayRepository {
+    private fun provided(online: Boolean = true): GatewayRepository {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val realKeyManager = KeyManager(context, MnemonicManager(), NoopLogger)
         val keyManager = mockk<KeyManager>(relaxed = true)
@@ -136,7 +137,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
         val syncEngine = mockk<SyncEngine>(relaxed = true)
         every { syncEngine.syncProgress } returns MutableStateFlow(SyncProgress())
         val ledgerReader = LedgerReader(
-            lightClient(), RoomBalanceCache(cacheManager), mockk(relaxed = true), mockk(relaxed = true),
+            lightClient(online), RoomBalanceCache(cacheManager), mockk(relaxed = true), mockk(relaxed = true),
             mockk(relaxed = true), mockk(relaxed = true), prefs, prefs, json, NoopLogger,
         )
         val repository = AppModule.provideGatewayRepository(
@@ -167,21 +168,90 @@ class GatewayRepositoryRecoveryLifetimeTest {
         return repository
     }
 
-    @Test
-    fun `provided repository clears its balance when the verification gate invalidates the singleton`() {
-        val repository = provided()
-        runBlocking {
-            db.balanceCacheDao().upsert(BalanceCacheEntity(
-                "A", "TESTNET", testnetAddress, "100000000", "1", "0x10", System.currentTimeMillis()))
-            repository.onActiveWalletChanged(wallet)
-        }
-        assertEquals("1", repository.balance.value?.capacityCkb)
+    private fun saveBalance(walletId: String, ckb: String) = runBlocking {
+        db.balanceCacheDao().upsert(BalanceCacheEntity(
+            walletId, "TESTNET", testnetAddress, "100000000", ckb, "0x10", System.currentTimeMillis()))
+    }
 
-        // The production invalidator, sharing the singleton the way Hilt wires it.
+    @Test
+    fun `ordinary relaunch shows the saved balance as updating before any live read`() {
+        val repository = provided()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+        assertFalse("Saved balance is not live", repository.balanceIsLive.value)
+
+        // The production invalidator: an ordinary launch-time gate close, no handoff.
         val gate = VerificationCacheGate(ApplicationProvider.getApplicationContext(), db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(ApplicationProvider.getApplicationContext(), com.rjnr.pocketnode.core.log.NoopLogger))
         runBlocking { gate.close() }
 
-        assertNull("Invalidated coverage must clear the published balance", repository.balance.value)
+        assertEquals("An ordinary close keeps the saved balance", "1", repository.balance.value?.capacityCkb)
+        assertFalse(repository.balanceIsLive.value)
+
+        runBlocking { repository.refreshBalance(testnetAddress) }
+        assertTrue("A live read replaces it", repository.balanceIsLive.value)
+        assertEquals("The live value (no cells) replaces the saved one", "0x0", repository.balance.value?.capacity)
+    }
+
+    @Test
+    fun `offline the saved balance stays on screen`() {
+        val repository = provided(online = false)
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        lifetime.invalidate() // backgrounding
+
+        val result = runBlocking { repository.refreshBalance(testnetAddress) }
+
+        assertTrue("No live data offline", result.isFailure)
+        assertEquals("1", repository.balance.value?.capacityCkb)
+        assertFalse(repository.balanceIsLive.value)
+    }
+
+    @Test
+    fun `a native store reset clears the saved balance until a live read`() {
+        val repository = provided(online = false)
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+
+        // VerificationCacheGate's handoff signal (a new store generation).
+        lifetime.cacheReset("TESTNET")
+
+        assertNull("A reset store's saved balance is untrusted", repository.balance.value)
+        // Even a row that survived the handoff delete is not repainted.
+        runBlocking { repository.refreshBalance(testnetAddress) }
+        assertNull(repository.balance.value)
+        assertFalse(repository.balanceIsLive.value)
+    }
+
+    @Test
+    fun `a reset on the other network leaves this network's saved balance`() {
+        val repository = provided()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        lifetime.cacheReset("MAINNET")
+        assertEquals("1", repository.balance.value?.capacityCkb)
+    }
+
+    @Test
+    fun `a wallet switch never shows the other wallet's saved balance`() {
+        val repository = provided(online = false)
+        val other = wallet.copy(walletId = "B", name = "B", isActive = false)
+        runBlocking { db.walletDao().insert(other) }
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+
+        lifetime.invalidate() // WalletRepository.switchActiveWallet invalidates first
+        runBlocking { repository.onActiveWalletChanged(other) }
+        assertNull("B has no saved balance; A's must not show", repository.balance.value)
+        runBlocking { repository.refreshBalance(testnetAddress) }
+        assertNull(repository.balance.value)
+
+        saveBalance("B", "2")
+        lifetime.invalidate()
+        runBlocking { repository.onActiveWalletChanged(other) }
+        assertEquals("2", repository.balance.value?.capacityCkb)
     }
 
     @Test

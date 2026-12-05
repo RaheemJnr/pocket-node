@@ -175,6 +175,10 @@ class VerificationCacheGate @Inject constructor(
                     recovery.recordEpoch(network.name, generation)
                     seeds
                 }
+                // balance_cache for this network is gone with the old store:
+                // drop any saved balance still on screen (Home then shows
+                // "Balance unavailable" until a live read).
+                recoveryLifetime.cacheReset(network.name)
                 // Clean (never quarantined) history: nothing to seed means
                 // nothing to recover (a fresh install). A seed above genesis
                 // owes the background proof that the old cache was complete

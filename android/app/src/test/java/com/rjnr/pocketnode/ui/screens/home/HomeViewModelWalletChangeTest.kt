@@ -458,7 +458,7 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `balance read suspended across invalidation cannot republish cached amount`() = runBlocking {
+    fun `balance read suspended across a store reset cannot republish cached amount`() = runBlocking {
         db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
             "A", "TESTNET", "address", "100000000", "1", "0x10", System.currentTimeMillis()))
         gateway.onActiveWalletChanged(db.walletDao().getById("A")!!)
@@ -471,7 +471,7 @@ class HomeViewModelWalletChangeTest {
         val nextRead = launch { gateway.refreshBalance() }
         kotlinx.coroutines.yield()
         assertEquals("Balance reads and cache writes must be serialized", 1, reads.get())
-        recoveryLifetime.invalidate()
+        recoveryLifetime.cacheReset("TESTNET")
         resumeRead.complete(Unit)
         read.join()
         nextRead.join()
@@ -480,7 +480,7 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `coverage invalidation removes published cached balance`() {
+    fun `ordinary invalidation keeps the saved balance and a store reset removes it`() {
         runBlocking {
             db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
                 "A", "TESTNET", "address", "100000000", "1", "0x10", System.currentTimeMillis()))
@@ -488,6 +488,9 @@ class HomeViewModelWalletChangeTest {
         }
         assertEquals("1", gateway.balance.value?.capacityCkb)
         recoveryLifetime.invalidate()
+        assertEquals("Backgrounding keeps the saved balance", "1", gateway.balance.value?.capacityCkb)
+        assertEquals(false, gateway.balanceIsLive.value)
+        recoveryLifetime.cacheReset("TESTNET")
         assertEquals(null, gateway.balance.value)
         // A new read after revocation must not repaint old cached coverage.
         runBlocking { gateway.refreshBalance() }

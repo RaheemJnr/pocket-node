@@ -703,6 +703,7 @@ fun HomeScreenUI(
                 WalletBalanceCard(
                     balanceCkb = uiState.balanceCkb,
                     hasBalance = uiState.hasBalance,
+                    isBalanceUpdating = uiState.hasBalance && !uiState.isBalanceLive,
                     fiatBalance = uiState.fiatBalance,
                     isFiatEnabled = uiState.isPriceServiceEnabled,
                     address = uiState.address,

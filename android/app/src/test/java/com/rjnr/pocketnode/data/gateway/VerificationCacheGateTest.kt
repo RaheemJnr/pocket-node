@@ -130,6 +130,20 @@ class VerificationCacheGateTest {
         gate.close()
         assertFalse(gate.isReady("MAINNET"))
     }
+    /** Home clears the saved balance only on this signal, never on an ordinary close. */
+    @Test fun `only a new store generation signals a cache reset`() = runTest {
+        val lifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
+        val resets = mutableListOf<String>()
+        lifetime.observeCacheReset { resets += it }
+        val gate = VerificationCacheGate(context, db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        assertEquals(listOf("MAINNET"), resets)
+        gate.reconcile(client(), NetworkType.MAINNET)
+        gate.close()
+        assertEquals("Same generation and an ordinary close keep saved balances", listOf("MAINNET"), resets)
+        gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
+        assertEquals(listOf("MAINNET", "MAINNET"), resets)
+    }
     @Test fun `same generation is idempotent but new generation invalidates again`() = runTest {
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         gate.reconcile(client(), NetworkType.MAINNET)

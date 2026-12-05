@@ -64,6 +64,8 @@ import java.util.Locale
 fun WalletBalanceCard(
     balanceCkb: Double,
     hasBalance: Boolean = true,
+    // The saved balance is on screen and a live read has not landed yet.
+    isBalanceUpdating: Boolean = false,
     fiatBalance: String?,
     // #531: when the "Fiat price" network service is off, hide the line
     // entirely instead of falling back to a placeholder or a stale value.
@@ -111,6 +113,14 @@ fun WalletBalanceCard(
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
             )
+            if (hasBalance && isBalanceUpdating) {
+                Text(
+                    text = "Updating...",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.uaTestTag("home-balance-updating")
+                )
+            }
             if (isFiatEnabled && hasBalance) {
                 Text(
                     text = if (isBalanceHidden) "••••" else (fiatBalance ?: "≈ — USD"),

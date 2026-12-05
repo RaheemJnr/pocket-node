@@ -273,6 +273,12 @@ class HomeViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
+            repository.balanceIsLive.collect { live ->
+                _uiState.update { it.copy(isBalanceLive = live) }
+            }
+        }
+
+        viewModelScope.launch {
             repository.network.collect { network ->
                 _uiState.update { it.copy(currentNetwork = network) }
             }
@@ -1371,6 +1377,8 @@ data class HomeUiState(
     val lightClientReset: Boolean = false,
     val recovery: com.rjnr.pocketnode.data.history.RecoveryPresentation = com.rjnr.pocketnode.data.history.RecoveryPresentation(),
     val hasBalance: Boolean = false,
+    // False while Home shows the saved balance before a live read lands.
+    val isBalanceLive: Boolean = false,
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
     val isSyncing: Boolean = false,
