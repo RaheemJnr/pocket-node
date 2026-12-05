@@ -64,6 +64,13 @@ fn scoped_cells_ready(
         Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
         _ => return Err(unavailable()),
     };
+    // Block filters trail the header tip by a few blocks in steady state. A script
+    // settled through the global filtered height has seen every filter the client
+    // holds, the same coverage the unscoped path serves, so require that rather
+    // than the header tip. A missing filtered height fails closed.
+    let filtered = read(conn, Key::Meta("MIN_FILTERED_NUMBER").into_vec())?;
+    let filtered = u64::from_le_bytes(filtered.as_slice().try_into().map_err(|_| unavailable())?);
+    let required = filtered.min(tip);
     let scripts_prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
     let mut covered = BTreeSet::new();
     for (key, _) in prefixed(conn, &scripts_prefix, MAX_INTERACTIONS)? {
@@ -78,7 +85,7 @@ fn scoped_cells_ready(
             continue;
         }
         let state = scoped_state(conn, suffix)?.ok_or_else(unavailable)?;
-        if state.floor > tip || state.pending.is_some() || state.settled < tip {
+        if state.floor > tip || state.pending.is_some() || state.settled < required {
             return Err(unavailable());
         }
         covered.insert(exact);
@@ -525,6 +532,10 @@ mod tests {
         for (key, value) in [
             (Key::Meta(SCAN_EPOCH).into_vec(), vec![7; 16]),
             (
+                Key::Meta("MIN_FILTERED_NUMBER").into_vec(),
+                floor.to_le_bytes().to_vec(),
+            ),
+            (
                 [Key::Meta("FILTER_SCRIPTS").into_vec(), suffix.clone()].concat(),
                 floor.to_be_bytes().to_vec(),
             ),
@@ -562,6 +573,38 @@ mod tests {
         let (conn, prefix) = scoped_cell_fixture(20);
         assert!(scoped_cells_ready(&conn, &prefix, 10, &[]).is_err());
         assert!(scoped_cells_ready(&conn, &prefix, 20, &[]).is_ok());
+    }
+
+    fn set_filtered(conn: &Connection, filtered: u64) {
+        conn.execute(
+            "INSERT OR REPLACE INTO kv VALUES(?1,?2)",
+            rusqlite::params![
+                Key::Meta("MIN_FILTERED_NUMBER").into_vec(),
+                filtered.to_le_bytes().to_vec()
+            ],
+        )
+        .unwrap();
+    }
+
+    // Device shape: settled 20, filters at 20, header tip 22. Filters always trail
+    // the tip, so gating on the tip made every send and balance read unavailable.
+    #[test]
+    fn scoped_cells_serve_settled_script_while_filters_trail_tip() {
+        let (conn, prefix) = scoped_cell_fixture(20);
+        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
+        // Filters behind the script cursor still leave the script covered.
+        set_filtered(&conn, 19);
+        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
+        // Script behind the global filtered height has unread filters: reject.
+        set_filtered(&conn, 21);
+        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_err());
+        // Missing filtered height fails closed.
+        conn.execute(
+            "DELETE FROM kv WHERE key=?1",
+            [Key::Meta("MIN_FILTERED_NUMBER").into_vec()],
+        )
+        .unwrap();
+        assert!(scoped_cells_ready(&conn, &prefix, 20, &[]).is_err());
     }
 
     #[test]
