@@ -193,7 +193,12 @@ class VerificationCacheGate @Inject constructor(
                 // fresh-install wallet whose store was later set aside) gets
                 // its proof or banner again (review H1). The flags are written
                 // with commit() before the generation is recorded below.
-                for (seed in seeded) upgradeFlags.resetForHandoff(seed.walletId, network.name)
+                // Round 9 (N3): the epoch row is committed in the handoff transaction. If
+                // it is already here, this is the retry of a handoff that crashed before
+                // writeGeneration: the first pass's flags (the proof seed) stand, and
+                // this pass sees its own quarantined rows as unclean, so a reset would
+                // only erase them.
+                if (epochMissing) for (seed in seeded) upgradeFlags.resetForHandoff(seed.walletId, network.name)
                 for (seed in seeded) {
                     if (!seed.clean) continue
                     val block = seed.savedBlock

@@ -52,4 +52,24 @@ class HistoryRecoveryPresentationTest {
         assertEquals(retained, reader.observePresentation("w", "MAINNET").first().transactions.single())
     }
 
+    // Round 9 (N2): a finished deposit never returns to dao_cells after a handoff.
+    @Test fun `completed DAO hints are not shown`() = runTest {
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','done','0',1,2,3,'COMPLETED')")
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','open','0',1,NULL,3,'DEPOSITED')")
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','unknown','0',1,NULL,3,NULL)")
+        val reader = HistoryRecoveryReader(db.historyRecovery())
+        assertEquals(listOf("open", "unknown"), reader.daoHints("w", "MAINNET").map { it.txHash })
+        assertEquals(2, reader.observePresentation("w", "MAINNET").first().daoHints.size)
+    }
+
+    @Test fun `DAO hints are hidden once the wallet verification is done`() = runTest {
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','open','0',1,NULL,3,'DEPOSITED')")
+        var done = false
+        val reader = HistoryRecoveryReader(db.historyRecovery()) { wallet, network -> done && wallet == "w" && network == "MAINNET" }
+        assertEquals(1, reader.observePresentation("w", "MAINNET").first().daoHints.size)
+        done = true
+        assertTrue(reader.observePresentation("w", "MAINNET").first().daoHints.isEmpty())
+        assertTrue(reader.daoHints("w", "MAINNET").isEmpty())
+    }
+
 }

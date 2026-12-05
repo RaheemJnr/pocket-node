@@ -120,10 +120,10 @@ interface HistoryRecoveryRoomDao {
     @Query("SELECT * FROM history_archive WHERE walletId = :walletId AND network = :network AND txHash NOT IN (SELECT txHash FROM transactions WHERE walletId = :walletId AND network = :network AND status != 'UNVERIFIED') ORDER BY timestampHint DESC, txHash LIMIT 100")
     fun observeDisplayArchive(walletId: String, network: String): Flow<List<HistoryArchiveRow>>
 
-    @Query("SELECT * FROM dao_history_archive WHERE walletId = :walletId AND network = :network ORDER BY txHash, outputIndex LIMIT 20")
+    @Query("SELECT * FROM dao_history_archive WHERE walletId = :walletId AND network = :network AND (statusHint IS NULL OR statusHint != 'COMPLETED') ORDER BY txHash, outputIndex LIMIT 20")
     suspend fun displayDaoHints(walletId: String, network: String): List<DaoHistoryArchiveRow>
 
-    @Query("SELECT * FROM dao_history_archive WHERE walletId = :walletId AND network = :network ORDER BY txHash, outputIndex LIMIT 20")
+    @Query("SELECT * FROM dao_history_archive WHERE walletId = :walletId AND network = :network AND (statusHint IS NULL OR statusHint != 'COMPLETED') ORDER BY txHash, outputIndex LIMIT 20")
     fun observeDisplayDaoHints(walletId: String, network: String): Flow<List<DaoHistoryArchiveRow>>
 
     @Query("INSERT OR IGNORE INTO history_recovery_jobs VALUES (:walletId, :network, :generation, 0, NULL, NULL, NULL, NULL, 'PENDING')")

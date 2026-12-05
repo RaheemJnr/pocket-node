@@ -86,7 +86,14 @@ class GatewayRepository @Inject constructor(
 ) : TipSource, SyncPollSource {
 
     /** Read-only unverified history and durable revalidation state for presentation. */
-    val historyRecovery by lazy { com.rjnr.pocketnode.data.storage.HistoryRecoveryReader(appDatabase.historyRecovery()) }
+    val historyRecovery by lazy { com.rjnr.pocketnode.data.storage.HistoryRecoveryReader(
+            appDatabase.historyRecovery(),
+            // N2: a wallet whose verification is done no longer shows stale DAO hints.
+            verificationDone = { walletId, network ->
+                runCatching { upgradeRescan?.isDone(walletId, NetworkType.valueOf(network)) == true }.getOrDefault(false)
+            },
+        )
+    }
 
     /**
      * Sender identity for one send, snapshotted here and handed to

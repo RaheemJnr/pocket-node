@@ -63,7 +63,7 @@ fn scoped_cells_ready(
     prefix: &[u8],
     tip: u64,
     markers: &[(Vec<u8>, Vec<u8>)],
-) -> Result<(), BridgeError> {
+) -> Result<u64, BridgeError> {
     let kind = match prefix.first() {
         Some(p) if *p == KeyPrefix::CellLockScript as u8 => 0,
         Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
@@ -171,7 +171,9 @@ fn scoped_cells_ready(
             return Err(unavailable());
         }
     }
-    Ok(())
+    // The height the served set is complete to: the lowest settled filter
+    // across the queried scripts, never above the tip.
+    Ok(covered.values().copied().min().unwrap_or(tip).min(tip))
 }
 
 fn prefixed(
@@ -271,7 +273,7 @@ pub(crate) fn cells_ready(
     storage: &Storage,
     cell_prefix: &[u8],
     chain: &ChainSnapshot,
-) -> Result<(), BridgeError> {
+) -> Result<u64, BridgeError> {
     let conn = storage.conn.lock().map_err(|_| unavailable())?;
     let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
     let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
@@ -298,7 +300,7 @@ pub(crate) fn cells_ready(
     }
     // Fresh/reset stores have no rewind markers, but genesis is not a verified empty wallet.
     if markers.is_empty() {
-        return Ok(());
+        return Ok(tip);
     }
     let filtered = read(&conn, Key::Meta("MIN_FILTERED_NUMBER").into_vec())?;
     let filtered = u64::from_le_bytes(filtered.as_slice().try_into().map_err(|_| unavailable())?);
@@ -355,7 +357,7 @@ pub(crate) fn cells_ready(
         conn.execute("DELETE FROM kv WHERE key = ?1", [key])
             .map_err(|_| unavailable())?;
     }
-    Ok(())
+    Ok(tip)
 }
 
 pub(crate) fn snapshot(
@@ -590,6 +592,9 @@ mod tests {
     fn scoped_cells_serve_settled_script_while_filters_trail_tip() {
         let (conn, prefix) = scoped_cell_fixture(20);
         assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
+        // N1: the reported height is the settled one, not the tip.
+        assert_eq!(scoped_cells_ready(&conn, &prefix, 22, &[]).unwrap(), 20);
+        assert_eq!(scoped_cells_ready(&conn, &prefix, 20, &[]).unwrap(), 20);
         assert!(scoped_cells_ready(&conn, &prefix, 20 + SCOPED_FILTER_LAG, &[]).is_ok());
         // A script still rescanning far behind the tip stays unavailable.
         assert!(scoped_cells_ready(&conn, &prefix, 21 + SCOPED_FILTER_LAG, &[]).is_err());

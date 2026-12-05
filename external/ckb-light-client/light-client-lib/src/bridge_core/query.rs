@@ -596,8 +596,9 @@ pub fn get_cells(
         KeyPrefix::CellLockScript,
         KeyPrefix::CellTypeScript,
     );
-    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain|
-        super::history::cells_ready(swc.storage(), &prefix, chain))?;
+    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
+        super::history::cells_ready(swc.storage(), &prefix, chain).map(|_| ())
+    })?;
 
     // Determine from_key based on cursor
     let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
@@ -864,8 +865,13 @@ pub fn get_cells_capacity(search_key_str: &str) -> Result<String, BridgeError> {
         KeyPrefix::CellLockScript,
         KeyPrefix::CellTypeScript,
     );
-    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain|
-        super::history::cells_ready(swc.storage(), &prefix, chain))?;
+    // N1: the capacity is complete only to the settled height, which can trail
+    // the tip by up to SCOPED_FILTER_LAG blocks. Report that height.
+    let mut settled = 0u64;
+    let _matched = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
+        settled = super::history::cells_ready(swc.storage(), &prefix, chain)?;
+        Ok(())
+    })?;
 
     // Iterate over cells and sum capacity
     let mode = IteratorMode::From(prefix.as_ref(), Direction::Forward);
@@ -904,10 +910,12 @@ pub fn get_cells_capacity(search_key_str: &str) -> Result<String, BridgeError> {
     let tip_header = swc.storage().get_tip_header();
     let tip_view = tip_header.into_view();
 
+    // block_number is the settled height (never above the tip); block_hash
+    // stays the tip's, as before.
     let result = CellsCapacity {
         capacity: capacity.into(),
         block_hash: tip_view.hash().unpack(),
-        block_number: tip_view.number().into(),
+        block_number: settled.min(tip_view.number()).into(),
     };
 
     to_json(&result)

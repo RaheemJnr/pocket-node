@@ -36,6 +36,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -175,6 +176,24 @@ class UpgradeRescanTest {
         // Caches written by a full walk keep the proof path.
         assertFalse(flags.needsFullHistory("new", "TESTNET"))
         assertFalse(flags.needsFullHistory("recent", "TESTNET"))
+    }
+
+    // Round 9 (N3): a handoff that crashed after the Room commit and before the
+    // generation write is retried; the retry must not erase the first pass's proof seed.
+    @Test fun `a crash retry of the handoff keeps the proof seed`() = runTest {
+        seed186()
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs)
+        val commit = gate.writeGeneration
+        gate.writeGeneration = { _, _ -> false }
+        try { gate.reconcile(client(), NetworkType.TESTNET); fail("accepted failed commit") } catch (_: IllegalStateException) { }
+        val flags = UpgradeRescanFlags(context)
+        assertEquals(18_499_000L, flags.proofSeed("new", "TESTNET"))
+        gate.writeGeneration = commit
+        gate.reconcile(client(), NetworkType.TESTNET)
+        assertEquals(18_499_000L, flags.proofSeed("new", "TESTNET"))
+        assertEquals(18_799_000L, flags.proofSeed("recent", "TESTNET"))
+        assertFalse(flags.needsFullHistory("new", "TESTNET"))
+        assertTrue(gate.isReady("TESTNET"))
     }
 
     @Test fun `a pre-1_7_8 cache at the handoff requires full history and is never marked done`() = runTest {
