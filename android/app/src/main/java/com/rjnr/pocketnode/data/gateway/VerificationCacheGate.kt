@@ -183,6 +183,13 @@ class VerificationCacheGate @Inject constructor(
                 // the full walk (1.7.8) cannot be proven complete: the banner,
                 // full history only. Decided here, while the rows still carry
                 // the old app's cachedAt; the seeded rescan rewrites them.
+                // A new generation replaces the chain data any earlier done,
+                // planned, proof or shared decision was made against: clear
+                // them first, so a wallet already done before (a 1.8.7.1 or
+                // fresh-install wallet whose store was later set aside) gets
+                // its proof or banner again (review H1). The flags are written
+                // with commit() before the generation is recorded below.
+                for (seed in seeded) upgradeFlags.resetForHandoff(seed.walletId, network.name)
                 for (seed in seeded) {
                     if (!seed.clean) continue
                     val block = seed.savedBlock

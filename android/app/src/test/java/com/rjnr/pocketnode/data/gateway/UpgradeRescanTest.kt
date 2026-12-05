@@ -730,4 +730,32 @@ class UpgradeRescanTest {
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
         assertFalse(offered("w"))
     }
+
+    /**
+     * H1: a wallet already done (1.8.7.1, or a fresh install) whose store is
+     * later set aside gets a real handoff with a new generation. The old done
+     * flag must not win there: the proof runs, and when it fails the banner
+     * is offered.
+     */
+    @Test fun `a new generation clears an old done flag so the proof runs and a failure offers the banner`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 19_000_000, 19_100_000, 1))
+        tx("t1", "w", 18_600_000)
+        appliedGeneration()
+        val flags = UpgradeRescanFlags(context)
+        flags.markDone("w", "TESTNET")
+        flags.recordPlanned("w", "TESTNET", 5L)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client("b".repeat(32)), NetworkType.TESTNET)
+        assertFalse("the handoff clears the old done flag", flags.isDone("w", "TESTNET"))
+        assertNull(flags.planned("w", "TESTNET"))
+        assertEquals(18_599_000L, flags.proofSeed("w", "TESTNET"))
+        // Synced; the proof finds a payment to this wallet below the seed.
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_599_000, tip, 1))
+        every { light.fetchTransaction(any()) } answers { committed("0xb1") }
+        every { light.fetchHeader("0xb1") } returns header(1_000L)
+        advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
+        io.mockk.verify(atLeast = 1) { light.fetchTransaction(any()) }
+        assertTrue(flags.needsFullHistory("w", "TESTNET"))
+        assertTrue("a failed proof offers the banner", offered("w"))
+    }
 }

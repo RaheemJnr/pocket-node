@@ -76,6 +76,9 @@ class PublishedHistoryUpgradeTest {
             assertEquals("CONFIRMED", tx.status)
             assertEquals("0x1234567", tx.blockNumber)
             assertEquals(generation, database.historyRecovery().generation("MAINNET"))
+            // M1: the migration archived the live LOCKED deposit, but it is still a
+            // verified cell, so no "awaiting verification" DAO hint is shown.
+            assertTrue(database.historyRecovery().displayDaoHints("w", "MAINNET").isEmpty())
             val cache = com.rjnr.pocketnode.data.gateway.CacheManager(database.transactionDao(), database.balanceCacheDao(), com.rjnr.pocketnode.core.log.NoopLogger, gate)
             assertNotNull(cache.getCachedBalance("MAINNET", "w"))
         } finally { database.close(); context.deleteDatabase(name) }
@@ -166,6 +169,10 @@ class PublishedHistoryUpgradeTest {
                 for (table in listOf("pending_broadcasts", "pending_dao_withdraws", "pending_dao_unlocks")) assertEquals("1", scalar("SELECT COUNT(*) FROM $table"))
                 val daoHints = database.historyRecovery().daoHints("inactive", "MAINNET").associateBy { it.txHash }
                 assertEquals(setOf("dao-old", "local-pending"), daoHints.keys)
+                // M1: the quarantined deposit (its cell was removed at the handoff)
+                // is shown until it is verified again; the kept local pending
+                // deposit is a live cell and is not.
+                assertEquals(listOf("dao-old"), database.historyRecovery().displayDaoHints("inactive", "MAINNET").map { it.txHash })
                 val oldDao = daoHints.getValue("dao-old")
                 assertEquals("inactive", oldDao.walletId)
                 assertEquals("MAINNET", oldDao.network)
