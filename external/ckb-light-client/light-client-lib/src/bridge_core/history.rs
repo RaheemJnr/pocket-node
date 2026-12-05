@@ -7,12 +7,17 @@ use crate::{
 use ckb_types::{packed, prelude::*};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 const MAX_INTERACTIONS: usize = 20_000;
 // Separate work budget: neighbor scripts do not consume exact interactions,
 // but dense prefix ranges still fail closed after 100k raw rows (+1 lookahead).
 const MAX_HISTORY_SCAN_ROWS: usize = 100_000;
 const HISTORY_SCAN_CHUNK: usize = 512;
+/// Block filters trail the header tip by a few blocks in steady state. A scoped
+/// script within this many blocks of the tip is served, as 1.8.7.1 served the
+/// unscoped set; a script further behind is still rescanning and stays
+/// unavailable so a partial balance is never shown or cached.
+const SCOPED_FILTER_LAG: u64 = 100;
 fn unavailable() -> BridgeError {
     BridgeError::Storage("authoritative history unavailable".into())
 }
@@ -64,15 +69,8 @@ fn scoped_cells_ready(
         Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
         _ => return Err(unavailable()),
     };
-    // Block filters trail the header tip by a few blocks in steady state. A script
-    // settled through the global filtered height has seen every filter the client
-    // holds, the same coverage the unscoped path serves, so require that rather
-    // than the header tip. A missing filtered height fails closed.
-    let filtered = read(conn, Key::Meta("MIN_FILTERED_NUMBER").into_vec())?;
-    let filtered = u64::from_le_bytes(filtered.as_slice().try_into().map_err(|_| unavailable())?);
-    let required = filtered.min(tip);
     let scripts_prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
-    let mut covered = BTreeSet::new();
+    let mut covered = BTreeMap::new();
     for (key, _) in prefixed(conn, &scripts_prefix, MAX_INTERACTIONS)? {
         let suffix = key.get(scripts_prefix.len()..).ok_or_else(unavailable)?;
         if suffix.last() != Some(&kind) {
@@ -85,10 +83,15 @@ fn scoped_cells_ready(
             continue;
         }
         let state = scoped_state(conn, suffix)?.ok_or_else(unavailable)?;
-        if state.floor > tip || state.pending.is_some() || state.settled < required {
+        // MIN_FILTERED_NUMBER is not a coverage bound here: scoped ranges never
+        // advance it, and a rewind resets it with the script cursor.
+        if state.floor > tip
+            || state.pending.is_some()
+            || state.settled.saturating_add(SCOPED_FILTER_LAG) < tip
+        {
             return Err(unavailable());
         }
-        covered.insert(exact);
+        covered.insert(exact, state.settled);
     }
     if covered.is_empty() {
         return Err(unavailable());
@@ -124,7 +127,7 @@ fn scoped_cells_ready(
             let exact = key
                 .get(..key.len().checked_sub(16).ok_or_else(unavailable)?)
                 .ok_or_else(unavailable)?;
-            if !covered.contains(exact) {
+            if !covered.contains_key(exact) {
                 return Err(unavailable());
             }
             lower = key;
@@ -154,7 +157,17 @@ fn scoped_cells_ready(
         let script = packed::Script::from_slice(value.get(16..).ok_or_else(unavailable)?)
             .map_err(|_| unavailable())?;
         let exact = [vec![prefix[0]], extract_raw_data(&script)].concat();
-        if start > frontier || *key != [Key::Meta("CELL_REWIND_V1").into_vec(), exact].concat() {
+        if start > frontier
+            || *key != [Key::Meta("CELL_REWIND_V1").into_vec(), exact.clone()].concat()
+        {
+            return Err(unavailable());
+        }
+        // A rewound script exposes undone spends until it is rebuilt through
+        // its old frontier, whatever the lag allowance above.
+        if covered
+            .get(&exact)
+            .is_some_and(|settled| *settled < frontier.min(tip))
+        {
             return Err(unavailable());
         }
     }
@@ -532,10 +545,6 @@ mod tests {
         for (key, value) in [
             (Key::Meta(SCAN_EPOCH).into_vec(), vec![7; 16]),
             (
-                Key::Meta("MIN_FILTERED_NUMBER").into_vec(),
-                floor.to_le_bytes().to_vec(),
-            ),
-            (
                 [Key::Meta("FILTER_SCRIPTS").into_vec(), suffix.clone()].concat(),
                 floor.to_be_bytes().to_vec(),
             ),
@@ -575,36 +584,38 @@ mod tests {
         assert!(scoped_cells_ready(&conn, &prefix, 20, &[]).is_ok());
     }
 
-    fn set_filtered(conn: &Connection, filtered: u64) {
-        conn.execute(
-            "INSERT OR REPLACE INTO kv VALUES(?1,?2)",
-            rusqlite::params![
-                Key::Meta("MIN_FILTERED_NUMBER").into_vec(),
-                filtered.to_le_bytes().to_vec()
-            ],
-        )
-        .unwrap();
-    }
-
-    // Device shape: settled 20, filters at 20, header tip 22. Filters always trail
-    // the tip, so gating on the tip made every send and balance read unavailable.
+    // Device shape: settled 20, header tip 22. Filters always trail the tip, so
+    // gating on the tip made every send and balance read unavailable.
     #[test]
     fn scoped_cells_serve_settled_script_while_filters_trail_tip() {
         let (conn, prefix) = scoped_cell_fixture(20);
         assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
-        // Filters behind the script cursor still leave the script covered.
-        set_filtered(&conn, 19);
-        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_ok());
-        // Script behind the global filtered height has unread filters: reject.
-        set_filtered(&conn, 21);
-        assert!(scoped_cells_ready(&conn, &prefix, 22, &[]).is_err());
-        // Missing filtered height fails closed.
-        conn.execute(
-            "DELETE FROM kv WHERE key=?1",
-            [Key::Meta("MIN_FILTERED_NUMBER").into_vec()],
-        )
-        .unwrap();
-        assert!(scoped_cells_ready(&conn, &prefix, 20, &[]).is_err());
+        assert!(scoped_cells_ready(&conn, &prefix, 20 + SCOPED_FILTER_LAG, &[]).is_ok());
+        // A script still rescanning far behind the tip stays unavailable.
+        assert!(scoped_cells_ready(&conn, &prefix, 21 + SCOPED_FILTER_LAG, &[]).is_err());
+    }
+
+    // A rewound script must be rebuilt through its old frontier before its
+    // cells are served, even inside the lag allowance.
+    #[test]
+    fn scoped_cells_reject_rewound_script_below_its_frontier() {
+        let (conn, prefix) = scoped_cell_fixture(20);
+        let script = packed::Script::new_builder().args(vec![1u8].pack()).build();
+        let marker = |frontier: u64| {
+            (
+                [Key::Meta("CELL_REWIND_V1").into_vec(), prefix.clone()].concat(),
+                [
+                    frontier.to_be_bytes().as_slice(),
+                    10u64.to_be_bytes().as_slice(),
+                    script.as_slice(),
+                ]
+                .concat(),
+            )
+        };
+        assert!(scoped_cells_ready(&conn, &prefix, 22, &[marker(21)]).is_err());
+        assert!(scoped_cells_ready(&conn, &prefix, 22, &[marker(20)]).is_ok());
+        // A frontier above the tip only needs coverage through the tip.
+        assert!(scoped_cells_ready(&conn, &prefix, 20, &[marker(30)]).is_ok());
     }
 
     #[test]

@@ -2,7 +2,7 @@
   "upstream_repository": "nervosnetwork/ckb-light-client",
   "upstream_commit": "9ce5fc6507ce1379dd8bd4b947426078bb2062e8",
   "archive_sha256": "24cb4a3043a96b42de717e8db4f60dcc6b5b2056265102960a97a9a3cad85f0f",
-  "mobile_patch_sha256": "2832b9be74308895192a1b0186423685026ee122bf1ce1b0940a06b46dfe784e",
+  "mobile_patch_sha256": "2ff603498818dd23fc13b18976a8aaa4d1caed0ceb4f7ca5ae4ea71658384ff6",
   "upstream_files": {
     ".github/codecov.yaml": "35efb16290fe39a272f173155117104119f4de0d46725bf21a4fcb201f873abe",
     ".github/workflows/ci.yaml": "28eb6793d401496217141e70079ad646d23766aadd16e8ea63a63f813eef3399",
@@ -144,7 +144,7 @@
     "light-client-lib/src/bridge_core/dao.rs": "110609955c069608280f52f1f79de8c6efbd7840f2895d228f4c300c8e162aee",
     "light-client-lib/src/bridge_core/dao_recovery.rs": "07bba6a37d28b2e7f4eb4a753b46f85258bd89cd47d1f33bcc6180172dc75c9e",
     "light-client-lib/src/bridge_core/error.rs": "deaa7fd5ef026e73f3071f54ab134edad190a249604e1b7917bae60946d3982d",
-    "light-client-lib/src/bridge_core/history.rs": "7b83f11b937c7074876eadc6a82397826b4ddf3c518035cd4e7f42313cd86d5f",
+    "light-client-lib/src/bridge_core/history.rs": "96817b0c0de410936d31c2f0df123c2ac959c28f4a72d34e2a8652bdcfcdf1a4",
     "light-client-lib/src/bridge_core/history_crash_tests.rs": "014252c2ebd72294b62404c79d2c5c8c318a03f7635585c48ca91c203dca2702",
     "light-client-lib/src/bridge_core/lifecycle.rs": "4a1523b89d19a6d58f325119b234deacb01dcb1c1e7cd8a4b54963e5cc9b7a79",
     "light-client-lib/src/bridge_core/mod.rs": "091a10dceabe2543f5fb81603a985a6416f814b1b072586048fed10c7e028602",
