@@ -4,8 +4,11 @@ package com.rjnr.pocketnode.data.storage
 class HistoryRecoveryReader(
     private val dao: HistoryRecoveryRoomDao,
     /** Round 9 (N2): true once the wallet's verification is done; its archived DAO hints are then stale. */
-    private val verificationDone: (walletId: String, network: String) -> Boolean = { _, _ -> false },
+    private val verificationDone: (walletId: String, network: String) -> Boolean,
 ) {
+    /** Swift does not see default arguments: iOS keeps its one-argument call. */
+    constructor(dao: HistoryRecoveryRoomDao) : this(dao, { _, _ -> false })
+
     fun observePresentation(walletId: String, network: String) = kotlinx.coroutines.flow.combine(
         dao.observeJob(walletId, network), dao.observeDisplayArchive(walletId, network),
         dao.observeDisplayDaoHints(walletId, network),
