@@ -18,6 +18,7 @@ ignore = [
     { id = "RUSTSEC-2025-0119", reason = "number_prefix unmaintained, transitive build-time dependency only. Review by 2026-12-28." },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, proc-macro helper, no known vulnerability. Review by 2026-12-28." },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error unmaintained, build-time proc-macro dependency only. Review by 2026-12-28." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via tentacle-secio 0.6.6 -> x25519-dalek 2.0.1; AVX-512 backend only; shipped Android ABIs (arm64-v8a, armeabi-v7a) and iOS are ARM; x86_64 emulator ABI not shipped. Remove once curve25519-dalek >= 5.1.0." },
     { id = "RUSTSEC-2026-0306", reason = "faster-hex 0.6 AVX2 unchecked decode; shipped ARM excludes AVX2, no direct mobile call found; x86 emulator qualification separate. Review by 2026-12-28." },
     { id = "RUSTSEC-2026-0253", reason = "lru 0.7 pop panic safety; inspected CKB verification cache uses Byte32 keys with no panicking Drop; upstream major update required. Review by 2026-12-28." },
     { id = "RUSTSEC-2026-0186", reason = "memmap2 0.5 via cacache/chain-spec; no affected range advise/flush call found in inspected cache path; upstream major update required. Review by 2026-12-28." },

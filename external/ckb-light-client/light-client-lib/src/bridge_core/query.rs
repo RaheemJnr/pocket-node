@@ -311,22 +311,30 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
         return Err(BridgeError::NotInitialized);
     }
 
-    let scripts_json: Vec<ScriptStatus> = serde_json::from_str(scripts_str).map_err(|e| {
+    #[derive(serde::Deserialize)]
+    struct Registration {
+        #[serde(flatten)]
+        status: ScriptStatus,
+        #[serde(default)]
+        history_recovery: bool,
+    }
+    let scripts_json: Vec<Registration> = serde_json::from_str(scripts_str).map_err(|e| {
         error!("Failed to parse scripts JSON: {}", e);
         BridgeError::Internal(format!("failed to parse scripts JSON: {}", e))
     })?;
 
     // Convert service::ScriptStatus to storage::ScriptStatus
-    let scripts: Vec<storage::ScriptStatus> = scripts_json
+    let recovery: Vec<bool> = scripts_json.iter().map(|s| s.history_recovery).collect();
+    let mut scripts: Vec<storage::ScriptStatus> = scripts_json
         .into_iter()
-        .map(|s| storage::ScriptStatus {
+        .map(|registration| { let s = registration.status; storage::ScriptStatus {
             script: s.script.into(),
             script_type: match s.script_type {
                 ScriptType::Lock => storage::ScriptType::Lock,
                 ScriptType::Type => storage::ScriptType::Type,
             },
             block_number: s.block_number.into(),
-        })
+        }})
         .collect();
 
     let cmd = match command {
@@ -354,7 +362,14 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
                 BridgeError::Network("peers not initialized".to_owned())
             })
         },
-        || swc.storage().update_filter_scripts(scripts, cmd.into()),
+        || {
+            for (status, recovery) in scripts.iter_mut().zip(recovery) {
+                if recovery {
+                    status.block_number = swc.storage().history_recovery_resume_start(status);
+                }
+            }
+            swc.storage().update_filter_scripts(scripts, cmd.into())
+        },
     )
 }
 
@@ -393,21 +408,52 @@ pub fn get_scripts() -> Result<String, BridgeError> {
         BridgeError::Storage("storage not initialized".to_owned())
     })?;
 
-    let scripts = swc.storage().get_filter_scripts();
-    // Convert storage::ScriptStatus to service::ScriptStatus for serialization
-    let scripts: Vec<ScriptStatus> = scripts
-        .into_iter()
-        .map(|s| ScriptStatus {
+    let storage = swc.storage();
+    let scripts = storage.get_filter_scripts();
+    // Convert storage::ScriptStatus to service::ScriptStatus for serialization.
+    // A script the format-3 migration could not seed carries
+    // `"history_unseeded": true` until it is registered again, so the app
+    // registers it from the wallet's own start (see scan::HISTORY_UNSEEDED).
+    let mut out = Vec::with_capacity(scripts.len());
+    for s in scripts {
+        let suffix = [
+            s.script.as_slice(),
+            &[match s.script_type {
+                storage::ScriptType::Lock => 0,
+                storage::ScriptType::Type => 1,
+            }],
+        ]
+        .concat();
+        let unseeded = storage::StorageBackend::get(
+            storage,
+            [
+                Key::Meta(crate::storage::scan::HISTORY_UNSEEDED).into_vec(),
+                suffix,
+            ]
+            .concat(),
+        )
+        .ok()
+        .flatten()
+        .is_some();
+        let status = ScriptStatus {
             script: s.script.into(),
             script_type: match s.script_type {
                 storage::ScriptType::Lock => ScriptType::Lock,
                 storage::ScriptType::Type => ScriptType::Type,
             },
             block_number: s.block_number.into(),
-        })
-        .collect();
+        };
+        let mut value =
+            serde_json::to_value(&status).map_err(|e| BridgeError::Internal(e.to_string()))?;
+        if unseeded {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("history_unseeded".to_owned(), serde_json::Value::Bool(true));
+            }
+        }
+        out.push(value);
+    }
 
-    to_json(&scripts)
+    to_json(&out)
 }
 
 /// Resolve the iteration direction the JNI/Swift callers pass as `"asc"`/`"desc"`.

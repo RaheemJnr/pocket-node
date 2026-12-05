@@ -293,7 +293,26 @@ class UpgradeRescanFlags(context: Context) {
     fun isDone(walletId: String, network: String): Boolean = prefs.getBoolean(doneKey(walletId, network), false)
 
     fun markDone(walletId: String, network: String) {
-        prefs.edit().putBoolean(doneKey(walletId, network), true).apply()
+        // commit(), not apply(): the handoff writes this before it records the
+        // generation, and a crash in between must not lose it (review L4).
+        prefs.edit().putBoolean(doneKey(walletId, network), true).commit()
+    }
+
+    /**
+     * A real verification handoff (a new generation) replaces the chain data
+     * every earlier decision was made against: forget them all for this
+     * wallet and network, so the handoff's own flags decide (review H1). The
+     * same-generation upgrade never calls this, so its done flags still win.
+     */
+    fun resetForHandoff(walletId: String, network: String) {
+        prefs.edit()
+            .remove(doneKey(walletId, network))
+            .remove(plannedKey(walletId, network))
+            .remove(proofKey(walletId, network))
+            .remove(attemptsKey(walletId, network))
+            .remove(fullKey(walletId, network))
+            .remove(sharedKey(walletId, network))
+            .commit()
     }
 
     fun clearDone(walletId: String, network: String) {
@@ -316,7 +335,7 @@ class UpgradeRescanFlags(context: Context) {
         prefs.getLong(proofKey(walletId, network), -1L).takeIf { it >= 0L }
 
     fun setProofPending(walletId: String, network: String, seed: Long) {
-        prefs.edit().putLong(proofKey(walletId, network), seed).remove(attemptsKey(walletId, network)).apply()
+        prefs.edit().putLong(proofKey(walletId, network), seed).remove(attemptsKey(walletId, network)).commit()
     }
 
     fun clearProofPending(walletId: String, network: String) {
@@ -335,7 +354,7 @@ class UpgradeRescanFlags(context: Context) {
     fun needsFullHistory(walletId: String, network: String): Boolean = prefs.getBoolean(fullKey(walletId, network), false)
 
     fun requireFullHistory(walletId: String, network: String) {
-        prefs.edit().putBoolean(fullKey(walletId, network), true).apply()
+        prefs.edit().putBoolean(fullKey(walletId, network), true).commit()
     }
 
     /** Part A: whether another wallet's leftover rows involve this wallet; null while unknown. */
