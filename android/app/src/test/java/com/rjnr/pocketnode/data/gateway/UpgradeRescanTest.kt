@@ -36,6 +36,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -152,7 +153,7 @@ class UpgradeRescanTest {
 
     @Test fun `handoff seeds every wallet's own start instead of dropping sync progress`() = runTest {
         seed186()
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         val rows = db.syncProgressDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
         assertEquals(18_499_000L, rows.getValue("new").localSavedBlockNumber)
         assertEquals(18_499_000L, rows.getValue("new").lightStartBlockNumber)
@@ -177,13 +178,31 @@ class UpgradeRescanTest {
         assertFalse(flags.needsFullHistory("recent", "TESTNET"))
     }
 
+    // Round 9 (N3): a handoff that crashed after the Room commit and before the
+    // generation write is retried; the retry must not erase the first pass's proof seed.
+    @Test fun `a crash retry of the handoff keeps the proof seed`() = runTest {
+        seed186()
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs)
+        val commit = gate.writeGeneration
+        gate.writeGeneration = { _, _ -> false }
+        try { gate.reconcile(client(), NetworkType.TESTNET); fail("accepted failed commit") } catch (_: IllegalStateException) { }
+        val flags = UpgradeRescanFlags(context)
+        assertEquals(18_499_000L, flags.proofSeed("new", "TESTNET"))
+        gate.writeGeneration = commit
+        gate.reconcile(client(), NetworkType.TESTNET)
+        assertEquals(18_499_000L, flags.proofSeed("new", "TESTNET"))
+        assertEquals(18_799_000L, flags.proofSeed("recent", "TESTNET"))
+        assertFalse(flags.needsFullHistory("new", "TESTNET"))
+        assertTrue(gate.isReady("TESTNET"))
+    }
+
     @Test fun `a pre-1_7_8 cache at the handoff requires full history and is never marked done`() = runTest {
         seed186()
         // The new wallet's rows were last written before the full walk existed.
         for (hash in listOf("n1", "n2")) {
             db.transactionDao().updateStatusOnly(hash, "CONFIRMED", cachedAt = UPGRADE_FULL_WALK_SINCE_MS - 1)
         }
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         val flags = UpgradeRescanFlags(context)
         assertTrue(flags.needsFullHistory("new", "TESTNET"))
         assertNull(flags.proofSeed("new", "TESTNET"))
@@ -204,14 +223,14 @@ class UpgradeRescanTest {
         wallet("new", "aa", SyncMode.NEW_WALLET)
         db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 19_000_000, 19_100_000, 1))
         tx("n1", "new", 0, status = "UNVERIFIED")
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client("b".repeat(32)), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client("b".repeat(32)), NetworkType.TESTNET)
         assertEquals(19_000_000L, db.syncProgressDao().get("new", "TESTNET")!!.localSavedBlockNumber)
         assertFalse(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
     }
 
     @Test fun `registration after the handoff requests each wallet's own start`() = runTest {
         seed186()
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
 
         val sent = mutableListOf<String>()
         val light = mockk<LightClientApi>(relaxed = true) {
@@ -517,7 +536,7 @@ class UpgradeRescanTest {
     /** seed186 after the handoff, with every wallet's rescan caught up to the tip. */
     private suspend fun handedOff() {
         seed186()
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         for (id in listOf("new", "recent", "full")) {
             db.syncProgressDao().upsert(SyncProgressEntity(id, "TESTNET", tip - 50, tip, 1))
         }
@@ -583,7 +602,7 @@ class UpgradeRescanTest {
 
     @Test fun `a fresh install never runs the proof`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET)
-        VerificationCacheGate(context, db, syncPreferences = prefs).reconcile(client(), NetworkType.TESTNET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
         assertTrue(UpgradeRescanFlags(context).isDone("w", "TESTNET"))
         background("w")
@@ -648,5 +667,114 @@ class UpgradeRescanTest {
         every { light.fetchTransaction("x") } returns committed("0xb1")
         background("w")
         assertEquals(true, UpgradeRescanFlags(context).sharedInvolvement("w", "TESTNET"))
+    }
+
+    // ---- 1.8.8 (#627) upgrade paths ----
+
+    private val applied = "a".repeat(32)
+
+    /** The generation the old app already applied (1.8.7 and 1.8.7.1 had the gate). */
+    private fun appliedGeneration() {
+        context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE).edit().putString("TESTNET", applied).commit()
+    }
+
+    /**
+     * 3a: 1.8.6 -> 1.8.8. The native wipe gives a new generation: the handoff
+     * seeds the wallet's own start, the background proof is owed, and when it
+     * passes the wallet is done with no banner.
+     */
+    @Test fun `path 3a 1_8_6 upgrade seeds the own start and a passing proof leaves no banner`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 19_000_000, 19_100_000, 1))
+        tx("t1", "w", 18_600_000)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
+        val flags = UpgradeRescanFlags(context)
+        assertEquals(18_599_000L, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals(18_599_000L, flags.proofSeed("w", "TESTNET"))
+        assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("t1")!!.status)
+        // The seeded rescan reaches the tip; the proof then runs and passes.
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_599_000, tip, 1))
+        every { light.fetchTransaction(any()) } answers { committed("0xb6") }
+        every { light.fetchHeader("0xb6") } returns header(18_600_000L)
+        advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
+        assertTrue(flags.isDone("w", "TESTNET"))
+        assertFalse(offered("w"))
+    }
+
+    /**
+     * 3b: 1.8.7 -> 1.8.8. Same generation (1.8.7 applied it), only the
+     * recovery epoch is new: cursors and rows are kept, and the 1.8.7.1 banner
+     * is still offered for the rows the 1.8.6 -> 1.8.7 wipe hid.
+     */
+    @Test fun `path 3b 1_8_7 upgrade keeps cursors and still offers the banner for hidden rows`() = runTest {
+        seed187()
+        appliedGeneration()
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(applied), NetworkType.TESTNET)
+        assertEquals(tip, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals(applied, db.historyRecovery().generation("TESTNET"))
+        assertNull(UpgradeRescanFlags(context).proofSeed("w", "TESTNET"))
+        assertFalse(UpgradeRescanFlags(context).isDone("w", "TESTNET"))
+        assertTrue("hidden rows still get the 1.8.7.1 banner", offered("w"))
+    }
+
+    /**
+     * 3c: 1.8.7.1 -> 1.8.8. Done flags are respected: cursors kept, no banner,
+     * and the proof is not run again even if a stale seed is left behind.
+     */
+    @Test fun `path 3c 1_8_7_1 upgrade keeps cursors and respects done flags`() = runTest {
+        seed187()
+        appliedGeneration()
+        val flags = UpgradeRescanFlags(context)
+        flags.markDone("w", "TESTNET")
+        flags.setProofPending("w", "TESTNET", 18_000_000L)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(applied), NetworkType.TESTNET)
+        assertEquals(tip, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        every { light.fetchTransaction(any()) } answers { committed("0xb6") }
+        every { light.fetchHeader(any()) } returns header(17_000_000L)
+        advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        assertTrue(flags.isDone("w", "TESTNET"))
+        assertFalse(flags.needsFullHistory("w", "TESTNET"))
+        assertFalse(offered("w"))
+    }
+
+    /** 3d: a fresh 1.8.8 install: no banner and no proof. */
+    @Test fun `path 3d fresh install gets no banner and no proof`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
+        val flags = UpgradeRescanFlags(context)
+        assertNull(db.syncProgressDao().get("w", "TESTNET"))
+        assertNull(flags.proofSeed("w", "TESTNET"))
+        assertTrue(flags.isDone("w", "TESTNET"))
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        assertFalse(offered("w"))
+    }
+
+    /**
+     * H1: a wallet already done (1.8.7.1, or a fresh install) whose store is
+     * later set aside gets a real handoff with a new generation. The old done
+     * flag must not win there: the proof runs, and when it fails the banner
+     * is offered.
+     */
+    @Test fun `a new generation clears an old done flag so the proof runs and a failure offers the banner`() = runTest {
+        wallet("w", "aa", SyncMode.NEW_WALLET)
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 19_000_000, 19_100_000, 1))
+        tx("t1", "w", 18_600_000)
+        appliedGeneration()
+        val flags = UpgradeRescanFlags(context)
+        flags.markDone("w", "TESTNET")
+        flags.recordPlanned("w", "TESTNET", 5L)
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client("b".repeat(32)), NetworkType.TESTNET)
+        assertFalse("the handoff clears the old done flag", flags.isDone("w", "TESTNET"))
+        assertNull(flags.planned("w", "TESTNET"))
+        assertEquals(18_599_000L, flags.proofSeed("w", "TESTNET"))
+        // Synced; the proof finds a payment to this wallet below the seed.
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_599_000, tip, 1))
+        every { light.fetchTransaction(any()) } answers { committed("0xb1") }
+        every { light.fetchHeader("0xb1") } returns header(1_000L)
+        advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
+        io.mockk.verify(atLeast = 1) { light.fetchTransaction(any()) }
+        assertTrue(flags.needsFullHistory("w", "TESTNET"))
+        assertTrue("a failed proof offers the banner", offered("w"))
     }
 }

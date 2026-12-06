@@ -19,7 +19,7 @@ class VerificationCacheIosTest {
         }
     }
 
-    @Test fun allWalletProgressIsClearedAndLocalPendingSurvives() = runTest {
+    @Test fun allWalletProgressIsRebasedAndLocalPendingSurvives() = runTest {
         for (wallet in listOf("active", "inactive")) {
             db.syncProgress().upsert(SyncProgressRow(wallet, "MAINNET", 100, 200, 1))
         }
@@ -31,10 +31,17 @@ class VerificationCacheIosTest {
         db.transactions().insert(remote.copy(txHash = "failed", status = "FAILED", isLocal = true))
         val pending = PendingBroadcastRow("local", "inactive", "MAINNET", "{}", "[]", "BROADCAST", 100, 0, 1, 1)
         db.pendingBroadcasts().insert(pending)
-        repeat(2) { db.verificationCache().invalidate("MAINNET") }
-        assertNull(db.syncProgress().get("active", "MAINNET"))
-        assertNull(db.syncProgress().get("inactive", "MAINNET"))
-        assertNotNull(db.syncProgress().get("inactive", "TESTNET"))
+        repeat(2) { db.verificationCache().invalidate("MAINNET", "g".repeat(32), emptyMap()) }
+        // A real handoff queues no job and rebases progress to the own start.
+        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
+        assertEquals("g".repeat(32), db.historyRecovery().generation("MAINNET"))
+        assertEquals("123", db.historyRecovery().archive("inactive", "MAINNET").single().balanceChangeHint)
+        // Own start: the active wallet's previous registration start (100);
+        // the inactive wallet's archived history (block 100 minus the margin)
+        // reaches genesis, which is stored as 1 outside Full history.
+        assertEquals(100L, db.syncProgress().get("active", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(1L, db.syncProgress().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(200L, db.syncProgress().get("inactive", "TESTNET")!!.localSavedBlockNumber)
         val quarantined = db.transactions().getByHash("remote", "MAINNET")!!
         assertEquals("UNVERIFIED", quarantined.status)
         assertEquals("0", quarantined.balanceChange)

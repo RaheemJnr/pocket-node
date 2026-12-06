@@ -122,6 +122,24 @@ class SendPipeline(
     private val sessionMutex = Mutex()
     private val broadcastedThisSession = mutableSetOf<String>()
 
+    /**
+     * #627 round 9 (N1): inputs of broadcasts this pipeline has seen leave the
+     * active set without failing, i.e. confirmed. The cell index trails the tip
+     * (a script within SCOPED_FILTER_LAG blocks is still served), so a
+     * just-confirmed spend's inputs can come back as live cells until the
+     * filters reach the block. They stay reserved until a live read no longer
+     * returns any of them (the spend is indexed) or [HELD_MAX_BLOCKS] pass.
+     * Guarded by [sessionMutex]. In-memory: a restart inside the window falls
+     * back to the node rejecting the dead input, as before.
+     */
+    private class HeldInputs(val walletId: String, val network: String, val inputs: Set<OutPoint>, val notedAtTip: Long)
+    private val heldInputs = mutableMapOf<String, HeldInputs>()
+
+    private suspend fun noteHeldInputs(txHash: String, walletId: String, network: String, reservedJson: String, tip: Long) {
+        val inputs = runCatching { json.decodeFromString<List<OutPoint>>(reservedJson).toSet() }.getOrNull() ?: return
+        sessionMutex.withLock { heldInputs[txHash] = HeldInputs(walletId, network, inputs, tip) }
+    }
+
     // ========================================
     // Preview
     // ========================================
@@ -482,6 +500,7 @@ class SendPipeline(
                     check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
                     owned = record
                 }
+                noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
                 transactions.insertPendingTransaction(
                     txHash = txHash,
                     network = network,
@@ -798,6 +817,7 @@ class SendPipeline(
                 check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
                 owned = record
             }
+            noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
             transactions.insertPendingTransaction(
                 txHash = txHash,
                 network = network,
@@ -852,9 +872,10 @@ class SendPipeline(
         val senderScript = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
         val cellsResult = getCells(fromAddress).getOrThrow()
         val pending = pendingBroadcasts.getActive(walletId, network)
-        val reserved: Set<OutPoint> = pending
+        val activeReserved: Set<OutPoint> = pending
             .flatMap { json.decodeFromString<List<OutPoint>>(it.reservedInputs) }
             .toSet()
+        val reserved: Set<OutPoint> = activeReserved + confirmedHeldInputs(pending, cellsResult.items, walletId, network)
         val liveFiltered = cellsResult.items.filter { it.outPoint !in reserved }
 
         // Synthesize predicted change-output cells from in-flight broadcasts.
@@ -917,6 +938,44 @@ class SendPipeline(
     }
 
     /**
+     * Inputs of this wallet's confirmed-but-not-yet-indexed broadcasts (N1).
+     * Also learns the inputs of rows that are active now, so a row confirmed by
+     * the watchdog later is still held.
+     */
+    private suspend fun confirmedHeldInputs(
+        active: List<PendingBroadcastRecord>,
+        liveCells: List<Cell>,
+        walletId: String,
+        network: String,
+    ): Set<OutPoint> {
+        val live = liveCells.mapTo(HashSet()) { it.outPoint }
+        val activeHashes = active.mapTo(HashSet()) { it.txHash }
+        return sessionMutex.withLock {
+            for (row in active) {
+                val inputs = runCatching { json.decodeFromString<List<OutPoint>>(row.reservedInputs).toSet() }.getOrNull() ?: continue
+                if (row.txHash !in heldInputs) heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock)
+            }
+            // Read the tip only when something is held, so an ordinary send is unchanged.
+            var tip: Long? = null
+            val held = mutableSetOf<OutPoint>()
+            val iterator = heldInputs.entries.iterator()
+            while (iterator.hasNext()) {
+                val (hash, entry) = iterator.next()
+                if (entry.walletId != walletId || entry.network != network || hash in activeHashes) continue
+                val now = tip ?: currentTipNumberOrZero().also { tip = it }
+                val expired = now > 0L && now - entry.notedAtTip > HELD_MAX_BLOCKS
+                // A failed attempt releases its inputs at once; a vanished row confirmed.
+                if (expired || entry.inputs.none { it in live } || pendingBroadcasts.getFailedRow(hash) != null) {
+                    iterator.remove()
+                } else {
+                    held += entry.inputs
+                }
+            }
+            held
+        }
+    }
+
+    /**
      * Guards a confirmed send against a fee that moved between the review and
      * the broadcast (a cell confirmed, a pending tx resolved). Refusing is the
      * safe branch: the user re-opens the sheet and confirms the new number
@@ -971,6 +1030,9 @@ class SendPipeline(
          * matches; a filter on the tag has to be pointed here.
          */
         private const val TAG = "SendPipeline"
+
+        /** A held input is dropped after this many blocks whatever the index says (> SCOPED_FILTER_LAG). */
+        internal const val HELD_MAX_BLOCKS = 200L
 
         // Matches SEND_ERROR_PREFIX in the Rust bridge (query.rs): a rejected
         // broadcast answers "__SEND_ERROR__:<reason>" instead of null.

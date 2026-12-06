@@ -285,6 +285,42 @@ class SendPipelineTest {
 
     // ---- prepareAndSend ----
 
+    // Round 9 (N1): the cell index trails the tip, so a just-confirmed send's
+    // input can still be served as live. Its reservation outlives the pending
+    // row until a live read no longer returns the input (settled reached the block).
+    @Test
+    fun aConfirmedSendsInputStaysReservedUntilTheIndexDropsIt() = runTest {
+        var served = LIVE_CELLS
+        val api = object : FakeLightClientApi() {
+            override fun getCells(searchKeyJson: String, order: String, limit: Int, cursor: String?): String? =
+                cellsPage(served)
+        }.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+            .enqueue("getTransactions", LightClientFixtures.GET_TRANSACTIONS_PAGE)
+        val pipeline = pipelineOver(api)
+        val builder = TransactionBuilder(NetworkValidator())
+        val first = builder.buildTransfer(FROM_ADDRESS, TO_ADDRESS, 100_00000000L, LIVE_CELLS, signer(), NetworkType.TESTNET)
+        val hash = builder.computeTxHash(first)
+        api.enqueue("sendTransaction", "\"$hash\"")
+        pipeline.prepareAndSend(ctx(this), FROM_ADDRESS, TO_ADDRESS, 100_00000000L, signer()).getOrThrow()
+        assertEquals(listOf(SMALLEST_CELL.outPoint), first.cellInputs.map { it.previousOutput })
+
+        // The watchdog confirms: the pending row is gone (confirmed rows are deleted),
+        // but the index still serves the spent cell (settled below the block).
+        broadcasts.byHash.remove(hash)
+        val whileBehind = pipeline.previewTransfer(ctx(this), FROM_ADDRESS, listOf(RecipientOutput(TO_ADDRESS, 100_00000000L)))
+        assertEquals(listOf(LARGEST_CELL.outPoint), whileBehind.selectedCells.map { it.outPoint })
+
+        // Settled reaches the block: the index no longer returns the spent cell.
+        served = listOf(LARGEST_CELL)
+        val afterSettled = pipeline.previewTransfer(ctx(this), FROM_ADDRESS, listOf(RecipientOutput(TO_ADDRESS, 100_00000000L)))
+        assertEquals(listOf(LARGEST_CELL.outPoint), afterSettled.selectedCells.map { it.outPoint })
+
+        // The reservation was released: the same cell served again is selectable.
+        served = LIVE_CELLS
+        val released = pipeline.previewTransfer(ctx(this), FROM_ADDRESS, listOf(RecipientOutput(TO_ADDRESS, 100_00000000L)))
+        assertEquals(listOf(SMALLEST_CELL.outPoint), released.selectedCells.map { it.outPoint })
+    }
+
     @Test
     fun prepareAndSendWritesBothRowsBroadcastsAndFlipsToBroadcast() = runTest {
         val api = api()
