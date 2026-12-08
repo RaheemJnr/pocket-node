@@ -61,7 +61,7 @@ export default function PrivacyPage() {
             <li>No account creation or registration is required</li>
             <li>No email addresses, names, or contact information is collected</li>
             <li>No analytics, telemetry, or usage tracking of any kind</li>
-            <li>No crash reporting to external services</li>
+            <li>No crash reporting to external services (TestFlight betas on iPhone are the one exception; see below)</li>
             <li>No advertising identifiers or device fingerprinting</li>
             <li>No IP address logging by any server we operate (we operate no servers)</li>
           </ul>
@@ -99,8 +99,10 @@ export default function PrivacyPage() {
 
         <Section title="Optional network services">
           <p>
-            Apart from the CKB network, the App can contact two outside
-            services. Both are listed in Settings under Network services, and
+            This section describes the Android app. The iPhone beta contacts
+            only CKB network peers today; if it adds either service, this page
+            will say so first. On Android, apart from the CKB network, the App
+            can contact two outside services. Both are listed in Settings under Network services, and
             each has its own switch. They are on by default and you can turn
             either off at any time.
           </p>
@@ -143,7 +145,11 @@ export default function PrivacyPage() {
               the device&#39;s secure hardware.
             </li>
           </ul>
-          <p>On iPhone, Pocket Node asks for:</p>
+          <p>
+            The iPhone app is in beta, available only through TestFlight, and
+            is still being qualified on devices before its first release. The
+            beta asks for:
+          </p>
           <ul>
             <li>
               <strong>Face ID (optional):</strong> to unlock the wallet if you
@@ -170,9 +176,11 @@ export default function PrivacyPage() {
         <Section title="Beta testing (TestFlight)">
           <p>
             If you test a beta version through Apple&#39;s TestFlight, Apple
-            may share with us the crash reports and the feedback, including
-            screenshots, that you choose to send. This is handled by Apple
-            under its own privacy policy. We use it only to fix bugs. Never
+            collects crash logs and basic usage information (such as
+            installs and sessions) automatically and shares them with us;
+            testers cannot turn this off. Feedback and screenshots are shared
+            only when you choose to send them. This is handled by Apple under
+            its own privacy policy, and we use it only to fix bugs. Never
             include your recovery phrase in feedback.
           </p>
         </Section>
@@ -186,8 +194,12 @@ export default function PrivacyPage() {
               and light client data from your device.
             </li>
             <li>
-              <strong>Uninstall:</strong> uninstalling the App removes all
-              locally stored data, including keys and blockchain data.
+              <strong>Uninstall:</strong> on Android, uninstalling the App
+              removes all locally stored data, including keys and blockchain
+              data. On iPhone, iOS keeps Keychain items after an app is
+              deleted; Pocket Node erases its leftover keys the first time it
+              opens after a fresh install. To remove them at once, use Delete
+              Wallet in the App before deleting it.
             </li>
             <li>
               <strong>No remote data:</strong> since no data is stored on our
