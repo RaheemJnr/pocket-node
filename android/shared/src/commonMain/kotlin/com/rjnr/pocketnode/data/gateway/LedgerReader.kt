@@ -681,7 +681,9 @@ class LedgerReader(
             // header_cache is consulted first; the bridge is only invoked on miss
             // and the result is persisted so the next page-load is free.
             data class HeaderInfo(val timestampHex: String?, val hash: String?)
-            val knownBlock = knownBlocks[txHash]?.takeIf { it.blockNumber == firstInteraction.blockNumber }
+            val knownBlock = knownBlocks[txHash]?.takeIf { row ->
+                row.blockNumber == firstInteraction.blockNumber && cachedBlockStillTrusted(row, tipHeight, network)
+            }
             val headerInfo: HeaderInfo = if (knownBlock != null) {
                 HeaderInfo(timestampHex = knownBlock.blockTimestampHex, hash = knownBlock.blockHash)
             } else runCatching {
@@ -986,8 +988,26 @@ class LedgerReader(
         }
     }
 
+    /**
+     * Whether a cached block hash and timestamp may stand in for `get_transaction`.
+     * Rows within [REORG_WINDOW_CONFIRMATIONS] of the tip (or with an unknown tip) are
+     * always re-resolved, since only shallow blocks can still be replaced. Deeper rows
+     * are trusted unless the header cache holds a different hash for the same height,
+     * which means the block was replaced; that row is re-resolved, and the rewritten
+     * row then agrees with the cache so it is not fetched again.
+     */
+    private suspend fun cachedBlockStillTrusted(row: KnownBlockRow, tipHeight: Long, network: NetworkType): Boolean {
+        val blockNumber = row.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return false
+        if (tipHeight <= 0L || tipHeight - blockNumber < REORG_WINDOW_CONFIRMATIONS) return false
+        val seen = runCatching { headerCache.getByNumber(row.blockNumber, network.name) }.getOrNull()
+        return seen == null || seen.hash == row.blockHash
+    }
+
     companion object {
         private const val TAG = "LedgerReader"
+
+        /** Rows this close to the tip are re-resolved on every refresh (reorg window). */
+        internal const val REORG_WINDOW_CONFIRMATIONS = 24L
 
         /**
          * Cursor-walk caps — runaway guards far above real usage

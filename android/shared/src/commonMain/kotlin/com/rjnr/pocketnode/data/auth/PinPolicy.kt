@@ -66,7 +66,10 @@ class PinPolicy(
      * @param allowMint false when a PIN is known to be stored (a change): the call then
      *   never creates a salt and returns false instead of writing anything.
      */
-    fun setPin(pinBytes: ByteArray, allowMint: Boolean = true): Boolean {
+    fun setPin(pinBytes: ByteArray): Boolean = setPin(pinBytes, allowMint = true)
+
+    /** The full form of [setPin]. Explicit overload, not a default argument, because Swift cannot see Kotlin defaults. */
+    fun setPin(pinBytes: ByteArray, allowMint: Boolean): Boolean {
         require(pinBytes.size == PIN_LENGTH && pinBytes.all { it in ASCII_ZERO..ASCII_NINE }) {
             "PIN must be exactly $PIN_LENGTH digits"
         }

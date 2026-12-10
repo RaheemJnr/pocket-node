@@ -49,7 +49,11 @@ class LedgerReaderMainThreadTest {
         return JsonObject(mapOf("last_cursor" to JsonPrimitive("0xc0"), "objects" to JsonArray(objects))).toString()
     }
 
-    private class RecordingApi(private val txPage: String, private val mainName: String) : FakeLightClientApi() {
+    private class RecordingApi(
+        private val txPage: String,
+        private val mainName: String,
+        private val tip: String = LightClientFixtures.TIP_HEADER,
+    ) : FakeLightClientApi() {
         val onMain: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val getTransactionCalls = java.util.concurrent.atomic.AtomicInteger()
 
@@ -61,7 +65,7 @@ class LedgerReaderMainThreadTest {
             guard("getTransactions")
             return if (cursor == null) txPage else """{"objects":[],"last_cursor":""}"""
         }
-        override fun getTipHeader(): String? { guard("getTipHeader"); return LightClientFixtures.TIP_HEADER }
+        override fun getTipHeader(): String? { guard("getTipHeader"); return tip }
         override fun getTransaction(hash: String): String? {
             guard("getTransaction"); getTransactionCalls.incrementAndGet()
             return LightClientFixtures.GET_TRANSACTION_COMMITTED
@@ -137,6 +141,36 @@ class LedgerReaderMainThreadTest {
         withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
         // Same hashes, now reported in a different block: the cached block is not trusted.
         dao.rows.replaceAll { it.copy(blockNumber = "0x999") }
+        api.getTransactionCalls.set(0)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        assertEquals(3, api.getTransactionCalls.get())
+    }
+
+    @Test fun `a block replaced at the same height is re-resolved once and then trusted again`() = threads { main, query ->
+        val api = RecordingApi(page(3), MAIN)
+        val dao = FakeTransactionRoomDao()
+        val ledger = reader(api, query, RoomKmpTransactionStore(dao))
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        // The cache row now names a different block at the same height; the header cache holds the real one.
+        val orphan = "0x" + "11".repeat(32)
+        dao.rows.replaceAll { it.copy(blockHash = orphan) }
+
+        api.getTransactionCalls.set(0)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        assertEquals(3, api.getTransactionCalls.get(), "a replaced block is re-resolved")
+        assertTrue(dao.rows.none { it.blockHash == orphan }, "the rows were rewritten with the canonical hash")
+
+        api.getTransactionCalls.set(0)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        assertEquals(0, api.getTransactionCalls.get(), "rewritten once, not on every refresh")
+    }
+
+    @Test fun `rows inside the reorg window are re-resolved on every refresh`() = threads { main, query ->
+        // Tip 0x18 is 12 blocks above the transactions' block 0xc: inside the 24-block window.
+        val shallowTip = LightClientFixtures.TIP_HEADER.replace("0x156445e", "0x18")
+        val api = RecordingApi(page(3), MAIN, shallowTip)
+        val ledger = reader(api, query, RoomKmpTransactionStore(FakeTransactionRoomDao()))
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
         api.getTransactionCalls.set(0)
         withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
         assertEquals(3, api.getTransactionCalls.get())

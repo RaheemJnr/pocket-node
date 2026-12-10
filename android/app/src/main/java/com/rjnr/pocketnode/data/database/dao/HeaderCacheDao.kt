@@ -9,6 +9,9 @@ interface HeaderCacheDao {
     @Query("SELECT * FROM header_cache WHERE blockHash = :blockHash")
     suspend fun getByBlockHash(blockHash: String): HeaderCacheEntity?
 
+    @Query("SELECT * FROM header_cache WHERE network = :network AND number = :number ORDER BY cachedAt DESC LIMIT 1")
+    suspend fun getByNumber(number: String, network: String): HeaderCacheEntity?
+
     @Query("SELECT * FROM header_cache WHERE network = :network")
     suspend fun getByNetwork(network: String): List<HeaderCacheEntity>
 

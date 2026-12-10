@@ -36,6 +36,7 @@ import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -77,6 +78,7 @@ class SendPipelineTest {
         api: FakeLightClientApi,
         pendingBroadcasts: PendingBroadcastStore = broadcasts,
         authorizer: InputSubmissionAuthorizer = NoDaoRecoveryAdoption,
+        sendQueryContext: kotlin.coroutines.CoroutineContext = EmptyCoroutineContext,
     ): SendPipeline {
         val syncPreferences = FakeSyncPreferences()
         val ledger = LedgerReader(
@@ -119,7 +121,7 @@ class SendPipelineTest {
             // Keep every hop on the test dispatcher so the post-broadcast
             // re-register is observable from the test body: with a real
             // dispatcher it would resume off the scheduler.
-            queryContext = EmptyCoroutineContext,
+            queryContext = sendQueryContext,
         )
     }
 
@@ -202,6 +204,38 @@ class SendPipelineTest {
         val row = broadcasts.byHash.values.single()
         assertEquals("BROADCASTING", row.state)
         assertEquals(json.encodeToString(signed), row.signedTxJson)
+    }
+
+    /** Runs everything inline until [hold] turns true, then queues work so a test decides when it runs. */
+    private class HoldingDispatcher(private val hold: () -> Boolean) : kotlinx.coroutines.CoroutineDispatcher() {
+        val queued = ArrayDeque<Runnable>()
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+            if (hold()) queued.addLast(block) else block.run()
+        }
+    }
+
+    @Test fun cancellationWhileTheBroadcastDispatchIsQueuedNeverReachesTheBridgeAndFailsTheRowAsUnsent() = runTest {
+        var sends = 0
+        val bridge = object : FakeLightClientApi() {
+            override fun sendTransaction(txJson: String): String? {
+                sends++
+                return null
+            }
+        }
+        // Hold only once the BROADCASTING row exists: that is the hop to the native broadcast.
+        val dispatcher = HoldingDispatcher { broadcasts.byHash.isNotEmpty() }
+        val signed = json.decodeFromString<Transaction>(pendingChangeTx())
+        val job = launch { pipelineOver(bridge, sendQueryContext = dispatcher).sendTransaction(ctx(this), signed) }
+        advanceUntilIdle()
+        assertEquals(1, dispatcher.queued.size, "the broadcast hop is waiting for its dispatcher")
+        job.cancel()
+        advanceUntilIdle()
+        // The dispatcher finally runs the queued task: the cancelled block must not start.
+        while (dispatcher.queued.isNotEmpty()) dispatcher.queued.removeFirst().run()
+        advanceUntilIdle()
+        job.join()
+        assertEquals(0, sends, "the native broadcast must not run after cancellation")
+        assertEquals("FAILED", broadcasts.byHash.values.single().state, "nothing was sent, so the row is failed, not left BROADCASTING")
     }
 
     // ---- preview: the cell set a send is allowed to select from ----

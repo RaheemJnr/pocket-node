@@ -127,7 +127,9 @@ actor PinPolicyActor {
         let bytes = KotlinByteArray.from(digits)
         defer { bytes.zeroOut() }
         store.clearFailure()
-        policy.setPin(pinBytes: bytes)
+        // The Bool is false only when a hash is stored but its salt is unreadable; the policy
+        // then writes nothing. Not surfaced here: the iOS flows only create a PIN.
+        _ = policy.setPin(pinBytes: bytes)
         if let failure = store.takeFailure() {
             throw PinServiceError.storeUnavailable(failure.status)
         }

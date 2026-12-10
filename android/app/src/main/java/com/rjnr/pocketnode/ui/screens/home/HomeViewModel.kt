@@ -94,8 +94,14 @@ class HomeViewModel @Inject constructor(
     // tick used to re-read the whole history. Since 1.8.8 a wallet spends long
     // stretches "syncing" (history recovery rescans from block 0), which
     // doubled the refresh rate against the 10 s synced cadence. Cap the
-    // syncing-branch refresh at the synced cadence.
-    private var lastSyncingTxRefreshMs = 0L
+    // syncing-branch refresh at the synced cadence. Monotonic clock, and a
+    // trigger that lands inside the window is applied when it ends.
+    private val syncingTxRefresh = TrailingThrottle(
+        intervalMs = SYNCING_TX_REFRESH_MIN_MS,
+        now = { android.os.SystemClock.elapsedRealtime() },
+        scope = viewModelScope,
+        action = { refreshTransactionsOnly(silent = true) },
+    )
 
     // Tracks whether the user has dismissed the stall banner this session.
     // Reset on sync mode change, wallet switch, network switch (each clears
@@ -511,11 +517,7 @@ class HomeViewModel @Inject constructor(
                     // Periodically refresh when synced (the flow emits on each poll)
                     refresh()
                 } else if (progress.isSyncing) {
-                    val now = System.currentTimeMillis()
-                    if (now - lastSyncingTxRefreshMs >= SYNCING_TX_REFRESH_MIN_MS) {
-                        lastSyncingTxRefreshMs = now
-                        refreshTransactionsOnly(silent = true)
-                    }
+                    syncingTxRefresh.trigger()
                 }
             }
         }

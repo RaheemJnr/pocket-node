@@ -219,6 +219,9 @@ class FakeHeaderCache(
 
     override suspend fun get(blockHash: String): JniHeaderView? = headers[blockHash]
 
+    override suspend fun getByNumber(number: String, network: String): JniHeaderView? =
+        headers.values.lastOrNull { it.number == number }
+
     override suspend fun put(header: JniHeaderView, network: String) {
         headers[header.hash] = header
         writtenNetworks += network
