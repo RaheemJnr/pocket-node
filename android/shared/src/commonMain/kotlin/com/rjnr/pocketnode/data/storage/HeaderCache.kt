@@ -23,7 +23,10 @@ interface HeaderCache {
     /**
      * The most recently cached header at block [number] (`0x` hex) on [network], or null.
      * Lets the history read notice a block that was replaced at the same height.
-     * Default null: a cache without the index simply cannot vouch for or against a hash.
+     * When several headers were stored for one height, the latest wins: headers enter the cache
+     * from the light client's answers, so that is the canonical one in practice.
+     * Default null: a cache without the index cannot vouch for a hash, so the history read
+     * re-resolves instead of trusting its cached rows.
      */
     suspend fun getByNumber(number: String, network: String): JniHeaderView? = null
 

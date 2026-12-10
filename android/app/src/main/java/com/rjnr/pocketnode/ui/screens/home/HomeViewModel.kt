@@ -488,8 +488,13 @@ class HomeViewModel @Inject constructor(
         refresh()
     }
 
+    // One sync-progress collector at a time: checkSyncStatusAndRefresh runs on every
+    // registration or sync-mode change, and each call used to add another collector,
+    // multiplying the refreshes per poll (#189).
+    private val syncProgressJob = ReplaceableJob()
+
     private fun observeSyncProgress() {
-        viewModelScope.launch {
+        syncProgressJob.launch(viewModelScope) {
             repository.syncProgress.collect { progress ->
                 val stallInfo = syncStallDetector.evaluate(
                     syncedBlock = progress.syncedToBlock,
@@ -594,10 +599,11 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(walletBalances = balanceMap) }
     }
 
-    private suspend fun refreshTransactionsOnly(silent: Boolean = false) {
+    /** Returns false when skipped because a refresh was already in flight, true when it ran. */
+    private suspend fun refreshTransactionsOnly(silent: Boolean = false): Boolean {
         if (!txRefreshMutex.tryLock()) {
             logger.d(TAG, "refreshTransactionsOnly skipped — already in flight")
-            return
+            return false
         }
         try {
             logger.d(TAG, "Fetching transactions (limit=50)...")
@@ -646,6 +652,7 @@ class HomeViewModel @Inject constructor(
             if (generation == upgradeRescanGeneration && wallet == _uiState.value.walletInfo) {
                 _uiState.update { it.copy(showUpgradeRescanBanner = offer) }
             }
+            return true
         } finally {
             txRefreshMutex.unlock()
         }

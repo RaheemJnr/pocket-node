@@ -10,6 +10,10 @@ import kotlinx.coroutines.launch
  * arrives inside the window is applied when the window ends, so the last update is
  * always reflected.
  *
+ * [action] returns false when it was skipped without doing the work (for example a
+ * refresh was still in flight); the throttle then tries again after another interval
+ * instead of treating the trigger as consumed.
+ *
  * [now] must be monotonic (the app passes `SystemClock.elapsedRealtime`), so a wall
  * clock moving backwards cannot stall the gate. Call [trigger] from one thread, the
  * ViewModel's main scope.
@@ -18,7 +22,7 @@ class TrailingThrottle(
     private val intervalMs: Long,
     private val now: () -> Long,
     private val scope: CoroutineScope,
-    private val action: suspend () -> Unit,
+    private val action: suspend () -> Boolean,
 ) {
     private var lastRunAt: Long? = null
     private var trailing: Job? = null
@@ -30,15 +34,19 @@ class TrailingThrottle(
             trailing?.cancel()
             trailing = null
             lastRunAt = t
-            scope.launch { action() }
+            scope.launch { if (!action()) scheduleTrailing(intervalMs) }
             return
         }
+        scheduleTrailing(intervalMs - (t - last))
+    }
+
+    private fun scheduleTrailing(delayMs: Long) {
         if (trailing?.isActive == true) return
         trailing = scope.launch {
-            delay(intervalMs - (t - last))
+            delay(delayMs)
             trailing = null
             lastRunAt = now()
-            action()
+            if (!action()) scheduleTrailing(intervalMs)
         }
     }
 }

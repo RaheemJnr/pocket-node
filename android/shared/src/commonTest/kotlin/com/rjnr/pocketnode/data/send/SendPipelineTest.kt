@@ -208,8 +208,8 @@ class SendPipelineTest {
 
     /** Runs everything inline until [hold] turns true, then queues work so a test decides when it runs. */
     private class HoldingDispatcher(private val hold: () -> Boolean) : kotlinx.coroutines.CoroutineDispatcher() {
-        val queued = ArrayDeque<Runnable>()
-        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+        val queued = ArrayDeque<kotlinx.coroutines.Runnable>()
+        override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: kotlinx.coroutines.Runnable) {
             if (hold()) queued.addLast(block) else block.run()
         }
     }

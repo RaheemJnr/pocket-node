@@ -31,8 +31,13 @@ class LedgerReaderMainThreadTest {
     private val script = Script(Script.SECP256K1_CODE_HASH, "type", LightClientFixtures.LOCK_ARGS)
     private val json = Json { ignoreUnknownKeys = true }
 
-    private fun reader(api: LightClientApi, query: kotlin.coroutines.CoroutineContext, store: TransactionStore) = LedgerReader(
-        api, FakeBalanceCache(), store, FakeHeaderCache(), FakeWalletRegistry(),
+    private fun reader(
+        api: LightClientApi,
+        query: kotlin.coroutines.CoroutineContext,
+        store: TransactionStore,
+        headers: FakeHeaderCache = FakeHeaderCache(),
+    ) = LedgerReader(
+        api, FakeBalanceCache(), store, headers, FakeWalletRegistry(),
         FakeSubAccountCandidateStore(), FakeSyncPreferences(), FakeUiPreferences(),
         json, NoopLogger, query,
     )
@@ -163,6 +168,23 @@ class LedgerReaderMainThreadTest {
         api.getTransactionCalls.set(0)
         withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
         assertEquals(0, api.getTransactionCalls.get(), "rewritten once, not on every refresh")
+    }
+
+    @Test fun `a deep row the header cache cannot vouch for is re-resolved, then trusted once cached`() = threads { main, query ->
+        val api = RecordingApi(page(3), MAIN)
+        val headers = FakeHeaderCache()
+        val ledger = reader(api, query, RoomKmpTransactionStore(FakeTransactionRoomDao()), headers)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+
+        headers.headers.clear() // evicted, or never cached
+        api.getTransactionCalls.set(0)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        // The first tx re-resolves and caches the shared block header; the rest then match it.
+        assertEquals(1, api.getTransactionCalls.get(), "no header to vouch for the row: fail closed, once per block")
+
+        api.getTransactionCalls.set(0)
+        withContext(main) { ledger.getTransactions(script, "wallet", NetworkType.TESTNET).getOrThrow() }
+        assertEquals(0, api.getTransactionCalls.get(), "the re-resolution cached the header again")
     }
 
     @Test fun `rows inside the reorg window are re-resolved on every refresh`() = threads { main, query ->

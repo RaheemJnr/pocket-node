@@ -52,6 +52,12 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import com.rjnr.pocketnode.util.redactAddress
 
+/**
+ * A DAO or gap-limit call was dropped because the active wallet or network changed while
+ * it was being dispatched (#189). The message is shown to the user as is.
+ */
+class WalletChangedDuringCallException : Exception("Wallet changed. Try again.")
+
 @Singleton
 class GatewayRepository @Inject constructor(
     private val keyManager: KeyManager,
@@ -1047,27 +1053,27 @@ class GatewayRepository @Inject constructor(
 
     /** @see GapLimitGateway.getGapLimitStatus */
     suspend fun getGapLimitStatus(): GapLimitStatus =
-        pinnedToActiveWallet({ GapLimitStatus(GapLimitResolution.NOT_SCANNED, 0, 0L) }) { gapLimitGateway.getGapLimitStatus(gapLimitContext()) }
+        pinnedToActiveWallet({ GapLimitStatus(GapLimitResolution.CLEAR, 0, 0L) }) { gapLimitGateway.getGapLimitStatus(gapLimitContext()) }
 
     /** @see GapLimitGateway.runGapLimitScan */
     suspend fun runGapLimitScan(): Result<Int> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { gapLimitGateway.runGapLimitScan(gapLimitContext()) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { gapLimitGateway.runGapLimitScan(gapLimitContext()) }
 
     /** @see GapLimitGateway.runGapLimitScan */
     suspend fun runGapLimitScan(words: List<String>): Result<Int> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { gapLimitGateway.runGapLimitScan(gapLimitContext(), words) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { gapLimitGateway.runGapLimitScan(gapLimitContext(), words) }
 
     /** @see GapLimitGateway.prepareGapLimitSweep */
     suspend fun prepareGapLimitSweep(): Result<GapLimitSweepPreview> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { gapLimitGateway.prepareGapLimitSweep(gapLimitContext()) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { gapLimitGateway.prepareGapLimitSweep(gapLimitContext()) }
 
     /** @see GapLimitGateway.sweepGapLimitFunds */
     suspend fun sweepGapLimitFunds(): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext()) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext()) }
 
     /** @see GapLimitGateway.sweepGapLimitFunds */
     suspend fun sweepGapLimitFunds(words: List<String>): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext(), words) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext(), words) }
 
 
     private val balanceRefreshMutex = Mutex()
@@ -1491,7 +1497,7 @@ class GatewayRepository @Inject constructor(
 
     /** @see DaoGateway.getDaoDeposits */
     suspend fun getDaoDeposits(): Result<List<DaoDeposit>> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.getDaoDeposits(daoContext()) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.getDaoDeposits(daoContext()) }
 
     /** @see DaoGateway.getInFlightWithdrawOutPoints */
     suspend fun getInFlightWithdrawOutPoints(): List<OutPoint> =
@@ -1499,35 +1505,35 @@ class GatewayRepository @Inject constructor(
 
     /** @see DaoGateway.rescanForOlderDaoDeposits */
     suspend fun rescanForOlderDaoDeposits(): Result<Long> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.rescanForOlderDaoDeposits(daoContext()) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.rescanForOlderDaoDeposits(daoContext()) }
 
     /** @see DaoGateway.depositToDao */
     suspend fun depositToDao(amountShannons: Long): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.depositToDao(daoContext(), amountShannons) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.depositToDao(daoContext(), amountShannons) }
 
     /** @see DaoGateway.depositToDao */
     suspend fun depositToDao(amountShannons: Long, privateKey: ByteArray): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.depositToDao(daoContext(), amountShannons, privateKey) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.depositToDao(daoContext(), amountShannons, privateKey) }
 
     /** @see DaoGateway.withdrawFromDao */
     suspend fun withdrawFromDao(depositOutPoint: OutPoint): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint) }
 
     /** @see DaoGateway.withdrawFromDao */
     suspend fun withdrawFromDao(depositOutPoint: OutPoint, privateKey: ByteArray): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint, privateKey) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint, privateKey) }
 
     /** @see DaoGateway.unlockPreflight */
     suspend fun unlockPreflight(withdrawingOutPoint: OutPoint): Result<Unit> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.unlockPreflight(daoContext(), withdrawingOutPoint) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.unlockPreflight(daoContext(), withdrawingOutPoint) }
 
     /** @see DaoGateway.unlockDao */
     suspend fun unlockDao(withdrawingOutPoint: OutPoint, selected: DaoDeposit? = null): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, selected) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, selected) }
 
     /** @see DaoGateway.unlockDao */
     suspend fun unlockDao(withdrawingOutPoint: OutPoint, privateKey: ByteArray, selected: DaoDeposit? = null): Result<String> =
-        pinnedToActiveWallet({ Result.failure(ActiveWalletChangedException()) }) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, privateKey, selected) }
+        pinnedToActiveWallet({ Result.failure(WalletChangedDuringCallException()) }) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, privateKey, selected) }
 
 
     // Sync registration + BALANCED filter delegated to [SyncCoordinator] (#106).

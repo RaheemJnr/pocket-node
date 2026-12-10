@@ -990,17 +990,27 @@ class LedgerReader(
 
     /**
      * Whether a cached block hash and timestamp may stand in for `get_transaction`.
-     * Rows within [REORG_WINDOW_CONFIRMATIONS] of the tip (or with an unknown tip) are
-     * always re-resolved, since only shallow blocks can still be replaced. Deeper rows
-     * are trusted unless the header cache holds a different hash for the same height,
-     * which means the block was replaced; that row is re-resolved, and the rewritten
-     * row then agrees with the cache so it is not fetched again.
+     * Fails closed: the row is trusted only when it is deeper than
+     * [REORG_WINDOW_CONFIRMATIONS] below a known tip AND the header cache vouches for it,
+     * holding a header at the same height with the same hash. A missing header (never
+     * cached, evicted, lookup failed) or a different hash means the row is re-resolved
+     * with `get_transaction`; that resolution caches the header, so the rewritten row is
+     * trusted from the next refresh on. The cache keeps the most recently stored header
+     * per height, which is the canonical one in practice (headers enter it from the light
+     * client's answers); a cached orphan stored after the canonical block cannot be told
+     * apart.
      */
     private suspend fun cachedBlockStillTrusted(row: KnownBlockRow, tipHeight: Long, network: NetworkType): Boolean {
         val blockNumber = row.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return false
         if (tipHeight <= 0L || tipHeight - blockNumber < REORG_WINDOW_CONFIRMATIONS) return false
-        val seen = runCatching { headerCache.getByNumber(row.blockNumber, network.name) }.getOrNull()
-        return seen == null || seen.hash == row.blockHash
+        val seen = try {
+            headerCache.getByNumber(row.blockNumber, network.name)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        return seen != null && seen.hash == row.blockHash
     }
 
     companion object {

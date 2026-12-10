@@ -62,6 +62,14 @@ class PinnedToActiveWalletTest {
         assertEquals("ran", result)
     }
 
+    @Test fun `an aborted DAO call surfaces a message the user can read`() = runBlocking {
+        val result = repository().pinnedToActiveWallet(
+            onChanged = { Result.failure<String>(WalletChangedDuringCallException()) },
+            context = Interleaving { network = NetworkType.MAINNET },
+        ) { Result.success("ran") }
+        assertEquals("Wallet changed. Try again.", result.exceptionOrNull()?.message)
+    }
+
     @Test fun `a switch during the hop aborts the call without running it`() = runBlocking {
         var ran = false
         val result = repository().pinnedToActiveWallet(
