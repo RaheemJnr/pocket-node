@@ -7,6 +7,18 @@ import com.rjnr.pocketnode.core.crypto.EntropySource
 import com.rjnr.pocketnode.core.crypto.toHexStringNoPrefix
 import com.rjnr.pocketnode.core.log.Logger
 
+/** Why [PinPolicy.verifyResult] did or did not accept a PIN. */
+enum class PinVerifyResult {
+    MATCH,
+    MISMATCH,
+    LOCKED_OUT,
+    NO_PIN,
+    UNKNOWN_KDF,
+
+    /** A hash is stored but its salt could not be read. Nothing was compared or written. */
+    STORE_UNREADABLE,
+}
+
 /**
  * The app-PIN hashing, verification and lockout schedule, shared by Android and iOS.
  *
@@ -51,17 +63,33 @@ class PinPolicy(
      * Stores a fresh PIN and clears every trace of the previous failure state.
      *
      * @param pinBytes the PIN as UTF-8 digits. Not retained and not copied.
+     * @param allowMint false when a PIN is known to be stored (a change): the call then
+     *   never creates a salt and returns false instead of writing anything.
      */
-    fun setPin(pinBytes: ByteArray) {
+    fun setPin(pinBytes: ByteArray, allowMint: Boolean = true): Boolean {
         require(pinBytes.size == PIN_LENGTH && pinBytes.all { it in ASCII_ZERO..ASCII_NINE }) {
             "PIN must be exactly $PIN_LENGTH digits"
         }
-        val hash = hashPinArgon2id(pinBytes)
+        // A salt is created only for a first PIN. With a hash already stored, a
+        // salt that reads back as missing is an unreadable store, not an empty
+        // one: minting a new salt would orphan the stored hash for good.
+        val salt = store.getSalt() ?: run {
+            // `allowMint = false` is for replacing a PIN that is known to exist:
+            // a hash read that failed reads as "no hash", which must not be
+            // mistaken for a first PIN.
+            if (!allowMint || store.getPinHash() != null) {
+                logger.w(TAG, "PIN hash present but its salt is unreadable, refusing to set a PIN")
+                return false
+            }
+            mintSalt()
+        }
+        val hash = hashPinArgon2id(pinBytes, salt)
         store.update {
             pinHash(hash)
             kdfVersion(KDF_VERSION_ARGON2ID)
             clearFailureState()
         }
+        return true
     }
 
     /**
@@ -71,20 +99,33 @@ class PinPolicy(
      * KDF version. A match resets the failure counter; a mismatch records a
      * failure and may start the next lockout.
      */
-    fun verify(pinBytes: ByteArray): Boolean {
-        if (isLockedOut()) return false
-        if (!hasPin()) return false
+    fun verify(pinBytes: ByteArray): Boolean = verifyResult(pinBytes) == PinVerifyResult.MATCH
 
-        val storedHash = store.getPinHash() ?: return false
+    /**
+     * [verify] with the reason for a false. [PinVerifyResult.STORE_UNREADABLE] means a PIN hash
+     * is stored but its salt could not be read: nothing was compared, nothing was
+     * written, and no attempt was counted, so the caller can simply retry.
+     */
+    fun verifyResult(pinBytes: ByteArray): PinVerifyResult {
+        if (isLockedOut()) return PinVerifyResult.LOCKED_OUT
+        if (!hasPin()) return PinVerifyResult.NO_PIN
+
+        val storedHash = store.getPinHash() ?: return PinVerifyResult.NO_PIN
         // A store written before the version key existed is Blake2b by definition.
         val kdfVersion = store.getKdfVersion() ?: KDF_VERSION_LEGACY_BLAKE2B
+        // The hash exists, so the salt must too. Never mint one here: that would
+        // overwrite the salt the stored hash was derived from.
+        val salt = store.getSalt() ?: run {
+            logger.w(TAG, "PIN hash present but its salt is unreadable, not verifying")
+            return PinVerifyResult.STORE_UNREADABLE
+        }
 
         val matches = when (kdfVersion) {
-            KDF_VERSION_ARGON2ID -> hashesMatch(hashPinArgon2id(pinBytes), storedHash)
-            KDF_VERSION_LEGACY_BLAKE2B -> hashesMatch(hashPinBlake2b(pinBytes), storedHash)
+            KDF_VERSION_ARGON2ID -> hashesMatch(hashPinArgon2id(pinBytes, salt), storedHash)
+            KDF_VERSION_LEGACY_BLAKE2B -> hashesMatch(hashPinBlake2b(pinBytes, salt), storedHash)
             else -> {
                 logger.e(TAG, "Unknown KDF version $kdfVersion, refusing to verify")
-                return false
+                return PinVerifyResult.UNKNOWN_KDF
             }
         }
 
@@ -95,7 +136,7 @@ class PinPolicy(
                 // will use Argon2id. Failure here is non-fatal, we still
                 // accepted the PIN, the migration retries on the next entry.
                 runCatching {
-                    val newHash = hashPinArgon2id(pinBytes)
+                    val newHash = hashPinArgon2id(pinBytes, salt)
                     store.update {
                         pinHash(newHash)
                         kdfVersion(KDF_VERSION_ARGON2ID)
@@ -106,14 +147,29 @@ class PinPolicy(
                 }
             }
             onSuccessfulPin()
-            true
+            PinVerifyResult.MATCH
         } else {
             recordFailedAttempt()
-            false
+            PinVerifyResult.MISMATCH
         }
     }
 
     fun hasPin(): Boolean = store.getPinHash() != null
+
+    /**
+     * Whether [pinBytes] matches the stored hash and salt, read now, without counting an
+     * attempt, resetting a counter, migrating or writing anything. Null when the hash, the
+     * salt or the KDF version cannot be used. For confirming a write landed.
+     */
+    fun matchesStored(pinBytes: ByteArray): Boolean? {
+        val hash = store.getPinHash() ?: return null
+        val salt = store.getSalt() ?: return null
+        return when (store.getKdfVersion() ?: KDF_VERSION_LEGACY_BLAKE2B) {
+            KDF_VERSION_ARGON2ID -> hashesMatch(hashPinArgon2id(pinBytes, salt), hash)
+            KDF_VERSION_LEGACY_BLAKE2B -> hashesMatch(hashPinBlake2b(pinBytes, salt), hash)
+            else -> null
+        }
+    }
 
     /**
      * Clears the PIN, its salt, its KDF version and all failure state.
@@ -216,8 +272,7 @@ class PinPolicy(
     private fun hashesMatch(computed: String, stored: String): Boolean =
         constantTimeEquals(computed.encodeToByteArray(), stored.encodeToByteArray())
 
-    private fun hashPinArgon2id(pinBytes: ByteArray): String {
-        val salt = getOrCreateSalt()
+    private fun hashPinArgon2id(pinBytes: ByteArray, salt: ByteArray): String {
         val output = Argon2id.hash(
             password = pinBytes,
             salt = salt,
@@ -228,8 +283,7 @@ class PinPolicy(
         return output.toHexStringNoPrefix().also { output.fill(0) }
     }
 
-    private fun hashPinBlake2b(pinBytes: ByteArray): String {
-        val salt = getOrCreateSalt()
+    private fun hashPinBlake2b(pinBytes: ByteArray, salt: ByteArray): String {
         // Streamed rather than hashing `salt + pinBytes`, which would leave a
         // second copy of the PIN on the heap. BLAKE2b's incremental update is
         // bit-identical to the one-shot digest of the concatenation, so hashes
@@ -238,8 +292,8 @@ class PinPolicy(
         return digest.toHexStringNoPrefix().also { digest.fill(0) }
     }
 
-    private fun getOrCreateSalt(): ByteArray {
-        store.getSalt()?.let { return it }
+    /** Only for a first PIN: callers check that no hash is stored. */
+    private fun mintSalt(): ByteArray {
         val fresh = entropy.nextBytes(SALT_SIZE)
         store.update { salt(fresh) }
         return fresh

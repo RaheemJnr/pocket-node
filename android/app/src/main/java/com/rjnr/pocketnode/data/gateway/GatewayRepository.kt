@@ -1028,27 +1028,27 @@ class GatewayRepository @Inject constructor(
 
     /** @see GapLimitGateway.getGapLimitStatus */
     suspend fun getGapLimitStatus(): GapLimitStatus =
-        gapLimitGateway.getGapLimitStatus(gapLimitContext())
+        withContext(Dispatchers.IO) { gapLimitGateway.getGapLimitStatus(gapLimitContext()) }
 
     /** @see GapLimitGateway.runGapLimitScan */
     suspend fun runGapLimitScan(): Result<Int> =
-        gapLimitGateway.runGapLimitScan(gapLimitContext())
+        withContext(Dispatchers.IO) { gapLimitGateway.runGapLimitScan(gapLimitContext()) }
 
     /** @see GapLimitGateway.runGapLimitScan */
     suspend fun runGapLimitScan(words: List<String>): Result<Int> =
-        gapLimitGateway.runGapLimitScan(gapLimitContext(), words)
+        withContext(Dispatchers.IO) { gapLimitGateway.runGapLimitScan(gapLimitContext(), words) }
 
     /** @see GapLimitGateway.prepareGapLimitSweep */
     suspend fun prepareGapLimitSweep(): Result<GapLimitSweepPreview> =
-        gapLimitGateway.prepareGapLimitSweep(gapLimitContext())
+        withContext(Dispatchers.IO) { gapLimitGateway.prepareGapLimitSweep(gapLimitContext()) }
 
     /** @see GapLimitGateway.sweepGapLimitFunds */
     suspend fun sweepGapLimitFunds(): Result<String> =
-        gapLimitGateway.sweepGapLimitFunds(gapLimitContext())
+        withContext(Dispatchers.IO) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext()) }
 
     /** @see GapLimitGateway.sweepGapLimitFunds */
     suspend fun sweepGapLimitFunds(words: List<String>): Result<String> =
-        gapLimitGateway.sweepGapLimitFunds(gapLimitContext(), words)
+        withContext(Dispatchers.IO) { gapLimitGateway.sweepGapLimitFunds(gapLimitContext(), words) }
 
 
     private val balanceRefreshMutex = Mutex()
@@ -1472,43 +1472,43 @@ class GatewayRepository @Inject constructor(
 
     /** @see DaoGateway.getDaoDeposits */
     suspend fun getDaoDeposits(): Result<List<DaoDeposit>> =
-        daoGateway.getDaoDeposits(daoContext())
+        withContext(Dispatchers.IO) { daoGateway.getDaoDeposits(daoContext()) }
 
     /** @see DaoGateway.getInFlightWithdrawOutPoints */
     suspend fun getInFlightWithdrawOutPoints(): List<OutPoint> =
-        daoGateway.getInFlightWithdrawOutPoints(daoContext())
+        withContext(Dispatchers.IO) { daoGateway.getInFlightWithdrawOutPoints(daoContext()) }
 
     /** @see DaoGateway.rescanForOlderDaoDeposits */
     suspend fun rescanForOlderDaoDeposits(): Result<Long> =
-        daoGateway.rescanForOlderDaoDeposits(daoContext())
+        withContext(Dispatchers.IO) { daoGateway.rescanForOlderDaoDeposits(daoContext()) }
 
     /** @see DaoGateway.depositToDao */
     suspend fun depositToDao(amountShannons: Long): Result<String> =
-        daoGateway.depositToDao(daoContext(), amountShannons)
+        withContext(Dispatchers.IO) { daoGateway.depositToDao(daoContext(), amountShannons) }
 
     /** @see DaoGateway.depositToDao */
     suspend fun depositToDao(amountShannons: Long, privateKey: ByteArray): Result<String> =
-        daoGateway.depositToDao(daoContext(), amountShannons, privateKey)
+        withContext(Dispatchers.IO) { daoGateway.depositToDao(daoContext(), amountShannons, privateKey) }
 
     /** @see DaoGateway.withdrawFromDao */
     suspend fun withdrawFromDao(depositOutPoint: OutPoint): Result<String> =
-        daoGateway.withdrawFromDao(daoContext(), depositOutPoint)
+        withContext(Dispatchers.IO) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint) }
 
     /** @see DaoGateway.withdrawFromDao */
     suspend fun withdrawFromDao(depositOutPoint: OutPoint, privateKey: ByteArray): Result<String> =
-        daoGateway.withdrawFromDao(daoContext(), depositOutPoint, privateKey)
+        withContext(Dispatchers.IO) { daoGateway.withdrawFromDao(daoContext(), depositOutPoint, privateKey) }
 
     /** @see DaoGateway.unlockPreflight */
     suspend fun unlockPreflight(withdrawingOutPoint: OutPoint): Result<Unit> =
-        daoGateway.unlockPreflight(daoContext(), withdrawingOutPoint)
+        withContext(Dispatchers.IO) { daoGateway.unlockPreflight(daoContext(), withdrawingOutPoint) }
 
     /** @see DaoGateway.unlockDao */
     suspend fun unlockDao(withdrawingOutPoint: OutPoint, selected: DaoDeposit? = null): Result<String> =
-        daoGateway.unlockDao(daoContext(), withdrawingOutPoint, selected)
+        withContext(Dispatchers.IO) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, selected) }
 
     /** @see DaoGateway.unlockDao */
     suspend fun unlockDao(withdrawingOutPoint: OutPoint, privateKey: ByteArray, selected: DaoDeposit? = null): Result<String> =
-        daoGateway.unlockDao(daoContext(), withdrawingOutPoint, privateKey, selected)
+        withContext(Dispatchers.IO) { daoGateway.unlockDao(daoContext(), withdrawingOutPoint, privateKey, selected) }
 
 
     // Sync registration + BALANCED filter delegated to [SyncCoordinator] (#106).

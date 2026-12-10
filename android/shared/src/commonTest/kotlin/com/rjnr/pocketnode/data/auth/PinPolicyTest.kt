@@ -424,6 +424,86 @@ class PinPolicyTest {
         override fun nextBytes(n: Int): ByteArray = ByteArray(n) { (it * 7 + 11).toByte() }
     }
 
+    // -- salt reads that fail while a hash exists --
+
+    @Test
+    fun anUnreadableSaltWithAHashPresentIsNotVerifiedCountedOrWritten() {
+        val policy = policyWithFreshStore()
+        policy.setPin(pin)
+        val savedSalt = store.saltBytes
+        val hashBefore = store.hash
+        store.saltBytes = null // one transient failed read
+
+        assertEquals(PinVerifyResult.STORE_UNREADABLE, policy.verifyResult(pin))
+        assertEquals(PinVerifyResult.STORE_UNREADABLE, policy.verifyResult(wrongPin))
+
+        assertNull(store.saltBytes, "no salt was minted")
+        assertEquals(hashBefore, store.hash)
+        assertEquals(0, store.attempts, "no attempt was counted")
+        assertNull(store.lockout)
+
+        store.saltBytes = savedSalt // the read works again
+        assertTrue(policy.verify(pin), "the old PIN still verifies")
+    }
+
+    @Test
+    fun anUnreadableSaltRefusesSetPinWithoutWriting() {
+        val policy = policyWithFreshStore()
+        policy.setPin(pin)
+        val savedSalt = store.saltBytes
+        val hashBefore = store.hash
+        store.saltBytes = null
+
+        assertFalse(policy.setPin("654321".encodeToByteArray()))
+
+        assertNull(store.saltBytes)
+        assertEquals(hashBefore, store.hash)
+        store.saltBytes = savedSalt
+        assertTrue(policy.verify(pin))
+    }
+
+    @Test
+    fun setPinWithoutMintRefusesAnUnreadableSaltEvenWhenTheHashReadsAsMissing() {
+        val policy = policyWithFreshStore()
+        policy.setPin(pin)
+        store.saltBytes = null
+        store.hash = null // a failed hash read looks like this
+
+        assertFalse(policy.setPin("654321".encodeToByteArray(), allowMint = false))
+        assertNull(store.saltBytes, "no salt was minted")
+        assertNull(store.hash, "nothing was written")
+    }
+
+    @Test
+    fun matchesStoredChecksWithoutCountingOrWriting() {
+        val policy = policyWithFreshStore()
+        policy.setPin(pin)
+        store.attempts = 2
+        assertEquals(true, policy.matchesStored(pin))
+        assertEquals(false, policy.matchesStored(wrongPin))
+        assertEquals(2, store.attempts, "no attempt counted or reset")
+        store.saltBytes = null
+        assertNull(policy.matchesStored(pin))
+    }
+
+    @Test
+    fun theFirstPinStillCreatesASalt() {
+        val policy = policyWithFreshStore()
+        assertTrue(policy.setPin(pin))
+        assertEquals(PinPolicy.SALT_SIZE, store.saltBytes?.size)
+        assertTrue(policy.verify(pin))
+    }
+
+    @Test
+    fun anUnreadableSaltOnALegacyHashIsNotMintedOver() {
+        val policy = policyWithFreshStore()
+        policy.setPin(pin)
+        store.kdf = null // looks like a pre-version-key store
+        store.saltBytes = null
+        assertEquals(PinVerifyResult.STORE_UNREADABLE, policy.verifyResult(pin))
+        assertNull(store.saltBytes)
+    }
+
     /** In-memory [PinStore] that can be made to fail one write. */
     private class FakePinStore : PinStore {
         // Named apart from the interface getters: `var pinHash` would generate a

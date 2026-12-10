@@ -22,6 +22,7 @@ import com.rjnr.pocketnode.data.gateway.models.TransactionStatusResponse
 import com.rjnr.pocketnode.data.gateway.models.TransactionsResponse
 import com.rjnr.pocketnode.data.storage.BalanceCache
 import com.rjnr.pocketnode.data.storage.HeaderCache
+import com.rjnr.pocketnode.data.storage.KnownBlockRow
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
@@ -210,9 +211,9 @@ class LedgerReader(
                 // is exactly what the earliest-block rewind wants (the old
                 // desc-order page could miss the true earliest on >100-tx
                 // wallets).
-                val ascTxJson = lightClient.getTransactions(
-                    json.encodeToString(searchKey), "asc", 100, null
-                )
+                val ascTxJson = withContext(queryContext) {
+                    lightClient.getTransactions(json.encodeToString(searchKey), "asc", 100, null)
+                }
                 if (ascTxJson != null) {
                     val txPag = json.decodeFromString<JniPagination<JniTxWithCell>>(ascTxJson)
                     if (shouldAttemptZeroCellRescan(
@@ -424,8 +425,10 @@ class LedgerReader(
         // Walk every page THEN collect — see TransactionWalk.kt. Single-page
         // reads here are the #386/#388 bug (yanli's 100-item boundary).
         val walk = walkAllPages(pageLimit = 100, maxPages = MAX_TX_PAGES) { cursor ->
-            lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)
-                ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
+            withContext(queryContext) {
+                lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)
+                    ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
+            }
         }
         if (walk.hitCap) {
             logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete")
@@ -536,6 +539,19 @@ class LedgerReader(
          * the gap-limit sweep does not exist on iOS; iOS leaves the default.
          */
         sweepFeeShannons: (txHash: String) -> Long? = { null },
+    ): Result<TransactionsResponse> = withContext(queryContext) {
+        getTransactionsOnQueryContext(activeScript, activeWalletId, network, limit, sweepFeeShannons)
+    }
+
+    // Runs only inside withContext(queryContext) (see getTransactions): the
+    // history walk, getTransaction, getHeader and fetchHeader below are blocking
+    // native reads that must never run on a ViewModel's Main dispatcher (#189).
+    private suspend fun getTransactionsOnQueryContext(
+        activeScript: Script?,
+        activeWalletId: String,
+        network: NetworkType,
+        limit: Int,
+        sweepFeeShannons: (txHash: String) -> Long?,
     ): Result<TransactionsResponse> = runCatching {
         val myScript = activeScript ?: throw Exception("No wallet")
         val searchKey = JniSearchKey(script = myScript)
@@ -613,6 +629,18 @@ class LedgerReader(
                 ?.number?.removePrefix("0x")?.toLongOrNull(16)
         }.getOrNull() ?: 0L
 
+        // #189: transactions whose block hash and timestamp are already cached
+        // are not re-fetched with get_transaction on every refresh. A row is
+        // trusted only while its block number matches the interaction's, so a
+        // reorg falls through to a fresh lookup. Confirmations below come from
+        // tip minus block number and never need the fetch.
+        val knownBlocks: Map<String, KnownBlockRow> = runCatching {
+            transactionStore.getKnownBlocks(activeWalletId, network.name).associateBy { it.txHash }
+        }.getOrElse {
+            logger.w(TAG, "getTransactions: known-block lookup failed: ${it.message}")
+            emptyMap()
+        }
+
         val items = groupedTransactions.map { (txHash, cellInteractions) ->
             val firstInteraction = cellInteractions.first()
             val tx = firstInteraction.transaction
@@ -653,7 +681,10 @@ class LedgerReader(
             // header_cache is consulted first; the bridge is only invoked on miss
             // and the result is persisted so the next page-load is free.
             data class HeaderInfo(val timestampHex: String?, val hash: String?)
-            val headerInfo: HeaderInfo = runCatching {
+            val knownBlock = knownBlocks[txHash]?.takeIf { it.blockNumber == firstInteraction.blockNumber }
+            val headerInfo: HeaderInfo = if (knownBlock != null) {
+                HeaderInfo(timestampHex = knownBlock.blockTimestampHex, hash = knownBlock.blockHash)
+            } else runCatching {
                 val txWithStatus = lightClient.getTransaction(txHash)
                     ?.let { json.decodeFromString<JniTransactionWithStatus>(it) }
                 val blockHashFromStatus = txWithStatus?.txStatus?.blockHash
@@ -866,7 +897,10 @@ class LedgerReader(
         TransactionsResponse(mergedItems, null)
     }
 
-    suspend fun getTransactionStatus(txHash: String): Result<TransactionStatusResponse> = runCatching {
+    suspend fun getTransactionStatus(txHash: String): Result<TransactionStatusResponse> =
+        withContext(queryContext) { getTransactionStatusOnQueryContext(txHash) }
+
+    private fun getTransactionStatusOnQueryContext(txHash: String): Result<TransactionStatusResponse> = runCatching {
         logger.d(TAG, "🔍 getTransactionStatus: Checking status for $txHash")
 
         val resJson = lightClient.getTransaction(txHash)

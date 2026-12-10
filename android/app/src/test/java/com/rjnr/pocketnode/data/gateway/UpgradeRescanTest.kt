@@ -29,6 +29,7 @@ import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.After
@@ -393,6 +394,40 @@ class UpgradeRescanTest {
         seedLookup()
         assertEquals(UpgradeScanPlan.FromBlock(18_499_000L), plan())
         assertEquals(18_499_000L, UpgradeRescanFlags(context).planned("w", "TESTNET"))
+    }
+
+    // Public #189: with the production lookup context, the native fetches never
+    // run on the caller, which in the app is the ViewModel's Main thread.
+    @Test fun `lookups never run on the caller thread`() {
+        val main = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "fake-main") }
+        val onMain = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val seen = java.util.concurrent.atomic.AtomicInteger()
+        try {
+            kotlinx.coroutines.runBlocking {
+                seedLookup()
+                fun record(name: String) {
+                    seen.incrementAndGet()
+                    if (Thread.currentThread().name.startsWith("fake-main")) onMain += name
+                }
+                every { light.fetchTransaction(any()) } answers {
+                    record("fetchTransaction")
+                    committed("0xb1")
+                }
+                every { light.fetchHeader(any()) } answers {
+                    record("fetchHeader")
+                    header(18_500_000L)
+                }
+                val production = UpgradeRescanAdvisor(context, db, prefs, light, json)
+                kotlinx.coroutines.withContext(main.asCoroutineDispatcher()) {
+                    assertTrue(Thread.currentThread().name.startsWith("fake-main"))
+                    production.planScan("w", NetworkType.TESTNET)
+                }
+            }
+        } finally {
+            main.shutdownNow()
+        }
+        assertTrue("the guard must exercise the native fetches", seen.get() > 0)
+        assertEquals(emptyList<String>(), onMain.toList())
     }
 
     @Test fun `lookups still being fetched are polled until they resolve`() = runTest {

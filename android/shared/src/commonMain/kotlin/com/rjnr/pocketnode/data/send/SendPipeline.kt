@@ -523,7 +523,7 @@ class SendPipeline(
         // Bridge broadcast — outside the mutex (long-running, no need to serialize).
         val rawResult = try {
             bridgeEntered = true
-            lightClient.sendTransaction(txJson)
+            withContext(queryContext) { lightClient.sendTransaction(txJson) }
         } catch (e: CancellationException) {
             // The bridge may already have accepted the signed transaction. Preserve its exact
             // pending bytes and reservations for reconciliation/retry; never claim it was unsent.
@@ -630,7 +630,7 @@ class SendPipeline(
                     logger.d(TAG, "Skipping post-send partial re-register: wallet still catching up")
                     return@launch
                 }
-                val tipStr = lightClient.getTipHeader()
+                val tipStr = withContext(queryContext) { lightClient.getTipHeader() }
                 if (tipStr != null && senderScript != null) {
                     val tip = json.decodeFromString<JniHeaderView>(tipStr)
                     val tipHeight = tip.number.removePrefix("0x").toLongOrNull(16) ?: 0L

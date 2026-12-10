@@ -54,6 +54,13 @@ interface TransactionDao {
     @Query("SELECT blockNumber FROM transactions WHERE status != 'UNVERIFIED' AND walletId = :walletId AND network = :network")
     suspend fun getBlockNumbers(walletId: String, network: String): List<String>
 
+    @Query(
+        "SELECT txHash, blockNumber, blockHash, blockTimestampHex FROM transactions " +
+            "WHERE walletId = :walletId AND network = :network AND status = 'CONFIRMED' " +
+            "AND blockTimestampHex IS NOT NULL AND blockHash != '0x0' AND blockHash != ''"
+    )
+    suspend fun getKnownBlocks(walletId: String, network: String): List<com.rjnr.pocketnode.data.storage.KnownBlockRow>
+
     @Query("SELECT * FROM transactions WHERE txHash = :txHash")
     suspend fun getByTxHash(txHash: String): TransactionEntity?
 

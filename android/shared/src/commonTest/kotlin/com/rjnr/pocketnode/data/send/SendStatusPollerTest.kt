@@ -38,6 +38,9 @@ class SendStatusPollerTest {
         uiPreferences = FakeUiPreferences(),
         json = Json { ignoreUnknownKeys = true },
         logger = NoopLogger,
+        // Stay on the test dispatcher: getTransactionStatus hops to queryContext (#189), and a real
+        // Default hop would escape runTest virtual time.
+        queryContext = kotlin.coroutines.EmptyCoroutineContext,
     )
 
     private fun pollerOver(

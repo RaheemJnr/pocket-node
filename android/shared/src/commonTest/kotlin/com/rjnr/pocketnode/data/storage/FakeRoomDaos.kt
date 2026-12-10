@@ -45,6 +45,12 @@ class FakeTransactionRoomDao : TransactionRoomDao {
     override suspend fun getBlockNumbers(walletId: String, network: String): List<String> =
         rows.filter { it.walletId == walletId && it.network == network }.map { it.blockNumber }
 
+    override suspend fun getKnownBlocks(walletId: String, network: String): List<KnownBlockRow> =
+        rows.filter {
+            it.walletId == walletId && it.network == network && it.status == "CONFIRMED" &&
+                it.blockTimestampHex != null && it.blockHash != "0x0" && it.blockHash.isNotEmpty()
+        }.map { KnownBlockRow(it.txHash, it.blockNumber, it.blockHash, it.blockTimestampHex!!) }
+
     override suspend fun insert(row: TransactionRow) {
         replace(row)
     }

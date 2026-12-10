@@ -16,6 +16,7 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.WalletKeyReader
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -222,7 +223,7 @@ class RestoreHintExporter @Inject constructor(
         }
 
     private suspend fun readTip(): Pair<Long, String>? = try {
-        lightClient.getTipHeader()?.let { raw ->
+        withContext(kotlinx.coroutines.Dispatchers.IO) { lightClient.getTipHeader() }?.let { raw ->
             val header = json.decodeFromString<JniHeaderView>(raw)
             val number = header.number.removePrefix("0x").toLong(16)
             if (number > 0L) number to header.hash else null

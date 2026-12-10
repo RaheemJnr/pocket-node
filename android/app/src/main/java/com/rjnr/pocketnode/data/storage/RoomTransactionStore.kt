@@ -26,6 +26,9 @@ class RoomTransactionStore @Inject constructor(
     override suspend fun getBlockNumbers(walletId: String, network: String): List<String> =
         dao.getBlockNumbers(walletId, network)
 
+    override suspend fun getKnownBlocks(walletId: String, network: String): List<KnownBlockRow> =
+        dao.getKnownBlocks(walletId, network)
+
     override suspend fun cacheTransactions(
         records: List<TransactionRecord>,
         network: String,

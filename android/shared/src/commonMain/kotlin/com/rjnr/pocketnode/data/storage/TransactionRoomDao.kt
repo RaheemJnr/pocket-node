@@ -56,6 +56,13 @@ interface TransactionRoomDao {
     @Query("SELECT blockNumber FROM transactions WHERE status != 'UNVERIFIED' AND walletId = :walletId AND network = :network")
     suspend fun getBlockNumbers(walletId: String, network: String): List<String>
 
+    @Query(
+        "SELECT txHash, blockNumber, blockHash, blockTimestampHex FROM transactions " +
+            "WHERE walletId = :walletId AND network = :network AND status = 'CONFIRMED' " +
+            "AND blockTimestampHex IS NOT NULL AND blockHash != '0x0' AND blockHash != ''"
+    )
+    suspend fun getKnownBlocks(walletId: String, network: String): List<KnownBlockRow>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(row: TransactionRow)
 
