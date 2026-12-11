@@ -357,6 +357,8 @@ object AppModule {
     @Singleton
     fun provideSubAccountActivityProbe(json: Json): com.rjnr.pocketnode.data.wallet.SubAccountActivityProbe =
         com.rjnr.pocketnode.data.wallet.SubAccountActivityProbe { scriptArgs ->
+            // Blocking JNI read: keep it off the caller's (possibly main) dispatcher.
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 val searchKey = com.rjnr.pocketnode.data.gateway.models.JniSearchKey(
                     script = com.rjnr.pocketnode.data.gateway.models.Script(
@@ -379,6 +381,7 @@ object AppModule {
                         com.rjnr.pocketnode.data.gateway.models.JniTxWithCell>>(raw)
                 page.objects.isNotEmpty()
             }.getOrNull()
+            }
         }
 
     /** #623: live per-script scan cursor from nativeGetScripts; null when unreadable. */

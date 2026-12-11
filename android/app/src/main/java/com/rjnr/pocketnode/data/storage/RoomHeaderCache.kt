@@ -22,6 +22,9 @@ class RoomHeaderCache @Inject constructor(
     override suspend fun get(blockHash: String): JniHeaderView? =
         dao.getByBlockHash(blockHash)?.toJniHeaderView()
 
+    override suspend fun getByNumber(number: String, network: String): JniHeaderView? =
+        dao.getByNumber(number, network)?.toJniHeaderView()
+
     override suspend fun put(header: JniHeaderView, network: String) =
         dao.upsert(HeaderCacheEntity.from(header, network))
 }

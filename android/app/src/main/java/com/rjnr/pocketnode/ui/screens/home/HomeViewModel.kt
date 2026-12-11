@@ -90,6 +90,19 @@ class HomeViewModel @Inject constructor(
     // duplicate JNI/Room round-trip — the second caller bails immediately.
     private val txRefreshMutex = Mutex()
 
+    // #189: while the node reports syncing, the poll ticks every 5 s and each
+    // tick used to re-read the whole history. Since 1.8.8 a wallet spends long
+    // stretches "syncing" (history recovery rescans from block 0), which
+    // doubled the refresh rate against the 10 s synced cadence. Cap the
+    // syncing-branch refresh at the synced cadence. Monotonic clock, and a
+    // trigger that lands inside the window is applied when it ends.
+    private val syncingTxRefresh = TrailingThrottle(
+        intervalMs = SYNCING_TX_REFRESH_MIN_MS,
+        now = { android.os.SystemClock.elapsedRealtime() },
+        scope = viewModelScope,
+        action = { refreshTransactionsOnly(silent = true) },
+    )
+
     // Tracks whether the user has dismissed the stall banner this session.
     // Reset on sync mode change, wallet switch, network switch (each clears
     // the detector and re-opens the banner if the new sync also stalls).
@@ -475,8 +488,13 @@ class HomeViewModel @Inject constructor(
         refresh()
     }
 
+    // One sync-progress collector at a time: checkSyncStatusAndRefresh runs on every
+    // registration or sync-mode change, and each call used to add another collector,
+    // multiplying the refreshes per poll (#189).
+    private val syncProgressJob = ReplaceableJob()
+
     private fun observeSyncProgress() {
-        viewModelScope.launch {
+        syncProgressJob.launch(viewModelScope) {
             repository.syncProgress.collect { progress ->
                 val stallInfo = syncStallDetector.evaluate(
                     syncedBlock = progress.syncedToBlock,
@@ -504,7 +522,7 @@ class HomeViewModel @Inject constructor(
                     // Periodically refresh when synced (the flow emits on each poll)
                     refresh()
                 } else if (progress.isSyncing) {
-                    refreshTransactionsOnly(silent = true)
+                    syncingTxRefresh.trigger()
                 }
             }
         }
@@ -581,10 +599,11 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(walletBalances = balanceMap) }
     }
 
-    private suspend fun refreshTransactionsOnly(silent: Boolean = false) {
+    /** Returns false when skipped because a refresh was already in flight, true when it ran. */
+    private suspend fun refreshTransactionsOnly(silent: Boolean = false): Boolean {
         if (!txRefreshMutex.tryLock()) {
             logger.d(TAG, "refreshTransactionsOnly skipped — already in flight")
-            return
+            return false
         }
         try {
             logger.d(TAG, "Fetching transactions (limit=50)...")
@@ -633,6 +652,7 @@ class HomeViewModel @Inject constructor(
             if (generation == upgradeRescanGeneration && wallet == _uiState.value.walletInfo) {
                 _uiState.update { it.copy(showUpgradeRescanBanner = offer) }
             }
+            return true
         } finally {
             txRefreshMutex.unlock()
         }
@@ -1345,6 +1365,9 @@ class HomeViewModel @Inject constructor(
     }
 
     companion object {
+        /** Minimum gap between syncing-branch history refreshes (the synced poll cadence). */
+        private const val SYNCING_TX_REFRESH_MIN_MS = 10_000L
+
         private const val COACHMARK_GRACE_MS = 2_000L
 
         /**

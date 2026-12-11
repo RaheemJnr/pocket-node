@@ -164,7 +164,8 @@ class PinManager @Inject constructor(
         require(pin.length == PIN_LENGTH && pin.all { it.isDigit() }) {
             "PIN must be exactly $PIN_LENGTH digits"
         }
-        policy.setPin(pin.toByteArray(Charsets.UTF_8))
+        // No hash is stored here (checked above), so the policy never refuses.
+        check(policy.setPin(pin.toByteArray(Charsets.UTF_8))) { "PIN store was unreadable, nothing was saved" }
     }
 
     fun setPinFromChars(pin: CharArray) = walletStorage.readOrWriteFiles {
@@ -172,7 +173,8 @@ class PinManager @Inject constructor(
         require(pin.size == PIN_LENGTH && pin.all { it.isDigit() }) {
             "PIN must be exactly $PIN_LENGTH digits"
         }
-        policy.setPin(charsToUtf8Bytes(pin))
+        // No hash is stored here (checked above), so the policy never refuses.
+        check(policy.setPin(charsToUtf8Bytes(pin))) { "PIN store was unreadable, nothing was saved" }
     }
 
     internal class ChangeAuthorization internal constructor(

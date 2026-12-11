@@ -39,6 +39,15 @@ interface TransactionStore {
     suspend fun getBlockNumbers(walletId: String, network: String): List<String>
 
     /**
+     * Confirmed rows of a wallet that already carry a real block hash and
+     * timestamp, keyed by tx hash. The history read trusts a row only while
+     * its block number still matches the one the light client reports, so a
+     * reorg re-resolves. Default is empty: a store without it just re-fetches.
+     */
+    suspend fun getKnownBlocks(walletId: String, network: String): List<com.rjnr.pocketnode.data.storage.KnownBlockRow> =
+        emptyList()
+
+    /**
      * Upsert a complete history walk. Implementations carry a previously
      * cached fee forward for any record whose own fee could not be resolved.
      */

@@ -123,14 +123,17 @@ actor PinPolicyActor {
         { KotlinLong(longLong: clock()) }
     }
 
-    func setPin(digits: [UInt8]) throws {
+    /// Returns false when the policy refused and wrote nothing: a hash is stored but its
+    /// salt is unreadable. Nothing needs cleaning up after that.
+    func setPin(digits: [UInt8]) throws -> Bool {
         let bytes = KotlinByteArray.from(digits)
         defer { bytes.zeroOut() }
         store.clearFailure()
-        policy.setPin(pinBytes: bytes)
+        let stored = policy.setPin(pinBytes: bytes)
         if let failure = store.takeFailure() {
             throw PinServiceError.storeUnavailable(failure.status)
         }
+        return stored
     }
 
     /// Verifies `digits`, refusing to even hash them if the store cannot record
@@ -316,8 +319,9 @@ final class PinService {
     func setPin(_ pin: String) async throws {
         guard var digits = Self.asciiDigits(pin) else { throw PinServiceError.invalidFormat }
         defer { Self.zero(&digits) }
+        let stored: Bool
         do {
-            try await policy.setPin(digits: digits)
+            stored = try await policy.setPin(digits: digits)
         } catch {
             // Best effort: if this is refused too the hash is still there, and
             // the refresh below is what reports that honestly.
@@ -326,6 +330,9 @@ final class PinService {
             throw error
         }
         await refresh()
+        // The policy refused and wrote nothing (a hash is stored and its salt cannot be
+        // read): there is nothing to clean up, and the stored PIN stays.
+        guard stored else { throw PinServiceError.storeUnavailable(errSecInteractionNotAllowed) }
     }
 
     /// True if `pin` matches. A mismatch records a failure and may start the

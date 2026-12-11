@@ -44,6 +44,10 @@ class InMemoryHeaderCache(
      * data directory), so the scoping the Android table needs is structural
      * here. Keeping the parameter means the seam stays one interface.
      */
+    override suspend fun getByNumber(number: String, network: String): JniHeaderView? = mutex.withLock {
+        entries.values.lastOrNull { it.number == number }
+    }
+
     override suspend fun put(header: JniHeaderView, network: String) {
         val key = header.hash
         if (key.isBlank()) return

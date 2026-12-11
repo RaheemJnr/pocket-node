@@ -78,5 +78,16 @@ data class TransactionRow(
     }
 }
 
+/**
+ * A confirmed transaction whose block hash and timestamp are already cached
+ * (#189). Lets the history read skip `get_transaction` for it.
+ */
+data class KnownBlockRow(
+    val txHash: String,
+    val blockNumber: String,
+    val blockHash: String,
+    val blockTimestampHex: String,
+)
+
 /** One row of [TransactionRoomDao.getKnownFees]. */
 data class TxFeeRow(val txHash: String, val feeShannons: Long)

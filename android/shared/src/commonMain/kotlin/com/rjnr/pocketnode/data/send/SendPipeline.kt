@@ -522,8 +522,13 @@ class SendPipeline(
         currentCoroutineContext().ensureActive()
         // Bridge broadcast — outside the mutex (long-running, no need to serialize).
         val rawResult = try {
-            bridgeEntered = true
-            lightClient.sendTransaction(txJson)
+            // Marked inside the dispatched block, right before the native call: a cancellation
+            // that lands while the dispatch is still queued skips the block, and then nothing
+            // was sent, so the unsent cleanup below must still run.
+            withContext(queryContext) {
+                bridgeEntered = true
+                lightClient.sendTransaction(txJson)
+            }
         } catch (e: CancellationException) {
             // The bridge may already have accepted the signed transaction. Preserve its exact
             // pending bytes and reservations for reconciliation/retry; never claim it was unsent.
@@ -630,7 +635,7 @@ class SendPipeline(
                     logger.d(TAG, "Skipping post-send partial re-register: wallet still catching up")
                     return@launch
                 }
-                val tipStr = lightClient.getTipHeader()
+                val tipStr = withContext(queryContext) { lightClient.getTipHeader() }
                 if (tipStr != null && senderScript != null) {
                     val tip = json.decodeFromString<JniHeaderView>(tipStr)
                     val tipHeight = tip.number.removePrefix("0x").toLongOrNull(16) ?: 0L
