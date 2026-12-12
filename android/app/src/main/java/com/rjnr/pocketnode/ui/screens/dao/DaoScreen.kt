@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.data.auth.AuthMethod
 import com.rjnr.pocketnode.data.gateway.models.DaoAction
 import androidx.compose.ui.res.stringResource
@@ -491,7 +492,7 @@ private fun DaoOverviewCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "${formatCkb(availableBalance)} CKB",
+                    text = "${formatCkbBalanceNeverUp(availableBalance)} CKB",
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface

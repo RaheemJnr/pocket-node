@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.sp
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.gateway.models.DaoConstants
 import com.rjnr.pocketnode.core.format.ckbToShannons
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.core.format.formatCkbTrimmed
 import com.rjnr.pocketnode.util.sanitizeAmount
 
@@ -66,7 +67,7 @@ fun DepositBottomSheet(
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = "Available: ${formatCkb(maxDepositable)} CKB",
+                text = "Available: ${formatCkbBalanceNeverUp(maxDepositable)} CKB",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -262,9 +263,4 @@ fun DepositBottomSheet(
             }
         }
     }
-}
-
-private fun formatCkb(shannons: Long): String {
-    val ckb = shannons / 100_000_000.0
-    return String.format("%.2f", ckb)
 }

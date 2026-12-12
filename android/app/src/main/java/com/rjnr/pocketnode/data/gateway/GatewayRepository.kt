@@ -395,11 +395,26 @@ class GatewayRepository @Inject constructor(
         }
 
         // Emit cached data immediately
-        cacheManager.getCachedBalance(currentNetwork.name, walletId = activeWalletId)?.let { cached ->
-            recoveryLifetime.ifCurrent(balanceRevision) {
-                if (balanceCacheUsable && activeWalletId == wallet.walletId) {
-                    publishBalance(cached, wallet.walletId, currentNetwork, live = false)
-                }
+        paintSavedBalance(wallet.walletId, currentNetwork, balanceRevision)
+    }
+
+    /**
+     * Shows the saved balance for [walletId] on [network] as a non-live value
+     * (#638), without waiting for the node or the verification handoff. Never
+     * replaces a balance already on screen for that wallet, and is dropped if
+     * the wallet or network changed, a cache reset ran, or the verification
+     * revision moved while it was read (a handoff may be deleting it).
+     */
+    private suspend fun paintSavedBalance(
+        walletId: String,
+        network: NetworkType,
+        revision: Long = recoveryLifetime.currentRevision(),
+    ) {
+        val cached = cacheManager.getCachedBalanceForDisplay(network.name, walletId) ?: return
+        recoveryLifetime.ifCurrent(revision) {
+            if (balanceCacheUsable && activeWalletId == walletId && currentNetwork == network &&
+                balanceOwner != walletId to network) {
+                publishBalance(cached, walletId, network, live = false)
             }
         }
     }
@@ -490,6 +505,9 @@ class GatewayRepository @Inject constructor(
             }
             cellCountReadinessTracker.activate(activeWalletId, currentNetwork, info)
             _walletInfo.value = info
+            // #638: paint the saved balance now instead of "Balance unavailable"
+            // until the node is up. Display only, scoped to this wallet+network.
+            paintSavedBalance(activeWalletId, currentNetwork)
             info
         } else {
             throw Exception("No wallet found")

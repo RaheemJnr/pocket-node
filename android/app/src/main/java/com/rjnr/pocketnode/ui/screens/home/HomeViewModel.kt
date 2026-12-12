@@ -1,6 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.home
 
 import androidx.fragment.app.FragmentActivity
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -278,6 +279,7 @@ class HomeViewModel @Inject constructor(
                     val fiat = if (price != null) formatFiat(ckb, price) else null
                     current.copy(
                         balanceCkb = ckb,
+                        balanceShannons = balance?.capacityAsLong() ?: 0L,
                         hasBalance = balance != null,
                         fiatBalance = fiat ?: current.fiatBalance
                     )
@@ -589,8 +591,7 @@ class HomeViewModel @Inject constructor(
             try {
                 val cached = cacheManager.getCachedBalance(networkName, walletId = wallet.walletId)
                 if (cached != null) {
-                    val ckb = cached.capacityAsCkb()
-                    balanceMap[wallet.walletId] = String.format(Locale.US, "%,.2f CKB", ckb)
+                    balanceMap[wallet.walletId] = "${formatCkbBalanceNeverUp(cached.capacityAsLong())} CKB"
                 }
             } catch (e: Exception) {
                 logger.w(TAG, "Failed to get cached balance for ${wallet.walletId}", e)
@@ -918,6 +919,7 @@ class HomeViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     balanceCkb = 0.0,
+                    balanceShannons = 0L,
                     hasBalance = false,
                     fiatBalance = null,
                     ckbUsdPrice = null,
@@ -1411,6 +1413,7 @@ data class HomeUiState(
     val walletInfo: WalletInfo? = null,
     val address: String = "",
     val balanceCkb: Double = 0.0,
+    val balanceShannons: Long = 0L,
     val fiatBalance: String? = null,
     val ckbUsdPrice: Double? = null,
     // #531: mirrors WalletPreferences.priceServiceEnabledFlow so the balance

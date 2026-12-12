@@ -55,6 +55,31 @@ class VerificationCacheGate @Inject constructor(
     @Synchronized
     fun currentRevision(): Long = revision
 
+    /**
+     * Whether the saved chain-derived figures for [network] may be PAINTED
+     * (never used for a send) before the native handshake has run (#638).
+     *
+     * The cache is dropped only when the native store's verification
+     * generation differs from the one this app last applied, and that is
+     * learnt only after the node starts. A network that was applied by an
+     * earlier run and has its recovery epoch recorded under the same
+     * generation has no handoff owed unless the store was set aside since,
+     * and then [DaoRecoveryLifetime.cacheReset] still clears the display. A
+     * network never verified (first launch after an upgrade from a build
+     * without the epoch, a fresh store) answers false: its saved figure is
+     * exactly the one the handoff exists to hide.
+     */
+    suspend fun isCachePaintSafe(network: String): Boolean {
+        val appliedGeneration = applied.getString(network, null) ?: return false
+        return try {
+            database.historyRecovery().generation(network) == appliedGeneration
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     suspend fun close() = state.withLock {
         recoveryLifetime.invalidate()
         synchronized(this) {

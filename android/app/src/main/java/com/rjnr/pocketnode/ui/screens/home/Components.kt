@@ -58,11 +58,12 @@ import com.rjnr.pocketnode.ui.transaction.TxDisplayState
 import com.rjnr.pocketnode.ui.transaction.statusColors
 import com.rjnr.pocketnode.ui.util.uaTestTag
 import com.rjnr.pocketnode.util.formatBlockTimestamp
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import java.util.Locale
 
 @Composable
 fun WalletBalanceCard(
-    balanceCkb: Double,
+    balanceShannons: Long,
     hasBalance: Boolean = true,
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
@@ -108,7 +109,7 @@ fun WalletBalanceCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (isBalanceHidden) "••••••" else if (!hasBalance) "Balance unavailable" else String.format(Locale.US, "%,.2f CKB", balanceCkb),
+                text = if (isBalanceHidden) "••••••" else if (!hasBalance) "Balance unavailable" else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
@@ -522,7 +523,7 @@ fun TransactionItems(
 @Composable
 private fun WalletBalanceCardPreview() {
     WalletBalanceCard(
-        balanceCkb = 1234.56,
+        balanceShannons = 123_456_000_000L,
         fiatBalance = "$123,456.78",
         address = "ckb1234567890abcdef",
         peerCount = 4,

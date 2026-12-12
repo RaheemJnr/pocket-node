@@ -19,7 +19,6 @@ import com.rjnr.pocketnode.data.gateway.SyncProgress
 import com.rjnr.pocketnode.data.gateway.VerificationCacheGate
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
-import com.rjnr.pocketnode.data.gateway.readyVerificationGate
 import com.rjnr.pocketnode.data.storage.RoomBalanceCache
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -64,6 +63,10 @@ class GatewayRepositoryRecoveryLifetimeTest {
     @Volatile private var gateLifecycle = 0L
     /** Runs after each balance cache write; a test can invalidate coverage here. */
     private var afterBalanceWrite: () -> Unit = {}
+    /** #638: the verification handshake has not run yet when false. */
+    @Volatile private var gateReady = true
+    /** #638: whether the gate allows painting the saved figure before it is ready. */
+    @Volatile private var paintSafe = true
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val script = Script(
         codeHash = Script.SECP256K1_CODE_HASH,
@@ -100,7 +103,14 @@ class GatewayRepositoryRecoveryLifetimeTest {
                 afterBalanceWrite()
             }
         }
-        cacheManager = CacheManager(db.transactionDao(), hooked, NoopLogger, readyVerificationGate { gateLifecycle })
+        val gate = mockk<VerificationCacheGate>(relaxed = true) {
+            every { isReady(any()) } answers { gateReady }
+            every { currentRevision() } returns 0L
+            every { lifecycleRevision() } answers { gateLifecycle }
+            every { readyNetworks } returns MutableStateFlow(setOf("MAINNET", "TESTNET"))
+            coEvery { isCachePaintSafe(any()) } answers { paintSafe }
+        }
+        cacheManager = CacheManager(db.transactionDao(), hooked, NoopLogger, gate)
     }
 
     @After
@@ -191,6 +201,48 @@ class GatewayRepositoryRecoveryLifetimeTest {
         runBlocking { repository.refreshBalance(testnetAddress) }
         assertTrue("A live read replaces it", repository.balanceIsLive.value)
         assertEquals("The live value (no cells) replaces the saved one", "0x0", repository.balance.value?.capacity)
+    }
+
+    @Test
+    fun `before the handshake is ready a verified network paints its saved balance`() {
+        val repository = provided(online = false)
+        gateReady = false
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+        assertFalse("Saved balance is never live", repository.balanceIsLive.value)
+    }
+
+    @Test
+    fun `before the handshake an unverified network paints nothing`() {
+        val repository = provided(online = false)
+        gateReady = false
+        paintSafe = false
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertNull("The figure a handoff would hide stays hidden", repository.balance.value)
+    }
+
+    @Test
+    fun `a pre-ready painted balance is dropped when a handoff resets the cache`() {
+        val repository = provided(online = false)
+        gateReady = false
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+        lifetime.cacheReset("TESTNET")
+        assertNull(repository.balance.value)
+    }
+
+    @Test
+    fun `a pre-ready painted balance is scoped to the wallet`() {
+        val repository = provided(online = false)
+        gateReady = false
+        val other = wallet.copy(walletId = "B", name = "B", isActive = false)
+        runBlocking { db.walletDao().insert(other) }
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(other) }
+        assertNull("B has no saved balance; A's must not show", repository.balance.value)
     }
 
     @Test

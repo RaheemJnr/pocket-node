@@ -90,6 +90,26 @@ fun formatCkbBalance(
 )
 
 /**
+ * A balance as the wallet shows it: [formatCkbBalance], but FLOORED to the
+ * hundredth instead of rounded half up, so a displayed balance is never more
+ * than the wallet holds (9,899.99999 CKB reads `9,899.99`, not `9,900.00`).
+ * Only for balances; amounts, fees and transaction values keep their exact
+ * formatting.
+ */
+fun formatCkbBalanceNeverUp(
+    shannons: Long,
+    groupSeparator: String = ",",
+    decimalSeparator: String = ".",
+): String {
+    val hundredth = 1_000_000L
+    // Floor (not truncate) so a negative figure also moves away from zero;
+    // clamped so flooring Long.MIN_VALUE cannot overflow.
+    val safe = maxOf(shannons, Long.MIN_VALUE + hundredth)
+    val floored = safe - (((safe % hundredth) + hundredth) % hundredth)
+    return formatCkbBalance(floored, groupSeparator, decimalSeparator)
+}
+
+/**
  * An amount as the send review sheet shows it: grouped thousands and between
  * two and eight fraction digits, e.g. `6_100_000_000` -> `"61.00"` and
  * `1_000` -> `"0.00001"`.

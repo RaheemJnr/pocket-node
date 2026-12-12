@@ -377,8 +377,12 @@ class SendViewModel @Inject constructor(
         _uiState.update { it.copy(bulkUnlocked = uiPreferences.isBulkSendUnlocked()) }
 
         viewModelScope.launch {
-            repository.balance.collect { balance ->
-                _uiState.update { it.copy(availableBalance = balance?.capacityAsLong() ?: 0L) }
+            // #638: Home may paint a saved balance; Send only ever sees a live
+            // reading, so a cached figure never validates or enables a send.
+            combine(repository.balance, repository.balanceIsLive) { balance, live ->
+                if (live) balance?.capacityAsLong() ?: 0L else 0L
+            }.collect { available ->
+                _uiState.update { it.copy(availableBalance = available) }
             }
         }
 

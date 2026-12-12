@@ -92,6 +92,7 @@ class SendSweepWarningTest {
             capacityCkb = "10000",
             asOfBlock = "0x1",
         )
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns balanceFlow
         every { repository.network } returns MutableStateFlow(NetworkType.TESTNET)
         every { repository.walletInfo } returns MutableStateFlow(null)

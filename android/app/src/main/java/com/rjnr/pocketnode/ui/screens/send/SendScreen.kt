@@ -84,6 +84,7 @@ import com.composables.icons.lucide.ScanLine
 import com.composables.icons.lucide.TriangleAlert
 import com.composables.icons.lucide.Users
 import androidx.compose.ui.res.stringResource
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.ui.util.addressFor
 import com.rjnr.pocketnode.ui.util.resolveString
@@ -357,11 +358,7 @@ private fun SendScreenUI(
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    String.format(
-                        Locale.US,
-                        "%,.2f CKB",
-                        uiState.availableBalance / 100_000_000.0
-                    ),
+                    "${formatCkbBalanceNeverUp(uiState.availableBalance)} CKB",
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.Medium,
                     style = MaterialTheme.typography.labelLarge
