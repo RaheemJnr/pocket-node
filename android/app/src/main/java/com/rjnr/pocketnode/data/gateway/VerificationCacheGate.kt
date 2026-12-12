@@ -30,6 +30,19 @@ class VerificationCacheGate @Inject constructor(
     private val syncPreferences: SyncPreferences,
 ) {
     private val upgradeFlags = UpgradeRescanFlags(context)
+    private val filesDir = context.filesDir
+    /**
+     * The verification generation stored in the network's native store file,
+     * read WITHOUT starting the node (#638). It is the same
+     * `pocket_verification.generation` row the node later returns from
+     * `get_verification_epoch`, which is what [reconcile] compares. Null when
+     * the file or row is missing, unreadable or malformed.
+     */
+    internal var storeGenerationReader: suspend (String) -> String? = { network ->
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            readStoreGeneration(java.io.File(filesDir, "data/${network.lowercase()}/store.db"))
+        }
+    }
     private val applied = context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE)
     internal var writeGeneration: suspend (String, String) -> Boolean = { network, generation ->
         applied.edit().putString(network, generation).commit()
@@ -63,20 +76,44 @@ class VerificationCacheGate @Inject constructor(
      * generation differs from the one this app last applied, and that is
      * learnt only after the node starts. A network that was applied by an
      * earlier run and has its recovery epoch recorded under the same
-     * generation has no handoff owed unless the store was set aside since,
-     * and then [DaoRecoveryLifetime.cacheReset] still clears the display. A
+     * generation, AND whose native store file on disk still carries that same
+     * generation ([storeGenerationReader]), has no handoff owed. A store set
+     * aside or replaced since the applied generation, or one whose generation
+     * cannot be read, answers false: its saved figure is exactly the one the
+     * handoff exists to hide, so nothing is painted. The same goes for a
      * network never verified (first launch after an upgrade from a build
-     * without the epoch, a fresh store) answers false: its saved figure is
-     * exactly the one the handoff exists to hide.
+     * without the epoch, a fresh store). The only remaining window is a store
+     * replaced by the node's own init after this check; [DaoRecoveryLifetime.cacheReset]
+     * clears the display then.
      */
     suspend fun isCachePaintSafe(network: String): Boolean {
         val appliedGeneration = applied.getString(network, null) ?: return false
         return try {
-            database.historyRecovery().generation(network) == appliedGeneration
+            // The store on disk must still carry the generation this app last
+            // applied: a store set aside or replaced since (a new generation,
+            // or no readable one) is exactly the case the handoff wipes for.
+            database.historyRecovery().generation(network) == appliedGeneration &&
+                storeGenerationReader(network) == appliedGeneration
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             false
+        }
+    }
+
+    private fun readStoreGeneration(file: java.io.File): String? {
+        if (!file.isFile) return null
+        return try {
+            android.database.sqlite.SQLiteDatabase.openDatabase(
+                file.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
+            ).use { db ->
+                db.rawQuery("SELECT version, generation FROM pocket_verification WHERE id = 1", null).use { c ->
+                    if (!c.moveToFirst() || c.getInt(0) != 1) return null
+                    c.getString(1)?.takeIf { it.length == 32 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
+                }
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 

@@ -78,6 +78,7 @@ class SendSweepWarningTest {
     private val plannedFee = 4_321L
 
     private val balanceFlow = MutableStateFlow<BalanceResponse?>(null)
+    private val liveFlow = MutableStateFlow(true)
 
     @Before
     fun setUp() {
@@ -92,7 +93,8 @@ class SendSweepWarningTest {
             capacityCkb = "10000",
             asOfBlock = "0x1",
         )
-        every { repository.balanceIsLive } returns MutableStateFlow(true)
+        liveFlow.value = true
+        every { repository.balanceIsLive } returns liveFlow
         every { repository.balance } returns balanceFlow
         every { repository.network } returns MutableStateFlow(NetworkType.TESTNET)
         every { repository.walletInfo } returns MutableStateFlow(null)
@@ -205,6 +207,64 @@ class SendSweepWarningTest {
         assertEquals(100 * ckb, review.sweepThresholdShannons)
         // 99 CKB is still more than one minimal cell, so the softened copy applies.
         assertFalse(review.remainingBelowMinCell)
+    }
+
+    // --- #638: a saved (non-live) balance never validates or enables a send ---
+
+    @Test
+    fun `a non-live balance is shown as last known but never validates a send`() =
+        runTest(testDispatcher) {
+            liveFlow.value = false
+            val amount = 100 * ckb
+            planFor(amount)
+            val vm = newViewModel()
+            advanceUntilIdle()
+
+            assertEquals("The saved figure is shown", balanceShannons, vm.uiState.value.lastKnownBalance)
+            assertEquals("Validation sees no spendable balance", 0L, vm.uiState.value.availableBalance)
+            assertFalse(vm.uiState.value.isBalanceLive)
+
+            vm.updateRecipient(recipient)
+            vm.updateAmount(shannonsToCkbInput(amount))
+            vm.sendTransaction()
+            advanceUntilIdle()
+
+            assertNull("No review is built against a saved balance", vm.uiState.value.reviewRequest)
+            coVerify(exactly = 0) { repository.previewTransfer(any(), any()) }
+        }
+
+    @Test
+    fun `Max waits for a live balance`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        val vm = newViewModel()
+        advanceUntilIdle()
+
+        vm.setMaxAmount()
+        advanceUntilIdle()
+
+        assertEquals("", vm.uiState.value.amountCkb)
+        coVerify(exactly = 0) { repository.getCells() }
+    }
+
+    @Test
+    fun `a send is allowed again as soon as the live read lands`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        val amount = 100 * ckb
+        planFor(amount)
+        val vm = newViewModel()
+        advanceUntilIdle()
+        assertEquals(0L, vm.uiState.value.availableBalance)
+
+        liveFlow.value = true
+        advanceUntilIdle()
+        assertEquals(balanceShannons, vm.uiState.value.availableBalance)
+        assertTrue(vm.uiState.value.isBalanceLive)
+
+        vm.updateRecipient(recipient)
+        vm.updateAmount(shannonsToCkbInput(amount))
+        vm.sendTransaction()
+        advanceUntilIdle()
+        assertNotNull(vm.uiState.value.reviewRequest)
     }
 
     @Test

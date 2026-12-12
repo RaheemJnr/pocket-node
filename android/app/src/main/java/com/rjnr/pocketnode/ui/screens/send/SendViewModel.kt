@@ -152,7 +152,12 @@ data class SendUiState(
      */
     val errorDetail: String? = null,
     val txHash: String? = null,
+    /** Live spendable balance only. Validation and the Max button use this, never [lastKnownBalance]. */
     val availableBalance: Long = 0L,
+    /** #638: the last known balance, possibly the saved copy. Display only. */
+    val lastKnownBalance: Long = 0L,
+    /** True once [availableBalance] is a live reading; false while only a saved copy is known. */
+    val isBalanceLive: Boolean = false,
     /** Spendable cell count, fetched on entering bulk mode and when its source changes, for a realistic bulk fee estimate (review item 3). */
     val spendableCellCount: Int = 0,
     val estimatedFee: Long = 0L,
@@ -361,6 +366,7 @@ class SendViewModel @Inject constructor(
     companion object {
         private const val TAG = "SendViewModel"
         private const val BULK_BATCH_SIZE = 25
+        private const val BALANCE_UPDATING_MESSAGE = "Updating balance..."
         private const val POLLING_INTERVAL_MS = 3000L // Poll every 3 seconds
         private const val MAX_POLLING_ATTEMPTS = 120  // Stop after ~6 minutes
         private const val REQUIRED_CONFIRMATIONS = 3  // Consider fully confirmed after 3 confirmations
@@ -377,13 +383,25 @@ class SendViewModel @Inject constructor(
         _uiState.update { it.copy(bulkUnlocked = uiPreferences.isBulkSendUnlocked()) }
 
         viewModelScope.launch {
-            // #638: Home may paint a saved balance; Send only ever sees a live
-            // reading, so a cached figure never validates or enables a send.
+            // #638: Home may paint a saved balance. Send shows it as the last
+            // known figure, but validation, Max and Review use only a live
+            // reading (availableBalance stays 0 until one lands).
             combine(repository.balance, repository.balanceIsLive) { balance, live ->
-                if (live) balance?.capacityAsLong() ?: 0L else 0L
-            }.collect { available ->
-                _uiState.update { it.copy(availableBalance = available) }
+                Triple(balance?.capacityAsLong() ?: 0L, live, balance != null)
+            }.collect { (shannons, live, _) ->
+                _uiState.update {
+                    it.copy(
+                        availableBalance = if (live) shannons else 0L,
+                        lastKnownBalance = shannons,
+                        isBalanceLive = live,
+                    )
+                }
             }
+        }
+        // A saved balance on screen (cold start, backgrounding) must turn live
+        // for Send to work: ask for a live read rather than wait for Home.
+        viewModelScope.launch {
+            if (!repository.balanceIsLive.value) runCatching { repository.refreshBalance() }
         }
 
         // Load other wallets for "My Wallets" shortcut (excludes active wallet)
@@ -568,6 +586,10 @@ class SendViewModel @Inject constructor(
     }
 
     fun setMaxAmount() {
+        if (!_uiState.value.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            return
+        }
         invalidateDraft()
         val request = generation
         val walletId = walletPreferencesActiveId()
@@ -764,6 +786,10 @@ class SendViewModel @Inject constructor(
 
     private fun validateSingleInputs(): Boolean {
         val state = _uiState.value
+        if (!state.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            return false
+        }
         if (state.recipientAddress.isBlank()) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_enter_recipient)) }
             return false
@@ -794,6 +820,10 @@ class SendViewModel @Inject constructor(
     }
 
     private fun validateBulkInputs(): Boolean {
+        if (!_uiState.value.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            return false
+        }
         if (bulkHistoryUnavailable) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Bulk send history must be recovered before sending.")) }
             return false

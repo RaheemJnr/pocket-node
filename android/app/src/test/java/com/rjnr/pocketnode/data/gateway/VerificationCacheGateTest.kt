@@ -350,4 +350,55 @@ class VerificationCacheGateTest {
         assertNull(db.syncProgressDao().get("active", "MAINNET"))
     }
 
+    // --- #638: painting the saved balance before the node starts ---
+
+    private fun gateWithStoreGeneration(onDisk: String?): VerificationCacheGate =
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger)).also { gate ->
+            gate.storeGenerationReader = { onDisk }
+        }
+
+    private suspend fun applyGeneration(network: String, generation: String) {
+        context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE).edit().putString(network, generation).commit()
+        db.historyRecovery().recordEpoch(network, generation)
+    }
+
+    @Test fun `paint is safe when the store on disk still has the applied generation`() = runTest {
+        applyGeneration("MAINNET", "a".repeat(32))
+        assertTrue(gateWithStoreGeneration("a".repeat(32)).isCachePaintSafe("MAINNET"))
+    }
+
+    @Test fun `paint is refused when the store was replaced since the applied generation`() = runTest {
+        applyGeneration("MAINNET", "a".repeat(32))
+        assertFalse(gateWithStoreGeneration("b".repeat(32)).isCachePaintSafe("MAINNET"))
+    }
+
+    @Test fun `paint is refused when the store generation cannot be read`() = runTest {
+        applyGeneration("MAINNET", "a".repeat(32))
+        assertFalse(gateWithStoreGeneration(null).isCachePaintSafe("MAINNET"))
+    }
+
+    @Test fun `paint is refused when no generation was ever applied or the epoch is stale`() = runTest {
+        assertFalse(gateWithStoreGeneration("a".repeat(32)).isCachePaintSafe("MAINNET"))
+        context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE).edit().putString("MAINNET", "a".repeat(32)).commit()
+        db.historyRecovery().recordEpoch("MAINNET", "c".repeat(32))
+        assertFalse(gateWithStoreGeneration("a".repeat(32)).isCachePaintSafe("MAINNET"))
+    }
+
+    @Test fun `the default reader takes the generation from the store file`() = runTest {
+        val dir = java.io.File(context.filesDir, "data/testnet").also { it.mkdirs() }
+        val file = java.io.File(dir, "store.db")
+        file.delete()
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { sql ->
+            sql.execSQL("CREATE TABLE pocket_verification (id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL, generation TEXT NOT NULL)")
+            sql.execSQL("INSERT INTO pocket_verification VALUES (1, 1, '" + "d".repeat(32) + "')")
+        }
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+        applyGeneration("TESTNET", "d".repeat(32))
+        assertTrue(gate.isCachePaintSafe("TESTNET"))
+        applyGeneration("TESTNET", "e".repeat(32))
+        assertFalse("A different applied generation must not paint", gate.isCachePaintSafe("TESTNET"))
+        file.delete()
+        applyGeneration("TESTNET", "d".repeat(32))
+        assertFalse("A missing store file must not paint", gate.isCachePaintSafe("TESTNET"))
+    }
 }
