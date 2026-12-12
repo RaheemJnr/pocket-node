@@ -15,7 +15,8 @@ import androidx.room.PrimaryKey
  * State transitions (CAS in [PendingBroadcastRoomDao.compareAndUpdateState]):
  *   BROADCASTING -> BROADCAST     (the bridge returned the hash)
  *   BROADCASTING -> CONFIRMED     (the watchdog saw it on chain)
- *   BROADCASTING -> FAILED        (the bridge refused it at send time)
+ *   BROADCASTING -> FAILED        (the bridge refused it at send time; a BROADCASTING row left by an
+ *                                  earlier process can also fail on the same conflict proof as BROADCAST)
  *   BROADCAST    -> CONFIRMED     (the watchdog saw it on chain)
  *   BROADCAST    -> FAILED        (only on proof: the node explicitly rejected it, or a different
  *                                  transaction spending one of its inputs is committed 24+ blocks deep)

@@ -61,7 +61,7 @@ class MaxAmountKeepingChangeTest {
         assertEquals(0L, builder.maxAmountKeepingChange(emptyList(), to))
     }
 
-    // R157-1: change that is dust against the real fee takes another input when one is unused.
+    // Change that is dust against the real fee takes another input when one is unused.
     @Test fun anAmountThatLeavesDustOnTheFirstCellTakesASecondInputInstead() {
         val cells = listOf(cell(1, 100_00000000L), cell(2, 1000_00000000L))
         val plan = plan(9_999_900_000L, cells)

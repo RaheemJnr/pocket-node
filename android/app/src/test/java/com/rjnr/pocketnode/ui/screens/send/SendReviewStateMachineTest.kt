@@ -895,6 +895,41 @@ class SendReviewStateMachineTest {
         } finally { androidx.lifecycle.ViewModelStore().apply { put("dustStays", vm); clear() }; runCurrent() }
     }
 
+    @Test fun `a late plan for an earlier amount cannot clear the warning for the new amount`() = runTest(testDispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var calls = 0
+        coEvery { repository.previewTransfer(any(), any()) } coAnswers {
+            if (calls++ == 0) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
+                plannedTransfer // valid change, for the OLD amount
+            } else plannedTransfer.copy(changeShannons = 50_00000000L)
+        }
+        val vm = newViewModel(); runCurrent()
+        try {
+            vm.updateRecipient(recipient); vm.updateAmount("950"); runCurrent()
+            vm.updateAmount("951"); runCurrent()
+            gate.complete(Unit); runCurrent()
+            assertEquals("951", vm.uiState.value.amountCkb)
+            assertNotNull("the stale plan must not clear the warning", vm.uiState.value.burnWarning)
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("dustStale", vm); clear() }; runCurrent() }
+    }
+
+    @Test fun `a late plan after the active address changed cannot clear the warning`() = runTest(testDispatcher) {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        coEvery { repository.previewTransfer(any(), any()) } coAnswers {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
+            plannedTransfer
+        }
+        val vm = newViewModel(); runCurrent()
+        try {
+            vm.updateRecipient(recipient); vm.updateAmount("950"); runCurrent()
+            assertNotNull(vm.uiState.value.burnWarning)
+            every { repository.getCurrentAddress() } returns "ckt1other"
+            gate.complete(Unit); runCurrent()
+            assertNotNull("a plan for another wallet must not clear the warning", vm.uiState.value.burnWarning)
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("dustAddr", vm); clear() }; runCurrent() }
+    }
+
     @Test fun `late MAX cannot restore amount or estimate after selecting contact`() = runTest(testDispatcher) {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
