@@ -158,6 +158,41 @@ class SendPipelineTest {
         assertEquals(cells.sumOf { it.capacityAsLong() } - plan.feeShannons, max)
     }
 
+    @Test fun spendableExcludesCellsReservedByAnInFlightBroadcast() = runTest {
+        val free = pipelineOver(api()).spendableShannons(ctx(this), FROM_ADDRESS)
+        assertEquals(LIVE_CELLS.sumOf { it.capacityAsLong() }, free)
+        val store = FakePendingBroadcastStore()
+        val tx = PENDING_TX.copy(outputsData = listOf("0x"))
+        val hash = TransactionBuilder(NetworkValidator()).computeTxHash(tx)
+        store.insert(pendingRow(hash, "BROADCASTING", LIVE_CELLS.map { it.outPoint }, json.encodeToString(tx)))
+        assertEquals(0L, pipelineOver(api(), store).spendableShannons(ctx(this), FROM_ADDRESS))
+    }
+
+    @Test fun spendableCountsSessionBroadcastChangeAndReportsThePendingRow() = runTest {
+        val none = pipelineOver(api()).spendableSummary(ctx(this), FROM_ADDRESS)
+        assertEquals(false, none.hasPending)
+
+        broadcasts.insert(
+            pendingRow(PENDING_HASH, "BROADCASTING", LIVE_CELLS.map { it.outPoint }, pendingChangeTx())
+        )
+        val pipeline = pipelineOver(api(sendAnswer = "\"$PENDING_HASH\""))
+        val before = pipeline.spendableSummary(ctx(this), FROM_ADDRESS)
+        assertEquals(0L, before.shannons)
+        assertEquals(true, before.hasPending)
+
+        pipeline.sendTransaction(ctx(this), json.decodeFromString(pendingChangeTx())).getOrThrow()
+        val after = pipeline.spendableSummary(ctx(this), FROM_ADDRESS)
+        assertEquals(690_00000000L, after.shannons, "the change this session broadcast is spendable")
+        assertEquals(true, after.hasPending)
+    }
+
+    @Test fun maxAmountKeepingChangeIsWhatThePlanAcceptsAsWholeCellChange() = runTest {
+        val cells = listOf(LIVE_CELLS.first().copy(capacity = "0x${125_00000000L.toString(16)}"))
+        val x = pipelineOver(api(cells = cells)).maxAmountKeepingChange(ctx(this), FROM_ADDRESS, TO_ADDRESS)
+        val plan = pipelineOver(api(cells = cells)).previewTransfer(ctx(this), FROM_ADDRESS, listOf(RecipientOutput(TO_ADDRESS, x)))
+        assertTrue(plan.changeShannons >= TransactionBuilder.MIN_CELL_CAPACITY)
+    }
+
     @Test fun contradictoryDestinationIsRejectedBySingleBulkPreviewAndReviewedEntryPoints() = runTest {
         val malformed = AddressUtils.encode(FROM_SCRIPT.copy(hashType = "data"), NetworkType.TESTNET)
         val recipients = listOf(RecipientOutput(malformed, 100_00000000L))

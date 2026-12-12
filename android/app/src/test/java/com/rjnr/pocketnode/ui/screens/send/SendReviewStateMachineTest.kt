@@ -872,6 +872,29 @@ class SendReviewStateMachineTest {
         } finally { androidx.lifecycle.ViewModelStore().apply { put("contactFee", vm); clear() }; runCurrent() }
     }
 
+    @Test fun `dust warning clears when the planner finds a plan with valid change`() = runTest(testDispatcher) {
+        // 1000 CKB balance, 950 sent: the one-input estimate says 50 CKB change, but the plan reselects.
+        val vm = newViewModel(); runCurrent()
+        try {
+            vm.updateRecipient(recipient); vm.updateAmount("950")
+            assertNotNull("the estimate warns first", vm.uiState.value.burnWarning)
+            runCurrent()
+            assertNull(vm.uiState.value.burnWarning)
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("dustClears", vm); clear() }; runCurrent() }
+    }
+
+    @Test fun `dust warning stays when the planner also leaves dust change or cannot plan`() = runTest(testDispatcher) {
+        val vm = newViewModel(); runCurrent()
+        try {
+            coEvery { repository.previewTransfer(any(), any()) } returns plannedTransfer.copy(changeShannons = 50_00000000L)
+            vm.updateRecipient(recipient); vm.updateAmount("950"); runCurrent()
+            assertNotNull(vm.uiState.value.burnWarning)
+            coEvery { repository.previewTransfer(any(), any()) } throws IllegalStateException("no plan")
+            vm.updateAmount("951"); runCurrent()
+            assertNotNull(vm.uiState.value.burnWarning)
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("dustStays", vm); clear() }; runCurrent() }
+    }
+
     @Test fun `late MAX cannot restore amount or estimate after selecting contact`() = runTest(testDispatcher) {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()

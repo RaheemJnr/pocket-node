@@ -68,6 +68,9 @@ data class SendContext(
     val scope: CoroutineScope,
 )
 
+/** What a send could spend now, and whether an unconfirmed broadcast is holding coins back. */
+data class SpendableSummary(val shannons: Long, val hasPending: Boolean)
+
 /**
  * The send path, extracted from `GatewayRepository` into the shared core:
  * preview, build, reserve, broadcast, retry.
@@ -194,6 +197,46 @@ class SendPipeline(
         return sendMutex.withLock {
             val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
             transactionBuilder.calculateMaxSendable(cells, recipientAddress)
+        }
+    }
+
+    /**
+     * What the Send form may offer as "Available": the capacity of the cells
+     * [resolveSpendableCells] returns, the SAME set a send selects from. Cells
+     * reserved by an in-flight broadcast are not in it, so the form never
+     * advertises funds a send would then refuse. [SpendableSummary.hasPending]
+     * says whether an active pending broadcast exists, so a zero here is only
+     * called "waiting for your last send" when there really is one.
+     */
+    @Throws(Throwable::class)
+    suspend fun spendableSummary(ctx: SendContext, fromAddress: String): SpendableSummary {
+        val senderNetwork = ctx.network
+        val walletId = ctx.walletId
+        return sendMutex.withLock {
+            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            SpendableSummary(
+                shannons = cells.mapNotNull { it.capacity.removePrefix("0x").toLongOrNull(16) }.sum(),
+                hasPending = pendingBroadcasts.getActive(walletId, senderNetwork.name).isNotEmpty(),
+            )
+        }
+    }
+
+    @Throws(Throwable::class)
+    suspend fun spendableShannons(ctx: SendContext, fromAddress: String): Long =
+        spendableSummary(ctx, fromAddress).shannons
+
+    /**
+     * The largest amount to [recipientAddress] that still leaves change of at
+     * least one minimal cell, over the same cells a send selects from. 0 when
+     * none exists. See [TransactionBuilder.maxAmountKeepingChange].
+     */
+    @Throws(Throwable::class)
+    suspend fun maxAmountKeepingChange(ctx: SendContext, fromAddress: String, recipientAddress: String): Long {
+        val senderNetwork = ctx.network
+        val walletId = ctx.walletId
+        return sendMutex.withLock {
+            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            transactionBuilder.maxAmountKeepingChange(cells, recipientAddress)
         }
     }
 
