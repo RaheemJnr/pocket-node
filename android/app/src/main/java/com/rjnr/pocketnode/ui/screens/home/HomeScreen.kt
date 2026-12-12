@@ -541,9 +541,8 @@ fun HomeScreen(
         // gap-limit scan found to this wallet's main address. Amount and the
         // exact fee come from the key-free preview.
         uiState.sweepPreview?.let { preview ->
-            val netCkb = java.lang.String.format(
-                java.util.Locale.US, "%,.2f",
-                (preview.totalShannons - preview.feeShannons) / 100_000_000.0,
+            val netCkb = com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp(
+                preview.totalShannons - preview.feeShannons,
             )
             val feeCkb = java.math.BigDecimal(preview.feeShannons)
                 .divide(java.math.BigDecimal(100_000_000))
@@ -703,6 +702,7 @@ fun HomeScreenUI(
                 WalletBalanceCard(
                     balanceShannons = uiState.balanceShannons,
                     hasBalance = uiState.hasBalance,
+                    balanceUnavailable = uiState.balanceReadFailed,
                     isBalanceUpdating = uiState.hasBalance && !uiState.isBalanceLive,
                     fiatBalance = uiState.fiatBalance,
                     isFiatEnabled = uiState.isPriceServiceEnabled,
@@ -761,7 +761,7 @@ fun HomeScreenUI(
             if (uiState.foundFundsAddressCount > 0) {
                 item {
                     FoundFundsCard(
-                        foundCkb = uiState.foundFundsShannons / 100_000_000.0,
+                        foundShannons = uiState.foundFundsShannons,
                         addressCount = uiState.foundFundsAddressCount,
                         onLearnMore = onGapLimitLearnMore,
                         onSweep = onGapLimitSweep,

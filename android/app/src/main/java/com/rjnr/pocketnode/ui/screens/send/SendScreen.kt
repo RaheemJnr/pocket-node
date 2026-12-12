@@ -367,7 +367,7 @@ private fun SendScreenUI(
                     )
                     if (!uiState.isBalanceLive && uiState.lastKnownBalance > 0L) {
                         Text(
-                            "Last known, updating...",
+                            stringResource(R.string.send_balance_last_known),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.testTag("send-balance-last-known")
@@ -834,7 +834,7 @@ private fun SendScreenUI(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(uiState.statusMessage.ifEmpty { "Sending..." })
                 } else if (!uiState.isBalanceLive) {
-                    Text("Updating balance...")
+                    Text(stringResource(R.string.send_balance_updating))
                 } else {
                     Text(
                         if (uiState.sendMode == SendMode.BULK) {

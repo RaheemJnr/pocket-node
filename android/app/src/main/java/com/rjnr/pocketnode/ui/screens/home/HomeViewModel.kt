@@ -281,6 +281,7 @@ class HomeViewModel @Inject constructor(
                         balanceCkb = ckb,
                         balanceShannons = balance?.capacityAsLong() ?: 0L,
                         hasBalance = balance != null,
+                        balanceReadFailed = if (balance != null) false else current.balanceReadFailed,
                         fiatBalance = fiat ?: current.fiatBalance
                     )
                 }
@@ -494,6 +495,7 @@ class HomeViewModel @Inject constructor(
     // registration or sync-mode change, and each call used to add another collector,
     // multiplying the refreshes per poll (#189).
     private val syncProgressJob = ReplaceableJob()
+    @Volatile private var balanceRetryInFlight = false
 
     private fun observeSyncProgress() {
         syncProgressJob.launch(viewModelScope) {
@@ -525,6 +527,15 @@ class HomeViewModel @Inject constructor(
                     refresh()
                 } else if (progress.isSyncing) {
                     syncingTxRefresh.trigger()
+                    // #638: with no figure at all (no saved balance, the early
+                    // read ran before the node was ready) keep trying during
+                    // the sync rather than waiting for it to finish.
+                    if (!_uiState.value.hasBalance && !balanceRetryInFlight) {
+                        balanceRetryInFlight = true
+                        viewModelScope.launch {
+                            try { repository.refreshBalance() } finally { balanceRetryInFlight = false }
+                        }
+                    }
                 }
             }
         }
@@ -546,6 +557,7 @@ class HomeViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     logger.e(TAG, "Failed to refresh balance", error)
+                    _uiState.update { it.copy(balanceReadFailed = true) }
                 }
 
             // Refresh peer count (best-effort: parse JSON array size)
@@ -921,6 +933,7 @@ class HomeViewModel @Inject constructor(
                     balanceCkb = 0.0,
                     balanceShannons = 0L,
                     hasBalance = false,
+                    balanceReadFailed = false,
                     fiatBalance = null,
                     ckbUsdPrice = null,
                     transactions = emptyList(),
@@ -1414,6 +1427,8 @@ data class HomeUiState(
     val address: String = "",
     val balanceCkb: Double = 0.0,
     val balanceShannons: Long = 0L,
+    /** A balance read failed and no saved figure exists; the card says unavailable only then. */
+    val balanceReadFailed: Boolean = false,
     val fiatBalance: String? = null,
     val ckbUsdPrice: Double? = null,
     // #531: mirrors WalletPreferences.priceServiceEnabledFlow so the balance

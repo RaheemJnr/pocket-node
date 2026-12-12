@@ -229,6 +229,17 @@ class GatewayRepository @Inject constructor(
                 clearBalance()
             }
         }
+        // #638: the moment the handshake completes (right after nativeInit
+        // returns and reconcile has read the store's generation through the
+        // bridge) the saved balance is safe to show. Home's single early
+        // refresh runs before this and cannot see it.
+        scope.launch {
+            cacheManager.readyNetworks.collect { ready ->
+                if (currentNetwork.name in ready) {
+                    paintSavedBalance(activeWalletId, currentNetwork)
+                }
+            }
+        }
         // Migrate old flat data/ directory to data/mainnet/ on first run
         nodeLifecycle.migrateDataDirectoryIfNeeded()
 
@@ -410,7 +421,11 @@ class GatewayRepository @Inject constructor(
         network: NetworkType,
         revision: Long = recoveryLifetime.currentRevision(),
     ) {
-        val cached = cacheManager.getCachedBalanceForDisplay(network.name, walletId) ?: return
+        if (walletId.isBlank()) return
+        // The read itself is gated on the verification handshake: it answers
+        // only once nativeInit has returned and the epoch handoff has run, so
+        // a store that was set aside has already had its cache deleted.
+        val cached = cacheManager.getCachedBalance(network.name, walletId = walletId) ?: return
         recoveryLifetime.ifCurrent(revision) {
             if (balanceCacheUsable && activeWalletId == walletId && currentNetwork == network &&
                 balanceOwner != walletId to network) {
@@ -505,9 +520,6 @@ class GatewayRepository @Inject constructor(
             }
             cellCountReadinessTracker.activate(activeWalletId, currentNetwork, info)
             _walletInfo.value = info
-            // #638: paint the saved balance now instead of "Balance unavailable"
-            // until the node is up. Display only, scoped to this wallet+network.
-            paintSavedBalance(activeWalletId, currentNetwork)
             info
         } else {
             throw Exception("No wallet found")

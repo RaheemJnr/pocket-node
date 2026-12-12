@@ -161,7 +161,7 @@ class WalletSettingsViewModel @Inject constructor(
             val hasDaoDeposits = daoDeposits.isNotEmpty()
             val daoAmount = if (hasDaoDeposits) {
                 val totalShannons = daoDeposits.sumOf { it.capacity }
-                String.format(Locale.US, "%,.2f", totalShannons / 100_000_000.0)
+                com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp(totalShannons)
             } else ""
 
             // Check for pending transactions

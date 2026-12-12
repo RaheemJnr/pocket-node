@@ -29,6 +29,7 @@ import com.rjnr.pocketnode.util.sanitizeAmount
 @Composable
 fun DepositBottomSheet(
     availableBalance: Long,
+    isBalanceLive: Boolean = true,
     currentApc: Double,
     onDeposit: (Long) -> Unit,
     onDismiss: () -> Unit
@@ -67,7 +68,7 @@ fun DepositBottomSheet(
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = "Available: ${formatCkbBalanceNeverUp(maxDepositable)} CKB",
+                text = if (isBalanceLive) "Available: ${formatCkbBalanceNeverUp(maxDepositable)} CKB" else stringResource(R.string.send_balance_updating),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -366,7 +366,8 @@ class SendViewModel @Inject constructor(
     companion object {
         private const val TAG = "SendViewModel"
         private const val BULK_BATCH_SIZE = 25
-        private const val BALANCE_UPDATING_MESSAGE = "Updating balance..."
+        private const val BALANCE_RETRY_INITIAL_MS = 1_000L
+        private const val BALANCE_RETRY_MAX_MS = 15_000L
         private const val POLLING_INTERVAL_MS = 3000L // Poll every 3 seconds
         private const val MAX_POLLING_ATTEMPTS = 120  // Stop after ~6 minutes
         private const val REQUIRED_CONFIRMATIONS = 3  // Consider fully confirmed after 3 confirmations
@@ -389,6 +390,7 @@ class SendViewModel @Inject constructor(
             combine(repository.balance, repository.balanceIsLive) { balance, live ->
                 Triple(balance?.capacityAsLong() ?: 0L, live, balance != null)
             }.collect { (shannons, live, _) ->
+                val wasLive = _uiState.value.isBalanceLive
                 _uiState.update {
                     it.copy(
                         availableBalance = if (live) shannons else 0L,
@@ -396,12 +398,38 @@ class SendViewModel @Inject constructor(
                         isBalanceLive = live,
                     )
                 }
+                // The change warning was computed against no balance while the
+                // reading was not live; redo it for an amount typed meanwhile.
+                val state = _uiState.value
+                if (live && !wasLive && state.reviewRequest == null && state.sendMode == SendMode.SINGLE &&
+                    state.amountCkb.isNotBlank()) {
+                    updateAmount(state.amountCkb)
+                }
             }
         }
         // A saved balance on screen (cold start, backgrounding) must turn live
-        // for Send to work: ask for a live read rather than wait for Home.
+        // for Send to work. Home reads the balance once, early, and then only
+        // when sync is idle, so Send keeps asking, with backoff, until a live
+        // reading lands (and again whenever it stops being live).
         viewModelScope.launch {
-            if (!repository.balanceIsLive.value) runCatching { repository.refreshBalance() }
+            repository.balanceIsLive.collectLatest { live ->
+                if (live) return@collectLatest
+                var backoffMs = BALANCE_RETRY_INITIAL_MS
+                while (true) {
+                    val result = try {
+                        repository.refreshBalance()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (result == null || result.isFailure) {
+                        logger.w(TAG, "Live balance read for Send failed, retrying in ${backoffMs}ms")
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(BALANCE_RETRY_MAX_MS)
+                }
+            }
         }
 
         // Load other wallets for "My Wallets" shortcut (excludes active wallet)
@@ -587,7 +615,7 @@ class SendViewModel @Inject constructor(
 
     fun setMaxAmount() {
         if (!_uiState.value.isBalanceLive) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
             return
         }
         invalidateDraft()
@@ -696,7 +724,7 @@ class SendViewModel @Inject constructor(
                 recipientAddress = if (state.sendMode == SendMode.SINGLE) recipients.single().address else "",
                 recipientName = state.matchedContact?.takeIf { it.address == state.recipientAddress }?.name,
                 recipientCount = recipients.size, amountShannons = totalAmount, feeShannons = totalFee,
-                totalShannons = Math.addExact(totalAmount, totalFee)), it.availableBalance),
+                totalShannons = Math.addExact(totalAmount, totalFee)), it.balanceForMath()),
                 estimatedFee = totalFee, error = null) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (e: Exception) {
@@ -784,10 +812,13 @@ class SendViewModel @Inject constructor(
         }
     }
 
+    /** The live balance, or the last known one when no live reading exists; for advisory math only. */
+    private fun SendUiState.balanceForMath(): Long = if (isBalanceLive) availableBalance else lastKnownBalance
+
     private fun validateSingleInputs(): Boolean {
         val state = _uiState.value
         if (!state.isBalanceLive) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
             return false
         }
         if (state.recipientAddress.isBlank()) {
@@ -821,7 +852,7 @@ class SendViewModel @Inject constructor(
 
     private fun validateBulkInputs(): Boolean {
         if (!_uiState.value.isBalanceLive) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(BALANCE_UPDATING_MESSAGE)) }
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
             return false
         }
         if (bulkHistoryUnavailable) {
@@ -1097,7 +1128,7 @@ class SendViewModel @Inject constructor(
             statusMessage = SendStatusPoller.SUBMITTED) }
         pollingJob = viewModelScope.launch {
             var attempts = 0
-            val previousBalance = _uiState.value.availableBalance
+            val previousBalance = _uiState.value.balanceForMath()
             suspend fun current(): Boolean {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 return epoch == pollingGeneration && _uiState.value.txHash == txHash &&

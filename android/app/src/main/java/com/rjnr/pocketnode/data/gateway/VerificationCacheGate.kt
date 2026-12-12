@@ -30,19 +30,6 @@ class VerificationCacheGate @Inject constructor(
     private val syncPreferences: SyncPreferences,
 ) {
     private val upgradeFlags = UpgradeRescanFlags(context)
-    private val filesDir = context.filesDir
-    /**
-     * The verification generation stored in the network's native store file,
-     * read WITHOUT starting the node (#638). It is the same
-     * `pocket_verification.generation` row the node later returns from
-     * `get_verification_epoch`, which is what [reconcile] compares. Null when
-     * the file or row is missing, unreadable or malformed.
-     */
-    internal var storeGenerationReader: suspend (String) -> String? = { network ->
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            readStoreGeneration(java.io.File(filesDir, "data/${network.lowercase()}/store.db"))
-        }
-    }
     private val applied = context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE)
     internal var writeGeneration: suspend (String, String) -> Boolean = { network, generation ->
         applied.edit().putString(network, generation).commit()
@@ -67,55 +54,6 @@ class VerificationCacheGate @Inject constructor(
 
     @Synchronized
     fun currentRevision(): Long = revision
-
-    /**
-     * Whether the saved chain-derived figures for [network] may be PAINTED
-     * (never used for a send) before the native handshake has run (#638).
-     *
-     * The cache is dropped only when the native store's verification
-     * generation differs from the one this app last applied, and that is
-     * learnt only after the node starts. A network that was applied by an
-     * earlier run and has its recovery epoch recorded under the same
-     * generation, AND whose native store file on disk still carries that same
-     * generation ([storeGenerationReader]), has no handoff owed. A store set
-     * aside or replaced since the applied generation, or one whose generation
-     * cannot be read, answers false: its saved figure is exactly the one the
-     * handoff exists to hide, so nothing is painted. The same goes for a
-     * network never verified (first launch after an upgrade from a build
-     * without the epoch, a fresh store). The only remaining window is a store
-     * replaced by the node's own init after this check; [DaoRecoveryLifetime.cacheReset]
-     * clears the display then.
-     */
-    suspend fun isCachePaintSafe(network: String): Boolean {
-        val appliedGeneration = applied.getString(network, null) ?: return false
-        return try {
-            // The store on disk must still carry the generation this app last
-            // applied: a store set aside or replaced since (a new generation,
-            // or no readable one) is exactly the case the handoff wipes for.
-            database.historyRecovery().generation(network) == appliedGeneration &&
-                storeGenerationReader(network) == appliedGeneration
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun readStoreGeneration(file: java.io.File): String? {
-        if (!file.isFile) return null
-        return try {
-            android.database.sqlite.SQLiteDatabase.openDatabase(
-                file.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
-            ).use { db ->
-                db.rawQuery("SELECT version, generation FROM pocket_verification WHERE id = 1", null).use { c ->
-                    if (!c.moveToFirst() || c.getInt(0) != 1) return null
-                    c.getString(1)?.takeIf { it.length == 32 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
-                }
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
 
     suspend fun close() = state.withLock {
         recoveryLifetime.invalidate()
@@ -175,7 +113,22 @@ class VerificationCacheGate @Inject constructor(
      *   at the wallet's own start, and a seeded wallet owes the background
      *   proof. Never from the tip and never from genesis unless Full history.
      */
-    suspend fun reconcile(client: LightClientApi, network: NetworkType) = reconciliation.withLock {
+    suspend fun reconcile(client: LightClientApi, network: NetworkType) {
+        try {
+            reconcileLocked(client, network)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // #638: a failed handshake (the epoch cannot be read, the handoff
+            // transaction fails, or a network-switch rollback fails) leaves the
+            // gate closed. Whatever saved balance is on screen came from a store
+            // this run could not verify: drop it and keep it dropped.
+            recoveryLifetime.cacheReset(network.name)
+            throw e
+        }
+    }
+
+    private suspend fun reconcileLocked(client: LightClientApi, network: NetworkType) = reconciliation.withLock {
         val ticket = close()
         val generation = VerificationEpoch.requireGeneration(client.callRpc("get_verification_epoch"))
         val identity = network.name to generation

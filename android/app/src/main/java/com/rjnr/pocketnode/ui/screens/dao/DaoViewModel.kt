@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -43,6 +44,17 @@ class DaoViewModel @Inject constructor(
     val availableBalance: StateFlow<Long> = repository.balance
         .map { it?.capacityAsLong() ?: 0L }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+
+    /**
+     * #638: the deposit sheet's Max and amount check use only a live reading,
+     * like Send. [availableBalance] may be a saved copy and is display only.
+     */
+    val liveAvailableBalance: StateFlow<Long> = combine(repository.balance, repository.balanceIsLive) { balance, live ->
+        if (live) balance?.capacityAsLong() ?: 0L else 0L
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+
+    val isBalanceLive: StateFlow<Boolean> = repository.balanceIsLive
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val networkType: StateFlow<NetworkType> = repository.network
 

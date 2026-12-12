@@ -159,6 +159,10 @@
     <!-- endregion -->
 
     <!-- region: HomeSync -->
+    <string name="home_balance_loading">Loading balance...</string>
+    <string name="home_balance_unavailable">Balance unavailable</string>
+    <string name="send_balance_last_known">Last known, updating...</string>
+    <string name="send_balance_updating">Updating balance...</string>
     <string name="home_sync_section_title">Sync</string>
     <string name="home_activity_section_title">Activity</string>
     <!-- %1$s and %2$s are formatted block numbers (current synced / tip).

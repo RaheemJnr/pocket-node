@@ -18,6 +18,9 @@ class CacheManager @Inject constructor(
     private val logger: Logger,
     private val verificationCacheGate: VerificationCacheGate,
 ) {
+    /** Networks whose chain-cache handshake has completed (#638: saved figures may be shown then). */
+    val readyNetworks: kotlinx.coroutines.flow.StateFlow<Set<String>> get() = verificationCacheGate.readyNetworks
+
     // --- Balance cache ---
 
     suspend fun getCachedBalance(network: String, walletId: String = ""): BalanceResponse? {
@@ -32,27 +35,6 @@ class CacheManager @Inject constructor(
             throw e
         } catch (e: Exception) {
             logger.w(TAG, "Failed to read balance cache", e)
-            null
-        }
-    }
-
-    /**
-     * The saved balance for painting on Home before the verification handshake
-     * is ready (#638). Display only: never feed it to a send. Before ready it
-     * answers only when [VerificationCacheGate.isCachePaintSafe]; once ready it
-     * is [getCachedBalance]. Callers must publish through a revision check
-     * taken before this read, so a handoff that starts meanwhile drops it.
-     */
-    suspend fun getCachedBalanceForDisplay(network: String, walletId: String): BalanceResponse? {
-        if (verificationCacheGate.isReady(network)) return getCachedBalance(network, walletId)
-        if (!verificationCacheGate.isCachePaintSafe(network)) return null
-        return try {
-            balanceCacheDao.getByWalletAndNetwork(walletId, network)?.toBalanceResponse()
-                ?.takeIf { (it.asOfBlock.removePrefix("0x").toULongOrNull(16) ?: 0uL) > 0uL }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.w(TAG, "Failed to read balance cache for display", e)
             null
         }
     }

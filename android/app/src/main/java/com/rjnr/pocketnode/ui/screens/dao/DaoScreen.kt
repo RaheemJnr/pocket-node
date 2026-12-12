@@ -56,6 +56,8 @@ fun DaoScreen(
     }
     val uiState by viewModel.uiState.collectAsState()
     val availableBalance by viewModel.availableBalance.collectAsState()
+    val liveAvailableBalance by viewModel.liveAvailableBalance.collectAsState()
+    val isBalanceLive by viewModel.isBalanceLive.collectAsState()
     val networkType by viewModel.networkType.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     // #524: the open deposit sheet and the withdraw / unlock confirmations
@@ -344,7 +346,8 @@ fun DaoScreen(
     // Deposit bottom sheet
     if (showDepositSheet) {
         DepositBottomSheet(
-            availableBalance = availableBalance,
+            availableBalance = liveAvailableBalance,
+            isBalanceLive = isBalanceLive,
             currentApc = uiState.overview.currentApc,
             onDeposit = { amount ->
                 showDepositSheet = false
@@ -452,7 +455,7 @@ private fun DaoOverviewCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = formatCkb(overview.totalLocked) + " CKB",
+                text = formatCkbBalanceNeverUp(overview.totalLocked) + " CKB",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
@@ -461,7 +464,7 @@ private fun DaoOverviewCard(
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = "+${formatCkb(overview.totalCompensation)} CKB",
+                text = "+${formatCkbBalanceNeverUp(overview.totalCompensation)} CKB",
                 style = MaterialTheme.typography.bodyMedium,
                 color = DaoGreen
             )

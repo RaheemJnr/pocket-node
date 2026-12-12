@@ -59,12 +59,16 @@ import com.rjnr.pocketnode.ui.transaction.statusColors
 import com.rjnr.pocketnode.ui.util.uaTestTag
 import com.rjnr.pocketnode.util.formatBlockTimestamp
 import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
+import androidx.compose.ui.res.stringResource
+import com.rjnr.pocketnode.R
 import java.util.Locale
 
 @Composable
 fun WalletBalanceCard(
     balanceShannons: Long,
     hasBalance: Boolean = true,
+    // A read failed and there is no saved figure; otherwise a missing figure is still loading.
+    balanceUnavailable: Boolean = false,
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
     fiatBalance: String?,
@@ -109,7 +113,7 @@ fun WalletBalanceCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (isBalanceHidden) "••••••" else if (!hasBalance) "Balance unavailable" else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
+                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(if (balanceUnavailable) R.string.home_balance_unavailable else R.string.home_balance_loading) else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
