@@ -547,8 +547,14 @@ class LedgerReader(
          * the gap-limit sweep does not exist on iOS; iOS leaves the default.
          */
         sweepFeeShannons: (txHash: String) -> Long? = { null },
+        /**
+         * False once [activeWalletId] is no longer the wallet this walk is for
+         * (switched away or removed): the walk's result is returned but not
+         * written to that wallet's cache.
+         */
+        walletStillCurrent: () -> Boolean = { true },
     ): Result<TransactionsResponse> = withContext(queryContext) {
-        getTransactionsOnQueryContext(activeScript, activeWalletId, network, limit, sweepFeeShannons)
+        getTransactionsOnQueryContext(activeScript, activeWalletId, network, limit, sweepFeeShannons, walletStillCurrent)
     }
 
     // Runs only inside withContext(queryContext) (see getTransactions): the
@@ -560,6 +566,7 @@ class LedgerReader(
         network: NetworkType,
         limit: Int,
         sweepFeeShannons: (txHash: String) -> Long?,
+        walletStillCurrent: () -> Boolean,
     ): Result<TransactionsResponse> = runCatching {
         val myScript = activeScript ?: throw Exception("No wallet")
         val searchKey = JniSearchKey(script = myScript)
@@ -850,6 +857,10 @@ class LedgerReader(
         // --- Cache write: upsert the COMPLETE walked history. The Activity tab
         // pages from the same store, so completeness here is what makes its
         // "All" list actually mean all. ---
+        if (!walletStillCurrent()) {
+            logger.d(TAG, "getTransactions: wallet no longer current, cache write skipped")
+            return@runCatching TransactionsResponse(items.take(limit), null)
+        }
         transactionStore.cacheTransactions(items, network.name, walletId = activeWalletId)
 
         // This independent native snapshot is the authority, not absence in display pages.

@@ -97,14 +97,15 @@ class HistoryWalkMemoryTest {
         val searchKey = json.encodeToString(com.rjnr.pocketnode.data.gateway.models.JniSearchKey(script = lock))
 
         var base = usedAfterGc()
-        runCatching {
-            reader(api).getTransactions(activeScript = lock, activeWalletId = "w", network = NetworkType.TESTNET)
-        }
+        reader(api).getTransactions(activeScript = lock, activeWalletId = "w", network = NetworkType.TESTNET).getOrThrow()
+        // The last page was reached, so the number below is what the whole walk held.
+        assertTrue(api.heapAtLastPage > 0, "$label: the transaction walk never reached its last page")
         val history = api.heapAtLastPage - base
 
         api.heapAtLastPage = 0L
         base = usedAfterGc()
         val spent = reader(api).fetchAllSpentOutpoints(searchKey)
+        assertTrue(api.heapAtLastPage > 0, "$label: the spent walk never reached its last page")
         val spentHeld = api.heapAtLastPage - base
         assertTrue(spent.isNotEmpty())
 
@@ -113,11 +114,13 @@ class HistoryWalkMemoryTest {
         held
     }
 
-    @Test fun simple300() { measure("300 simple txs", 300, emptyList()) }
-    @Test fun simple2000() { measure("2000 simple txs", 2000, emptyList()) }
-    @Test fun consolidate200() { measure("300 simple + one 200-input", 300, listOf(200)) }
-    @Test fun consolidate500() { measure("300 simple + one 500-input", 300, listOf(500)) }
-    @Test fun consolidate3x300() { measure("300 simple + three 300-input", 300, listOf(300, 300, 300)) }
+    @Test
+    fun `a wallet with three 300-input sends holds only a few MB while walking its history`() {
+        val held = measure("300 simple + three 300-input", 300, listOf(300, 300, 300))
+        // About 84 MB per walk before one shared, slimmed tx per hash.
+        assertTrue(held.historyKb < 8 * 1024, "transaction walk held ${held.historyKb} KB")
+        assertTrue(held.spentKb < 8 * 1024, "spent walk held ${held.spentKb} KB")
+    }
 
     @Test
     fun `a wallet with a 1000-input send holds only a few MB while walking its history`() {

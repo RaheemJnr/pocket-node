@@ -1,6 +1,7 @@
 package com.rjnr.pocketnode.data.gateway
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -23,7 +24,7 @@ class SingleFlight<K : Any, V>(private val scope: CoroutineScope) {
 
     suspend fun run(key: K, load: suspend () -> V): V {
         val job = lock.withLock {
-            inFlight[key] ?: scope.async {
+            inFlight[key] ?: scope.async(start = CoroutineStart.ATOMIC) {
                 try {
                     load()
                 } finally {

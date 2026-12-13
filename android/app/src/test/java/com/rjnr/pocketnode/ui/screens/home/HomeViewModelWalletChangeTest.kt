@@ -83,6 +83,10 @@ class HomeViewModelWalletChangeTest {
     private val refreshes = AtomicInteger()
     /** The monotonic clock the ViewModel's retry backoff reads. */
     private var fakeNow = 1_000_000L
+    /** The history walk's light client: counts walks and can hold one open. */
+    private val historyWalks = AtomicInteger()
+    private var historyWalkGate: java.util.concurrent.CountDownLatch? = null
+    private val ledgerLight = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true)
     private val recoveryLifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
     private val gatewayLight = mockk<LightClientReadOnly>(relaxed = true)
@@ -152,7 +156,7 @@ class HomeViewModelWalletChangeTest {
             // A real reader over relaxed stores: its reads fail into a real
             // Result.failure, which a MockK stub cannot return.
             ledgerReader = LedgerReader(
-                mockk(relaxed = true), object : com.rjnr.pocketnode.data.storage.BalanceCache by com.rjnr.pocketnode.data.storage.RoomBalanceCache(realCache) {
+                ledgerLight, object : com.rjnr.pocketnode.data.storage.BalanceCache by com.rjnr.pocketnode.data.storage.RoomBalanceCache(realCache) {
                     override suspend fun getCachedBalance(network: String, walletId: String): com.rjnr.pocketnode.data.gateway.models.BalanceResponse? {
                         val cached = realCache.getCachedBalance(network, walletId)
                         balanceReads.incrementAndGet()
@@ -163,6 +167,11 @@ class HomeViewModelWalletChangeTest {
                 mockk(relaxed = true), mockk(relaxed = true), prefs, prefs, Json, NoopLogger,
             ),
         )
+        every { ledgerLight.getTransactions(any(), any(), any(), any()) } answers {
+            historyWalks.incrementAndGet()
+            historyWalkGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            null // a failed read, as before
+        }
         runBlocking { withTimeout(10_000) { startupReachedNode.await() } }
 
         val mm = MnemonicManager()
@@ -577,6 +586,13 @@ class HomeViewModelWalletChangeTest {
         settle()
     }
 
+    /** A poll of a synced node at the tip. */
+    private fun syncedPoll(block: Long, advanceMs: Long = 200_000L) {
+        fakeNow += advanceMs
+        syncProgressFlow.value = SyncProgress(isSyncing = false, syncedToBlock = block, tipBlockNumber = 1_000_000L, percentage = 100.0)
+        settle()
+    }
+
     private fun saveAndPaintBalance() {
         runBlocking {
             db.balanceCacheDao().upsert(
@@ -676,26 +692,100 @@ class HomeViewModelWalletChangeTest {
         settle()
     }
 
-    /** Out-of-memory fix: refresh() skips while one is running, so polls cannot queue walks. */
+    /** Out-of-memory fix: one refresh at a time; calls that arrive meanwhile coalesce into ONE more. */
     @Test
-    fun `refresh while one is in flight is skipped`() {
+    fun `refresh calls during a running refresh coalesce into one more`() {
         val vm = newViewModel()
         vm.started()
         val gate = CompletableDeferred<Unit>()
+        val readsBefore = balanceReads.get()
         afterBalanceCacheRead = { gate.await() }
         val before = refreshes.get()
         vm.refresh()
-        settle { balanceReads.get() > 0 }
+        settle { balanceReads.get() > readsBefore }
+        vm.refresh()
         vm.refresh()
         vm.refresh()
         gate.complete(Unit)
         afterBalanceCacheRead = {}
-        settle { !vm.uiState.value.isRefreshing }
-        assertEquals("three calls, one refresh", 1, refreshes.get() - before)
+        settle { !vm.uiState.value.isRefreshing && refreshes.get() - before >= 2 }
+        assertEquals("the running one plus one coalesced follow-up, not four", 2, refreshes.get() - before)
 
         vm.refresh()
-        settle { refreshes.get() - before == 2 }
-        assertEquals("a later refresh runs", 2, refreshes.get() - before)
+        settle { refreshes.get() - before == 3 }
+        assertEquals("a later refresh runs", 3, refreshes.get() - before)
+    }
+
+    /** Review probe (#643): a wallet switch while a refresh is in flight must still refresh the new wallet. */
+    @Test
+    fun `switching wallets during an in-flight refresh still refreshes the new wallet`() {
+        val vm = newViewModel()
+        vm.started()
+        val gate = CompletableDeferred<Unit>()
+        val readsBefore = balanceReads.get()
+        afterBalanceCacheRead = { gate.await() }
+        val before = refreshes.get()
+        vm.refresh()
+        settle { balanceReads.get() > readsBefore }
+
+        vm.switchWallet("B")
+        repeat(20) { scheduler.runCurrent(); Thread.sleep(10) }
+        afterBalanceCacheRead = {}
+        gate.complete(Unit)
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") && !vm.uiState.value.isRefreshing }
+        assertEquals("the in-flight refresh plus one for the switched-to wallet", 2, refreshes.get() - before)
+    }
+
+    /** S5: a synced poll refresh that failed is held back for 15 s, then runs again. */
+    @Test
+    fun `a failed poll refresh holds the next poll refresh for 15 s`() {
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val before = refreshes.get()
+        syncedPoll(10L, advanceMs = 0L)
+        assertEquals("first poll refresh runs (and fails)", before + 1, refreshes.get())
+        syncedPoll(20L, advanceMs = 5_000L)
+        syncedPoll(30L, advanceMs = 5_000L)
+        assertEquals("held back inside the wait", before + 1, refreshes.get())
+        syncedPoll(40L, advanceMs = 25_000L)
+        assertEquals("runs again after the wait", before + 2, refreshes.get())
+    }
+
+    /** S2: a syncing history load that failed is not retried on the next tick. */
+    @Test
+    fun `a failed syncing history load backs off instead of retrying every poll`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val before = historyWalks.get()
+        syncPoll(10L, advanceMs = 0L)
+        assertEquals("first syncing load runs (and fails)", before + 1, historyWalks.get())
+        syncPoll(20L, advanceMs = 12_000L)
+        assertEquals("held back", before + 1, historyWalks.get())
+        syncPoll(30L, advanceMs = 30_000L)
+        assertEquals("runs again after the wait", before + 2, historyWalks.get())
+    }
+
+    /** S1: a history walk in flight must not starve the #638 balance retry. */
+    @Test
+    fun `a history walk in flight does not block the balance retry`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        syncPoll(10L, advanceMs = 0L) // starts a history walk that stays open
+        settle { historyWalks.get() > 0 }
+
+        val reads = balanceReads.get()
+        syncPoll(20L) // the walk is still running
+        assertTrue("the balance retry ran during the walk (was $reads, now ${balanceReads.get()})", balanceReads.get() > reads)
+        gate.countDown()
+        historyWalkGate = null
+        settle()
     }
 
     /** Out-of-memory fix: the user never sees exception text for a failed history load. */

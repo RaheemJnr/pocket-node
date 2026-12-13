@@ -85,6 +85,9 @@ class HomeViewModel @Inject constructor(
     private val SAVED_KEY_SHOW_SYNC_OPTIONS = "showSyncOptionsDialog"
     private val SAVED_KEY_SHOW_POST_IMPORT_SYNC = "showPostImportSyncDialog"
 
+    /** Monotonic clock for the history throttle and the read backoffs; a test seam. */
+    internal var elapsedRealtime: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+
     // Skip-overlapping guard for refreshTransactionsOnly. The fn is called from
     // refresh(), the syncProgress observer (silent), and wallet switches; under
     // load these can fire within milliseconds. tryLock means we never queue a
@@ -99,9 +102,9 @@ class HomeViewModel @Inject constructor(
     // trigger that lands inside the window is applied when it ends.
     private val syncingTxRefresh = TrailingThrottle(
         intervalMs = SYNCING_TX_REFRESH_MIN_MS,
-        now = { android.os.SystemClock.elapsedRealtime() },
+        now = { elapsedRealtime() },
         scope = viewModelScope,
-        action = { refreshTransactionsOnly(silent = true) },
+        action = { refreshTransactionsOnly(silent = true) != TxLoad.SKIPPED },
     )
 
     // Tracks whether the user has dismissed the stall banner this session.
@@ -497,11 +500,24 @@ class HomeViewModel @Inject constructor(
     private val syncProgressJob = ReplaceableJob()
     @Volatile private var balanceRetryInFlight = false
     private val refreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-    @Volatile private var lastTxLoadFailed = false
+    // A refresh asked for while one was running (a wallet switch, a sweep, the
+    // sync reaching the tip): run one more when the current one ends, so the
+    // request is coalesced rather than lost.
+    @Volatile private var refreshPending = false
 
-    /** Monotonic clock for [readBackoff]; a test seam. */
-    internal var elapsedRealtime: () -> Long = { android.os.SystemClock.elapsedRealtime() }
-    private val readBackoff = RetryBackoff(now = { elapsedRealtime() })
+    // After a failed balance read and after a failed history load (an
+    // out-of-memory one included): 15 s, doubling to 2 min, before the next
+    // automatic try. Kept apart so one succeeding cannot hide the other failing.
+    private val balanceBackoff = RetryBackoff(now = { elapsedRealtime() })
+    private val historyBackoff = RetryBackoff(now = { elapsedRealtime() })
+
+    /** A different wallet is a fresh start: the old wallet's failures must not hold its reads back. */
+    private fun resetReadBackoffs() {
+        balanceBackoff.onSuccess()
+        historyBackoff.onSuccess()
+    }
+
+    private enum class TxLoad { OK, FAILED, SKIPPED }
 
     private fun observeSyncProgress() {
         syncProgressJob.launch(viewModelScope) {
@@ -532,38 +548,43 @@ class HomeViewModel @Inject constructor(
                     // Periodically refresh when synced (the flow emits on each poll)
                     refreshFromPoll()
                 } else if (progress.isSyncing) {
-                    syncingTxRefresh.trigger()
                     // #638: with no figure at all (no saved balance, the early
                     // read ran before the node was ready) keep trying during
                     // the sync rather than waiting for it to finish.
                     // The same when only a saved figure shows because the early read
                     // failed. One read in flight, foreground only.
                     val needsLive = !_uiState.value.hasBalance || !_uiState.value.isBalanceLive
-                    // Never while a refresh or a history load is running, and after a
-                    // failed read (an out-of-memory one included) wait 15 s,
-                    // doubling to 2 min, instead of re-running it on the next tick.
+                    // Not while a refresh (which reads the balance itself) is running,
+                    // and after a failed read (an out-of-memory one included) wait 15 s,
+                    // doubling to 2 min. A history walk in flight does not hold it
+                    // back: a balance read is not a history walk, and on a large
+                    // wallet the walk is nearly always running.
                     if (needsLive && repository.appForeground.value && !balanceRetryInFlight &&
-                        !refreshRunning.get() && !txRefreshMutex.isLocked && readBackoff.canAttempt()
+                        !refreshRunning.get() && balanceBackoff.canAttempt()
                     ) {
                         balanceRetryInFlight = true
                         viewModelScope.launch {
                             try {
                                 repository.refreshBalance()
-                                    .onSuccess { readBackoff.onSuccess() }
-                                    .onFailure { readBackoff.onFailure() }
+                                    .onSuccess { balanceBackoff.onSuccess() }
+                                    .onFailure { balanceBackoff.onFailure() }
                             } finally { balanceRetryInFlight = false }
                         }
                     }
+                    // The history refresh follows the same rule after a failed load.
+                    if (historyBackoff.canAttempt()) syncingTxRefresh.trigger()
                 }
             }
         }
     }
 
     fun refresh() {
-        // Skip while one is running: a poll every 10 s used to queue refreshes
-        // behind a slow one, each walking the whole history (out-of-memory).
+        // One at a time: a poll every 10 s used to queue refreshes behind a slow
+        // one, each walking the whole history (out-of-memory). A call that
+        // arrives meanwhile is remembered and runs once when this one ends.
         if (!refreshRunning.compareAndSet(false, true)) {
-            logger.d(TAG, "refresh skipped — already in flight")
+            logger.d(TAG, "refresh already in flight, one more will follow")
+            refreshPending = true
             return
         }
         viewModelScope.launch {
@@ -604,17 +625,25 @@ class HomeViewModel @Inject constructor(
             // not just the active wallet's headline balance.
             refreshWalletBalances(_uiState.value.wallets)
 
-            if (balanceFailed || lastTxLoadFailed) readBackoff.onFailure() else readBackoff.onSuccess()
+            if (balanceFailed) balanceBackoff.onFailure() else balanceBackoff.onSuccess()
           } finally {
             _uiState.update { it.copy(isRefreshing = false) }
             refreshRunning.set(false)
+            if (refreshPending) {
+                refreshPending = false
+                refresh()
+            }
           }
         }
     }
 
-    /** Poll-driven refresh: held back for a while after a failed one. A pull-to-refresh calls [refresh] directly. */
+    /**
+     * Poll-driven refresh: skipped while one is running and held back after a
+     * failed read. Explicit callers (pull, wallet switch, sweep) use [refresh].
+     */
     private fun refreshFromPoll() {
-        if (!readBackoff.canAttempt()) {
+        if (refreshRunning.get()) return
+        if (!balanceBackoff.canAttempt() || !historyBackoff.canAttempt()) {
             logger.d(TAG, "poll refresh held back after a failed read")
             return
         }
@@ -652,15 +681,15 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(walletBalances = balanceMap) }
     }
 
-    /** Returns false when skipped because a refresh was already in flight, true when it ran. */
-    private suspend fun refreshTransactionsOnly(silent: Boolean = false): Boolean {
+    /** [TxLoad.SKIPPED] when a load was already in flight, else whether this load worked. */
+    private suspend fun refreshTransactionsOnly(silent: Boolean = false): TxLoad {
         if (!txRefreshMutex.tryLock()) {
             logger.d(TAG, "refreshTransactionsOnly skipped — already in flight")
-            return false
+            return TxLoad.SKIPPED
         }
         try {
             logger.d(TAG, "Fetching transactions (limit=50)...")
-            lastTxLoadFailed = false
+            var failed = false
             repository.getTransactions(limit = 50)
                 .onSuccess { response ->
                     logger.d(TAG, "Fetched ${response.items.size} transactions")
@@ -690,7 +719,7 @@ class HomeViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     logger.e(TAG, "Failed to fetch transactions", error)
-                    lastTxLoadFailed = true
+                    failed = true
                     // A fixed message, never the exception text (an out-of-memory
                     // error used to reach the snackbar verbatim), and none when
                     // rows are already on screen.
@@ -710,7 +739,8 @@ class HomeViewModel @Inject constructor(
             if (generation == upgradeRescanGeneration && wallet == _uiState.value.walletInfo) {
                 _uiState.update { it.copy(showUpgradeRescanBanner = offer) }
             }
-            return true
+            if (failed) historyBackoff.onFailure() else historyBackoff.onSuccess()
+            return if (failed) TxLoad.FAILED else TxLoad.OK
         } finally {
             txRefreshMutex.unlock()
         }
@@ -910,6 +940,7 @@ class HomeViewModel @Inject constructor(
         }
         checkBackupStatus()
         refreshSecurityState()
+        resetReadBackoffs()
         refresh()
     }
 
@@ -944,6 +975,7 @@ class HomeViewModel @Inject constructor(
                     currentSyncMode = newSyncMode,
                     savedCustomBlockHeight = newCustomHeight
                 ) }
+                resetReadBackoffs()
                 refresh()
             } catch (e: Exception) {
                 logger.e(TAG, "Failed to switch wallet", e)
