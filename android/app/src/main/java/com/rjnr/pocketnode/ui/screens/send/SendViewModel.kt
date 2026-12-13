@@ -229,6 +229,7 @@ class SendViewModel @Inject constructor(
 
     private var generation = 0L
     private var maxJob: Job? = null
+    private var warningJob: Job? = null
     private var reviewJob: Job? = null
     private var bulkCellCountJob: Job? = null
     private var bulkCellCountGeneration = 0L
@@ -574,6 +575,7 @@ class SendViewModel @Inject constructor(
     fun updateAmount(amount: String) {
         val sanitized = sanitizeAmount(amount) ?: return // Reject the whole edit.
         invalidateDraft()
+        warningJob?.cancel()
         val amountShannons = ckbToShannons(sanitized) ?: 0L
 
         if (_uiState.value.sendMode == SendMode.BULK) {
@@ -611,6 +613,33 @@ class SendViewModel @Inject constructor(
         }
 
         _uiState.update { it.copy(amountCkb = sanitized, error = null, burnWarning = warning, estimatedFee = estimatedFee) }
+        if (warning != null) verifyDustWarning(sanitized, amountShannons)
+    }
+
+    /**
+     * The warning above is a one-input estimate. The real planner reselects with more
+     * cells when change would be dust and unused cells remain, so confirm against the
+     * same plan Review uses and drop the warning whenever a plan with valid change exists.
+     * Any failure to plan keeps the warning.
+     */
+    private fun verifyDustWarning(amountText: String, amountShannons: Long) {
+        val recipient = _uiState.value.recipientAddress
+        val walletId = walletPreferencesActiveId()
+        val network = repository.currentNetwork
+        val from = repository.getCurrentAddress() ?: return
+        warningJob = viewModelScope.launch {
+            val plan = runCatching {
+                repository.previewTransfer(from, listOf(RecipientOutput(recipient, amountShannons)))
+            }.getOrNull() ?: return@launch
+            coroutineContext.ensureActive()
+            val s = _uiState.value
+            if (s.amountCkb != amountText || s.recipientAddress != recipient || s.sendMode != SendMode.SINGLE ||
+                walletPreferencesActiveId() != walletId || repository.currentNetwork != network ||
+                repository.getCurrentAddress() != from) return@launch
+            if (plan.changeShannons == 0L || plan.changeShannons >= TransactionBuilder.MIN_CELL_CAPACITY) {
+                _uiState.update { it.copy(burnWarning = null) }
+            }
+        }
     }
 
     fun setMaxAmount() {

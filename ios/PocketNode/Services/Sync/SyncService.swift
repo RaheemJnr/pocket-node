@@ -456,7 +456,9 @@ final class SyncService: SyncStatusProviding {
             lifecycleProvider: AlwaysStartedLifecycleProvider.shared,
             dispatcher: runtime.defaultDispatcher,
             logger: log,
-            clock: SystemClock.shared
+            clock: SystemClock.shared,
+            rebroadcaster: LightClientRebroadcaster(lightClient: api, queryContext: runtime.defaultContext, json: runtime.json),
+            conflictProbe: LightClientInputConflictProbe(lightClient: api, queryContext: runtime.defaultContext, logger: log, json: runtime.json)
         )
 
         observe()

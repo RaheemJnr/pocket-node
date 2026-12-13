@@ -15,9 +15,11 @@ import androidx.room.PrimaryKey
  * State transitions (CAS in PendingBroadcastDao.compareAndUpdateState):
  *   BROADCASTING -> BROADCAST     (JNI returned the hash)
  *   BROADCASTING -> CONFIRMED     (watchdog saw on-chain)
- *   BROADCASTING -> FAILED        (JNI null/exception; or watchdog null x 3 + tip past +25)
+ *   BROADCASTING -> FAILED        (JNI null/exception at send time; a BROADCASTING row left by an
+ *                                  earlier process can also fail on the same conflict proof as BROADCAST)
  *   BROADCAST    -> CONFIRMED     (watchdog saw on-chain)
- *   BROADCAST    -> FAILED        (watchdog null x 3 + tip past +25)
+ *   BROADCAST    -> FAILED        (only on proof: explicit node rejection, or a committed conflicting
+ *                                  spend of an input 24+ blocks deep; see BroadcastWatchdog)
  */
 @Entity(
     tableName = "pending_broadcasts",

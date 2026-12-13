@@ -29,6 +29,8 @@ import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.BroadcastWatchdog
+import com.rjnr.pocketnode.data.sync.LightClientInputConflictProbe
+import com.rjnr.pocketnode.data.sync.LightClientRebroadcaster
 import com.rjnr.pocketnode.data.sync.LifecycleProvider
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.sync.TransactionStatusGateway
@@ -255,6 +257,7 @@ object SharedModule {
         tipSource: TipSource,
         lifecycleProvider: LifecycleProvider,
         logger: Logger,
+        lightClient: LightClientApi,
     ): BroadcastWatchdog = BroadcastWatchdog(
         pendingBroadcasts,
         statusGateway,
@@ -263,6 +266,8 @@ object SharedModule {
         lifecycleProvider,
         Dispatchers.IO,
         logger,
+        rebroadcaster = LightClientRebroadcaster(lightClient, Dispatchers.IO),
+        conflictProbe = LightClientInputConflictProbe(lightClient, Dispatchers.IO, logger),
     )
 
     /**
