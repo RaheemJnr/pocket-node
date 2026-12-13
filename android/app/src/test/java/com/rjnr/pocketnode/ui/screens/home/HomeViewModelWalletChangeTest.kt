@@ -790,6 +790,29 @@ class HomeViewModelWalletChangeTest {
         assertEquals("no walk inside the backoff", walks, historyWalks.get())
     }
 
+    /** The old wallet's late history failure must not arm the new wallet's backoff. */
+    @Test
+    fun `a superseded wallet's late history failure does not hold the new wallet back`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        syncPoll(10L, advanceMs = 0L) // wallet A's walk starts and stays open
+        settle { historyWalks.get() > 0 }
+
+        vm.switchWallet("B")
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") }
+        gate.countDown() // A's walk fails now, after the switch
+        historyWalkGate = null
+        settle()
+        val walks = historyWalks.get()
+
+        syncPoll(20L, advanceMs = 10_000L) // inside what A's failure would have held back
+        assertTrue("the new wallet's history load ran (was $walks, now ${historyWalks.get()})", historyWalks.get() > walks)
+    }
+
     /** S1: a history walk in flight must not starve the #638 balance retry. */
     @Test
     fun `a history walk in flight does not block the balance retry`() {

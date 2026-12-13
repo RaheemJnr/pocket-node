@@ -515,9 +515,15 @@ class HomeViewModel @Inject constructor(
 
     /** A different wallet is a fresh start: the old wallet's failures must not hold its reads back. */
     private fun resetReadBackoffs() {
+        readGeneration++
         balanceBackoff.onSuccess()
         historyBackoff.onSuccess()
     }
+
+    // Bumped on every wallet change. A read records its outcome in the backoffs
+    // only if the generation is still the one it started under, so a superseded
+    // wallet's late failure cannot hold the new wallet back. Main thread only.
+    private var readGeneration = 0
 
     private enum class TxLoad { OK, FAILED, SKIPPED }
 
@@ -565,11 +571,12 @@ class HomeViewModel @Inject constructor(
                         !refreshRunning.get() && balanceBackoff.canAttempt()
                     ) {
                         balanceRetryInFlight = true
+                        val readGen = readGeneration
                         viewModelScope.launch {
                             try {
                                 repository.refreshBalance()
-                                    .onSuccess { balanceBackoff.onSuccess() }
-                                    .onFailure { balanceBackoff.onFailure() }
+                                    .onSuccess { if (readGen == readGeneration) balanceBackoff.onSuccess() }
+                                    .onFailure { if (readGen == readGeneration) balanceBackoff.onFailure() }
                             } finally { balanceRetryInFlight = false }
                         }
                     }
@@ -591,6 +598,7 @@ class HomeViewModel @Inject constructor(
         }
         viewModelScope.launch {
           try {
+            val readGen = readGeneration
             _uiState.update { it.copy(isRefreshing = true, error = null) }
             var balanceFailed = false
 
@@ -627,7 +635,9 @@ class HomeViewModel @Inject constructor(
             // not just the active wallet's headline balance.
             refreshWalletBalances(_uiState.value.wallets)
 
-            if (balanceFailed) balanceBackoff.onFailure() else balanceBackoff.onSuccess()
+            if (readGen == readGeneration) {
+                if (balanceFailed) balanceBackoff.onFailure() else balanceBackoff.onSuccess()
+            }
           } finally {
             _uiState.update { it.copy(isRefreshing = false) }
             refreshRunning.set(false)
@@ -692,6 +702,7 @@ class HomeViewModel @Inject constructor(
         try {
             logger.d(TAG, "Fetching transactions (limit=50)...")
             var failed = false
+            val readGen = readGeneration
             repository.getTransactions(limit = 50)
                 .onSuccess { response ->
                     logger.d(TAG, "Fetched ${response.items.size} transactions")
@@ -741,7 +752,9 @@ class HomeViewModel @Inject constructor(
             if (generation == upgradeRescanGeneration && wallet == _uiState.value.walletInfo) {
                 _uiState.update { it.copy(showUpgradeRescanBanner = offer) }
             }
-            if (failed) historyBackoff.onFailure() else historyBackoff.onSuccess()
+            if (readGen == readGeneration) {
+                if (failed) historyBackoff.onFailure() else historyBackoff.onSuccess()
+            }
             return if (failed) TxLoad.FAILED else TxLoad.OK
         } finally {
             txRefreshMutex.unlock()
