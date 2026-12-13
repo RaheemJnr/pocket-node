@@ -978,6 +978,10 @@ class HomeViewModel @Inject constructor(
                 walletRepository.switchActiveWallet(walletId)
                 val wallet = walletRepository.getById(walletId) ?: return@launch
                 repository.onActiveWalletChanged(wallet)
+                // The handoff is the generation boundary: a read that starts after
+                // this point is the new wallet's and must be kept, even if it starts
+                // before the switch finishes its own suspending work below.
+                resetReadBackoffs()
                 ownSwitchWalletInfo = repository.walletInfo.value
                 // Refresh per-wallet sync preferences for UI
                 val newSyncMode = repository.getSavedSyncMode()
@@ -992,7 +996,6 @@ class HomeViewModel @Inject constructor(
                     currentSyncMode = newSyncMode,
                     savedCustomBlockHeight = newCustomHeight
                 ) }
-                resetReadBackoffs()
                 refresh()
             } catch (e: Exception) {
                 logger.e(TAG, "Failed to switch wallet", e)
