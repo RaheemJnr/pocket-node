@@ -36,6 +36,7 @@ class DaoViewModelTest {
     private lateinit var walletRepository: WalletRepository
     private val checking = MutableStateFlow<com.rjnr.pocketnode.data.gateway.RecoveryOutPoint?>(null)
     private val invalidation = MutableStateFlow(0L)
+    private val liveFlow = MutableStateFlow(true)
     private val recoveryScheduler = mockk<com.rjnr.pocketnode.data.gateway.DaoRecoveryScheduler>(relaxed = true) {
         every { checking } returns this@DaoViewModelTest.checking
         every { invalidation } returns this@DaoViewModelTest.invalidation
@@ -62,6 +63,7 @@ class DaoViewModelTest {
         Dispatchers.setMain(testDispatcher)
         repository = mockk(relaxed = true) {
             every { balance } returns MutableStateFlow<BalanceResponse?>(null)
+            every { balanceIsLive } returns liveFlow
             every { network } returns MutableStateFlow(NetworkType.TESTNET)
             every { walletInfo } returns MutableStateFlow<WalletInfo?>(null)
         }
@@ -79,6 +81,30 @@ class DaoViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test fun `DAO keeps retrying the live balance read until it lands`() = kotlinx.coroutines.test.runTest(testDispatcher) {
+        liveFlow.value = false
+        var calls = 0
+        coEvery { repository.getDaoDeposits() } coAnswers { awaitCancellation() }
+        coEvery { repository.refreshBalance(any()) } coAnswers {
+            calls++
+            if (calls < 3) {
+                Result.failure(IllegalStateException("node not ready"))
+            } else {
+                liveFlow.value = true
+                Result.success(BalanceResponse("a", "0x0", "0", "0x1"))
+            }
+        }
+        DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(1, calls)
+        testDispatcher.scheduler.advanceTimeBy(1_000L); testDispatcher.scheduler.runCurrent()
+        assertEquals(2, calls)
+        testDispatcher.scheduler.advanceTimeBy(2_000L); testDispatcher.scheduler.runCurrent()
+        assertEquals(3, calls)
+        testDispatcher.scheduler.advanceTimeBy(60_000L); testDispatcher.scheduler.runCurrent()
+        assertEquals("no more reads once live", 3, calls)
     }
 
     @Test fun `checking state blocks action across normalized aliases and clears when recovery stops`() = kotlinx.coroutines.test.runTest(testDispatcher) {

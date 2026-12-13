@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -62,6 +63,25 @@ class DaoViewModel @Inject constructor(
     private var refreshSequence = 0L
 
     init {
+        // #638: a saved balance (cold start, backgrounding) must turn live before
+        // a deposit can use it. Home reads once and then only when sync is idle,
+        // so keep asking, with backoff, until a live reading lands.
+        viewModelScope.launch {
+            repository.balanceIsLive.collectLatest { live ->
+                if (live) return@collectLatest
+                var backoffMs = 1_000L
+                while (true) {
+                    try {
+                        repository.refreshBalance()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                }
+            }
+        }
         viewModelScope.launch {
             recoveryScheduler.checking.collect { point ->
                 _uiState.update { it.copy(checkingWithdrawal = point?.let {
