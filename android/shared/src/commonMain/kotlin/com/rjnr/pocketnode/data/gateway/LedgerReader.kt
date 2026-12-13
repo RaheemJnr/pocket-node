@@ -13,6 +13,7 @@ import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
 import com.rjnr.pocketnode.data.gateway.models.JniPagination
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.JniSearchKey
+import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionWithStatus
 import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
@@ -424,7 +425,14 @@ class LedgerReader(
     suspend fun fetchAllSpentOutpoints(searchKeyJson: String): MutableSet<String> {
         // Walk every page THEN collect — see TransactionWalk.kt. Single-page
         // reads here are the #386/#388 bug (yanli's 100-item boundary).
-        val walk = walkAllPages(pageLimit = 100, maxPages = MAX_TX_PAGES) { cursor ->
+        // Streamed: each page's inputs are folded into the set and the page is
+        // dropped, so large many-input txs never pile up (Home out-of-memory).
+        val spent = mutableSetOf<String>()
+        val walk = walkAllPagesStreaming(
+            pageLimit = 100,
+            maxPages = MAX_TX_PAGES,
+            onPage = { spent += spentOutpointsOf(it) },
+        ) { cursor ->
             withContext(queryContext) {
                 lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)
                     ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
@@ -433,7 +441,7 @@ class LedgerReader(
         if (walk.hitCap) {
             logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete")
         }
-        return spentOutpointsOf(walk.items).toMutableSet()
+        return spent
     }
 
     private suspend fun queryCells(searchKeyJson: String, order: String, limit: Int, cursor: String?): String? =
@@ -573,9 +581,12 @@ class LedgerReader(
         // one empty page, so pagesWalked==1); preserve the original throw so a
         // cold-start failure isn't mistaken for a wallet with no transactions.
         val searchKeyJson = json.encodeToString(searchKey)
+        // One shared, slimmed tx object per hash (see sharingTransactions): the
+        // bridge sends the full tx once per cell interaction.
+        val seenTxs = HashMap<String, JniTransactionView>()
         val walk = walkAllPages(pageLimit = 100, maxPages = MAX_TX_PAGES) { c ->
             lightClient.getTransactions(searchKeyJson, "desc", 100, c)
-                ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
+                ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it).sharingTransactions(seenTxs) }
         }
         if (walk.pagesWalked == 0) throw Exception("Failed to get transactions")
         if (walk.hitCap) {

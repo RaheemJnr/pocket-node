@@ -172,11 +172,11 @@ class ActivityViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            error = error.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw)
-                                ?: com.rjnr.pocketnode.ui.util.UiMessage.Resource(
-                                    com.rjnr.pocketnode.R.string.vm_error_export_failed,
-                                    listOf(""),
-                                ),
+                            // Fixed text: the exception message (an out-of-memory
+                            // error, say) is logged above, never shown.
+                            error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
+                                com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed,
+                            ),
                         )
                     }
                 }

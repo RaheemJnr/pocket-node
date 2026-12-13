@@ -1,6 +1,7 @@
 package com.rjnr.pocketnode.data.gateway
 
 import com.rjnr.pocketnode.data.gateway.models.JniPagination
+import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
 
 /**
@@ -52,6 +53,43 @@ suspend fun <T> walkAllPages(
         cursor = page.lastCursor
     }
     return WalkResult(all, pages, pages >= maxPages)
+}
+
+/**
+ * The light client returns one entry per cell interaction, each carrying the
+ * FULL transaction, so a tx spending K of our cells arrives K times and used to
+ * cost ~K^2 once every page was retained. This makes every interaction of one
+ * tx point at a single shared object, and drops the fields no history reader
+ * looks at (witnesses, outputs_data, cell_deps). Inputs, outputs and
+ * header_deps, the only fields read on these paths, are kept as-is. [seen] is
+ * local to one walk.
+ */
+fun JniPagination<JniTxWithCell>.sharingTransactions(
+    seen: MutableMap<String, JniTransactionView>,
+): JniPagination<JniTxWithCell> = copy(
+    objects = objects.map { i ->
+        i.copy(
+            transaction = seen.getOrPut(i.transaction.hash) {
+                i.transaction.copy(cellDeps = emptyList(), outputsData = emptyList(), witnesses = emptyList())
+            },
+        )
+    },
+)
+
+/**
+ * Walk every page like [walkAllPages] but fold each page into [onPage] and drop
+ * it, so only a per-interaction placeholder is retained. Same stop rules.
+ */
+suspend fun walkAllPagesStreaming(
+    pageLimit: Int,
+    maxPages: Int,
+    onPage: (List<JniTxWithCell>) -> Unit,
+    fetchPage: suspend (cursor: String?) -> JniPagination<JniTxWithCell>?,
+): WalkResult<Unit> = walkAllPages(pageLimit, maxPages) { c ->
+    fetchPage(c)?.let { page ->
+        onPage(page.objects)
+        JniPagination(objects = page.objects.map { }, lastCursor = page.lastCursor)
+    }
 }
 
 /**

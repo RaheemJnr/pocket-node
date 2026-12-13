@@ -219,14 +219,15 @@ fun ActivityScreen(
                 }
 
                 pagingItems.loadState.refresh is LoadState.Error -> {
-                    val errorMsg = (pagingItems.loadState.refresh as LoadState.Error).error.message
                     ErrorState(
-                        message = uiState.error?.resolveString(context) ?: errorMsg,
+                        message = uiState.error?.resolveString(context)
+                            ?: context.getString(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed),
                         onRetry = { viewModel.refreshCache() }
                     )
                 }
 
-                uiState.error != null -> {
+                // Rows already on screen stay; a failed refresh does not replace them.
+                uiState.error != null && pagingItems.itemCount == 0 -> {
                     ErrorState(
                         message = uiState.error!!.resolveString(context),
                         onRetry = { viewModel.refreshCache() }

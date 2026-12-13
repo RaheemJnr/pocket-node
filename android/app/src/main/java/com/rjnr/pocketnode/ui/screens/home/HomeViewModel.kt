@@ -496,6 +496,12 @@ class HomeViewModel @Inject constructor(
     // multiplying the refreshes per poll (#189).
     private val syncProgressJob = ReplaceableJob()
     @Volatile private var balanceRetryInFlight = false
+    private val refreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lastTxLoadFailed = false
+
+    /** Monotonic clock for [readBackoff]; a test seam. */
+    internal var elapsedRealtime: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    private val readBackoff = RetryBackoff(now = { elapsedRealtime() })
 
     private fun observeSyncProgress() {
         syncProgressJob.launch(viewModelScope) {
@@ -524,7 +530,7 @@ class HomeViewModel @Inject constructor(
                     refresh()
                 } else if (!progress.isSyncing && progress.tipBlockNumber > 0) {
                     // Periodically refresh when synced (the flow emits on each poll)
-                    refresh()
+                    refreshFromPoll()
                 } else if (progress.isSyncing) {
                     syncingTxRefresh.trigger()
                     // #638: with no figure at all (no saved balance, the early
@@ -533,10 +539,19 @@ class HomeViewModel @Inject constructor(
                     // The same when only a saved figure shows because the early read
                     // failed. One read in flight, foreground only.
                     val needsLive = !_uiState.value.hasBalance || !_uiState.value.isBalanceLive
-                    if (needsLive && repository.appForeground.value && !balanceRetryInFlight) {
+                    // Never while a refresh or a history load is running, and after a
+                    // failed read (an out-of-memory one included) wait 15 s,
+                    // doubling to 2 min, instead of re-running it on the next tick.
+                    if (needsLive && repository.appForeground.value && !balanceRetryInFlight &&
+                        !refreshRunning.get() && !txRefreshMutex.isLocked && readBackoff.canAttempt()
+                    ) {
                         balanceRetryInFlight = true
                         viewModelScope.launch {
-                            try { repository.refreshBalance() } finally { balanceRetryInFlight = false }
+                            try {
+                                repository.refreshBalance()
+                                    .onSuccess { readBackoff.onSuccess() }
+                                    .onFailure { readBackoff.onFailure() }
+                            } finally { balanceRetryInFlight = false }
                         }
                     }
                 }
@@ -545,8 +560,16 @@ class HomeViewModel @Inject constructor(
     }
 
     fun refresh() {
+        // Skip while one is running: a poll every 10 s used to queue refreshes
+        // behind a slow one, each walking the whole history (out-of-memory).
+        if (!refreshRunning.compareAndSet(false, true)) {
+            logger.d(TAG, "refresh skipped — already in flight")
+            return
+        }
         viewModelScope.launch {
+          try {
             _uiState.update { it.copy(isRefreshing = true, error = null) }
+            var balanceFailed = false
 
             logger.d(TAG, "Refreshing balance...")
             repository.refreshBalance()
@@ -560,6 +583,7 @@ class HomeViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     logger.e(TAG, "Failed to refresh balance", error)
+                    balanceFailed = true
                     _uiState.update { it.copy(balanceReadFailed = true) }
                 }
 
@@ -580,8 +604,21 @@ class HomeViewModel @Inject constructor(
             // not just the active wallet's headline balance.
             refreshWalletBalances(_uiState.value.wallets)
 
+            if (balanceFailed || lastTxLoadFailed) readBackoff.onFailure() else readBackoff.onSuccess()
+          } finally {
             _uiState.update { it.copy(isRefreshing = false) }
+            refreshRunning.set(false)
+          }
         }
+    }
+
+    /** Poll-driven refresh: held back for a while after a failed one. A pull-to-refresh calls [refresh] directly. */
+    private fun refreshFromPoll() {
+        if (!readBackoff.canAttempt()) {
+            logger.d(TAG, "poll refresh held back after a failed read")
+            return
+        }
+        refresh()
     }
 
     private suspend fun refreshWalletBalances(wallets: List<WalletEntity>) {
@@ -623,6 +660,7 @@ class HomeViewModel @Inject constructor(
         }
         try {
             logger.d(TAG, "Fetching transactions (limit=50)...")
+            lastTxLoadFailed = false
             repository.getTransactions(limit = 50)
                 .onSuccess { response ->
                     logger.d(TAG, "Fetched ${response.items.size} transactions")
@@ -652,9 +690,13 @@ class HomeViewModel @Inject constructor(
                 }
                 .onFailure { error ->
                     logger.e(TAG, "Failed to fetch transactions", error)
-                    if (!silent) {
+                    lastTxLoadFailed = true
+                    // A fixed message, never the exception text (an out-of-memory
+                    // error used to reach the snackbar verbatim), and none when
+                    // rows are already on screen.
+                    if (!silent && _uiState.value.transactions.isEmpty()) {
                         _uiState.update {
-                            it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed, listOf(error.message ?: "")))
+                            it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed))
                         }
                     }
                 }

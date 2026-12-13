@@ -1454,9 +1454,27 @@ class GatewayRepository @Inject constructor(
         build = build,
     )
 
+    /**
+     * One history walk at a time per (wallet, network, page): Home and Activity
+     * share an in-flight load instead of each walking (and holding) the whole
+     * history. Runs in [scope], so one caller leaving does not cancel it.
+     */
+    private val transactionsFlight = SingleFlight<List<Any?>, Result<TransactionsResponse>>(scope)
+
     suspend fun getTransactions(limit: Int = 50, cursor: String? = null): Result<TransactionsResponse> {
         val walletId = activeWalletId
         val network = currentNetwork
+        return transactionsFlight.run(listOf(walletId, network, limit, cursor)) {
+            loadTransactions(walletId, network, limit, cursor)
+        }
+    }
+
+    private suspend fun loadTransactions(
+        walletId: String,
+        network: NetworkType,
+        limit: Int,
+        cursor: String?,
+    ): Result<TransactionsResponse> {
         return ledgerReader.getTransactions(
             activeScript = _walletInfo.value?.script,
             activeWalletId = walletId,
