@@ -86,6 +86,26 @@ class HomeViewModelWalletChangeTest {
     /** The history walk's light client: counts walks and can hold one open. */
     private val historyWalks = AtomicInteger()
     private var historyWalkGate: java.util.concurrent.CountDownLatch? = null
+    /** When set, a walk of that wallet's script (byte like "aa") returns one real row, held on [historyRowsGate]. */
+    private var historyRowsFor: String? = null
+    private var historyRowsGate: java.util.concurrent.CountDownLatch? = null
+    private val rowsReturned = AtomicInteger()
+
+    private fun historyPage(owner: String): String {
+        val lock = script(owner)
+        val tx = com.rjnr.pocketnode.data.gateway.models.JniTransactionView(
+            hash = "0x" + owner.repeat(32), version = "0x0", cellDeps = emptyList(), headerDeps = emptyList(),
+            inputs = listOf(com.rjnr.pocketnode.data.gateway.models.CellInput("0x0", com.rjnr.pocketnode.data.gateway.models.OutPoint("0x" + "01".repeat(32), "0x0"))),
+            outputs = listOf(com.rjnr.pocketnode.data.gateway.models.CellOutput("0x" + 6_100_000_000L.toString(16), lock)),
+            outputsData = listOf("0x"), witnesses = listOf("0x"),
+        )
+        val page = com.rjnr.pocketnode.data.gateway.models.JniPagination(
+            listOf(com.rjnr.pocketnode.data.gateway.models.JniTxWithCell(tx, "0x1", "0x0", "0x0", "output", "0x" + 6_100_000_000L.toString(16))),
+            "",
+        )
+        return Json.encodeToString(com.rjnr.pocketnode.data.gateway.models.JniPagination.serializer(com.rjnr.pocketnode.data.gateway.models.JniTxWithCell.serializer()), page)
+    }
+
     private val ledgerLight = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true)
     private val recoveryLifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
@@ -169,8 +189,15 @@ class HomeViewModelWalletChangeTest {
         )
         every { ledgerLight.getTransactions(any(), any(), any(), any()) } answers {
             historyWalks.incrementAndGet()
-            historyWalkGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
-            null // a failed read, as before
+            val key = firstArg<String>()
+            if (historyRowsFor != null && key.contains(historyRowsFor!!.repeat(20))) {
+                historyRowsGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                rowsReturned.incrementAndGet()
+                historyPage(historyRowsFor!!)
+            } else {
+                historyWalkGate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                null // a failed read, as before
+            }
         }
         runBlocking { withTimeout(10_000) { startupReachedNode.await() } }
 
@@ -811,6 +838,32 @@ class HomeViewModelWalletChangeTest {
 
         syncPoll(20L, advanceMs = 10_000L) // inside what A's failure would have held back
         assertTrue("the new wallet's history load ran (was $walks, now ${historyWalks.get()})", historyWalks.get() > walks)
+    }
+
+    /** Round 3: a wallet A history load that finishes after a switch to B must not put A's rows on B's Home. */
+    @Test
+    fun `a superseded wallet's late history rows are not shown on the new wallet`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyRowsFor = "aa"
+        historyRowsGate = gate
+        syncPoll(10L, advanceMs = 0L) // wallet A's history load starts and stays open
+        settle { historyWalks.get() > 0 }
+
+        vm.switchWallet("B")
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") }
+        gate.countDown() // A's load now returns A's row
+        historyRowsGate = null
+        settle { rowsReturned.get() > 0 }
+        settle()
+
+        assertTrue("A's walk returned its row", rowsReturned.get() > 0)
+        val shown = vm.uiState.value.transactions.map { it.txHash }
+        assertTrue("B's Home must not show A's rows, shown: $shown", shown.none { it == "0x" + "aa".repeat(32) })
+        historyRowsFor = null
     }
 
     /** S1: a history walk in flight must not starve the #638 balance retry. */

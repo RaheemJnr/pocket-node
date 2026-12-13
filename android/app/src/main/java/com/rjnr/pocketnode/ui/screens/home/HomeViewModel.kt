@@ -705,6 +705,8 @@ class HomeViewModel @Inject constructor(
             val readGen = readGeneration
             repository.getTransactions(limit = 50)
                 .onSuccess { response ->
+                    // A wallet switch while this load ran: these rows belong to the old wallet.
+                    if (readGen != readGeneration) return@onSuccess
                     logger.d(TAG, "Fetched ${response.items.size} transactions")
                     response.items.forEachIndexed { index, tx ->
                         logger.d(TAG, "  [$index] ${tx.txHash.take(16)}... dir=${tx.direction} amount=${tx.balanceChange} conf=${tx.confirmations}")
@@ -736,7 +738,7 @@ class HomeViewModel @Inject constructor(
                     // A fixed message, never the exception text (an out-of-memory
                     // error used to reach the snackbar verbatim), and none when
                     // rows are already on screen.
-                    if (!silent && _uiState.value.transactions.isEmpty()) {
+                    if (readGen == readGeneration && !silent && _uiState.value.transactions.isEmpty()) {
                         _uiState.update {
                             it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed))
                         }
