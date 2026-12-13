@@ -104,7 +104,9 @@ class HomeViewModel @Inject constructor(
         intervalMs = SYNCING_TX_REFRESH_MIN_MS,
         now = { elapsedRealtime() },
         scope = viewModelScope,
-        action = { refreshTransactionsOnly(silent = true) != TxLoad.SKIPPED },
+        // Rechecked here: a trailing run scheduled before a load failed must not
+        // fire inside the wait that failure started (treated as handled).
+        action = { !historyBackoff.canAttempt() || refreshTransactionsOnly(silent = true) != TxLoad.SKIPPED },
     )
 
     // Tracks whether the user has dismissed the stall banner this session.

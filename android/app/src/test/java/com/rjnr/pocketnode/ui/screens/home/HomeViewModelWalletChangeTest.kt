@@ -768,6 +768,28 @@ class HomeViewModelWalletChangeTest {
         assertEquals("runs again after the wait", before + 2, historyWalks.get())
     }
 
+    /** A trailing history run scheduled before a load failed must not fire inside the wait that failure started. */
+    @Test
+    fun `a trailing history run waits out a backoff that started after it was scheduled`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        fakeNow += 200_000L
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        syncPoll(10L, advanceMs = 0L) // a walk starts and stays open
+        settle { historyWalks.get() > 0 }
+        syncPoll(20L, advanceMs = 10_000L) // walk still held: this trigger is skipped and a trailing run is scheduled
+        gate.countDown() // the walk fails: backoff starts now
+        historyWalkGate = null
+        settle()
+        val walks = historyWalks.get()
+
+        scheduler.advanceTimeBy(30_000L) // the trailing run comes due
+        settle()
+        assertEquals("no walk inside the backoff", walks, historyWalks.get())
+    }
+
     /** S1: a history walk in flight must not starve the #638 balance retry. */
     @Test
     fun `a history walk in flight does not block the balance retry`() {
