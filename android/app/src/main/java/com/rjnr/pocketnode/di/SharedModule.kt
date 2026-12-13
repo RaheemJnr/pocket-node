@@ -228,6 +228,7 @@ object SharedModule {
         json: Json,
         logger: Logger,
         recovery: com.rjnr.pocketnode.data.gateway.DaoRecoveryCoordinator,
+        inFlight: com.rjnr.pocketnode.data.send.InFlightSends,
     ): SendPipeline = SendPipeline(
         lightClient,
         transactionBuilder,
@@ -241,7 +242,14 @@ object SharedModule {
         logger,
         inputAuthorizer = recovery,
         queryContext = Dispatchers.IO,
+        inFlight = inFlight,
     )
+
+    /** The hashes the send pipeline is still submitting, read by the watchdog; one per process. */
+    @Provides
+    @Singleton
+    fun provideInFlightSends(): com.rjnr.pocketnode.data.send.InFlightSends =
+        com.rjnr.pocketnode.data.send.InFlightSends()
 
     /**
      * The shared broadcast watchdog. It used to carry `@Singleton` and
@@ -258,6 +266,7 @@ object SharedModule {
         lifecycleProvider: LifecycleProvider,
         logger: Logger,
         lightClient: LightClientApi,
+        inFlight: com.rjnr.pocketnode.data.send.InFlightSends,
     ): BroadcastWatchdog = BroadcastWatchdog(
         pendingBroadcasts,
         statusGateway,
@@ -268,6 +277,7 @@ object SharedModule {
         logger,
         rebroadcaster = LightClientRebroadcaster(lightClient, Dispatchers.IO),
         conflictProbe = LightClientInputConflictProbe(lightClient, Dispatchers.IO, logger),
+        inFlight = inFlight,
     )
 
     /**

@@ -8,6 +8,7 @@ import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.TipSource
 import com.rjnr.pocketnode.data.gateway.models.Transaction
 import com.rjnr.pocketnode.data.gateway.models.TransactionStatusResponse
+import com.rjnr.pocketnode.data.send.InFlightSends
 import com.rjnr.pocketnode.data.send.SendPipeline
 import com.rjnr.pocketnode.data.send.hasSendInclusionFor
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
@@ -18,7 +19,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -61,13 +66,16 @@ class BroadcastWatchdog(
     val rebroadcaster: TxRebroadcaster? = null,
     /** Null means no conflict proof is ever sought, so a stuck row is only ever resent. */
     val conflictProbe: InputConflictProbe? = null,
+    /** Shared with [SendPipeline]: a row it is still submitting is never ours to resend. */
+    private val inFlight: InFlightSends = InFlightSends(),
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val checkMutex = Mutex()
     private val lastPoll = mutableMapOf<String, Long>()
     // Per-process resend bookkeeping, bounded to active rows like [lastPoll].
-    private val startedAt = clock.nowMs()
+    // Rows whose conflict lookup is running outside [checkMutex]. Touched only under it.
+    private val probing = mutableSetOf<String>()
     private val uncommittedChecks = mutableMapOf<String, Int>()
     private val resendOwed = mutableSetOf<String>()
     private val jsonParser = Json { ignoreUnknownKeys = true }
@@ -103,28 +111,67 @@ class BroadcastWatchdog(
         fallbackJob?.cancel(); fallbackJob = null
     }
 
-    /** One serialized foreground pass. Height never establishes rejection. */
+    /** A row the conflict lookup is still running for; its observation is written once the lookup returns. */
+    private class ProbeJob(val row: PendingBroadcastRecord, val result: TxFetchResult)
+
+    private fun isCurrent(context: Pair<String, String>) =
+        lifecycleProvider.isAtLeastStarted() && tipSource.activeWalletAndNetworkOrNull() == context
+
+    /**
+     * One foreground pass. Height never establishes rejection.
+     *
+     * Reads and writes run under [checkMutex]; the conflict lookup, which can block in the light
+     * client for longer than its timeout can interrupt, runs outside it. Once it returns the mutex is
+     * taken again and the row is re-read before anything is written, because the row may have
+     * confirmed, failed or been resent meanwhile.
+     */
     @Suppress("UNUSED_PARAMETER")
-    suspend fun checkAll(currentTip: Long, walletId: String, network: String) = checkMutex.withLock {
+    suspend fun checkAll(currentTip: Long, walletId: String, network: String) {
         val context = walletId to network
-        fun isCurrent() = lifecycleProvider.isAtLeastStarted() && tipSource.activeWalletAndNetworkOrNull() == context
+        val jobs = mutableListOf<ProbeJob>()
+        val resentThisPass = mutableSetOf<String>()
+        try {
+            checkMutex.withLock { observePass(walletId, network, context, jobs, resentThisPass) }
+            val probe = conflictProbe
+            if (jobs.isEmpty() || probe == null || !isCurrent(context)) return
+            val proofs = coroutineScope {
+                jobs.map { job -> async { lookup(probe, job.row) } }.awaitAll()
+            }
+            checkMutex.withLock { settleProbed(jobs, proofs, walletId, network, context, resentThisPass) }
+        } finally {
+            if (jobs.isNotEmpty()) withContext(NonCancellable) {
+                checkMutex.withLock { jobs.forEach { probing.remove(it.row.txHash) } }
+            }
+        }
+    }
+
+    private suspend fun lookup(probe: InputConflictProbe, row: PendingBroadcastRecord): InputConflict? =
+        try { withTimeoutOrNull(LOOKUP_TIMEOUT_MS) { probe.findConflict(row) }
+        } catch (e: CancellationException) { throw e
+        } catch (e: Exception) { null }
+
+    private suspend fun observePass(
+        walletId: String, network: String, context: Pair<String, String>,
+        jobs: MutableList<ProbeJob>, resentThisPass: MutableSet<String>,
+    ) {
         currentCoroutineContext().ensureActive()
-        if (!isCurrent()) return@withLock
+        if (!isCurrent(context)) return
         val rows = try { pendingBroadcasts.getActive(walletId, network)
         } catch (e: CancellationException) { throw e
         } catch (e: Exception) {
             logger.w(TAG, "Active broadcasts unavailable: ${e.message}")
-            return@withLock
+            return
         }
         // Bound bookkeeping to currently active rows, not the lifetime history.
         val activeHashes = rows.map { it.txHash }.toSet()
         lastPoll.keys.retainAll(activeHashes)
         uncommittedChecks.keys.retainAll(activeHashes)
         resendOwed.retainAll(activeHashes)
-        val resentThisPass = mutableSetOf<String>()
         for (row in rows) {
             currentCoroutineContext().ensureActive()
-            if (!isCurrent()) return@withLock
+            if (!isCurrent(context)) return
+            // A lookup for this row is still running from an earlier pass.
+            if (row.txHash in probing) continue
             val now = clock.nowMs()
             val interval = if (now - row.createdAt >= SLOW_AFTER_MS) SLOW_INTERVAL_MS else FALLBACK_INTERVAL_MS
             val last = lastPoll[row.txHash]
@@ -133,30 +180,66 @@ class BroadcastWatchdog(
             try {
                 val result = withTimeoutOrNull(LOOKUP_TIMEOUT_MS) { statusGateway.fetch(row.txHash) } ?: TxFetchResult.Exception
                 currentCoroutineContext().ensureActive()
-                if (!isCurrent()) return@withLock
+                if (!isCurrent(context)) return
                 // A row the node does not have, or only holds in its own pool, may never have relayed.
                 // Same bytes, same hash, same inputs: resending cannot double spend and needs no key.
-                var conflict: InputConflict? = null
                 if (result == TxFetchResult.NotFound || result == TxFetchResult.InPool) {
-                    conflict = reviewUncommitted(row, result, walletId, network, resentThisPass, ::isCurrent)
-                }
-                if (!isCurrent()) return@withLock
-                val next = when {
-                    conflict != null -> "FAILED"
-                    else -> when (result) {
-                        is TxFetchResult.OnChain -> "CONFIRMED"
-                        TxFetchResult.Rejected -> "FAILED"
-                        TxFetchResult.InPool -> "BROADCAST"
-                        else -> row.state
+                    if (reviewUncommitted(row, result, walletId, network, resentThisPass, context)) {
+                        jobs.add(ProbeJob(row, result))
+                        continue
                     }
                 }
-                val count = when {
-                    conflict != null -> 0
-                    result == TxFetchResult.NotFound -> if (row.nullCount == Int.MAX_VALUE) Int.MAX_VALUE else row.nullCount + 1
-                    result == TxFetchResult.InPool || result == TxFetchResult.Rejected -> 0
-                    else -> row.nullCount
+                if (!isCurrent(context)) return
+                write(row, result, null)
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                logger.w(TAG, "checkAll: row ${row.txHash} failed: ${e.message}")
+            }
+        }
+    }
+
+    /** Commits what a pass observed about [row], or its conflict proof, to exactly the snapshot it read. */
+    private suspend fun write(row: PendingBroadcastRecord, result: TxFetchResult, conflict: InputConflict?) {
+        val next = when {
+            conflict != null -> "FAILED"
+            else -> when (result) {
+                is TxFetchResult.OnChain -> "CONFIRMED"
+                TxFetchResult.Rejected -> "FAILED"
+                TxFetchResult.InPool -> "BROADCAST"
+                else -> row.state
+            }
+        }
+        val count = when {
+            conflict != null -> 0
+            result == TxFetchResult.NotFound -> if (row.nullCount == Int.MAX_VALUE) Int.MAX_VALUE else row.nullCount + 1
+            result == TxFetchResult.InPool || result == TxFetchResult.Rejected -> 0
+            else -> row.nullCount
+        }
+        pendingBroadcasts.reconcileObservation(row, next, count, clock.nowMs())
+    }
+
+    private suspend fun settleProbed(
+        jobs: List<ProbeJob>, proofs: List<InputConflict?>, walletId: String, network: String,
+        context: Pair<String, String>, resentThisPass: MutableSet<String>,
+    ) {
+        for ((i, job) in jobs.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            if (!isCurrent(context)) return
+            val row = job.row
+            try {
+                // The row may have confirmed, failed or moved on while the lookup ran: only a row still
+                // in the state this pass read gets a verdict.
+                val fresh = pendingBroadcasts.getActive(walletId, network).firstOrNull { it.txHash == row.txHash }
+                if (fresh == null || fresh.state != row.state) continue
+                val proof = proofs[i]
+                if (proof != null) {
+                    logger.w(TAG, "Row ${row.txHash} conflicts with committed ${proof.spenderTxHash} at block ${proof.blockNumber}")
+                    write(fresh, job.result, proof)
+                    continue
                 }
-                pendingBroadcasts.reconcileObservation(row, next, count, clock.nowMs())
+                if (row.txHash in resendOwed) resend(fresh, walletId, network, resentThisPass) { isCurrent(context) }
+                if (!isCurrent(context)) return
+                write(fresh, job.result, null)
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) {
                 logger.w(TAG, "checkAll: row ${row.txHash} failed: ${e.message}")
@@ -165,33 +248,29 @@ class BroadcastWatchdog(
     }
 
     /**
-     * Schedules resend and conflict proof for a row the node has not committed.
-     * Returns the proof when a conflicting spend ends the row; null otherwise. Nothing else here
-     * ever changes the row: refusals, timeouts and a missing peer only log.
+     * Schedules resend for a row the node has not committed. Returns true when the row is due a
+     * conflict lookup: the caller runs it outside the mutex and finishes the row afterwards.
+     * Nothing here changes the row: refusals, timeouts and a missing peer only log.
      */
     private suspend fun reviewUncommitted(
         row: PendingBroadcastRecord, result: TxFetchResult, walletId: String, network: String,
-        resentThisPass: MutableSet<String>, isCurrent: () -> Boolean,
-    ): InputConflict? {
+        resentThisPass: MutableSet<String>, context: Pair<String, String>,
+    ): Boolean {
         val count = (uncommittedChecks[row.txHash] ?: 0) + 1
         uncommittedChecks[row.txHash] = count
-        // The send pipeline owns a BROADCASTING row created in this process until it moves it to
-        // BROADCAST or deletes it. Only rows left by a previous process, or already BROADCAST, are ours.
-        val owned = row.state == PendingBroadcastRecord.STATE_BROADCASTING && row.createdAt >= startedAt
-        if (owned) return null
+        // The send pipeline owns a BROADCASTING row it inserted in this process until it moves it to
+        // BROADCAST or removes it. Only rows left by a previous process, or already BROADCAST, are ours.
+        val owned = row.state == PendingBroadcastRecord.STATE_BROADCASTING && inFlight.isOwned(row.txHash)
+        if (owned) return false
         // A pending answer only means "in our own pool": re-relay it later, on the same schedule.
         val atStep = isBackoffStep(count) && (result == TxFetchResult.NotFound || count >= MIN_POOL_ONLY_STEP)
         if (atStep) resendOwed.add(row.txHash)
-        if (atStep) {
-            val proof = try { conflictProbe?.let { probe -> withTimeoutOrNull(LOOKUP_TIMEOUT_MS) { probe.findConflict(row) } } } catch (e: CancellationException) { throw e
-            } catch (e: Exception) { null }
-            if (proof != null) {
-                logger.w(TAG, "Row ${row.txHash} conflicts with committed ${proof.spenderTxHash} at block ${proof.blockNumber}")
-                return proof
-            }
+        if (atStep && conflictProbe != null) {
+            probing.add(row.txHash)
+            return true
         }
-        if (row.txHash in resendOwed) resend(row, walletId, network, resentThisPass, isCurrent)
-        return null
+        if (row.txHash in resendOwed) resend(row, walletId, network, resentThisPass) { isCurrent(context) }
+        return false
     }
 
     private suspend fun resend(
@@ -208,8 +287,38 @@ class BroadcastWatchdog(
         } catch (e: Exception) { return }
         val fresh = active.firstOrNull { it.txHash == row.txHash }
         if (fresh == null || fresh.state != row.state || !isCurrent()) return
+        // A chained row whose parent is Failed cannot commit while the parent stays failed, but a
+        // Retry can bring the same parent hash back, and a Failed reason is not proof by itself.
+        // So the resend waits (still owed) rather than the row failing; it resumes with the parent.
+        if (hasFailedParent(fresh, active, mutableSetOf())) {
+            logger.d(TAG, "Resend of ${row.txHash} paused: a parent send is Failed")
+            return
+        }
         resendOwed.remove(row.txHash)
         resendWithParents(fresh, active, peers, resentThisPass, mutableSetOf())
+    }
+
+    private fun parentHashesOf(row: PendingBroadcastRecord): Set<String> = try {
+        jsonParser.decodeFromString<Transaction>(row.signedTxJson).cellInputs.map { it.previousOutput.txHash }.toSet()
+    } catch (e: CancellationException) { throw e
+    } catch (e: Exception) { emptySet() }
+
+    /** True when an ancestor this row spends from is a Failed send. An unreadable store counts as yes: wait. */
+    private suspend fun hasFailedParent(
+        row: PendingBroadcastRecord, active: List<PendingBroadcastRecord>, path: MutableSet<String>,
+    ): Boolean {
+        if (!path.add(row.txHash)) return false
+        for (hash in parentHashesOf(row)) {
+            if (hash == row.txHash) continue
+            val activeParent = active.firstOrNull { it.txHash == hash }
+            val failed = try {
+                if (activeParent != null) hasFailedParent(activeParent, active, path)
+                else pendingBroadcasts.getFailedRow(hash) != null
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) { true }
+            if (failed) return true
+        }
+        return false
     }
 
     /** Parents first: a chained child is refused by the light client until its parent output exists. */
@@ -219,10 +328,7 @@ class BroadcastWatchdog(
     ) {
         val rb = rebroadcaster ?: return
         if (row.txHash in resentThisPass || !path.add(row.txHash)) return
-        val parentHashes = try {
-            jsonParser.decodeFromString<Transaction>(row.signedTxJson).cellInputs.map { it.previousOutput.txHash }.toSet()
-        } catch (e: CancellationException) { throw e
-        } catch (e: Exception) { emptySet() }
+        val parentHashes = parentHashesOf(row)
         for (parent in active) {
             if (parent.txHash != row.txHash && parent.txHash in parentHashes) {
                 resendWithParents(parent, active, peers, resentThisPass, path)

@@ -406,11 +406,24 @@ class TransactionBuilder(
     fun planTransfer(
         recipients: List<RecipientOutput>,
         availableCells: List<Cell>,
+    ): TransferPlan = planTransfer(recipients, availableCells, availableCells.size + 1)
+
+    /**
+     * [maxReselections] bounds how many times the loop may reselect against a changed fee allowance.
+     * Selection takes whole cells, so a pass beyond one per cell has nothing new to find; the default
+     * (cells + 1) makes termination provable. On hitting it the plan is refused, never emitted with
+     * unusable change.
+     */
+    internal fun planTransfer(
+        recipients: List<RecipientOutput>,
+        availableCells: List<Cell>,
+        maxReselections: Int,
     ): TransferPlan {
         require(recipients.isNotEmpty()) { "At least one recipient is required" }
         val recipientScripts = recipients.map { DestinationPolicy.requireRecipient(it) }
         val totalRecipientAmount = recipients.fold(0L) { sum, output -> checkedAdd(sum, output.amountShannons) }
         var selectionFee = DEFAULT_FEE
+        var passesLeft = maxReselections
         while (true) {
             // Select cells with an initial allowance to ensure we gather enough inputs
             val (selectedCells, totalInput) = selectCells(availableCells, checkedAdd(totalRecipientAmount, selectionFee))
@@ -452,6 +465,9 @@ class TransactionBuilder(
             val unusedPlainCells = availableCells.count { it.isPlainCapacity() } > selectedCells.size
             if (change != 0L && change < MIN_CELL_CAPACITY &&
                 (dynamicFee > selectionFee || (dynamicFee != selectionFee && unusedPlainCells))) {
+                if (--passesLeft <= 0) {
+                    throw IllegalStateException("Insufficient balance: cannot plan a valid change output")
+                }
                 selectionFee = dynamicFee
                 continue
             }

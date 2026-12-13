@@ -29,6 +29,7 @@ class SharedModuleWiringTest {
             lifecycleProvider = mockk(relaxed = true),
             logger = NoopLogger,
             lightClient = mockk<LightClientApi>(relaxed = true),
+            inFlight = com.rjnr.pocketnode.data.send.InFlightSends(),
         )
         assertTrue(watchdog.rebroadcaster is LightClientRebroadcaster)
         assertTrue(watchdog.conflictProbe is LightClientInputConflictProbe)

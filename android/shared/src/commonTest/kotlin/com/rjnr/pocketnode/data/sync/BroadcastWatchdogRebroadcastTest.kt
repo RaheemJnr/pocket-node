@@ -3,12 +3,15 @@ package com.rjnr.pocketnode.data.sync
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.time.FakeClock
 import com.rjnr.pocketnode.data.gateway.TipSource
+import com.rjnr.pocketnode.data.send.InFlightSends
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,11 +45,15 @@ class BroadcastWatchdogRebroadcastTest {
         createdAt = createdAt, lastCheckedAt = 0L,
     )
 
-    private class Env(val store: FakePendingBroadcastStore, val rb: FakeRebroadcaster, val wd: BroadcastWatchdog, val clock: FakeClock)
+    private class Env(
+        val store: FakePendingBroadcastStore, val rb: FakeRebroadcaster, val wd: BroadcastWatchdog, val clock: FakeClock,
+        val inFlight: InFlightSends, val transactions: FakeTransactionStore,
+    )
 
     private fun env(
         scheduler: TestCoroutineScheduler, rb: FakeRebroadcaster, result: (Env?) -> TxFetchResult,
         vararg rows: PendingBroadcastRecord, probe: InputConflictProbe? = null,
+        inFlight: InFlightSends = InFlightSends(),
     ): Env {
         val transactions = FakeTransactionStore()
         val store = FakePendingBroadcastStore().apply { activityStore = transactions; rows.forEach { byHash[it.txHash] = it } }
@@ -60,9 +67,9 @@ class BroadcastWatchdogRebroadcastTest {
                 override fun activeWalletAndNetworkOrNull() = "w1" to "TESTNET"
             },
             lifecycleProvider = { true }, dispatcher = StandardTestDispatcher(scheduler),
-            logger = NoopLogger, clock = clock, rebroadcaster = rb, conflictProbe = probe,
+            logger = NoopLogger, clock = clock, rebroadcaster = rb, conflictProbe = probe, inFlight = inFlight,
         )
-        return Env(store, rb, wd, clock).also { self = it }
+        return Env(store, rb, wd, clock, inFlight, transactions).also { self = it }
     }
 
     private suspend fun Env.check(advanceMs: Long = 61_000L) {
@@ -143,17 +150,31 @@ class BroadcastWatchdogRebroadcastTest {
     }
 
     @Test
-    fun broadcastingRowCreatedInThisProcessBelongsToThePipelineAndIsNeverResent() = runTest {
+    fun broadcastingRowThePipelineIsSubmittingIsNeverResentEvenWithAnOlderCreatedAt() = runTest {
         val rb = FakeRebroadcaster()
-        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING", createdAt = FakeClock().now))
+        val inFlight = InFlightSends().also { it.claim("0xaa") }
+        // createdAt 0 is long before the watchdog existed: a clock comparison would call this row stale.
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING", createdAt = 0L), inFlight = inFlight)
         repeat(40) { e.check() }
         assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
     }
 
     @Test
-    fun broadcastingRowLeftByAPreviousProcessIsResent() = runTest {
+    fun broadcastingRowIsResentOnceThePipelineReleasesIt() = runTest {
         val rb = FakeRebroadcaster()
-        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING", createdAt = 0L))
+        val inFlight = InFlightSends().also { it.claim("0xaa") }
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING", createdAt = 0L), inFlight = inFlight)
+        e.check()
+        assertTrue(rb.sent.isEmpty())
+        inFlight.release("0xaa")
+        e.check(); e.check(); e.check()
+        assertEquals(1, rb.sent.size)
+    }
+
+    @Test
+    fun broadcastingRowWithNoPipelineEntryIsResent() = runTest {
+        val rb = FakeRebroadcaster()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING", createdAt = FakeClock().now))
         e.check()
         assertEquals(1, rb.sent.size)
     }
@@ -253,5 +274,87 @@ class BroadcastWatchdogRebroadcastTest {
         e.check()
         assertTrue(rb.sent.isEmpty())
         assertEquals("FAILED", e.store.byHash.getValue("0xaa").state)
+    }
+
+    @Test
+    fun aLookupThatNeverReturnsDoesNotStopAnotherRowsCheck() = runTest {
+        val rb = FakeRebroadcaster()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row("0xaa"), probe = { r ->
+            if (r.txHash == "0xaa") awaitCancellation() else null
+        })
+        val first = async { e.check() }
+        testScheduler.runCurrent()
+        // The first pass is now waiting on 0xaa's lookup. A second row appears and is checked meanwhile.
+        e.store.byHash["0xbb"] = row("0xbb")
+        val before = testScheduler.currentTime
+        e.wd.checkAll(currentTip = 10L, walletId = "w1", network = "TESTNET")
+        assertEquals(before, testScheduler.currentTime, "the second check waited for the stuck lookup")
+        assertEquals(listOf("signed-0xbb"), rb.sent)
+        first.await()
+    }
+
+    @Test
+    fun rowThatConfirmedWhileItsLookupRanIsNotMarkedFailed() = runTest {
+        val rb = FakeRebroadcaster()
+        lateinit var e: Env
+        e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(), probe = {
+            e.store.byHash.remove("0xaa") // committed and removed while the lookup ran
+            InputConflict("0xother", 100L)
+        })
+        e.check()
+        assertTrue(e.store.byHash.isEmpty())
+        assertTrue(e.transactions.statusWrites.none { it.first == "0xaa" })
+        assertTrue(rb.sent.isEmpty())
+    }
+
+    @Test
+    fun rowThatMovedOnWhileItsLookupRanKeepsItsNewState() = runTest {
+        val rb = FakeRebroadcaster()
+        lateinit var e: Env
+        e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING"), probe = {
+            e.store.byHash["0xaa"] = row(state = "BROADCAST")
+            InputConflict("0xother", 100L)
+        })
+        e.check()
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xaa").state)
+        assertTrue(e.transactions.statusWrites.none { it.first == "0xaa" })
+    }
+
+    @Test
+    fun proofIsAppliedToTheCurrentRowWhenOnlyItsCountersMovedDuringTheLookup() = runTest {
+        val rb = FakeRebroadcaster()
+        lateinit var e: Env
+        e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(), probe = {
+            // Another pass observed the row meanwhile: same attempt, newer counters.
+            e.store.byHash["0xaa"] = row(nullCount = 5)
+            InputConflict("0xother", 100L)
+        })
+        e.check()
+        assertEquals("FAILED", e.store.byHash.getValue("0xaa").state)
+    }
+
+    @Test
+    fun childOfAFailedParentIsNotResentAndNotFailed() = runTest {
+        val rb = FakeRebroadcaster()
+        val child = row("0xbb", json = txJson(parent = "0xaa"))
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, child, row("0xaa", state = "FAILED", json = txJson()))
+        repeat(12) { e.check() }
+        assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xbb").state)
+    }
+
+    @Test
+    fun childResendsResumeWhenARetriedParentReturnsToBroadcast() = runTest {
+        val rb = FakeRebroadcaster()
+        val child = row("0xbb", json = txJson(parent = "0xaa"))
+        val parent = row("0xaa", json = txJson())
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, child, parent.copy(state = "FAILED"))
+        e.check()
+        assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
+        // User Retry: the same parent hash is rebroadcast and the row is armed again.
+        e.store.byHash["0xaa"] = parent
+        e.check()
+        assertTrue(child.signedTxJson in rb.sent, "sent ${rb.sent}")
+        assertTrue(rb.sent.indexOf(parent.signedTxJson) < rb.sent.indexOf(child.signedTxJson))
     }
 }
