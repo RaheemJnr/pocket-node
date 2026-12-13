@@ -233,4 +233,31 @@ class DecimalTest {
         assertNull(ckbToShannons("92233720368.54775808"))
         assertNull(ckbToShannons("100000000000000000000"))
     }
+
+    // --- formatCkbBalanceNeverUp ---
+
+    @Test
+    fun balanceNeverUpFloorsInsteadOfRoundingUp() {
+        assertEquals("99.99", formatCkbBalanceNeverUp(9_999_900_000L))
+        assertEquals("99.99", formatCkbBalanceNeverUp(9_999_999_999L))
+        assertEquals("9,899.99", formatCkbBalanceNeverUp(989_999_999_999L))
+        assertEquals("0.00", formatCkbBalanceNeverUp(900_000L))
+        assertEquals("0.00", formatCkbBalanceNeverUp(999_999L))
+        assertEquals("0.01", formatCkbBalanceNeverUp(1_000_000L))
+    }
+
+    @Test
+    fun balanceNeverUpLeavesExactValuesUnchanged() {
+        assertEquals("0.00", formatCkbBalanceNeverUp(0L))
+        assertEquals("61.00", formatCkbBalanceNeverUp(6_100_000_000L))
+        assertEquals("1,234.56", formatCkbBalanceNeverUp(123_456_000_000L))
+        assertEquals("21,000,000,000.00", formatCkbBalanceNeverUp(2_100_000_000_000_000_000L))
+    }
+
+    @Test
+    fun balanceNeverUpDiffersFromRoundedFormatter() {
+        // 0.005 rounds up to 0.01 in formatCkbBalance; the never-up form stays 0.00.
+        assertEquals("0.01", formatCkbBalance(500_000L))
+        assertEquals("0.00", formatCkbBalanceNeverUp(500_000L))
+    }
 }

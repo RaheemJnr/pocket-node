@@ -45,6 +45,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -76,6 +77,9 @@ class HomeViewModelWalletChangeTest {
     private lateinit var walletRepository: WalletRepository
     private val seedAuthorizer = mockk<com.rjnr.pocketnode.data.wallet.SeedPhraseAuthorizer>()
     private var afterBalanceCacheRead: suspend () -> Unit = {}
+    /** #638: every balance read passes the saved-balance lookup first, so this counts them. */
+    private val balanceReads = AtomicInteger()
+    private val syncProgressFlow = MutableStateFlow(SyncProgress())
     private val refreshes = AtomicInteger()
     private val recoveryLifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
@@ -136,7 +140,7 @@ class HomeViewModelWalletChangeTest {
         coEvery { upgradeRescan.planScan(any(), any()) } returns com.rjnr.pocketnode.data.gateway.UpgradeScanPlan.FullHistory
         every { coordinator.registeredActiveWalletId } returns null
         val syncEngine = mockk<SyncEngine>(relaxed = true)
-        every { syncEngine.syncProgress } returns MutableStateFlow(SyncProgress())
+        every { syncEngine.syncProgress } returns syncProgressFlow
         val realCache = com.rjnr.pocketnode.data.gateway.CacheManager(db.transactionDao(), db.balanceCacheDao(), NoopLogger, com.rjnr.pocketnode.data.gateway.readyVerificationGate())
         gateway = testGatewayRepository(
             db = db, appDatabase = db, walletPreferences = prefs, recoveryLifetime = recoveryLifetime,
@@ -149,6 +153,7 @@ class HomeViewModelWalletChangeTest {
                 mockk(relaxed = true), object : com.rjnr.pocketnode.data.storage.BalanceCache by com.rjnr.pocketnode.data.storage.RoomBalanceCache(realCache) {
                     override suspend fun getCachedBalance(network: String, walletId: String): com.rjnr.pocketnode.data.gateway.models.BalanceResponse? {
                         val cached = realCache.getCachedBalance(network, walletId)
+                        balanceReads.incrementAndGet()
                         afterBalanceCacheRead()
                         return cached
                     }
@@ -560,4 +565,82 @@ class HomeViewModelWalletChangeTest {
         }
     }
 
+
+    // --- #638: no figure during a sync ---
+
+    private fun syncPoll(block: Long) {
+        syncProgressFlow.value = SyncProgress(isSyncing = true, syncedToBlock = block, tipBlockNumber = 1_000_000L, percentage = 1.0)
+        settle()
+    }
+
+    private fun saveAndPaintBalance() {
+        runBlocking {
+            db.balanceCacheDao().upsert(
+                com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+                    "A", "TESTNET", entity("A", "aa", true).testnetAddress, "100000000", "1", "0x10", System.currentTimeMillis(),
+                )
+            )
+            gateway.onActiveWalletChanged(entity("A", "aa", true))
+        }
+    }
+
+    @Test
+    fun `while syncing with no balance Home keeps retrying the read`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        assertFalse(vm.uiState.value.hasBalance)
+
+        val before = balanceReads.get()
+        syncPoll(10L)
+        syncPoll(20L)
+        syncPoll(30L)
+        assertTrue(
+            "each sync poll without a figure asks again (was $before, now ${balanceReads.get()})",
+            balanceReads.get() >= before + 3,
+        )
+    }
+
+    @Test
+    fun `a saved figure that is not live keeps being retried during sync, in the foreground only`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        saveAndPaintBalance()
+        settle { vm.uiState.value.hasBalance }
+        assertFalse("the saved figure is not live", vm.uiState.value.isBalanceLive)
+
+        val before = balanceReads.get()
+        syncPoll(10L)
+        syncPoll(20L)
+        assertTrue("a non-live figure is retried too (was $before, now ${balanceReads.get()})", balanceReads.get() >= before + 2)
+
+        recoveryLifetime.onStopped(changingConfigurations = false)
+        settle()
+        val backgrounded = balanceReads.get()
+        syncPoll(30L)
+        syncPoll(40L)
+        assertEquals("no balance walk from the background", backgrounded, balanceReads.get())
+    }
+
+    @Test
+    fun `a missing figure is loading until a read has failed with nothing saved`() {
+        assertEquals(com.rjnr.pocketnode.R.string.home_balance_loading, balanceMissingLabelRes(balanceUnavailable = false))
+        assertEquals(com.rjnr.pocketnode.R.string.home_balance_unavailable, balanceMissingLabelRes(balanceUnavailable = true))
+
+        val vm = newViewModel()
+        vm.started()
+        assertFalse(vm.uiState.value.hasBalance)
+        assertTrue("the failed early read with nothing saved reports unavailable", vm.uiState.value.balanceReadFailed)
+        runBlocking {
+            db.balanceCacheDao().upsert(
+                com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+                    "A", "TESTNET", entity("A", "aa", true).testnetAddress, "100000000", "1", "0x10", System.currentTimeMillis(),
+                )
+            )
+            gateway.onActiveWalletChanged(entity("A", "aa", true))
+        }
+        settle { vm.uiState.value.hasBalance }
+        assertFalse("a saved figure is never reported unavailable", vm.uiState.value.balanceReadFailed)
+    }
 }

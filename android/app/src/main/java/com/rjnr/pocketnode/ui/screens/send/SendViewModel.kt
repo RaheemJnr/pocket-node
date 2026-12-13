@@ -152,7 +152,12 @@ data class SendUiState(
      */
     val errorDetail: String? = null,
     val txHash: String? = null,
+    /** Live spendable balance only. Validation and the Max button use this, never [lastKnownBalance]. */
     val availableBalance: Long = 0L,
+    /** #638: the last known balance, possibly the saved copy. Display only. */
+    val lastKnownBalance: Long = 0L,
+    /** True once [availableBalance] is a live reading; false while only a saved copy is known. */
+    val isBalanceLive: Boolean = false,
     /** Spendable cell count, fetched on entering bulk mode and when its source changes, for a realistic bulk fee estimate (review item 3). */
     val spendableCellCount: Int = 0,
     val estimatedFee: Long = 0L,
@@ -362,6 +367,8 @@ class SendViewModel @Inject constructor(
     companion object {
         private const val TAG = "SendViewModel"
         private const val BULK_BATCH_SIZE = 25
+        private const val BALANCE_RETRY_INITIAL_MS = 1_000L
+        private const val BALANCE_RETRY_MAX_MS = 15_000L
         private const val POLLING_INTERVAL_MS = 3000L // Poll every 3 seconds
         private const val MAX_POLLING_ATTEMPTS = 120  // Stop after ~6 minutes
         private const val REQUIRED_CONFIRMATIONS = 3  // Consider fully confirmed after 3 confirmations
@@ -378,8 +385,55 @@ class SendViewModel @Inject constructor(
         _uiState.update { it.copy(bulkUnlocked = uiPreferences.isBulkSendUnlocked()) }
 
         viewModelScope.launch {
-            repository.balance.collect { balance ->
-                _uiState.update { it.copy(availableBalance = balance?.capacityAsLong() ?: 0L) }
+            // #638: Home may paint a saved balance. Send shows it as the last
+            // known figure, but validation, Max and Review use only a live
+            // reading (availableBalance stays 0 until one lands).
+            combine(repository.balance, repository.balanceIsLive) { balance, live ->
+                Triple(balance?.capacityAsLong() ?: 0L, live, balance != null)
+            }.collect { (shannons, live, _) ->
+                val wasLive = _uiState.value.isBalanceLive
+                _uiState.update {
+                    it.copy(
+                        availableBalance = if (live) shannons else 0L,
+                        lastKnownBalance = shannons,
+                        isBalanceLive = live,
+                    )
+                }
+                // The change warning was computed against no balance while the
+                // reading was not live; redo it for an amount typed meanwhile.
+                val state = _uiState.value
+                if (live && !wasLive && state.reviewRequest == null && state.sendMode == SendMode.SINGLE &&
+                    state.amountCkb.isNotBlank()) {
+                    updateAmount(state.amountCkb)
+                }
+            }
+        }
+        // A saved balance on screen (cold start, backgrounding) must turn live
+        // for Send to work. Home reads the balance once, early, and then only
+        // when sync is idle, so Send keeps asking, with backoff, until a live
+        // reading lands (and again whenever it stops being live).
+        viewModelScope.launch {
+            // Only while the app is in the foreground: backgrounding itself makes the
+            // balance non-live, and a full cell walk must not start from there.
+            combine(repository.balanceIsLive, repository.appForeground) { live, foreground -> !live && foreground }
+                .distinctUntilChanged()
+                .collectLatest { needsRetry ->
+                if (!needsRetry) return@collectLatest
+                var backoffMs = BALANCE_RETRY_INITIAL_MS
+                while (true) {
+                    val result = try {
+                        repository.refreshBalance()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (result == null || result.isFailure) {
+                        logger.w(TAG, "Live balance read for Send failed, retrying in ${backoffMs}ms")
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(BALANCE_RETRY_MAX_MS)
+                }
             }
         }
 
@@ -593,6 +647,10 @@ class SendViewModel @Inject constructor(
     }
 
     fun setMaxAmount() {
+        if (!_uiState.value.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
+            return
+        }
         invalidateDraft()
         val request = generation
         val walletId = walletPreferencesActiveId()
@@ -699,7 +757,7 @@ class SendViewModel @Inject constructor(
                 recipientAddress = if (state.sendMode == SendMode.SINGLE) recipients.single().address else "",
                 recipientName = state.matchedContact?.takeIf { it.address == state.recipientAddress }?.name,
                 recipientCount = recipients.size, amountShannons = totalAmount, feeShannons = totalFee,
-                totalShannons = Math.addExact(totalAmount, totalFee)), it.availableBalance),
+                totalShannons = Math.addExact(totalAmount, totalFee)), it.balanceForMath()),
                 estimatedFee = totalFee, error = null) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (e: Exception) {
@@ -787,8 +845,15 @@ class SendViewModel @Inject constructor(
         }
     }
 
+    /** The live balance, or the last known one when no live reading exists; for advisory math only. */
+    private fun SendUiState.balanceForMath(): Long = if (isBalanceLive) availableBalance else lastKnownBalance
+
     private fun validateSingleInputs(): Boolean {
         val state = _uiState.value
+        if (!state.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
+            return false
+        }
         if (state.recipientAddress.isBlank()) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_enter_recipient)) }
             return false
@@ -819,6 +884,10 @@ class SendViewModel @Inject constructor(
     }
 
     private fun validateBulkInputs(): Boolean {
+        if (!_uiState.value.isBalanceLive) {
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
+            return false
+        }
         if (bulkHistoryUnavailable) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Bulk send history must be recovered before sending.")) }
             return false
@@ -1092,7 +1161,7 @@ class SendViewModel @Inject constructor(
             statusMessage = SendStatusPoller.SUBMITTED) }
         pollingJob = viewModelScope.launch {
             var attempts = 0
-            val previousBalance = _uiState.value.availableBalance
+            val previousBalance = _uiState.value.balanceForMath()
             suspend fun current(): Boolean {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 return epoch == pollingGeneration && _uiState.value.txHash == txHash &&

@@ -229,6 +229,17 @@ class GatewayRepository @Inject constructor(
                 clearBalance()
             }
         }
+        // #638: the moment the handshake completes (right after nativeInit
+        // returns and reconcile has read the store's generation through the
+        // bridge) the saved balance is safe to show. Home's single early
+        // refresh runs before this and cannot see it.
+        scope.launch {
+            cacheManager.readyNetworks.collect { ready ->
+                if (currentNetwork.name in ready) {
+                    paintSavedBalance(activeWalletId, currentNetwork)
+                }
+            }
+        }
         // Migrate old flat data/ directory to data/mainnet/ on first run
         nodeLifecycle.migrateDataDirectoryIfNeeded()
 
@@ -395,11 +406,30 @@ class GatewayRepository @Inject constructor(
         }
 
         // Emit cached data immediately
-        cacheManager.getCachedBalance(currentNetwork.name, walletId = activeWalletId)?.let { cached ->
-            recoveryLifetime.ifCurrent(balanceRevision) {
-                if (balanceCacheUsable && activeWalletId == wallet.walletId) {
-                    publishBalance(cached, wallet.walletId, currentNetwork, live = false)
-                }
+        paintSavedBalance(wallet.walletId, currentNetwork, balanceRevision)
+    }
+
+    /**
+     * Shows the saved balance for [walletId] on [network] as a non-live value
+     * (#638), without waiting for the node or the verification handoff. Never
+     * replaces a balance already on screen for that wallet, and is dropped if
+     * the wallet or network changed, a cache reset ran, or the verification
+     * revision moved while it was read (a handoff may be deleting it).
+     */
+    private suspend fun paintSavedBalance(
+        walletId: String,
+        network: NetworkType,
+        revision: Long = recoveryLifetime.currentRevision(),
+    ) {
+        if (walletId.isBlank()) return
+        // The read itself is gated on the verification handshake: it answers
+        // only once nativeInit has returned and the epoch handoff has run, so
+        // a store that was set aside has already had its cache deleted.
+        val cached = cacheManager.getCachedBalance(network.name, walletId = walletId) ?: return
+        recoveryLifetime.ifCurrent(revision) {
+            if (balanceCacheUsable && activeWalletId == walletId && currentNetwork == network &&
+                balanceOwner != walletId to network) {
+                publishBalance(cached, walletId, network, live = false)
             }
         }
     }
@@ -1077,6 +1107,9 @@ class GatewayRepository @Inject constructor(
 
 
     private val balanceRefreshMutex = Mutex()
+
+    /** #638: false while the app is backgrounded; balance retries pause then. */
+    val appForeground: StateFlow<Boolean> get() = recoveryLifetime.isForeground
 
     suspend fun refreshBalance(address: String? = null): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()

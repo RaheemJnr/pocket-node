@@ -18,6 +18,9 @@ class CacheManager @Inject constructor(
     private val logger: Logger,
     private val verificationCacheGate: VerificationCacheGate,
 ) {
+    /** Networks whose chain-cache handshake has completed (#638: saved figures may be shown then). */
+    val readyNetworks: kotlinx.coroutines.flow.StateFlow<Set<String>> get() = verificationCacheGate.readyNetworks
+
     // --- Balance cache ---
 
     suspend fun getCachedBalance(network: String, walletId: String = ""): BalanceResponse? {

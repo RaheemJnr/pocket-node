@@ -27,7 +27,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
@@ -78,6 +80,8 @@ class SendSweepWarningTest {
     private val plannedFee = 4_321L
 
     private val balanceFlow = MutableStateFlow<BalanceResponse?>(null)
+    private val liveFlow = MutableStateFlow(true)
+    private val foregroundFlow = MutableStateFlow(true)
 
     @Before
     fun setUp() {
@@ -92,6 +96,10 @@ class SendSweepWarningTest {
             capacityCkb = "10000",
             asOfBlock = "0x1",
         )
+        liveFlow.value = true
+        every { repository.balanceIsLive } returns liveFlow
+        foregroundFlow.value = true
+        every { repository.appForeground } returns foregroundFlow
         every { repository.balance } returns balanceFlow
         every { repository.network } returns MutableStateFlow(NetworkType.TESTNET)
         every { repository.walletInfo } returns MutableStateFlow(null)
@@ -204,6 +212,144 @@ class SendSweepWarningTest {
         assertEquals(100 * ckb, review.sweepThresholdShannons)
         // 99 CKB is still more than one minimal cell, so the softened copy applies.
         assertFalse(review.remainingBelowMinCell)
+    }
+
+    // --- #638: a saved (non-live) balance never validates or enables a send ---
+
+    /**
+     * Send retries the live read forever while non-live, and runTest idles the
+     * scheduler after the body; going live ends that loop so the test can finish.
+     */
+    private fun TestScope.endNonLive() {
+        liveFlow.value = true
+        runCurrent()
+    }
+
+    @Test
+    fun `a non-live balance is shown as last known but never validates a send`() =
+        runTest(testDispatcher) {
+            liveFlow.value = false
+            val amount = 100 * ckb
+            planFor(amount)
+            val vm = newViewModel()
+            runCurrent()
+
+            assertEquals("The saved figure is shown", balanceShannons, vm.uiState.value.lastKnownBalance)
+            assertEquals("Validation sees no spendable balance", 0L, vm.uiState.value.availableBalance)
+            assertFalse(vm.uiState.value.isBalanceLive)
+
+            vm.updateRecipient(recipient)
+            vm.updateAmount(shannonsToCkbInput(amount))
+            vm.sendTransaction()
+            runCurrent()
+
+            assertNull("No review is built against a saved balance", vm.uiState.value.reviewRequest)
+            coVerify(exactly = 0) { repository.previewTransfer(any(), any()) }
+            endNonLive()
+        }
+
+    @Test
+    fun `Max waits for a live balance`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        val vm = newViewModel()
+        runCurrent()
+
+        vm.setMaxAmount()
+        runCurrent()
+
+        assertEquals("", vm.uiState.value.amountCkb)
+        coVerify(exactly = 0) { repository.getCells() }
+        endNonLive()
+    }
+
+    @Test
+    fun `a send is allowed again as soon as the live read lands`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        val amount = 100 * ckb
+        planFor(amount)
+        val vm = newViewModel()
+        runCurrent()
+        assertEquals(0L, vm.uiState.value.availableBalance)
+
+        liveFlow.value = true
+        advanceUntilIdle()
+        assertEquals(balanceShannons, vm.uiState.value.availableBalance)
+        assertTrue(vm.uiState.value.isBalanceLive)
+
+        vm.updateRecipient(recipient)
+        vm.updateAmount(shannonsToCkbInput(amount))
+        vm.sendTransaction()
+        advanceUntilIdle()
+        assertNotNull(vm.uiState.value.reviewRequest)
+    }
+
+    @Test
+    fun `a non-live balance reports updating, not insufficient, for an amount inside the saved figure`() =
+        runTest(testDispatcher) {
+            liveFlow.value = false
+            val vm = newViewModel()
+            runCurrent()
+
+            vm.updateRecipient(recipient)
+            vm.updateAmount(shannonsToCkbInput(100 * ckb))
+            vm.sendTransaction()
+            runCurrent()
+
+            assertEquals(
+                com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating),
+                vm.uiState.value.error,
+            )
+            assertNull(vm.uiState.value.reviewRequest)
+            endNonLive()
+        }
+
+    @Test
+    fun `Send does not retry the live read in the background and resumes on return`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        foregroundFlow.value = false
+        var calls = 0
+        coEvery { repository.refreshBalance(any()) } coAnswers {
+            calls++
+            Result.failure(IllegalStateException("node not ready"))
+        }
+        newViewModel()
+        runCurrent()
+        advanceTimeBy(60_000L); runCurrent()
+        assertEquals("nothing while backgrounded", 0, calls)
+
+        foregroundFlow.value = true
+        runCurrent()
+        assertEquals("resumes on return", 1, calls)
+        foregroundFlow.value = false
+        runCurrent()
+        advanceTimeBy(60_000L); runCurrent()
+        assertEquals("pauses again", 1, calls)
+        endNonLive()
+    }
+
+    @Test
+    fun `Send keeps retrying the live read with backoff until it lands`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        var calls = 0
+        coEvery { repository.refreshBalance(any()) } coAnswers {
+            calls++
+            if (calls < 3) {
+                Result.failure(IllegalStateException("node not ready"))
+            } else {
+                liveFlow.value = true
+                Result.success(BalanceResponse(senderAddress, "0x${balanceShannons.toString(16)}", "10000", "0x1"))
+            }
+        }
+        val vm = newViewModel()
+        runCurrent()
+        assertEquals("first attempt is immediate", 1, calls)
+        advanceTimeBy(1_000L); runCurrent()
+        assertEquals("second after 1s", 2, calls)
+        advanceTimeBy(2_000L); runCurrent()
+        assertEquals("third after a further 2s", 3, calls)
+        advanceTimeBy(60_000L); runCurrent()
+        assertEquals("no more reads once live", 3, calls)
+        assertTrue(vm.uiState.value.isBalanceLive)
     }
 
     @Test

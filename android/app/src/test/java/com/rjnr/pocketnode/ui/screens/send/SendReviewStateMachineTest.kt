@@ -103,6 +103,7 @@ class SendReviewStateMachineTest {
         repository = mockk(relaxed = true)
         coEvery { repository.sendReviewed(any(), any(), any(), any()) } throws IllegalStateException("sequencing-only fixture stops before broadcast")
         coEvery { repository.previewBatches(any(), any()) } answers { arg<List<List<com.rjnr.pocketnode.data.transaction.RecipientOutput>>>(1).map { 1000L } }
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns MutableStateFlow(
             BalanceResponse(
                 address = senderAddress,
@@ -526,6 +527,7 @@ class SendReviewStateMachineTest {
     }
 
     @Test fun `bulk stop after first batch prevents later signing and wipes operation key`() = runTest(testDispatcher) {
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
             "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
         val key = ByteArray(32) { 7 }
@@ -557,6 +559,7 @@ class SendReviewStateMachineTest {
     @Test fun `cancelled bulk retains only never entered recipients and quarantines submitted or uncertain batches`() = runTest(testDispatcher) {
         for (lock in listOf(false, true)) for (betweenBatches in listOf(false, true)) {
             androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>().getSharedPreferences("bulk_send_quarantine", 0).edit().clear().commit()
+            every { repository.balanceIsLive } returns MutableStateFlow(true)
             every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
                 "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
             coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("public fixture skips cell-count preview")
@@ -620,6 +623,7 @@ class SendReviewStateMachineTest {
             val network = MutableStateFlow(NetworkType.TESTNET)
             every { repository.network } returns network
             every { repository.currentNetwork } answers { network.value }
+            every { repository.balanceIsLive } returns MutableStateFlow(true)
             every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
                 "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
             coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("skip public preview")
@@ -661,6 +665,7 @@ class SendReviewStateMachineTest {
             val store = io.mockk.spyk(com.rjnr.pocketnode.data.transaction.BulkSendQuarantineStore(context))
             var writes = 0; var calls = 0
             every { store.put(any()) } answers { writes++; if (writes == failWrite) error("public injected write failure") else callOriginal() }
+            every { repository.balanceIsLive } returns MutableStateFlow(true)
             every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
                 "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
             coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("skip public preview")
@@ -690,6 +695,7 @@ class SendReviewStateMachineTest {
         val prefs = context.getSharedPreferences("bulk_send_quarantine", 0)
         val addresses = (1..26).map { index -> com.rjnr.pocketnode.data.wallet.AddressUtils.encode(
             Script(Script.SECP256K1_CODE_HASH, "type", "0x" + "%040x".format(index)), NetworkType.TESTNET) }
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
             "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
         coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("skip public preview")
@@ -718,6 +724,7 @@ class SendReviewStateMachineTest {
     @Test fun `reconciliation reopens bulk only after checked removal and reload both succeed`() = runTest(testDispatcher) {
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val store = io.mockk.spyk(com.rjnr.pocketnode.data.transaction.BulkSendQuarantineStore(context))
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
             "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
         coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("skip public preview")
@@ -842,6 +849,7 @@ class SendReviewStateMachineTest {
 
     @Test fun `contact selection reprices existing amount and dust warning in both directions`() = runTest(testDispatcher) {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
         every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
             "0x${2000_00000000L.toString(16)}", "2000", "0x1"))
         val custom = feeContact(com.rjnr.pocketnode.data.wallet.AddressUtils.encode(

@@ -17,6 +17,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -44,12 +47,45 @@ class DaoViewModel @Inject constructor(
         .map { it?.capacityAsLong() ?: 0L }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
 
+    /**
+     * #638: the deposit sheet's Max and amount check use only a live reading,
+     * like Send. [availableBalance] may be a saved copy and is display only.
+     */
+    val liveAvailableBalance: StateFlow<Long> = combine(repository.balance, repository.balanceIsLive) { balance, live ->
+        if (live) balance?.capacityAsLong() ?: 0L else 0L
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0L)
+
+    val isBalanceLive: StateFlow<Boolean> = repository.balanceIsLive
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     val networkType: StateFlow<NetworkType> = repository.network
 
     private var pendingDepositAmount: Long = 0L
     private var refreshSequence = 0L
 
     init {
+        // #638: a saved balance (cold start, backgrounding) must turn live before
+        // a deposit can use it. Home reads once and then only when sync is idle,
+        // so keep asking, with backoff, until a live reading lands.
+        viewModelScope.launch {
+            // Foreground only: backgrounding itself makes the balance non-live.
+            combine(repository.balanceIsLive, repository.appForeground) { live, foreground -> !live && foreground }
+                .distinctUntilChanged()
+                .collectLatest { needsRetry ->
+                if (!needsRetry) return@collectLatest
+                var backoffMs = 1_000L
+                while (true) {
+                    try {
+                        repository.refreshBalance()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                }
+            }
+        }
         viewModelScope.launch {
             recoveryScheduler.checking.collect { point ->
                 _uiState.update { it.copy(checkingWithdrawal = point?.let {

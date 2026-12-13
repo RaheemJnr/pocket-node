@@ -60,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -84,6 +85,7 @@ import com.composables.icons.lucide.ScanLine
 import com.composables.icons.lucide.TriangleAlert
 import com.composables.icons.lucide.Users
 import androidx.compose.ui.res.stringResource
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.ui.util.addressFor
 import com.rjnr.pocketnode.ui.util.resolveString
@@ -356,16 +358,22 @@ private fun SendScreenUI(
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     style = MaterialTheme.typography.titleMedium
                 )
-                Text(
-                    String.format(
-                        Locale.US,
-                        "%,.2f CKB",
-                        uiState.availableBalance / 100_000_000.0
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.Medium,
-                    style = MaterialTheme.typography.labelLarge
-                )
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        "${formatCkbBalanceNeverUp(if (uiState.isBalanceLive) uiState.availableBalance else uiState.lastKnownBalance)} CKB",
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    if (!uiState.isBalanceLive && uiState.lastKnownBalance > 0L) {
+                        Text(
+                            stringResource(R.string.send_balance_last_known),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.testTag("send-balance-last-known")
+                        )
+                    }
+                }
             }
 
             // Bulk airdrop toggle — hidden for everyone until unlocked via the
@@ -721,7 +729,7 @@ private fun SendScreenUI(
                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
                     shape = CircleShape,
                     onClick = { setMaxAmount() },
-                    enabled = !uiState.isLoading && uiState.availableBalance > 0L && uiState.sendMode == SendMode.SINGLE,
+                    enabled = !uiState.isLoading && uiState.isBalanceLive && uiState.availableBalance > 0L && uiState.sendMode == SendMode.SINGLE,
                 ) {
                     Text(
                         "MAX",
@@ -813,7 +821,7 @@ private fun SendScreenUI(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(56.dp),
-                enabled = !uiState.isLoading &&
+                enabled = !uiState.isLoading && uiState.isBalanceLive &&
                         ((uiState.sendMode == SendMode.SINGLE && uiState.recipientAddress.isNotBlank()) ||
                             (uiState.sendMode == SendMode.BULK && uiState.bulkRecipientsText.isNotBlank())) &&
                         uiState.amountCkb.isNotBlank()
@@ -825,6 +833,8 @@ private fun SendScreenUI(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(uiState.statusMessage.ifEmpty { "Sending..." })
+                } else if (!uiState.isBalanceLive) {
+                    Text(stringResource(R.string.send_balance_updating))
                 } else {
                     Text(
                         if (uiState.sendMode == SendMode.BULK) {

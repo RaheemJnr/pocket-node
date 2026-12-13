@@ -350,4 +350,36 @@ class VerificationCacheGateTest {
         assertNull(db.syncProgressDao().get("active", "MAINNET"))
     }
 
+    // --- #638 S5: a failed handshake fails closed ---
+
+    @Test fun `a failed epoch read resets the cache signal so no saved figure stays painted`() = runTest {
+        val lifetime = DaoRecoveryLifetime()
+        val resets = mutableListOf<String>()
+        lifetime.observeCacheReset { resets += it }
+        val gate = VerificationCacheGate(context, db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+        val broken: LightClientApi = mockk {
+            every { callRpc("get_verification_epoch") } throws IllegalStateException("bridge down")
+        }
+        try {
+            gate.reconcile(broken, NetworkType.TESTNET)
+            fail("reconcile must propagate the failure")
+        } catch (_: IllegalStateException) { }
+        assertEquals(listOf("TESTNET"), resets)
+        assertFalse(gate.isReady("TESTNET"))
+    }
+
+    @Test fun `a cancelled handshake does not reset the cache signal`() = runTest {
+        val lifetime = DaoRecoveryLifetime()
+        val resets = mutableListOf<String>()
+        lifetime.observeCacheReset { resets += it }
+        val gate = VerificationCacheGate(context, db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+        val cancelled: LightClientApi = mockk {
+            every { callRpc("get_verification_epoch") } throws kotlinx.coroutines.CancellationException("cancel")
+        }
+        try {
+            gate.reconcile(cancelled, NetworkType.TESTNET)
+            fail("cancellation must propagate")
+        } catch (_: kotlinx.coroutines.CancellationException) { }
+        assertTrue(resets.isEmpty())
+    }
 }

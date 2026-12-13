@@ -19,7 +19,6 @@ import com.rjnr.pocketnode.data.gateway.SyncProgress
 import com.rjnr.pocketnode.data.gateway.VerificationCacheGate
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
-import com.rjnr.pocketnode.data.gateway.readyVerificationGate
 import com.rjnr.pocketnode.data.storage.RoomBalanceCache
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -64,6 +63,8 @@ class GatewayRepositoryRecoveryLifetimeTest {
     @Volatile private var gateLifecycle = 0L
     /** Runs after each balance cache write; a test can invalidate coverage here. */
     private var afterBalanceWrite: () -> Unit = {}
+    /** #638: networks whose verification handshake has completed. */
+    private val readyFlow = MutableStateFlow(setOf("MAINNET", "TESTNET"))
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val script = Script(
         codeHash = Script.SECP256K1_CODE_HASH,
@@ -100,7 +101,13 @@ class GatewayRepositoryRecoveryLifetimeTest {
                 afterBalanceWrite()
             }
         }
-        cacheManager = CacheManager(db.transactionDao(), hooked, NoopLogger, readyVerificationGate { gateLifecycle })
+        val gate = mockk<VerificationCacheGate>(relaxed = true) {
+            every { isReady(any()) } answers { firstArg<String>() in readyFlow.value }
+            every { currentRevision() } returns 0L
+            every { lifecycleRevision() } answers { gateLifecycle }
+            every { readyNetworks } returns readyFlow
+        }
+        cacheManager = CacheManager(db.transactionDao(), hooked, NoopLogger, gate)
     }
 
     @After
@@ -191,6 +198,68 @@ class GatewayRepositoryRecoveryLifetimeTest {
         runBlocking { repository.refreshBalance(testnetAddress) }
         assertTrue("A live read replaces it", repository.balanceIsLive.value)
         assertEquals("The live value (no cells) replaces the saved one", "0x0", repository.balance.value?.capacity)
+    }
+
+    private fun awaitBalance(repository: GatewayRepository, expected: String?) = runBlocking {
+        withTimeout(10_000) {
+            while (repository.balance.value?.capacityCkb != expected) kotlinx.coroutines.delay(20)
+        }
+    }
+
+    @Test
+    fun `before the handshake is ready nothing is painted`() {
+        val repository = provided(online = false)
+        readyFlow.value = emptySet()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertNull("No figure before the node handshake", repository.balance.value)
+    }
+
+    @Test
+    fun `cold start paints the saved balance when the handshake completes`() {
+        val repository = provided(online = false)
+        readyFlow.value = emptySet()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertNull(repository.balance.value)
+
+        readyFlow.value = setOf("TESTNET") // reconcile finished right after nativeInit
+
+        awaitBalance(repository, "1")
+        assertFalse("Saved balance is never live", repository.balanceIsLive.value)
+    }
+
+    @Test
+    fun `a ready signal for the other network paints nothing`() {
+        val repository = provided(online = false)
+        readyFlow.value = emptySet()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        readyFlow.value = setOf("MAINNET")
+        runBlocking { kotlinx.coroutines.delay(300) }
+        assertNull(repository.balance.value)
+    }
+
+    @Test
+    fun `a failed handshake clears a painted figure`() {
+        val repository = provided(online = false)
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+
+        // The real gate, sharing the repository's lifetime: its epoch read throws.
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gate = VerificationCacheGate(context, db, lifetime, WalletPreferences(context, NoopLogger))
+        val broken = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi> {
+            every { callRpc("get_verification_epoch") } throws IllegalStateException("bridge down")
+        }
+        try {
+            runBlocking { gate.reconcile(broken, NetworkType.TESTNET) }
+            org.junit.Assert.fail("reconcile must propagate the failure")
+        } catch (_: IllegalStateException) { }
+
+        assertNull("Fail closed: the figure is dropped", repository.balance.value)
+        assertFalse(repository.balanceIsLive.value)
     }
 
     @Test

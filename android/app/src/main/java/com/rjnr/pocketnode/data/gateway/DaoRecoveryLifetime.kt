@@ -7,17 +7,21 @@ import javax.inject.Singleton
 @Singleton
 class DaoRecoveryLifetime @Inject constructor() {
     private var foreground = false
+    private val _isForeground = kotlinx.coroutines.flow.MutableStateFlow(false)
+    /** True while the app's activity is started; background work such as balance retries pauses on false. */
+    val isForeground: kotlinx.coroutines.flow.StateFlow<Boolean> = _isForeground
     private var revision = 0L
     private val invalidators = mutableListOf<() -> Unit>()
     private val cacheResetObservers = mutableListOf<(String) -> Unit>()
 
-    @Synchronized fun onStarted() { foreground = true }
+    @Synchronized fun onStarted() { foreground = true; _isForeground.value = true }
 
     // MainActivity is the sole app activity. Navigation and PIN auth stay inside it;
     // rotation is not backgrounding. External activity/home transitions do revoke authority.
     @Synchronized fun onStopped(changingConfigurations: Boolean) {
         if (!changingConfigurations) {
             foreground = false
+            _isForeground.value = false
             invalidate()
         }
     }

@@ -113,7 +113,22 @@ class VerificationCacheGate @Inject constructor(
      *   at the wallet's own start, and a seeded wallet owes the background
      *   proof. Never from the tip and never from genesis unless Full history.
      */
-    suspend fun reconcile(client: LightClientApi, network: NetworkType) = reconciliation.withLock {
+    suspend fun reconcile(client: LightClientApi, network: NetworkType) {
+        try {
+            reconcileLocked(client, network)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // #638: a failed handshake (the epoch cannot be read, the handoff
+            // transaction fails, or a network-switch rollback fails) leaves the
+            // gate closed. Whatever saved balance is on screen came from a store
+            // this run could not verify: drop it and keep it dropped.
+            recoveryLifetime.cacheReset(network.name)
+            throw e
+        }
+    }
+
+    private suspend fun reconcileLocked(client: LightClientApi, network: NetworkType) = reconciliation.withLock {
         val ticket = close()
         val generation = VerificationEpoch.requireGeneration(client.callRpc("get_verification_epoch"))
         val identity = network.name to generation

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.components
 
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,7 +31,7 @@ import java.util.Locale
  */
 @Composable
 fun FoundFundsCard(
-    foundCkb: Double,
+    foundShannons: Long,
     addressCount: Int,
     onLearnMore: () -> Unit,
     modifier: Modifier = Modifier,
@@ -63,7 +64,7 @@ fun FoundFundsCard(
                 Text(
                     text = stringResource(
                         R.string.found_funds_title,
-                        String.format(Locale.US, "%,.2f", foundCkb),
+                        formatCkbBalanceNeverUp(foundShannons),
                     ),
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,

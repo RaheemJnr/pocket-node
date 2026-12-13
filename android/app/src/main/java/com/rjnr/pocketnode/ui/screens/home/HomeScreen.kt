@@ -701,8 +701,9 @@ fun HomeScreenUI(
             // Balance Hero Card
             item {
                 WalletBalanceCard(
-                    balanceCkb = uiState.balanceCkb,
+                    balanceShannons = uiState.balanceShannons,
                     hasBalance = uiState.hasBalance,
+                    balanceUnavailable = uiState.balanceReadFailed,
                     isBalanceUpdating = uiState.hasBalance && !uiState.isBalanceLive,
                     fiatBalance = uiState.fiatBalance,
                     isFiatEnabled = uiState.isPriceServiceEnabled,
@@ -761,7 +762,7 @@ fun HomeScreenUI(
             if (uiState.foundFundsAddressCount > 0) {
                 item {
                     FoundFundsCard(
-                        foundCkb = uiState.foundFundsShannons / 100_000_000.0,
+                        foundShannons = uiState.foundFundsShannons,
                         addressCount = uiState.foundFundsAddressCount,
                         onLearnMore = onGapLimitLearnMore,
                         onSweep = onGapLimitSweep,
@@ -1457,7 +1458,7 @@ private fun HomeScreenUIPreview() {
     CkbWalletTheme {
         HomeScreenUI(
             uiState = HomeUiState(
-                balanceCkb = 1234.56,
+                balanceShannons = 123_456_000_000L,
                 fiatBalance = "≈ $12.34 USD",
                 address = "ckt1qzda0cr08m85hc8jve3z9rcr97760lg6xl6llx",
                 peerCount = 8,
