@@ -198,6 +198,35 @@ class TransactionBuilder(
         return (total - fee).coerceAtLeast(0L)
     }
 
+    /**
+     * The largest amount to [recipientAddress] whose change is still a whole
+     * cell (>= [MIN_CELL_CAPACITY]), or 0 when no such amount exists (the
+     * wallet can then only send everything). An amount between this and the
+     * full MAX leaves 1..61 CKB of change, which [planTransfer] reports as a
+     * dust-sized change and the build refuses.
+     *
+     * Starts from the all-inputs bound (total minus fee minus one minimal
+     * cell) and confirms it with [planTransfer] itself, stepping down by the
+     * plan's own shortfall, so the answer is whatever selection and fee the
+     * real build would use rather than a second copy of that arithmetic.
+     */
+    fun maxAmountKeepingChange(cells: List<Cell>, recipientAddress: String): Long {
+        val plain = cells.filter { it.isPlainCapacity() }
+        val capacities = plain.mapNotNull { it.capacity.removePrefix("0x").toLongOrNull(16) }
+        if (capacities.isEmpty()) return 0L
+        val total = capacities.fold(0L, ::checkedAdd)
+        val recipientScript = AddressUtils.parseAddress(recipientAddress) ?: return 0L
+        val fee = estimateTransferFeeForScripts(capacities.size, listOf(recipientScript, plain.first().lock))
+        var candidate = total - fee - MIN_CELL_CAPACITY
+        repeat(8) {
+            if (candidate < MIN_CELL_CAPACITY) return 0L
+            val plan = runCatching { planTransfer(listOf(RecipientOutput(recipientAddress, candidate)), cells) }.getOrNull()
+            if (plan != null && plan.changeShannons >= MIN_CELL_CAPACITY) return candidate
+            candidate -= if (plan != null) MIN_CELL_CAPACITY - plan.changeShannons else 1_000L
+        }
+        return 0L
+    }
+
     // ========================================
     // #382 Tier 3: gap-limit sweep
     // ========================================
@@ -413,7 +442,16 @@ class TransactionBuilder(
 
             // A large accepted output can exceed the old selection allowance. Gather again
             // only if its real fee makes this selection insufficient or leaves unusable change.
-            if (dynamicFee > selectionFee && change != 0L && change < MIN_CELL_CAPACITY) {
+            //
+            // The same applies when the real fee is LOWER than the allowance
+            // the selection used: stopping on a cell whose change was exactly 0
+            // against the allowance can leave dust against the real fee while
+            // unused cells remain (100 and 1000 CKB cells, 99.999 CKB sent).
+            // Select again against the real fee so the transaction takes the
+            // extra input instead of being refused.
+            val unusedPlainCells = availableCells.count { it.isPlainCapacity() } > selectedCells.size
+            if (change != 0L && change < MIN_CELL_CAPACITY &&
+                (dynamicFee > selectionFee || (dynamicFee != selectionFee && unusedPlainCells))) {
                 selectionFee = dynamicFee
                 continue
             }
