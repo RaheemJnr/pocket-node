@@ -1108,6 +1108,9 @@ class GatewayRepository @Inject constructor(
 
     private val balanceRefreshMutex = Mutex()
 
+    /** #638: false while the app is backgrounded; balance retries pause then. */
+    val appForeground: StateFlow<Boolean> get() = recoveryLifetime.isForeground
+
     suspend fun refreshBalance(address: String? = null): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()
         val handoff = cacheManager.handoffTicket()

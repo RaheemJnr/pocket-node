@@ -530,7 +530,10 @@ class HomeViewModel @Inject constructor(
                     // #638: with no figure at all (no saved balance, the early
                     // read ran before the node was ready) keep trying during
                     // the sync rather than waiting for it to finish.
-                    if (!_uiState.value.hasBalance && !balanceRetryInFlight) {
+                    // The same when only a saved figure shows because the early read
+                    // failed. One read in flight, foreground only.
+                    val needsLive = !_uiState.value.hasBalance || !_uiState.value.isBalanceLive
+                    if (needsLive && repository.appForeground.value && !balanceRetryInFlight) {
                         balanceRetryInFlight = true
                         viewModelScope.launch {
                             try { repository.refreshBalance() } finally { balanceRetryInFlight = false }

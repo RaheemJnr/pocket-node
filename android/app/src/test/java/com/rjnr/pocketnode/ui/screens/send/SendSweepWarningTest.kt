@@ -81,6 +81,7 @@ class SendSweepWarningTest {
 
     private val balanceFlow = MutableStateFlow<BalanceResponse?>(null)
     private val liveFlow = MutableStateFlow(true)
+    private val foregroundFlow = MutableStateFlow(true)
 
     @Before
     fun setUp() {
@@ -97,6 +98,8 @@ class SendSweepWarningTest {
         )
         liveFlow.value = true
         every { repository.balanceIsLive } returns liveFlow
+        foregroundFlow.value = true
+        every { repository.appForeground } returns foregroundFlow
         every { repository.balance } returns balanceFlow
         every { repository.network } returns MutableStateFlow(NetworkType.TESTNET)
         every { repository.walletInfo } returns MutableStateFlow(null)
@@ -299,6 +302,30 @@ class SendSweepWarningTest {
             assertNull(vm.uiState.value.reviewRequest)
             endNonLive()
         }
+
+    @Test
+    fun `Send does not retry the live read in the background and resumes on return`() = runTest(testDispatcher) {
+        liveFlow.value = false
+        foregroundFlow.value = false
+        var calls = 0
+        coEvery { repository.refreshBalance(any()) } coAnswers {
+            calls++
+            Result.failure(IllegalStateException("node not ready"))
+        }
+        newViewModel()
+        runCurrent()
+        advanceTimeBy(60_000L); runCurrent()
+        assertEquals("nothing while backgrounded", 0, calls)
+
+        foregroundFlow.value = true
+        runCurrent()
+        assertEquals("resumes on return", 1, calls)
+        foregroundFlow.value = false
+        runCurrent()
+        advanceTimeBy(60_000L); runCurrent()
+        assertEquals("pauses again", 1, calls)
+        endNonLive()
+    }
 
     @Test
     fun `Send keeps retrying the live read with backoff until it lands`() = runTest(testDispatcher) {

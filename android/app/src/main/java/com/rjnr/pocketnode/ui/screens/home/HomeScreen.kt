@@ -541,8 +541,9 @@ fun HomeScreen(
         // gap-limit scan found to this wallet's main address. Amount and the
         // exact fee come from the key-free preview.
         uiState.sweepPreview?.let { preview ->
-            val netCkb = com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp(
-                preview.totalShannons - preview.feeShannons,
+            val netCkb = java.lang.String.format(
+                java.util.Locale.US, "%,.2f",
+                (preview.totalShannons - preview.feeShannons) / 100_000_000.0,
             )
             val feeCkb = java.math.BigDecimal(preview.feeShannons)
                 .divide(java.math.BigDecimal(100_000_000))

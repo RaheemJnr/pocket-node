@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -67,8 +68,11 @@ class DaoViewModel @Inject constructor(
         // a deposit can use it. Home reads once and then only when sync is idle,
         // so keep asking, with backoff, until a live reading lands.
         viewModelScope.launch {
-            repository.balanceIsLive.collectLatest { live ->
-                if (live) return@collectLatest
+            // Foreground only: backgrounding itself makes the balance non-live.
+            combine(repository.balanceIsLive, repository.appForeground) { live, foreground -> !live && foreground }
+                .distinctUntilChanged()
+                .collectLatest { needsRetry ->
+                if (!needsRetry) return@collectLatest
                 var backoffMs = 1_000L
                 while (true) {
                     try {

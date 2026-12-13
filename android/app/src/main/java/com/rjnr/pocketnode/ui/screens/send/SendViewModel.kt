@@ -413,8 +413,12 @@ class SendViewModel @Inject constructor(
         // when sync is idle, so Send keeps asking, with backoff, until a live
         // reading lands (and again whenever it stops being live).
         viewModelScope.launch {
-            repository.balanceIsLive.collectLatest { live ->
-                if (live) return@collectLatest
+            // Only while the app is in the foreground: backgrounding itself makes the
+            // balance non-live, and a full cell walk must not start from there.
+            combine(repository.balanceIsLive, repository.appForeground) { live, foreground -> !live && foreground }
+                .distinctUntilChanged()
+                .collectLatest { needsRetry ->
+                if (!needsRetry) return@collectLatest
                 var backoffMs = BALANCE_RETRY_INITIAL_MS
                 while (true) {
                     val result = try {

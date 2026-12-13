@@ -573,8 +573,20 @@ class HomeViewModelWalletChangeTest {
         settle()
     }
 
+    private fun saveAndPaintBalance() {
+        runBlocking {
+            db.balanceCacheDao().upsert(
+                com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+                    "A", "TESTNET", entity("A", "aa", true).testnetAddress, "100000000", "1", "0x10", System.currentTimeMillis(),
+                )
+            )
+            gateway.onActiveWalletChanged(entity("A", "aa", true))
+        }
+    }
+
     @Test
-    fun `while syncing with no balance Home keeps retrying the read, and stops once a figure is on screen`() {
+    fun `while syncing with no balance Home keeps retrying the read`() {
+        recoveryLifetime.onStarted()
         val vm = newViewModel()
         vm.started()
         assertFalse(vm.uiState.value.hasBalance)
@@ -587,20 +599,28 @@ class HomeViewModelWalletChangeTest {
             "each sync poll without a figure asks again (was $before, now ${balanceReads.get()})",
             balanceReads.get() >= before + 3,
         )
+    }
 
-        runBlocking {
-            db.balanceCacheDao().upsert(
-                com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
-                    "A", "TESTNET", entity("A", "aa", true).testnetAddress, "100000000", "1", "0x10", System.currentTimeMillis(),
-                )
-            )
-            gateway.onActiveWalletChanged(entity("A", "aa", true))
-        }
+    @Test
+    fun `a saved figure that is not live keeps being retried during sync, in the foreground only`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        saveAndPaintBalance()
         settle { vm.uiState.value.hasBalance }
-        val landed = balanceReads.get()
+        assertFalse("the saved figure is not live", vm.uiState.value.isBalanceLive)
+
+        val before = balanceReads.get()
+        syncPoll(10L)
+        syncPoll(20L)
+        assertTrue("a non-live figure is retried too (was $before, now ${balanceReads.get()})", balanceReads.get() >= before + 2)
+
+        recoveryLifetime.onStopped(changingConfigurations = false)
+        settle()
+        val backgrounded = balanceReads.get()
+        syncPoll(30L)
         syncPoll(40L)
-        syncPoll(50L)
-        assertEquals("no retries once a figure is on screen", landed, balanceReads.get())
+        assertEquals("no balance walk from the background", backgrounded, balanceReads.get())
     }
 
     @Test
