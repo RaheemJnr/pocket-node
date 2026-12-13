@@ -917,4 +917,157 @@ class HomeViewModelWalletChangeTest {
         settle { vm.uiState.value.hasBalance }
         assertFalse("a saved figure is never reported unavailable", vm.uiState.value.balanceReadFailed)
     }
+
+    /**
+     * Wallet B's history walk starts after the handoff but while the switch is still
+     * refreshing balances. It belongs to B, so its rows must be published.
+     */
+    @Test
+    fun `a history walk that starts during the switch's balance refresh keeps its rows`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        historyRowsFor = "bb"
+        val switchHeld = holdSwitchInBalanceRefresh()
+        vm.switchWallet("B")
+        settle { switchHeld.reached.get() }
+
+        val walkGate = java.util.concurrent.CountDownLatch(1)
+        historyRowsGate = walkGate
+        val walks = historyWalks.get()
+        syncPoll(10L) // B's history walk starts and stays open
+        settle { historyWalks.get() > walks }
+        switchHeld.release.countDown() // the switch finishes while B's walk is still open
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") }
+        walkGate.countDown() // B's walk returns B's row
+        historyRowsGate = null
+        settle { rowsReturned.get() > 0 }
+        settle()
+
+        val shown = vm.uiState.value.transactions.map { it.txHash }
+        assertTrue("B's row is published, shown: $shown", shown.contains("0x" + "bb".repeat(32)))
+        historyRowsFor = null
+    }
+
+    /** The same walk failing: its outcome is B's own and arms B's history backoff. */
+    @Test
+    fun `a history walk that starts during the switch's balance refresh records its backoff outcome`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        val switchHeld = holdSwitchInBalanceRefresh()
+        vm.switchWallet("B")
+        settle { switchHeld.reached.get() }
+
+        val walkGate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = walkGate
+        val walks = historyWalks.get()
+        syncPoll(10L) // B's history walk starts and stays open
+        settle { historyWalks.get() > walks }
+        switchHeld.release.countDown()
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") }
+        walkGate.countDown() // B's walk fails now
+        historyWalkGate = null
+        settle()
+        val after = historyWalks.get()
+
+        syncPoll(20L, advanceMs = 12_000L) // past the 10 s throttle, inside the 15 s wait that failure starts
+        assertEquals("held back by B's own failure", after, historyWalks.get())
+    }
+
+    private class SwitchHold(val reached: java.util.concurrent.atomic.AtomicBoolean, val release: java.util.concurrent.CountDownLatch)
+
+    /** Holds the next switch inside refreshWalletBalances: its first non-active wallet balance read waits. */
+    private fun holdSwitchInBalanceRefresh(): SwitchHold {
+        val hold = SwitchHold(java.util.concurrent.atomic.AtomicBoolean(false), java.util.concurrent.CountDownLatch(1))
+        val first = java.util.concurrent.atomic.AtomicBoolean(true)
+        every { ledgerLight.getCellsCapacity(any()) } answers {
+            if (first.compareAndSet(true, false)) {
+                hold.reached.set(true)
+                hold.release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            null
+        }
+        return hold
+    }
+
+    /** M12: a failed load that is not silent, with rows already on screen, shows no error. */
+    @Test
+    fun `a failed history load with rows already shown sets no error`() {
+        historyRowsFor = "aa"
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.transactions.isNotEmpty() }
+        historyRowsFor = null // loads fail from here
+        vm.clearError()
+        val walks = historyWalks.get()
+        vm.refresh()
+        settle { historyWalks.get() > walks }
+        settle()
+
+        assertTrue("the failing load ran", historyWalks.get() > walks)
+        assertTrue("the rows stay", vm.uiState.value.transactions.isNotEmpty())
+        assertEquals(null, vm.uiState.value.error)
+    }
+
+    /** M12: the old wallet's failed load, finishing after a switch, sets no error. */
+    @Test
+    fun `a superseded wallet's failed history load sets no error`() {
+        historyRowsFor = "bb" // B's loads succeed; A's fail
+        val vm = newViewModel()
+        vm.started()
+        vm.clearError()
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Any>()
+        val watcher = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined).launch {
+            vm.uiState.collect { state -> state.error?.let { errors.add(it) } }
+        }
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        val walks = historyWalks.get()
+        vm.refresh() // A's non-silent load starts and stays open
+        settle { historyWalks.get() > walks }
+
+        vm.switchWallet("B")
+        settle { !vm.uiState.value.isSwitchingWallet && vm.uiState.value.walletInfo?.script == script("bb") }
+        gate.countDown() // A's load fails now, after the switch
+        historyWalkGate = null
+        settle { rowsReturned.get() > 0 }
+        settle()
+        watcher.cancel()
+
+        assertTrue("no error was shown for the old wallet's failure: $errors", errors.isEmpty())
+        historyRowsFor = null
+    }
+
+    /** M12: a failed non-silent load with nothing on screen sets the fixed message. */
+    @Test
+    fun `a failed history load with no rows sets the fixed message`() {
+        val vm = newViewModel()
+        vm.started()
+        vm.clearError()
+        val walks = historyWalks.get()
+        vm.refresh()
+        settle { historyWalks.get() > walks }
+        settle { vm.uiState.value.error != null }
+
+        assertTrue(vm.uiState.value.transactions.isEmpty())
+        val error = vm.uiState.value.error as com.rjnr.pocketnode.ui.util.UiMessage.Resource
+        assertEquals(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed, error.id)
+    }
+
+    /** M12: a silent (poll-driven) failed load with nothing on screen sets no error. */
+    @Test
+    fun `a failed silent history load sets no error`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        vm.clearError()
+        val walks = historyWalks.get()
+        syncPoll(10L)
+        settle { historyWalks.get() > walks }
+        settle()
+
+        assertTrue(vm.uiState.value.transactions.isEmpty())
+        assertEquals(null, vm.uiState.value.error)
+    }
 }
