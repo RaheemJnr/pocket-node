@@ -336,7 +336,7 @@
     <string name="vm_error_auth_failed_with_reason">Authentication failed: %1$s</string>
     <!-- HomeViewModel -->
     <string name="vm_error_registration_failed">Registration failed: %1$s</string>
-    <string name="vm_error_load_transactions_failed">Failed to load transactions: %1$s</string>
+    <string name="vm_error_load_transactions_failed">Couldn\'t load your activity right now. Try again in a moment.</string>
     <string name="vm_error_sync_mode_change_failed_home">Failed to change sync mode: %1$s</string>
     <!-- SendViewModel -->
     <string name="vm_error_network_changed_tx_cancelled">Network changed. Transaction cancelled.</string>

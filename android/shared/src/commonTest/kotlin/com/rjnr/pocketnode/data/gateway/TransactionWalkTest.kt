@@ -1,6 +1,9 @@
 package com.rjnr.pocketnode.data.gateway
 
+import com.rjnr.pocketnode.data.gateway.models.CellDep
 import com.rjnr.pocketnode.data.gateway.models.CellInput
+import com.rjnr.pocketnode.data.gateway.models.CellOutput
+import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.JniPagination
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
@@ -142,5 +145,92 @@ class TransactionWalkTest {
         assertTrue(spent.contains("0xtx1:0x0"))
         assertTrue(spent.contains("0xtx2:0x0"))
         assertEquals(2, spent.size)
+    }
+
+    // --- shared, slimmed transactions (Home out-of-memory) ---
+
+    private val lock = Script(Script.SECP256K1_CODE_HASH, "type", "0x" + "ab".repeat(20))
+    private val daoType = Script("0x82d76d1b75fe2fd9a27dfbaa65a039221a380d76c926f378d3f81cf3e7e13f2e", "type", "0x")
+
+    private fun fullTx(hash: String, inputs: Int, outputs: List<CellOutput>) = JniTransactionView(
+        hash = hash, version = "0x0",
+        cellDeps = listOf(CellDep(OutPoint("0xdep", "0x0"), "dep_group")),
+        headerDeps = listOf("0xheader"),
+        inputs = List(inputs) { CellInput("0x0", OutPoint("0xprev-$hash-$it", "0x${it % 2}")) },
+        outputs = outputs,
+        outputsData = outputs.map { "0x00" },
+        witnesses = List(inputs) { "0xwitness$it" },
+    )
+
+    /** A history with a multi-input tx, a self transfer and a DAO deposit, one entry per cell interaction. */
+    private fun mixedHistory(): List<JniTxWithCell> {
+        val multi = fullTx("0xmulti", 3, listOf(CellOutput("0x64", lock)))
+        val self = fullTx("0xself", 1, listOf(CellOutput("0x32", lock), CellOutput("0x31", lock)))
+        val dao = fullTx("0xdao", 2, listOf(CellOutput("0x40", lock, daoType), CellOutput("0x10", lock)))
+        fun i(t: JniTransactionView, type: String, io: Int, cap: Long) =
+            JniTxWithCell(t, "0x1", "0x0", "0x$io", type, "0x${cap.toString(16)}")
+        return listOf(
+            i(multi, "input", 0, 10), i(multi, "input", 1, 20), i(multi, "input", 2, 70), i(multi, "output", 0, 100),
+            i(self, "input", 0, 100), i(self, "output", 0, 50), i(self, "output", 1, 49),
+            i(dao, "input", 0, 60), i(dao, "input", 1, 30), i(dao, "output", 0, 64), i(dao, "output", 1, 16),
+        )
+    }
+
+    @Test
+    fun `slimming keeps net and spent results identical on multi input self and DAO txs`() {
+        val full = mixedHistory()
+        val seen = HashMap<String, JniTransactionView>()
+        val slim = JniPagination(full, null).sharingTransactions(seen).objects
+
+        assertEquals(netShannonsByTx(full), netShannonsByTx(slim))
+        assertEquals(spentOutpointsOf(full), spentOutpointsOf(slim))
+        assertEquals(
+            full.groupBy { it.transaction.hash }.mapValues { it.value.size },
+            slim.groupBy { it.transaction.hash }.mapValues { it.value.size },
+        )
+        // Every field a history row reads is untouched.
+        slim.zip(full).forEach { (s, f) ->
+            assertEquals(f.transaction.inputs, s.transaction.inputs)
+            assertEquals(f.transaction.outputs, s.transaction.outputs)
+            assertEquals(f.transaction.headerDeps, s.transaction.headerDeps)
+            assertEquals(f.ioType, s.ioType)
+            assertEquals(f.ioIndex, s.ioIndex)
+            assertEquals(f.ioCapacity, s.ioCapacity)
+            assertEquals(f.blockNumber, s.blockNumber)
+        }
+        assertEquals(3, spentOutpointsOf(slim).count { it.startsWith("0xprev-0xmulti") })
+    }
+
+    @Test
+    fun `slimming shares one tx object per hash across pages and drops the unread fields`() {
+        val full = mixedHistory()
+        val seen = HashMap<String, JniTransactionView>()
+        val page1 = JniPagination(full.take(5), "c").sharingTransactions(seen).objects
+        val page2 = JniPagination(full.drop(5), null).sharingTransactions(seen).objects
+        val all = page1 + page2
+
+        assertEquals(3, seen.size)
+        all.groupBy { it.transaction.hash }.values.forEach { group ->
+            group.forEach { assertTrue(it.transaction === group.first().transaction) }
+        }
+        all.forEach {
+            assertTrue(it.transaction.witnesses.isEmpty())
+            assertTrue(it.transaction.outputsData.isEmpty())
+            assertTrue(it.transaction.cellDeps.isEmpty())
+        }
+    }
+
+    @Test
+    fun `streaming walk folds every page and ends where the plain walk ends`() = runTest {
+        val items = (0 until 250).map { interaction("0x$it", "input", 1) }
+        val pages = items.chunked(100).mapIndexed { i, p -> page(p, if (p.size < 100) "" else "c$i") }
+        val folded = mutableListOf<JniTxWithCell>()
+        val result = walkAllPagesStreaming(100, 50, onPage = { folded += it }) { c ->
+            pages.getOrNull(c?.removePrefix("c")?.toInt()?.plus(1) ?: 0)
+        }
+        assertEquals(items, folded)
+        assertEquals(3, result.pagesWalked)
+        assertTrue(result.complete)
+        assertEquals(spentOutpointsOf(items), spentOutpointsOf(folded))
     }
 }

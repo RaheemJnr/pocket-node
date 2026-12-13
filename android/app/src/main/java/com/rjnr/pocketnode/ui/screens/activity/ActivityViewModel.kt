@@ -46,7 +46,10 @@ private const val TAG = "ActivityViewModel"
 data class ActivityUiState(
     val isLoading: Boolean = false,
     val filter: ActivityViewModel.Filter = ActivityViewModel.Filter.ALL,
+    /** A failed action (retry, export, save): shown once, as a snackbar, whatever is on screen. */
     val error: com.rjnr.pocketnode.ui.util.UiMessage? = null,
+    /** The history load failed: the error screen shows only while there are no rows to show. */
+    val loadError: com.rjnr.pocketnode.ui.util.UiMessage? = null,
     val currentNetwork: NetworkType = NetworkType.MAINNET
 )
 
@@ -158,9 +161,14 @@ class ActivityViewModel @Inject constructor(
         }
     }
 
+    /** The snackbar for [ActivityUiState.error] was shown. */
+    fun clearError() {
+        _uiState.update { it.copy(error = null) }
+    }
+
     fun refreshCache() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            _uiState.update { it.copy(isLoading = true, loadError = null) }
             repository.getTransactions()
                 .onSuccess {
                     logger.d(TAG, "Cache refreshed")
@@ -172,11 +180,11 @@ class ActivityViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            error = error.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw)
-                                ?: com.rjnr.pocketnode.ui.util.UiMessage.Resource(
-                                    com.rjnr.pocketnode.R.string.vm_error_export_failed,
-                                    listOf(""),
-                                ),
+                            // Fixed text: the exception message (an out-of-memory
+                            // error, say) is logged above, never shown.
+                            loadError = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
+                                com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed,
+                            ),
                         )
                     }
                 }

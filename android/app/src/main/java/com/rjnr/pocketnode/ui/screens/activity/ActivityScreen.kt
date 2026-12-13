@@ -159,7 +159,17 @@ fun ActivityScreen(
         viewModel.exportEvent.collect { fileName -> exportLauncher.launch(fileName) }
     }
 
+    // Failed actions (rebroadcast, CSV export and save) show once, whatever is on screen.
+    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
+    LaunchedEffect(uiState.error) {
+        uiState.error?.let { error ->
+            snackbarHostState.showSnackbar(error.resolveString(context))
+            viewModel.clearError()
+        }
+    }
+
     Scaffold(
+        snackbarHost = { androidx.compose.material3.SnackbarHost(snackbarHostState) },
         containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
             TopAppBar(
@@ -218,17 +228,18 @@ fun ActivityScreen(
                     }
                 }
 
-                pagingItems.loadState.refresh is LoadState.Error -> {
-                    val errorMsg = (pagingItems.loadState.refresh as LoadState.Error).error.message
+                pagingItems.loadState.refresh is LoadState.Error && pagingItems.itemCount == 0 -> {
                     ErrorState(
-                        message = uiState.error?.resolveString(context) ?: errorMsg,
+                        message = uiState.loadError?.resolveString(context)
+                            ?: context.getString(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed),
                         onRetry = { viewModel.refreshCache() }
                     )
                 }
 
-                uiState.error != null -> {
+                // Rows already on screen stay; a failed refresh does not replace them.
+                uiState.loadError != null && pagingItems.itemCount == 0 -> {
                     ErrorState(
-                        message = uiState.error!!.resolveString(context),
+                        message = uiState.loadError!!.resolveString(context),
                         onRetry = { viewModel.refreshCache() }
                     )
                 }

@@ -1454,12 +1454,51 @@ class GatewayRepository @Inject constructor(
         build = build,
     )
 
+    /**
+     * One history walk at a time per (wallet, network, page): Home and Activity
+     * share an in-flight load instead of each walking (and holding) the whole
+     * history. Runs in [scope], so one caller leaving does not cancel it.
+     */
+    private val transactionsFlight = SingleFlight<HistoryLoadKey, Result<TransactionsResponse>>(scope)
+
+    /** Runs at the start of a history load, after its inputs were captured; a test seam for the dispatch gap. */
+    internal var beforeHistoryLoad: suspend () -> Unit = {}
+
+    /** The wallet, its lock script, the network and the page a history load is for. */
+    private data class HistoryLoadKey(
+        val walletId: String,
+        val script: com.rjnr.pocketnode.data.gateway.models.Script?,
+        val network: NetworkType,
+        val limit: Int,
+        val cursor: String?,
+    )
+
     suspend fun getTransactions(limit: Int = 50, cursor: String? = null): Result<TransactionsResponse> {
+        // All read in one step, before the load is dispatched: a wallet switch
+        // after this point cannot make the load walk another wallet's script
+        // and cache it under this wallet's id.
         val walletId = activeWalletId
+        val script = _walletInfo.value?.script
         val network = currentNetwork
+        return transactionsFlight.run(HistoryLoadKey(walletId, script, network, limit, cursor)) {
+            loadTransactions(walletId, script, network, limit, cursor)
+        }
+    }
+
+    private suspend fun loadTransactions(
+        walletId: String,
+        script: com.rjnr.pocketnode.data.gateway.models.Script?,
+        network: NetworkType,
+        limit: Int,
+        cursor: String?,
+    ): Result<TransactionsResponse> {
+        beforeHistoryLoad()
         return ledgerReader.getTransactions(
-            activeScript = _walletInfo.value?.script,
+            activeScript = script,
             activeWalletId = walletId,
+            // A load that outlives its wallet (switched away or deleted) does
+            // not write that wallet's cache after the fact.
+            walletStillCurrent = { activeWalletId == walletId },
             network = network,
             limit = limit,
             cursor = cursor,
