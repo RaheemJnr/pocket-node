@@ -63,6 +63,10 @@ import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
 import java.util.Locale
 
+/** #638: a missing figure is "Loading balance..." until a read has failed with nothing saved. */
+internal fun balanceMissingLabelRes(balanceUnavailable: Boolean): Int =
+    if (balanceUnavailable) R.string.home_balance_unavailable else R.string.home_balance_loading
+
 @Composable
 fun WalletBalanceCard(
     balanceShannons: Long,
@@ -113,7 +117,7 @@ fun WalletBalanceCard(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(if (balanceUnavailable) R.string.home_balance_unavailable else R.string.home_balance_loading) else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
+                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(balanceMissingLabelRes(balanceUnavailable)) else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold

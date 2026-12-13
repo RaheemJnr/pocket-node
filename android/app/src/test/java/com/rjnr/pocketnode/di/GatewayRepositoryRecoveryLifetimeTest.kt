@@ -246,9 +246,20 @@ class GatewayRepositoryRecoveryLifetimeTest {
         saveBalance("A", "1")
         runBlocking { repository.onActiveWalletChanged(wallet) }
         assertEquals("1", repository.balance.value?.capacityCkb)
-        // The gate signals this when reconcile or a switch rollback throws.
-        lifetime.cacheReset("TESTNET")
-        assertNull(repository.balance.value)
+
+        // The real gate, sharing the repository's lifetime: its epoch read throws.
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gate = VerificationCacheGate(context, db, lifetime, WalletPreferences(context, NoopLogger))
+        val broken = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi> {
+            every { callRpc("get_verification_epoch") } throws IllegalStateException("bridge down")
+        }
+        try {
+            runBlocking { gate.reconcile(broken, NetworkType.TESTNET) }
+            org.junit.Assert.fail("reconcile must propagate the failure")
+        } catch (_: IllegalStateException) { }
+
+        assertNull("Fail closed: the figure is dropped", repository.balance.value)
+        assertFalse(repository.balanceIsLive.value)
     }
 
     @Test
