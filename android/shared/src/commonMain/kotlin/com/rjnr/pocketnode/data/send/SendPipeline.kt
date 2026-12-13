@@ -445,6 +445,22 @@ class SendPipeline(
     ): Result<String> = submit(ctx, transaction, expectedWalletId, pendingFeeShannons, pendingDirection,
         requireCurrentSelection = requireCurrentSelection)
 
+    /**
+     * Claims the hash BEFORE the row is visible, so no watchdog pass can see an unowned BROADCASTING row
+     * this pipeline is about to submit. The claim is released again if the row was not inserted.
+     */
+    private suspend fun insertClaimed(record: PendingBroadcastRecord) {
+        inFlight.claim(record.txHash)
+        val inserted = try { pendingBroadcasts.insertFresh(record) } catch (e: Throwable) {
+            inFlight.release(record.txHash)
+            throw e
+        }
+        if (!inserted) {
+            inFlight.release(record.txHash)
+            error("Submission state changed")
+        }
+    }
+
     private suspend fun submit(
         ctx: SendContext, transaction: Transaction, expectedWalletId: String? = null,
         pendingFeeShannons: Long? = null, pendingDirection: String = "out",
@@ -542,9 +558,8 @@ class SendPipeline(
                     )
                 // Capture ownership even if cancellation races the committed insert's return.
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
+                    insertClaimed(record)
                     owned = record
-                    inFlight.claim(txHash)
                 }
                 noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
                 transactions.insertPendingTransaction(
@@ -868,9 +883,8 @@ class SendPipeline(
                     lastCheckedAt = now
                 )
             withContext(kotlinx.coroutines.NonCancellable) {
-                check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
+                insertClaimed(record)
                 owned = record
-                inFlight.claim(txHash)
             }
             noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
             transactions.insertPendingTransaction(

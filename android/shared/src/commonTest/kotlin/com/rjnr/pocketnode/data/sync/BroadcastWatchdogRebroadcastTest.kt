@@ -10,7 +10,9 @@ import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,13 +56,14 @@ class BroadcastWatchdogRebroadcastTest {
         scheduler: TestCoroutineScheduler, rb: FakeRebroadcaster, result: (Env?) -> TxFetchResult,
         vararg rows: PendingBroadcastRecord, probe: InputConflictProbe? = null,
         inFlight: InFlightSends = InFlightSends(),
+        statusFor: ((String) -> TxFetchResult?)? = null,
     ): Env {
         val transactions = FakeTransactionStore()
         val store = FakePendingBroadcastStore().apply { activityStore = transactions; rows.forEach { byHash[it.txHash] = it } }
         val clock = FakeClock()
         var self: Env? = null
         val wd = BroadcastWatchdog(
-            pendingBroadcasts = store, statusGateway = { result(self) }, transactions = transactions,
+            pendingBroadcasts = store, statusGateway = { h -> statusFor?.invoke(h) ?: result(self) }, transactions = transactions,
             tipSource = object : TipSource {
                 override val tipFlow: StateFlow<Long> = MutableStateFlow(0L)
                 override suspend fun fetchAndPublishTip() = 0L
@@ -333,28 +336,100 @@ class BroadcastWatchdogRebroadcastTest {
         assertEquals("FAILED", e.store.byHash.getValue("0xaa").state)
     }
 
-    @Test
-    fun childOfAFailedParentIsNotResentAndNotFailed() = runTest {
-        val rb = FakeRebroadcaster()
+    private fun failedParentEnv(
+        scheduler: TestCoroutineScheduler, rb: FakeRebroadcaster, probe: InputConflictProbe? = null,
+        parentStatus: TxFetchResult = TxFetchResult.NotFound,
+    ): Triple<Env, PendingBroadcastRecord, PendingBroadcastRecord> {
         val child = row("0xbb", json = txJson(parent = "0xaa"))
-        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, child, row("0xaa", state = "FAILED", json = txJson()))
+        val parent = row("0xaa", json = txJson())
+        val e = env(
+            scheduler, rb, { TxFetchResult.NotFound }, child, parent.copy(state = "FAILED"), probe = probe,
+            statusFor = { h -> if (h == "0xaa") parentStatus else null },
+        )
+        return Triple(e, child, parent)
+    }
+
+    @Test
+    fun rowThePipelineClaimedWhileItsLookupRanIsNotResent() = runTest {
+        val rb = FakeRebroadcaster()
+        val inFlight = InFlightSends()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(state = "BROADCASTING"), inFlight = inFlight, probe = {
+            inFlight.claim("0xaa")
+            null
+        })
+        e.check()
+        assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
+    }
+
+    @Test
+    fun childOfAFailedParentWithoutProofStaysPausedAndIsNotFailed() = runTest {
+        val rb = FakeRebroadcaster()
+        val (e, _, _) = failedParentEnv(testScheduler, rb, probe = { null })
         repeat(12) { e.check() }
         assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
         assertEquals("BROADCAST", e.store.byHash.getValue("0xbb").state)
     }
 
     @Test
+    fun childOfAFailedParentThatIsOnChainAfterAllIsResent() = runTest {
+        val rb = FakeRebroadcaster()
+        val (e, child, _) = failedParentEnv(testScheduler, rb, probe = { r -> if (r.txHash == "0xaa") InputConflict("0xother", 100L) else null }, parentStatus = TxFetchResult.OnChain("0xblock"))
+        e.check()
+        assertEquals(listOf(child.signedTxJson), rb.sent)
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xbb").state)
+    }
+
+    @Test
+    fun childOfAParentWhoseInputWasSpentElsewhereIsFailedAndItsInputsReleased() = runTest {
+        val rb = FakeRebroadcaster()
+        val (e, _, _) = failedParentEnv(testScheduler, rb, probe = { r -> if (r.txHash == "0xaa") InputConflict("0xother", 100L) else null })
+        e.check()
+        assertEquals("FAILED", e.store.byHash.getValue("0xbb").state)
+        assertTrue(e.store.getActive("w1", "TESTNET").isEmpty(), "inputs still reserved")
+        assertTrue(rb.sent.isEmpty())
+    }
+
+    @Test
     fun childResendsResumeWhenARetriedParentReturnsToBroadcast() = runTest {
         val rb = FakeRebroadcaster()
-        val child = row("0xbb", json = txJson(parent = "0xaa"))
-        val parent = row("0xaa", json = txJson())
-        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, child, parent.copy(state = "FAILED"))
+        val (e, child, parent) = failedParentEnv(testScheduler, rb, probe = { null })
         e.check()
         assertTrue(rb.sent.isEmpty(), "sent ${rb.sent}")
         // User Retry: the same parent hash is rebroadcast and the row is armed again.
         e.store.byHash["0xaa"] = parent
-        e.check()
+        repeat(6) { e.check() }
         assertTrue(child.signedTxJson in rb.sent, "sent ${rb.sent}")
         assertTrue(rb.sent.indexOf(parent.signedTxJson) < rb.sent.indexOf(child.signedTxJson))
+    }
+
+    @Test
+    fun pausedChildIsReEvaluatedOnlyOnTheResendSchedule() = runTest {
+        val rb = FakeRebroadcaster()
+        var parentLookups = 0
+        val (e, _, _) = failedParentEnv(testScheduler, rb, probe = { r -> if (r.txHash == "0xaa") parentLookups++; null })
+        repeat(12) { e.check() }
+        // Steps 1, 3, 6, 10 only.
+        assertEquals(4, parentLookups)
+    }
+
+    @Test
+    fun oneStuckLookupDoesNotHoldBackAnotherRowsProofOrTheNextPass() = runTest {
+        val rb = FakeRebroadcaster()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row("0xaa"), row("0xbb"), probe = { r ->
+            // Not cancellable, like a blocking native call.
+            if (r.txHash == "0xaa") withContext(NonCancellable) { release.await() }
+            if (r.txHash == "0xbb") InputConflict("0xother", 100L) else null
+        })
+        e.check()
+        // 0xbb's proof was applied although 0xaa's lookup never returned.
+        assertEquals("FAILED", e.store.byHash.getValue("0xbb").state)
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xaa").state)
+        // The next pass still observes and resends another row.
+        e.store.byHash["0xcc"] = row("0xcc")
+        e.check()
+        assertTrue("signed-0xcc" in rb.sent, "sent ${rb.sent}")
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
     }
 }

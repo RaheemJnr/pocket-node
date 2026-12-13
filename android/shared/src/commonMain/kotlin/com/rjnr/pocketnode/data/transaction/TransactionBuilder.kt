@@ -423,7 +423,7 @@ class TransactionBuilder(
         val recipientScripts = recipients.map { DestinationPolicy.requireRecipient(it) }
         val totalRecipientAmount = recipients.fold(0L) { sum, output -> checkedAdd(sum, output.amountShannons) }
         var selectionFee = DEFAULT_FEE
-        var passesLeft = maxReselections
+        var reselectionsLeft = maxReselections
         while (true) {
             // Select cells with an initial allowance to ensure we gather enough inputs
             val (selectedCells, totalInput) = selectCells(availableCells, checkedAdd(totalRecipientAmount, selectionFee))
@@ -465,7 +465,7 @@ class TransactionBuilder(
             val unusedPlainCells = availableCells.count { it.isPlainCapacity() } > selectedCells.size
             if (change != 0L && change < MIN_CELL_CAPACITY &&
                 (dynamicFee > selectionFee || (dynamicFee != selectionFee && unusedPlainCells))) {
-                if (--passesLeft <= 0) {
+                if (reselectionsLeft-- <= 0) {
                     throw IllegalStateException("Insufficient balance: cannot plan a valid change output")
                 }
                 selectionFee = dynamicFee
