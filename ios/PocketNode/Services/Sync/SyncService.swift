@@ -265,6 +265,8 @@ final class SyncService: SyncStatusProviding {
     let pendingBroadcasts: RoomKmpPendingBroadcastStore
     let coordinator: SyncCoordinator
     let engine: SyncEngine
+    /// Hashes the send pipeline is still submitting. Shared with the watchdog so it never resends them.
+    let inFlightSends = InFlightSends()
 
     /// The activity list's and the balance's read path. Owned here because it
     /// shares this object's database, coordinator and engine: a second copy
@@ -458,7 +460,8 @@ final class SyncService: SyncStatusProviding {
             logger: log,
             clock: SystemClock.shared,
             rebroadcaster: LightClientRebroadcaster(lightClient: api, queryContext: runtime.defaultContext, json: runtime.json),
-            conflictProbe: LightClientInputConflictProbe(lightClient: api, queryContext: runtime.defaultContext, logger: log, json: runtime.json)
+            conflictProbe: LightClientInputConflictProbe(lightClient: api, queryContext: runtime.defaultContext, logger: log, json: runtime.json),
+            inFlight: self.inFlightSends
         )
 
         observe()

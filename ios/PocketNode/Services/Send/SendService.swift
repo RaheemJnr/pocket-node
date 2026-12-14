@@ -257,7 +257,8 @@ final class SendService: SendServicing {
             logger: log,
             inputAuthorizer: NoDaoRecoveryAdoption.shared,
             clock: SystemClock.shared,
-            queryContext: runtime.defaultContext
+            queryContext: runtime.defaultContext,
+            inFlight: sync.inFlightSends
         )
 
         // Two lock-guarded loads, run on the Kotlin poll thread: the balance

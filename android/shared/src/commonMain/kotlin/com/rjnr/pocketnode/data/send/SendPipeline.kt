@@ -118,6 +118,8 @@ class SendPipeline(
     private val inputAuthorizer: InputSubmissionAuthorizer,
     private val clock: Clock = SystemClock,
     private val queryContext: CoroutineContext = Dispatchers.Default,
+    /** Shared with the broadcast watchdog so it never resends a row this pipeline is still submitting. */
+    private val inFlight: InFlightSends = InFlightSends(),
 ) {
 
     private val sendMutex = Mutex()
@@ -443,6 +445,22 @@ class SendPipeline(
     ): Result<String> = submit(ctx, transaction, expectedWalletId, pendingFeeShannons, pendingDirection,
         requireCurrentSelection = requireCurrentSelection)
 
+    /**
+     * Claims the hash BEFORE the row is visible, so no watchdog pass can see an unowned BROADCASTING row
+     * this pipeline is about to submit. The claim is released again if the row was not inserted.
+     */
+    private suspend fun insertClaimed(record: PendingBroadcastRecord) {
+        inFlight.claim(record.txHash)
+        val inserted = try { pendingBroadcasts.insertFresh(record) } catch (e: Throwable) {
+            inFlight.release(record.txHash)
+            throw e
+        }
+        if (!inserted) {
+            inFlight.release(record.txHash)
+            error("Submission state changed")
+        }
+    }
+
     private suspend fun submit(
         ctx: SendContext, transaction: Transaction, expectedWalletId: String? = null,
         pendingFeeShannons: Long? = null, pendingDirection: String = "out",
@@ -452,7 +470,7 @@ class SendPipeline(
     ): Result<String> {
         var owned = freshRecord
         var bridgeEntered = false
-        return runCatching {
+        val result = runCatching {
         val authorization = inputAuthorizer.authorize(ctx, transaction)
         authorization.requireCurrent()
         requireCurrentSelection()
@@ -540,7 +558,7 @@ class SendPipeline(
                     )
                 // Capture ownership even if cancellation races the committed insert's return.
                 withContext(kotlinx.coroutines.NonCancellable) {
-                    check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
+                    insertClaimed(record)
                     owned = record
                 }
                 noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
@@ -723,6 +741,9 @@ class SendPipeline(
                 } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
             }
         }
+        // The watchdog may take the row over only once the pipeline is done with it (or has failed it).
+        owned?.let { withContext(kotlinx.coroutines.NonCancellable) { inFlight.release(it.txHash) } }
+        return result
     }
 
     /**
@@ -862,7 +883,7 @@ class SendPipeline(
                     lastCheckedAt = now
                 )
             withContext(kotlinx.coroutines.NonCancellable) {
-                check(pendingBroadcasts.insertFresh(record)) { "Submission state changed" }
+                insertClaimed(record)
                 owned = record
             }
             noteHeldInputs(txHash, walletId, network, reservedJson, tipNumber)
@@ -884,6 +905,7 @@ class SendPipeline(
             owned?.let { record ->
                 try { withContext(kotlinx.coroutines.NonCancellable) { pendingBroadcasts.failKnownUnsent(record, clock.nowMs()) } }
                 catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+                withContext(kotlinx.coroutines.NonCancellable) { inFlight.release(record.txHash) }
             }
             throw failure
         }

@@ -69,6 +69,16 @@ class MaxAmountKeepingChangeTest {
         assertTrue(plan.changeShannons >= min, "change ${plan.changeShannons}")
     }
 
+    // The reselect loop is bounded: hitting the bound refuses the plan instead of emitting dust change.
+    @Test fun reselectionBoundRefusesInsteadOfPlanningDustChange() {
+        val cells = listOf(cell(1, 100_00000000L), cell(2, 1000_00000000L))
+        val recipients = listOf(RecipientOutput(to, 9_999_900_000L))
+        val error = kotlin.test.assertFailsWith<IllegalStateException> { builder.planTransfer(recipients, cells, 0) }
+        assertTrue(error.message.orEmpty().startsWith("Insufficient balance"), error.message)
+        val planned = builder.planTransfer(recipients, cells, 1)
+        assertTrue(planned.changeShannons >= min)
+    }
+
     @Test fun theNamedLimitIsNeverAtOrAboveAnAmountThatWasRefused() {
         val cells = listOf(cell(1, 125_00000000L))
         val x = builder.maxAmountKeepingChange(cells, to)

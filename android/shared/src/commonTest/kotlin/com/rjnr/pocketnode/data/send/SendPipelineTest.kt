@@ -79,6 +79,7 @@ class SendPipelineTest {
         pendingBroadcasts: PendingBroadcastStore = broadcasts,
         authorizer: InputSubmissionAuthorizer = NoDaoRecoveryAdoption,
         sendQueryContext: kotlin.coroutines.CoroutineContext = EmptyCoroutineContext,
+        inFlight: InFlightSends = InFlightSends(),
     ): SendPipeline {
         val syncPreferences = FakeSyncPreferences()
         val ledger = LedgerReader(
@@ -122,6 +123,7 @@ class SendPipelineTest {
             // re-register is observable from the test body: with a real
             // dispatcher it would resume off the scheduler.
             queryContext = sendQueryContext,
+            inFlight = inFlight,
         )
     }
 
@@ -426,6 +428,63 @@ class SendPipelineTest {
         assertEquals("out", pending.direction)
         assertTrue(pending.balanceChange != "0x0", "the pending row must carry the net debit")
         assertNotNull(pending.feeShannons)
+    }
+
+    @Test
+    fun theHashIsOwnedWhileTheBroadcastRunsAndReleasedAfterSuccessOrRefusal() = runTest {
+        val builder = TransactionBuilder(NetworkValidator())
+        val expectedHash = builder.computeTxHash(builder.buildTransfer(
+            FROM_ADDRESS, TO_ADDRESS, 100_00000000L, LIVE_CELLS, signer(), NetworkType.TESTNET,
+        ))
+        for (answer in listOf("\"$expectedHash\"", "${SendPipeline.BROADCAST_ERROR_PREFIX}refused")) {
+            val inFlight = InFlightSends()
+            var ownedDuringBroadcast: Boolean? = null
+            val bridge = object : FakeLightClientApi() {
+                override fun sendTransaction(txJson: String): String? {
+                    ownedDuringBroadcast = kotlinx.coroutines.runBlocking { inFlight.isOwned(expectedHash) }
+                    return answer
+                }
+            }.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+                .enqueue("getTransactions", LightClientFixtures.GET_TRANSACTIONS_PAGE)
+                .enqueue("getCells", cellsPage(LIVE_CELLS))
+            broadcasts.byHash.clear()
+            pipelineOver(bridge, inFlight = inFlight)
+                .prepareAndSend(ctx(this), FROM_ADDRESS, TO_ADDRESS, 100_00000000L, signer())
+            assertEquals(true, ownedDuringBroadcast)
+            assertEquals(false, inFlight.isOwned(expectedHash))
+        }
+    }
+
+    @Test
+    fun aWatchdogPassRightAfterTheRowInsertNeverResendsARowThePipelineIsSubmitting() = runTest {
+        val builder = TransactionBuilder(NetworkValidator())
+        val expectedHash = builder.computeTxHash(builder.buildTransfer(
+            FROM_ADDRESS, TO_ADDRESS, 100_00000000L, LIVE_CELLS, signer(), NetworkType.TESTNET,
+        ))
+        val inFlight = InFlightSends()
+        val sent = mutableListOf<String>()
+        lateinit var wd: com.rjnr.pocketnode.data.sync.BroadcastWatchdog
+        // The watchdog runs in the gap right after the BROADCASTING row becomes visible.
+        val store = object : PendingBroadcastStore by broadcasts {
+            override suspend fun insertFresh(record: PendingBroadcastRecord): Boolean =
+                broadcasts.insertFresh(record).also { wd.checkAll(LightClientFixtures.TIP_HEADER_NUMBER, WALLET, "TESTNET") }
+        }
+        wd = com.rjnr.pocketnode.data.sync.BroadcastWatchdog(store,
+            com.rjnr.pocketnode.data.sync.TransactionStatusGateway { com.rjnr.pocketnode.data.sync.TxFetchResult.NotFound },
+            transactions,
+            object : com.rjnr.pocketnode.data.gateway.TipSource {
+                override val tipFlow = kotlinx.coroutines.flow.MutableStateFlow(LightClientFixtures.TIP_HEADER_NUMBER)
+                override suspend fun fetchAndPublishTip() = LightClientFixtures.TIP_HEADER_NUMBER
+                override fun activeWalletAndNetworkOrNull() = WALLET to "TESTNET"
+            }, { true }, kotlinx.coroutines.test.StandardTestDispatcher(testScheduler), NoopLogger, clock,
+            rebroadcaster = object : com.rjnr.pocketnode.data.sync.TxRebroadcaster {
+                override suspend fun connectedPeers() = 1
+                override suspend fun resend(signedTxJson: String): Result<String> { sent += signedTxJson; return Result.success("0x") }
+            },
+            inFlight = inFlight)
+        pipelineOver(api(sendAnswer = "\"$expectedHash\""), store, inFlight = inFlight)
+            .prepareAndSend(ctx(this), FROM_ADDRESS, TO_ADDRESS, 100_00000000L, signer())
+        assertTrue(sent.isEmpty(), "watchdog resent a row the pipeline had just inserted: $sent")
     }
 
     @Test
