@@ -88,6 +88,8 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
         limit: Duration,
         chunk_rows: usize,
     ) -> Result<ConsumedRepairStats> {
+        // A zero chunk would never read a row, so it could never finish.
+        let chunk_rows = chunk_rows.max(1);
         let budget = Budget::new(limit);
         let mut stats = ConsumedRepairStats {
             complete: true,

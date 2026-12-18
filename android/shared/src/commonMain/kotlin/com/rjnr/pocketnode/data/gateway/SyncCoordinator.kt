@@ -124,10 +124,14 @@ internal fun clampPartialRewinds(
  * unfinished continues the earlier scan. Progress and the saved start must
  * describe that, not the request. Only ever lower than the request: a reading
  * above it (the scan moved on) or no reading keeps the request, and nothing is
- * ever reset to 0 or the tip.
+ * ever reset to 0 or the tip. A wallet that asked for a later start is never
+ * recorded at 0 (the light client reports 0 transiently, e.g. while a genesis
+ * pass is pending): the app never writes a 0 sync point it did not choose.
  */
-internal fun effectiveRegisteredStart(requested: Long, reported: Long?): Long =
-    if (reported != null && reported < requested) reported else requested
+internal fun effectiveRegisteredStart(requested: Long, reported: Long?): Long {
+    val effective = if (reported != null && reported < requested) reported else requested
+    return if (requested > 0L) maxOf(effective, 1L) else effective
+}
 
 /**
  * #382: the mode-derived historical sync start for a wallet — what a fresh
@@ -418,18 +422,15 @@ class SyncCoordinator(
         ): List<CandidateRegistration> = pendingCandidateStatusesLocked(walletId, lockScript, blockNumberHex, network)
 
         /**
-         * The start the light client really runs [status] from after its set
-         * landed ([effectiveRegisteredStart] of the request and what it reports).
-         */
-        suspend fun effectiveStart(status: JniScriptStatus, requested: Long): Long =
-            effectiveRegisteredStart(requested, reportedStartsByArgs()?.get(status.script.args))
-
-        /**
          * [setScriptsAndRecord] without taking the lock. [onLanded] runs the
          * moment the light client accepted the set, before the bookkeeping
          * writes, so a caller can tell "refused" from "landed, then a write
          * failed". [forActiveWallet] is the active wallet a
-         * CMD_SET_SCRIPTS_ALL set was computed for.
+         * CMD_SET_SCRIPTS_ALL set was computed for. [onReported] gets the one
+         * read-back of what the light client reports per script args (null when
+         * unreadable) right after [onLanded], before any fallible bookkeeping,
+         * so a caller can record the effective start even if a later write
+         * throws ([effectiveRegisteredStart]).
          */
         suspend fun setScriptsLocked(
             statuses: List<JniScriptStatus>,
@@ -438,9 +439,10 @@ class SyncCoordinator(
             network: NetworkType,
             forActiveWallet: String? = null,
             onLanded: () -> Unit = {},
+            onReported: (Map<String, Long>?) -> Unit = {},
         ): Boolean = setScriptsAndRecordLocked(
             statuses, walletIds, cmd, network, allowRewind = false,
-            onLanded = onLanded, forActiveWallet = forActiveWallet,
+            onLanded = onLanded, forActiveWallet = forActiveWallet, onReported = onReported,
         )
     }
 
@@ -521,6 +523,7 @@ class SyncCoordinator(
         allowRewind: Boolean,
         onLanded: () -> Unit = {},
         forActiveWallet: String? = null,
+        onReported: (Map<String, Long>?) -> Unit = {},
     ): Boolean {
         require(statuses.size == walletIds.size) {
             "setScriptsAndRecord: statuses (${statuses.size}) and walletIds (${walletIds.size}) must be parallel"
@@ -598,6 +601,15 @@ class SyncCoordinator(
         // The set has landed: from here on a failure must not be treated as
         // "nothing registered" (no rollback, #539).
         onLanded()
+        // One read-back of what the light client really runs (it may clamp a
+        // start above a wallet's scanned point), handed out before anything
+        // below can throw. Non-cancellable: the set already landed.
+        val reported = if (walletIds.any { it.isNotEmpty() }) {
+            withContext(NonCancellable) { reportedStartsByArgs() }
+        } else {
+            null
+        }
+        onReported(reported)
         if (cmd == CMD_SET_SCRIPTS_ALL) {
             registeredActiveWalletId = forActiveWallet
         }
@@ -620,7 +632,6 @@ class SyncCoordinator(
         val newMapping = mutableMapOf<String, String>()
         // The light client may have clamped a start above what a wallet already
         // scanned: record the start it really runs from, so progress is honest.
-        val reported = if (effectiveWalletIds.any { it.isNotEmpty() }) reportedStartsByArgs() else null
         effectiveStatuses.zip(effectiveWalletIds).forEach { (status, walletId) ->
             if (walletId.isEmpty()) return@forEach
             newMapping[status.script.args] = walletId

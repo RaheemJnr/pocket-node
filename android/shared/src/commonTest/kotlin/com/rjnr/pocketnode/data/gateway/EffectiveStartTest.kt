@@ -27,8 +27,13 @@ class EffectiveStartTest {
     }
 
     @Test
-    fun `a reported zero is the light client's own answer`() {
-        // A genuine full-history scan reports 0; that is not a reset by the app.
-        assertEquals(0L, effectiveRegisteredStart(requested = 5_000L, reported = 0L))
+    fun `a reported zero is kept at one for a wallet that asked for a later start`() {
+        assertEquals(1L, effectiveRegisteredStart(requested = 5_000L, reported = 0L))
+    }
+
+    @Test
+    fun `a full history request stays at zero`() {
+        assertEquals(0L, effectiveRegisteredStart(requested = 0L, reported = 0L))
+        assertEquals(0L, effectiveRegisteredStart(requested = 0L, reported = null))
     }
 }

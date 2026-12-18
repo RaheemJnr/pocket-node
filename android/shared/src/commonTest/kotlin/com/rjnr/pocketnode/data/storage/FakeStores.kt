@@ -21,6 +21,9 @@ class FakeSyncProgressStore(
     val rows: MutableMap<Pair<String, String>, SyncProgressRecord> =
         initial.associateBy { it.walletId to it.network }.toMutableMap()
 
+    /** When set, [updateLightStart] throws it: a bookkeeping write that fails after a set landed. */
+    var failUpdateLightStart: Throwable? = null
+
     override suspend fun getAllForNetwork(network: String): List<SyncProgressRecord> =
         rows.values.filter { it.network == network }
 
@@ -34,6 +37,7 @@ class FakeSyncProgressStore(
         lightStart: Long,
         ts: Long,
     ): Int {
+        failUpdateLightStart?.let { throw it }
         val key = walletId to network
         val existing = rows[key] ?: return 0
         rows[key] = existing.copy(lightStartBlockNumber = lightStart, updatedAt = ts)

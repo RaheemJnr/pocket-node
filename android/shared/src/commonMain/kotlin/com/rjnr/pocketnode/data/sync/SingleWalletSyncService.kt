@@ -5,6 +5,7 @@ import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
+import com.rjnr.pocketnode.data.gateway.effectiveRegisteredStart
 import com.rjnr.pocketnode.data.gateway.SyncPollSource
 import com.rjnr.pocketnode.data.gateway.SyncProgress
 import com.rjnr.pocketnode.data.gateway.models.AccountStatusResponse
@@ -294,12 +295,16 @@ class SingleWalletSyncService(
                     }
                     syncPreferences.setInitialSyncCompleted(true, walletId = id)
                 },
+                // Before any bookkeeping that can throw, so the `finally` below
+                // records the start the light client really runs from.
+                onReported = { reported ->
+                    runsFrom = effectiveRegisteredStart(startBlock, reported?.get(status.script.args))
+                },
             )
             if (!ok) {
                 logger.w(TAG, "registerWallet: light client refused the registration")
                 return null
             }
-            runsFrom = effectiveStart(status, startBlock)
             if (runsFrom != startBlock) {
                 logger.i(TAG, "registerWallet: light client runs from $runsFrom, not the requested $startBlock")
             }

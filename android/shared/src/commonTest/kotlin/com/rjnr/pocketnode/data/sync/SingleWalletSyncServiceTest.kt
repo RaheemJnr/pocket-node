@@ -219,6 +219,36 @@ class SingleWalletSyncServiceTest {
     }
 
     @Test
+    fun `a bookkeeping write that throws after the set still records the clamped start`() = runTest {
+        val reported = 24_485L
+        fake.enqueue("getScripts", LightClientFixtures.GET_SCRIPTS)
+        progressStore.failUpdateLightStart = IllegalStateException("disk full")
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueueFlag("setScripts", true)
+        activate()
+        runCatching { service.registerWallet(SyncMode.RECENT, null) { true } }
+
+        // The set landed and the write after it failed: the row holds what the
+        // light client really runs from, not the request.
+        val row = progressStore.rows[walletId to network.name]
+        assertEquals(reported, row?.lightStartBlockNumber)
+        assertEquals(reported, row?.localSavedBlockNumber)
+    }
+
+    @Test
+    fun `a reported zero is never recorded for a wallet that asked for a later start`() = runTest {
+        fake.enqueue(
+            "getScripts",
+            LightClientFixtures.GET_SCRIPTS.replace("\"0x5fa5\"", "\"0x0\""),
+        )
+        assertTrue(register(SyncMode.RECENT))
+
+        val row = progressStore.rows[walletId to network.name]
+        assertEquals(1L, row?.lightStartBlockNumber)
+        assertEquals(1L, row?.localSavedBlockNumber)
+    }
+
+    @Test
     fun `a read-back without the wallet keeps the requested start`() = runTest {
         fake.enqueue("getScripts", "[]")
         assertTrue(register(SyncMode.RECENT))
