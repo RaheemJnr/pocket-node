@@ -9,6 +9,7 @@ import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.OutgoingOutput
 import com.rjnr.pocketnode.data.gateway.SingleFlight
 import com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException
+import com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
 import com.rjnr.pocketnode.data.gateway.computeFeeShannons
 import com.rjnr.pocketnode.data.gateway.computeOutgoingShannons
@@ -144,14 +145,14 @@ class SendPipeline(
     private data class CellReadKey(val walletId: String, val network: String, val script: Script, val holdGeneration: Long)
 
     /** A walk result and the hold generation it was started under. */
-    private class Walk(val cells: List<Cell>, val holdGeneration: Long)
+    private class Walk(val cells: List<Cell>, val holdGeneration: Long, val complete: Boolean)
 
     /** Thrown under the lock when the held inputs changed after the walk started; the caller walks again. */
     private class StaleWalkException : Exception("held inputs changed after the cell walk started")
 
     // Scope of the shared walks. Never cancelled: the pipeline is a process-lifetime singleton (Android @Singleton, iOS AppContainer).
     private val cellReadScope = CoroutineScope(SupervisorJob())
-    private val cellReads = SingleFlight<CellReadKey, List<Cell>>(cellReadScope)
+    private val cellReads = SingleFlight<CellReadKey, CellsResponse>(cellReadScope)
 
     /** Bound on how long Review and MAX wait for the shared walk. Tests shorten it. */
     internal var spendableReadTimeoutMs: Long = SPENDABLE_READ_TIMEOUT_MS
@@ -251,7 +252,7 @@ class SendPipeline(
     suspend fun maxSendable(ctx: SendContext, fromAddress: String, recipientAddress: String? = null): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return quote(fromAddress, senderNetwork, walletId, bounded = true) { cells ->
+        return quote(fromAddress, senderNetwork, walletId, bounded = true, requireComplete = true) { cells ->
             transactionBuilder.calculateMaxSendable(cells, recipientAddress)
         }
     }
@@ -290,7 +291,7 @@ class SendPipeline(
     suspend fun maxAmountKeepingChange(ctx: SendContext, fromAddress: String, recipientAddress: String): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return quote(fromAddress, senderNetwork, walletId, bounded = true) { cells ->
+        return quote(fromAddress, senderNetwork, walletId, bounded = true, requireComplete = true) { cells ->
             transactionBuilder.maxAmountKeepingChange(cells, recipientAddress)
         }
     }
@@ -1158,10 +1159,10 @@ class SendPipeline(
         val within = queryContext[ContinuationInterceptor]
             ?: currentCoroutineContext()[ContinuationInterceptor]
             ?: EmptyCoroutineContext
-        val cells = cellReads.runWithin(CellReadKey(walletId, network.name, script, generation), within) {
-            getCells(fromAddress).getOrThrow().items
+        val read = cellReads.runWithin(CellReadKey(walletId, network.name, script, generation), within) {
+            getCells(fromAddress).getOrThrow()
         }
-        return Walk(cells, generation)
+        return Walk(read.items, generation, read.complete)
     }
 
     /**
@@ -1185,11 +1186,17 @@ class SendPipeline(
         network: NetworkType,
         walletId: String,
         bounded: Boolean,
+        /** MAX-style quotes mean "all eligible inputs": refuse when the walk stopped at its page cap. */
+        requireComplete: Boolean = false,
         use: suspend (List<Cell>) -> T,
     ): T {
         val run: suspend () -> T = {
             onFreshWalk({ readLiveCells(fromAddress, network, walletId) }) { walk ->
-                sendMutex.withLock { use(resolveSpendableCells(walk, fromAddress, network, walletId, network.name)) }
+                sendMutex.withLock {
+                    val cells = resolveSpendableCells(walk, fromAddress, network, walletId, network.name)
+                    if (requireComplete && !walk.complete) throw WalletTooLargeForMaxException()
+                    use(cells)
+                }
             }
         }
         // One deadline for the whole quote (walks, stale retries, lock wait), not per walk. The shared walk is not

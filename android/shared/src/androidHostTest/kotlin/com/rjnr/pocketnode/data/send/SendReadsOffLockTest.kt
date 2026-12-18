@@ -8,6 +8,7 @@ import com.rjnr.pocketnode.data.gateway.LedgerReader
 import com.rjnr.pocketnode.data.gateway.LightClientFixtures
 import com.rjnr.pocketnode.data.gateway.PartialLedgerReadException
 import com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException
+import com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
 import com.rjnr.pocketnode.data.gateway.models.Cell
 import com.rjnr.pocketnode.data.gateway.models.CellOutput
@@ -322,13 +323,19 @@ class SendReadsOffLockTest {
         } finally { h.close() }
     }
 
-    @Test fun reachingTheCellPageCapStillReturnsTheLiveCellsSoALargeWalletCanSend() = runBlocking<Unit> {
+    @Test fun reachingTheCellPageCapKeepsOrdinarySendsWorkingButMaxRefusesAPartialFigure() = runBlocking<Unit> {
         // Every page is full and has a cursor: the walk stops at the cap with a partial, all-live set.
         val api = Bridge().apply { firstCellPageLost = 1_000_000 }
         val h = harness(api)
         try {
             assertTrue(h.pipeline.spendableSummary(ctx(this), address).shannons > 0L)
             assertEquals(50, api.cellCalls.get())
+            // A normal send still previews on the partial live set.
+            assertTrue(h.pipeline.previewTransfer(ctx(this), address, preview).selectedCells.isNotEmpty())
+            // MAX-style quotes mean "all inputs", so they refuse rather than show a partial amount.
+            val failure = assertFailsWith<WalletTooLargeForMaxException> { h.pipeline.maxSendable(ctx(this), address) }
+            assertTrue(mapSendErrorMessage(failure.message!!).contains("Enter an amount instead"))
+            assertFailsWith<WalletTooLargeForMaxException> { h.pipeline.maxAmountKeepingChange(ctx(this), address, toAddress) }
         } finally { h.close() }
     }
 

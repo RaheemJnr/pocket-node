@@ -42,6 +42,14 @@ class PartialLedgerReadException(what: String) :
     Exception("Failed to get cells - the $what read was cut short (transient); please try again")
 
 /**
+ * The wallet holds more cells than one walk reads, so a "maximum" computed from them would be a partial figure
+ * with no warning. Ordinary sends still work on the partial live set; only MAX-style quotes refuse. Both
+ * send-error mappers match this text and show it as is.
+ */
+class WalletTooLargeForMaxException :
+    Exception("This wallet has too many coins to calculate the maximum. Enter an amount instead.")
+
+/**
  * A user-facing read (Review, MAX) waited longer than its bound for the shared
  * spendable-cells walk. The walk keeps running for other waiters; this caller
  * gets the transient copy and nothing is marked Failed. The text contains

@@ -1408,6 +1408,8 @@ class SendViewModel @Inject constructor(
 internal fun mapSendErrorMessage(raw: String?): String {
     val message = raw ?: "Unknown error"
     return when {
+        message.contains("too many coins to calculate the maximum", ignoreCase = true) ->
+            "This wallet has too many coins to calculate the maximum. Enter an amount instead."
         // Cell/UTXO fetch
         message.contains("Failed to get cells", ignoreCase = true) ->
             "Could not fetch your available funds. Please ensure your wallet is synced and try again."

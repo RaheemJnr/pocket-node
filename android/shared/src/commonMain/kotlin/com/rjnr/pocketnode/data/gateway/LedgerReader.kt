@@ -379,6 +379,7 @@ class LedgerReader(
         var cellCursor: String? = cursor
         var lastCursorOut: String? = null
         var cellPages = 0
+        var cellWalkComplete = false
         while (cellPages < MAX_CELL_PAGES) {
             val pageJson = queryCells(
                 json.encodeToString(searchKey), "desc", limit, cellCursor
@@ -391,10 +392,10 @@ class LedgerReader(
             cellPages++
             if (page.objects.isEmpty() || page.objects.size < limit ||
                 page.lastCursor.isNullOrEmpty()
-            ) break
+            ) { cellWalkComplete = true; break }
             cellCursor = page.lastCursor
         }
-        if (cellPages >= MAX_CELL_PAGES) {
+        if (!cellWalkComplete) {
             // Only live cells are in the partial set (spent ones are filtered with the complete spent set),
             // so planning over it can understate funds but never spends a spent cell. A wallet with more
             // cells than the cap must still be able to send.
@@ -412,7 +413,7 @@ class LedgerReader(
 
         logger.d(TAG, "✅ getCells: ${liveCells.size} live cells (filtered from ${allCells.size} total)")
 
-        CellsResponse(liveCells, lastCursorOut)
+        CellsResponse(liveCells, lastCursorOut, complete = cellWalkComplete)
     }
 
     /**

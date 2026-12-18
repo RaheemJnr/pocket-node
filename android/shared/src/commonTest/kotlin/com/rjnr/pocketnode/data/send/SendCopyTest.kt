@@ -209,4 +209,9 @@ class SendCopyTest {
             assertTrue(lost.contains("Could not fetch your available funds"), lost)
         }
     }
+
+    @Test fun aWalletTooLargeForMaxShowsTheEnterAnAmountCopy() {
+        val msg = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException().message!!)
+        assertTrue(msg.contains("Enter an amount instead"), msg)
+    }
 }

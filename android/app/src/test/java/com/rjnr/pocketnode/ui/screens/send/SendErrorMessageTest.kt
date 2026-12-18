@@ -71,4 +71,11 @@ class SendErrorMessageTest {
             assertTrue(lost, lost.contains("Could not fetch your available funds"))
         }
     }
+
+    @Test
+    fun `a wallet too large for MAX shows the enter an amount copy`() {
+        val msg = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException().message)
+        assertTrue(msg, msg.contains("Enter an amount instead"))
+        assertFalse(msg.contains("Transaction failed"))
+    }
 }
