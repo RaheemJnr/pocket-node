@@ -1099,13 +1099,25 @@ fn history_registration_rewinds_lock_and_type_cells_in_dependency_order() {
         storage.filter_block(block(10u64).transaction(spend.clone()).build().data());
         storage.filter_block(block(15u64).transaction(spend_again.clone()).build().data());
         storage.update_block_number(20);
-        // A registration at the current cursor and the maximum start do not undo cells.
+        // A registration at the current cursor does not undo cells. A start above
+        // the scanned point is clamped to it: it must never open an unscanned gap
+        // over the cells the script keeps.
         for height in [20, u64::MAX] {
             storage
                 .update_filter_scripts(vec![status(selected, height)], SetScriptsCommand::Partial);
             assert!(StorageBackend::get(&storage, cell(selected, 15))
                 .unwrap()
                 .is_some());
+            let cursor = storage
+                .get_filter_scripts()
+                .into_iter()
+                .find(|s| s.script_type == *selected)
+                .map(|s| s.block_number);
+            assert_eq!(
+                cursor,
+                Some(20),
+                "start {height} clamps to the scanned point"
+            );
         }
         storage.update_filter_scripts(vec![status(selected, 5)], SetScriptsCommand::Partial);
         assert!(
