@@ -19,6 +19,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -83,13 +84,13 @@ class BroadcastWatchdog(
     private val jsonParser = Json { ignoreUnknownKeys = true }
     // Lookups run under their own parent so [stop] can cancel them without cancelling [scope].
     @Volatile private var lookupParent: Job = SupervisorJob(scope.coroutineContext[Job])
-    @Volatile private var stopped = false
+    // Bumped by stop(): a pass or lookup that began before it is never current again, even after start().
+    @Volatile private var generation = 0
     private var tipJob: Job? = null
     private var fallbackJob: Job? = null
 
     fun start() {
         if (tipJob != null) return  // idempotent
-        stopped = false
         tipJob = scope.launch {
             tipSource.tipFlow.collect { tip ->
                 if (!lifecycleProvider.isAtLeastStarted()) return@collect
@@ -113,8 +114,8 @@ class BroadcastWatchdog(
     }
 
     fun stop() {
-        // Nothing settles, writes or resends after this, even a lookup that cannot be interrupted.
-        stopped = true
+        // Nothing settles, writes or resends for a pass begun before this, even a lookup that cannot be interrupted.
+        generation++
         lookupParent.cancel()
         lookupParent = SupervisorJob(scope.coroutineContext[Job])
         tipJob?.cancel(); tipJob = null
@@ -136,8 +137,12 @@ class BroadcastWatchdog(
         data object NoProof : Verdict()
     }
 
-    private fun isCurrent(context: Pair<String, String>) =
-        !stopped && lifecycleProvider.isAtLeastStarted() && tipSource.activeWalletAndNetworkOrNull() == context
+    /** What one [checkAll] pass is for: the wallet and network it read, and the [generation] it began in. */
+    private class PassContext(val walletId: String, val network: String, val generation: Int)
+
+    private fun isCurrent(context: PassContext) =
+        context.generation == generation && lifecycleProvider.isAtLeastStarted() &&
+            tipSource.activeWalletAndNetworkOrNull() == (context.walletId to context.network)
 
     /**
      * One foreground pass. Height never establishes rejection.
@@ -150,7 +155,7 @@ class BroadcastWatchdog(
      */
     @Suppress("UNUSED_PARAMETER")
     suspend fun checkAll(currentTip: Long, walletId: String, network: String) {
-        val context = walletId to network
+        val context = PassContext(walletId, network, generation)
         val jobs = mutableListOf<ProbeJob>()
         val resentThisPass = mutableSetOf<String>()
         val running = try {
@@ -158,7 +163,7 @@ class BroadcastWatchdog(
             if (jobs.isEmpty()) return
             if (!isCurrent(context)) { releaseProbing(jobs); return }
             val parent = lookupParent
-            jobs.map { job -> scope.async(parent) { runLookup(job, walletId, network, context, resentThisPass) } }
+            jobs.map { job -> scope.async(parent, start = CoroutineStart.ATOMIC) { runLookup(job, walletId, network, context, resentThisPass) } }
         } catch (t: Throwable) {
             releaseProbing(jobs)
             throw t
@@ -170,7 +175,8 @@ class BroadcastWatchdog(
             currentCoroutineContext().ensureActive()
         } catch (t: Throwable) {
             // A failed lookup must not take the tip collector down: its row is re-evaluated next pass.
-            logger.w(TAG, "checkAll: a lookup failed: ${t.message.orEmpty().take(MAX_LOGGED_ERROR)}")
+            val msg = "checkAll: a lookup failed: ${t.message.orEmpty().take(MAX_LOGGED_ERROR)}"
+            if (t is Error) logger.e(TAG, msg) else logger.w(TAG, msg)
         }
     }
 
@@ -180,7 +186,7 @@ class BroadcastWatchdog(
     }
 
     private suspend fun runLookup(
-        job: ProbeJob, walletId: String, network: String, context: Pair<String, String>,
+        job: ProbeJob, walletId: String, network: String, context: PassContext,
         resentThisPass: MutableSet<String>,
     ) {
         try {
@@ -227,7 +233,7 @@ class BroadcastWatchdog(
     }
 
     private suspend fun observePass(
-        walletId: String, network: String, context: Pair<String, String>,
+        walletId: String, network: String, context: PassContext,
         jobs: MutableList<ProbeJob>, resentThisPass: MutableSet<String>,
     ) {
         currentCoroutineContext().ensureActive()
@@ -299,7 +305,7 @@ class BroadcastWatchdog(
     /** Applies one finished lookup. Runs under [checkMutex]; the row is re-read first. */
     private suspend fun settle(
         job: ProbeJob, verdict: Verdict, walletId: String, network: String,
-        context: Pair<String, String>, resentThisPass: MutableSet<String>,
+        context: PassContext, resentThisPass: MutableSet<String>,
     ) {
         currentCoroutineContext().ensureActive()
         if (!isCurrent(context)) return
@@ -339,7 +345,7 @@ class BroadcastWatchdog(
      */
     private suspend fun reviewUncommitted(
         row: PendingBroadcastRecord, result: TxFetchResult, active: List<PendingBroadcastRecord>,
-        walletId: String, network: String, resentThisPass: MutableSet<String>, context: Pair<String, String>,
+        walletId: String, network: String, resentThisPass: MutableSet<String>, context: PassContext,
     ): ProbeJob? {
         val count = (uncommittedChecks[row.txHash] ?: 0) + 1
         uncommittedChecks[row.txHash] = count

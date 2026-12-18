@@ -127,7 +127,7 @@ class ActivityFeed(
      * be touching the database when the caller closes it.
      */
     suspend fun closeAndJoin() {
-        val job = broadcastJob
+        val job = scope.coroutineContext[Job]
         close()
         job?.join()
     }

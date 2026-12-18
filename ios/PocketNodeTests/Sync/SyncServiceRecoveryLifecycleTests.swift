@@ -30,7 +30,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             XCTAssertEqual(preferences.getSyncModeOrNull(network: .testnet, walletId: wallet.id), mode)
             XCTAssertEqual(api.lastStart, start)
             XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("verified-chain-generation"), encoding: .utf8), RecoveryLifecycleApi.generation)
-            service.shutdown()
+            await service.shutdown()
             defaults.synchronize()
             api.clearRequests()
             service = SyncService(lightClient: RecoveryLifecycleNode(), api: api,
@@ -43,7 +43,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             let job = try await probe.job(walletId: wallet.id)
             XCTAssertNil(job, "fresh configuration is neither recovery COMPLETE nor PENDING")
             probe.close()
-            service.shutdown()
+            await service.shutdown()
         }
     }
 
@@ -67,7 +67,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         let epoch = try await probe.epoch()
         XCTAssertEqual(epoch, RecoveryLifecycleApi.generation)
         probe.close()
-        service.shutdown()
+        await service.shutdown()
     }
 
     func testCompletedRecoveryRetainsNormalResume() async throws {
@@ -89,7 +89,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         let job = try await probe.job(walletId: wallet.id)
         XCTAssertEqual(job?.status, "COMPLETE")
         probe.close()
-        service.shutdown()
+        await service.shutdown()
     }
 
     /// Missing or stale provenance no longer invents a genesis recovery for a
@@ -103,7 +103,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             try await service.ensureVerifiedCache()
             let accepted = await service.choose(mode: .custom, customBlockHeight: 123)
             XCTAssertTrue(accepted)
-            service.shutdown()
+            await service.shutdown()
             let file = fixture.directory.appendingPathComponent("fresh-sync-configuration-v1.json")
             if let replacement {
                 var contents = try String(contentsOf: file, encoding: .utf8)
@@ -118,7 +118,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             try await service.ensureVerifiedCache()
             try await waitForRegistration(fixture.api)
             XCTAssertEqual(fixture.api.lastStart, 123)
-            service.shutdown()
+            await service.shutdown()
         }
     }
 
@@ -131,7 +131,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             try await service.ensureVerifiedCache()
             let accepted = await service.choose(mode: .recent, customBlockHeight: nil)
             XCTAssertTrue(accepted)
-            service.shutdown()
+            await service.shutdown()
             let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
             if newGeneration {
                 fixture.api.generationToken.set(String(repeating: "b", count: 32))
@@ -152,7 +152,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
                 let job = try await probe.job(walletId: wallet.id)
                 XCTAssertNil(job)
                 probe.close()
-                service.shutdown()
+                await service.shutdown()
                 continue
             }
             // An explicit recovery job is still honoured from genesis.
@@ -167,7 +167,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             XCTAssertEqual(job?.generation, fixture.api.generationToken.get())
             XCTAssertEqual(job?.status, "REGISTERED")
             probe.close()
-            service.shutdown()
+            await service.shutdown()
         }
     }
 
@@ -181,7 +181,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         XCTAssertFalse(accepted)
         XCTAssertNil(fixture.preferences.getSyncModeOrNull(network: .testnet, walletId: wallet.id))
         XCTAssertNil(fixture.api.lastStart)
-        service.shutdown()
+        await service.shutdown()
     }
 
     /// Codex P2: a wallet whose stored address does not parse must not close
@@ -211,7 +211,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         XCTAssertNotNil(service.recovery, "the active wallet's recovery state stays")
         try await service.ensureVerifiedCache()
         XCTAssertEqual(fixture.api.verificationReads, reads, "the active wallet's gate stayed open")
-        service.shutdown()
+        await service.shutdown()
     }
 
     private func waitForRegistration(_ api: RecoveryLifecycleApi) async throws {
