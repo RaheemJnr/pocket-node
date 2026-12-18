@@ -7,6 +7,8 @@ import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.LedgerReader
 import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.OutgoingOutput
+import com.rjnr.pocketnode.data.gateway.SingleFlight
+import com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
 import com.rjnr.pocketnode.data.gateway.computeFeeShannons
 import com.rjnr.pocketnode.data.gateway.computeOutgoingShannons
@@ -35,6 +37,8 @@ import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
@@ -44,7 +48,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * The wallet state one send is pinned to, captured before anything is built.
@@ -124,6 +130,22 @@ class SendPipeline(
 
     private val sendMutex = Mutex()
 
+    /**
+     * Reads of the wallet's live cells (the full spent-outpoint and cell walk)
+     * run OUTSIDE [sendMutex], one shared walk per (wallet, network, lock
+     * script). The walk result does not encode any reservation, so it is safe
+     * to compute without the lock: [resolveSpendableCells] applies the
+     * reservation / held-input filter to it UNDER the lock, from a fresh read
+     * of the pending rows. A preview therefore never plans with an input
+     * another send holds, and the lock is held only for that in-memory step.
+     */
+    private data class CellReadKey(val walletId: String, val network: String, val script: Script)
+    private val cellReadScope = CoroutineScope(SupervisorJob())
+    private val cellReads = SingleFlight<CellReadKey, List<Cell>>(cellReadScope)
+
+    /** Bound on how long Review and MAX wait for the shared walk. Tests shorten it. */
+    internal var spendableReadTimeoutMs: Long = SPENDABLE_READ_TIMEOUT_MS
+
     private val sessionMutex = Mutex()
     private val broadcastedThisSession = mutableSetOf<String>()
 
@@ -173,8 +195,9 @@ class SendPipeline(
         recipients.forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
+        val live = readLiveCellsBounded(fromAddress, senderNetwork, walletId)
         return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            val cells = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, senderNetwork.name)
             transactionBuilder.planTransfer(recipients, cells)
         }
     }
@@ -196,8 +219,9 @@ class SendPipeline(
     suspend fun maxSendable(ctx: SendContext, fromAddress: String, recipientAddress: String? = null): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
+        val live = readLiveCellsBounded(fromAddress, senderNetwork, walletId)
         return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            val cells = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, senderNetwork.name)
             transactionBuilder.calculateMaxSendable(cells, recipientAddress)
         }
     }
@@ -214,8 +238,10 @@ class SendPipeline(
     suspend fun spendableSummary(ctx: SendContext, fromAddress: String): SpendableSummary {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
+        // Unbounded: the Available refresh waits for the shared walk as long as it runs.
+        val live = readLiveCells(fromAddress, senderNetwork, walletId)
         return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            val cells = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, senderNetwork.name)
             SpendableSummary(
                 shannons = cells.mapNotNull { it.capacity.removePrefix("0x").toLongOrNull(16) }.sum(),
                 hasPending = pendingBroadcasts.getActive(walletId, senderNetwork.name).isNotEmpty(),
@@ -236,8 +262,9 @@ class SendPipeline(
     suspend fun maxAmountKeepingChange(ctx: SendContext, fromAddress: String, recipientAddress: String): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
+        val live = readLiveCellsBounded(fromAddress, senderNetwork, walletId)
         return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+            val cells = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, senderNetwork.name)
             transactionBuilder.maxAmountKeepingChange(cells, recipientAddress)
         }
     }
@@ -275,10 +302,11 @@ class SendPipeline(
 
     /** Exact preview for sequential batches, using normal assembly and every sender-owned output. */
     @Throws(Throwable::class)
-    suspend fun previewBatches(ctx: SendContext, fromAddress: String, batches: List<List<RecipientOutput>>): List<Long> =
-        sendMutex.withLock {
-            batches.flatten().forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
-            var cells = resolveSpendableCells(fromAddress, ctx.network, ctx.walletId, ctx.network.name)
+    suspend fun previewBatches(ctx: SendContext, fromAddress: String, batches: List<List<RecipientOutput>>): List<Long> {
+        batches.flatten().forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
+        val live = readLiveCellsBounded(fromAddress, ctx.network, ctx.walletId)
+        return sendMutex.withLock {
+            var cells = resolveSpendableCells(live, fromAddress, ctx.network, ctx.walletId, ctx.network.name)
             val sender = requireNotNull(AddressUtils.parseAddress(fromAddress))
             batches.map { recipients ->
                 val prepared = transactionBuilder.prepareMultiTransfer(fromAddress, recipients, cells, ctx.network)
@@ -293,6 +321,7 @@ class SendPipeline(
                 fee
             }
         }
+    }
 
     /** Reviewed Android/iOS path. Source and draft validity are rechecked after all suspending reads. */
     @Throws(Throwable::class)
@@ -788,9 +817,19 @@ class SendPipeline(
         val tipNumber = currentTipNumberOrZero()
         publishTip(tipNumber)
 
+        // Submit-path decision: walk the ledger OUTSIDE the lock (joining a walk
+        // already in flight, never paying twice), then re-validate UNDER the lock.
+        // The walk carries no reservation, and resolveSpendableCells re-reads the
+        // pending rows and held inputs under the lock, so an input reserved by
+        // another send between this walk and the lock is filtered out before
+        // selection. A stale walk can only miss a newly confirmed cell (the
+        // fee-equality check then asks the user to re-review); it can never add a
+        // held input, so no retry is needed.
+        val live = readLiveCells(fromAddress, senderNetwork, walletId)
+
         var owned: PendingBroadcastRecord? = null
         val signedTx = try { sendMutex.withLock {
-            val filtered = resolveSpendableCells(fromAddress, senderNetwork, walletId, network)
+            val filtered = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, network)
             currentCoroutineContext().ensureActive()
 
             val signed = build(filtered, senderNetwork)
@@ -928,9 +967,10 @@ class SendPipeline(
      * Extracted from [buildReserveAndSend] so [previewTransfer] plans against
      * exactly the same set the build will select from — a preview against a
      * different cell set would quote a fee the send does not pay (#490).
-     * Callers hold [sendMutex].
+     * Callers hold [sendMutex]; [liveCells] was read outside it by [readLiveCells].
      */
     private suspend fun resolveSpendableCells(
+        liveCells: List<Cell>,
         fromAddress: String,
         senderNetwork: NetworkType,
         walletId: String,
@@ -940,13 +980,12 @@ class SendPipeline(
         // snapshot rather than reading the active wallet live. It already
         // requires observed-empty untyped cells at that source lock.
         val senderScript = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
-        val cellsResult = getCells(fromAddress).getOrThrow()
         val pending = pendingBroadcasts.getActive(walletId, network)
         val activeReserved: Set<OutPoint> = pending
             .flatMap { json.decodeFromString<List<OutPoint>>(it.reservedInputs) }
             .toSet()
-        val reserved: Set<OutPoint> = activeReserved + confirmedHeldInputs(pending, cellsResult.items, walletId, network)
-        val liveFiltered = cellsResult.items.filter { it.outPoint !in reserved }
+        val reserved: Set<OutPoint> = activeReserved + confirmedHeldInputs(pending, liveCells, walletId, network)
+        val liveFiltered = liveCells.filter { it.outPoint !in reserved }
 
         // Synthesize predicted change-output cells from in-flight broadcasts.
         // Without this, rapid sequential sends exhaust live cells before the
@@ -1001,7 +1040,7 @@ class SendPipeline(
             .distinctBy { "${it.outPoint.txHash}:${it.outPoint.index}" }
         logger.d(
             TAG,
-            "resolveSpendableCells: ${cellsResult.items.size} live, ${reserved.size} reserved, " +
+            "resolveSpendableCells: ${liveCells.size} live, ${reserved.size} reserved, " +
                 "${pendingChange.size} synthetic-change, ${filtered.size} available"
         )
         return filtered
@@ -1067,6 +1106,28 @@ class SendPipeline(
         }
     }
 
+    /**
+     * The wallet's live cells, one shared walk per (wallet, network, script).
+     * Concurrent callers join the walk in flight; a caller giving up (timeout,
+     * cancellation) does not cancel it for the others. A lost page mid-walk
+     * throws [PartialLedgerReadException] to every waiter.
+     */
+    private suspend fun readLiveCells(fromAddress: String, network: NetworkType, walletId: String): List<Cell> {
+        val script = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
+        // The walk runs on the pipeline's query dispatcher, or the first caller's when none was given.
+        val within = queryContext[ContinuationInterceptor]
+            ?: currentCoroutineContext()[ContinuationInterceptor]
+            ?: EmptyCoroutineContext
+        return cellReads.runWithin(CellReadKey(walletId, network.name, script), within) {
+            getCells(fromAddress).getOrThrow().items
+        }
+    }
+
+    /** [readLiveCells] for Review and MAX: stops waiting after [spendableReadTimeoutMs]. */
+    private suspend fun readLiveCellsBounded(fromAddress: String, network: NetworkType, walletId: String): List<Cell> =
+        withTimeoutOrNull(spendableReadTimeoutMs) { readLiveCells(fromAddress, network, walletId) }
+            ?: throw SpendableReadTimeoutException()
+
     /** Live spendable cells for an explicit sender address, as the repository read them. */
     private suspend fun getCells(address: String): Result<CellsResponse> = runCatching {
         val script = AddressUtils.parseAddress(address)
@@ -1103,6 +1164,9 @@ class SendPipeline(
 
         /** A held input is dropped after this many blocks whatever the index says (> SCOPED_FILTER_LAG). */
         internal const val HELD_MAX_BLOCKS = 200L
+
+        /** How long Review and MAX wait for the shared cell walk before answering "try again". */
+        internal const val SPENDABLE_READ_TIMEOUT_MS = 25_000L
 
         // Matches SEND_ERROR_PREFIX in the Rust bridge (query.rs): a rejected
         // broadcast answers "__SEND_ERROR__:<reason>" instead of null.

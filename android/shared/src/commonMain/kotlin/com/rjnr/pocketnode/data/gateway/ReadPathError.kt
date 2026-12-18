@@ -28,3 +28,22 @@ fun readPathNullMessage(operation: String, lightClientReady: Boolean): String =
     } else {
         "Failed to $operation - light client returned no data (transient); please try again"
     }
+
+/**
+ * A cursor walk lost a page AFTER its first one (a busy or restarting bridge).
+ * The pages already read are a partial set, and planning a send or quoting a
+ * balance over a partial set gives a false "insufficient balance" or a wrong
+ * fee, so the walk throws instead of returning what it has. Nothing is marked
+ * Failed because of it; callers show the same transient "try again" copy as a
+ * null first page.
+ */
+class PartialLedgerReadException(operation: String) :
+    Exception(readPathNullMessage(operation, lightClientReady = true))
+
+/**
+ * A user-facing read (Review, MAX) waited longer than its bound for the shared
+ * spendable-cells walk. The walk keeps running for other waiters; this caller
+ * gets the transient "try again" copy and nothing is marked Failed.
+ */
+class SpendableReadTimeoutException :
+    Exception(readPathNullMessage("read your spendable cells in time", lightClientReady = true))

@@ -107,6 +107,16 @@ class TransactionWalkTest {
         assertTrue(capped.hitCap)
     }
 
+    @Test
+    fun `a lost page after the first throws when asked to fail on it`() = runTest {
+        var calls = 0
+        kotlin.test.assertFailsWith<PartialLedgerReadException> {
+            walkAllPages(1, 5, failOnLostPage = true) { if (calls++ == 0) page(listOf(interaction("h", "output", 1)), "cursor") else null }
+        }
+        // A null FIRST page keeps today's behaviour: an empty walk, not an error.
+        assertEquals(0, walkAllPages<JniTxWithCell>(1, 5, failOnLostPage = true) { null }.items.size)
+    }
+
     // --- netShannonsByTx: correct over the COMPLETE set ---
 
     @Test

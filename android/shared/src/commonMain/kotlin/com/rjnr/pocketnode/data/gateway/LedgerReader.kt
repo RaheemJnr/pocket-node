@@ -384,7 +384,7 @@ class LedgerReader(
                 json.encodeToString(searchKey), "desc", limit, cellCursor
             ) ?: if (cellPages == 0) {
                 throw Exception(readPathNullMessage("get cells", lightClientReadyForRead()))
-            } else break
+            } else throw PartialLedgerReadException("get cells")
             val page = json.decodeFromString<JniPagination<JniCell>>(pageJson)
             allCells.addAll(page.objects)
             lastCursorOut = page.lastCursor
@@ -432,6 +432,7 @@ class LedgerReader(
             pageLimit = 100,
             maxPages = MAX_TX_PAGES,
             onPage = { spent += spentOutpointsOf(it) },
+            failOnLostPage = true,
         ) { cursor ->
             withContext(queryContext) {
                 lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)

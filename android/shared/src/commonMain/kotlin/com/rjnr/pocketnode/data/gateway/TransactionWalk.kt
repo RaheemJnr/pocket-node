@@ -39,13 +39,17 @@ data class WalkResult<T>(
 suspend fun <T> walkAllPages(
     pageLimit: Int,
     maxPages: Int,
+    /** When true, a null page AFTER the first throws [PartialLedgerReadException] instead of ending the walk with a partial set. */
+    failOnLostPage: Boolean = false,
     fetchPage: suspend (cursor: String?) -> JniPagination<T>?,
 ): WalkResult<T> {
     val all = mutableListOf<T>()
     var cursor: String? = null
     var pages = 0
     while (pages < maxPages) {
-        val page = fetchPage(cursor) ?: break
+        val page = fetchPage(cursor) ?: if (failOnLostPage && pages > 0) {
+            throw PartialLedgerReadException("read your transaction history")
+        } else break
         all.addAll(page.objects)
         pages++
         if (page.objects.size < pageLimit) return WalkResult(all, pages, false, true)
@@ -84,8 +88,9 @@ suspend fun walkAllPagesStreaming(
     pageLimit: Int,
     maxPages: Int,
     onPage: (List<JniTxWithCell>) -> Unit,
+    failOnLostPage: Boolean = false,
     fetchPage: suspend (cursor: String?) -> JniPagination<JniTxWithCell>?,
-): WalkResult<Unit> = walkAllPages(pageLimit, maxPages) { c ->
+): WalkResult<Unit> = walkAllPages(pageLimit, maxPages, failOnLostPage) { c ->
     fetchPage(c)?.let { page ->
         onPage(page.objects)
         JniPagination(objects = page.objects.map { }, lastCursor = page.lastCursor)
