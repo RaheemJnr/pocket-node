@@ -257,6 +257,9 @@ class SingleWalletSyncService(
         )
 
         var landed = false
+        // The start the light client really runs from (it may clamp a later
+        // request to an unfinished earlier scan); the request until read back.
+        var runsFrom = startBlock
         try {
             val ok = setScriptsLocked(
                 listOf(status),
@@ -296,6 +299,10 @@ class SingleWalletSyncService(
                 logger.w(TAG, "registerWallet: light client refused the registration")
                 return null
             }
+            runsFrom = effectiveStart(status, startBlock)
+            if (runsFrom != startBlock) {
+                logger.i(TAG, "registerWallet: light client runs from $runsFrom, not the requested $startBlock")
+            }
         } finally {
             if (landed) {
                 // `setScriptsLocked` wrote the row through `updateLightStart`,
@@ -315,15 +322,15 @@ class SingleWalletSyncService(
                         SyncProgressRecord(
                             walletId = id,
                             network = net.name,
-                            lightStartBlockNumber = startBlock,
-                            localSavedBlockNumber = startBlock,
+                            lightStartBlockNumber = runsFrom,
+                            localSavedBlockNumber = runsFrom,
                             updatedAt = clock.nowMs(),
                         )
                     )
                 }
             }
         }
-        return startBlock
+        return runsFrom
     }
 
     /**

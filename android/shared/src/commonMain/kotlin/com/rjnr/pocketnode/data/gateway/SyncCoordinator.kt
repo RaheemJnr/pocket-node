@@ -118,6 +118,18 @@ internal fun clampPartialRewinds(
 }
 
 /**
+ * The start block the light client really runs a registration from. It clamps a
+ * start above what a wallet has already scanned (it never skips a block range
+ * over kept cells), so a resync to a later start while an earlier scan is
+ * unfinished continues the earlier scan. Progress and the saved start must
+ * describe that, not the request. Only ever lower than the request: a reading
+ * above it (the scan moved on) or no reading keeps the request, and nothing is
+ * ever reset to 0 or the tip.
+ */
+internal fun effectiveRegisteredStart(requested: Long, reported: Long?): Long =
+    if (reported != null && reported < requested) reported else requested
+
+/**
  * #382: the mode-derived historical sync start for a wallet — what a fresh
  * registration would use — ignoring any saved resume progress. Mirrors the
  * guards both registration paths apply: a future block resets to the RECENT
@@ -235,6 +247,21 @@ class SyncCoordinator(
 
     private suspend fun getScriptsRaw(): String? =
         withContext(queryContext) { lightClient.getScripts() }
+
+    /**
+     * What the light client reports for each registered script right after a
+     * set landed, by script args. Null when unreadable: callers then keep
+     * the requested start. The read stays outside runCatching so a cancelled
+     * caller still throws; only the decode is guarded.
+     */
+    private suspend fun reportedStartsByArgs(): Map<String, Long>? {
+        val raw = getScriptsRaw() ?: return null
+        return runCatching {
+            json.decodeFromString<List<JniScriptStatus>>(raw).associate { st ->
+                st.script.args to (st.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@runCatching null)
+            }
+        }.getOrNull()
+    }
 
     @Serializable
     private data class UnseededFlag(
@@ -389,6 +416,13 @@ class SyncCoordinator(
             blockNumberHex: String,
             network: NetworkType? = null,
         ): List<CandidateRegistration> = pendingCandidateStatusesLocked(walletId, lockScript, blockNumberHex, network)
+
+        /**
+         * The start the light client really runs [status] from after its set
+         * landed ([effectiveRegisteredStart] of the request and what it reports).
+         */
+        suspend fun effectiveStart(status: JniScriptStatus, requested: Long): Long =
+            effectiveRegisteredStart(requested, reportedStartsByArgs()?.get(status.script.args))
 
         /**
          * [setScriptsAndRecord] without taking the lock. [onLanded] runs the
@@ -584,12 +618,19 @@ class SyncCoordinator(
         }
         val now = clock.nowMs()
         val newMapping = mutableMapOf<String, String>()
+        // The light client may have clamped a start above what a wallet already
+        // scanned: record the start it really runs from, so progress is honest.
+        val reported = if (effectiveWalletIds.any { it.isNotEmpty() }) reportedStartsByArgs() else null
         effectiveStatuses.zip(effectiveWalletIds).forEach { (status, walletId) ->
             if (walletId.isEmpty()) return@forEach
             newMapping[status.script.args] = walletId
             // Malformed block number from the node: skip this script's row
             // rather than abort registration for every wallet (#321).
-            val startBlock = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
+            val requestedStart = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
+            val startBlock = effectiveRegisteredStart(requestedStart, reported?.get(status.script.args))
+            if (startBlock != requestedStart) {
+                logger.i(TAG, "setScripts walletId=$walletId: light client runs from $startBlock, not the requested $requestedStart")
+            }
             // Atomic UPDATE preserves localSavedBlockNumber under concurrent writes
             // from the sync poll's setWalletSyncBlock. Falls through to upsert only
             // when no row exists yet (no race possible — nothing to overwrite).
