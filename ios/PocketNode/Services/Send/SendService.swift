@@ -257,7 +257,7 @@ final class SendService: SendServicing {
             logger: log,
             inputAuthorizer: NoDaoRecoveryAdoption.shared,
             clock: SystemClock.shared,
-            queryContext: runtime.defaultContext,
+            queryContext: IosRuntime.shared.ioContext,
             inFlight: sync.inFlightSends
         )
 

@@ -348,6 +348,7 @@ final class SyncService: SyncStatusProviding {
         self.network = preferences.getSelectedNetwork()
 
         let runtime = SharedRuntime.shared
+        let io = IosRuntime.shared
         let log = NSLogLogger()
 
         // One database file per network, inside the same per-network folder
@@ -387,7 +388,7 @@ final class SyncService: SyncStatusProviding {
             json: runtime.json,
             logger: log,
             clock: SystemClock.shared,
-            queryContext: runtime.defaultContext,
+            queryContext: io.ioContext,
             historyRecovery: database.historyRecovery()
         )
         let engine = SyncEngine(
@@ -396,7 +397,7 @@ final class SyncService: SyncStatusProviding {
             json: runtime.json,
             logger: log,
             clock: SystemClock.shared,
-            queryContext: runtime.defaultContext
+            queryContext: io.ioContext
         )
         self.coordinator = coordinator
         self.engine = engine
@@ -428,7 +429,7 @@ final class SyncService: SyncStatusProviding {
             uiPreferences: preferences,
             json: runtime.json,
             logger: log,
-            queryContext: runtime.defaultContext,
+            queryContext: io.ioContext,
             historyRecovery: database.historyRecovery()
         )
         self.ledger = ledger
@@ -456,11 +457,11 @@ final class SyncService: SyncStatusProviding {
             transactions: transactionStore,
             tipSource: SingleWalletTipSource(service: self.service),
             lifecycleProvider: AlwaysStartedLifecycleProvider.shared,
-            dispatcher: runtime.defaultDispatcher,
+            dispatcher: io.ioDispatcher,
             logger: log,
             clock: SystemClock.shared,
-            rebroadcaster: LightClientRebroadcaster(lightClient: api, queryContext: runtime.defaultContext, json: runtime.json),
-            conflictProbe: LightClientInputConflictProbe(lightClient: api, queryContext: runtime.defaultContext, logger: log, json: runtime.json),
+            rebroadcaster: LightClientRebroadcaster(lightClient: api, queryContext: io.ioContext, json: runtime.json),
+            conflictProbe: LightClientInputConflictProbe(lightClient: api, queryContext: io.ioContext, logger: log, json: runtime.json),
             inFlight: self.inFlightSends
         )
 
