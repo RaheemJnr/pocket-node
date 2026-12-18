@@ -180,19 +180,24 @@ class SendPipeline(
     private val heldInputs = mutableMapOf<String, HeldInputs>()
 
     /**
-     * Bumped on every change to [heldInputs] (a hold noted, learned or retired). It changes only
+     * Per (wallet, network), bumped on every change to that wallet's [heldInputs] (a hold noted, learned or retired). It changes only
      * under [sendMutex] and is read under [sessionMutex]. A walk is stamped with the value it
      * started under and is accepted under the lock only if the value is unchanged: a walk that
      * started before a hold change is never used (the caller walks again), so an older snapshot
      * that still lists a retired hold's inputs can never offer them.
      */
-    private var holdGeneration = 0L
+    private val holdGenerations = mutableMapOf<Pair<String, String>, Long>()
+
+    /** The hold generation of one wallet on one network, so a send in another wallet never invalidates this one's walks. Caller holds [sessionMutex]. */
+    private fun generationOf(walletId: String, network: String): Long = holdGenerations[walletId to network] ?: 0L
+
+    private fun bumpGeneration(walletId: String, network: String): Long =
+        (generationOf(walletId, network) + 1).also { holdGenerations[walletId to network] = it }
 
     internal suspend fun noteHeldInputs(txHash: String, walletId: String, network: String, reservedJson: String, tip: Long) {
         val inputs = runCatching { json.decodeFromString<List<OutPoint>>(reservedJson).toSet() }.getOrNull() ?: return
         sessionMutex.withLock {
-            holdGeneration += 1
-            heldInputs[txHash] = HeldInputs(walletId, network, inputs, tip, holdGeneration)
+            heldInputs[txHash] = HeldInputs(walletId, network, inputs, tip, bumpGeneration(walletId, network))
         }
     }
 
@@ -1003,7 +1008,7 @@ class SendPipeline(
         // requires observed-empty untyped cells at that source lock.
         val senderScript = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
         // Holds change only under sendMutex, which the caller holds, so this check cannot race.
-        if (sessionMutex.withLock { holdGeneration } != walk.holdGeneration) throw StaleWalkException()
+        if (sessionMutex.withLock { generationOf(walletId, network) } != walk.holdGeneration) throw StaleWalkException()
         val liveCells = walk.cells
         val pending = pendingBroadcasts.getActive(walletId, network)
         val activeReserved: Set<OutPoint> = pending
@@ -1089,8 +1094,7 @@ class SendPipeline(
             for (row in active) {
                 val inputs = runCatching { json.decodeFromString<List<OutPoint>>(row.reservedInputs).toSet() }.getOrNull() ?: continue
                 if (row.txHash !in heldInputs) {
-                    holdGeneration += 1
-                    heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock, holdGeneration)
+                    heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock, bumpGeneration(walletId, network))
                 }
             }
             var retired = false
@@ -1114,7 +1118,7 @@ class SendPipeline(
                 }
             }
             // Walks that started before this retirement must not be used after it.
-            if (retired) holdGeneration += 1
+            if (retired) bumpGeneration(walletId, network)
             held
         }
     }
@@ -1150,7 +1154,7 @@ class SendPipeline(
     private suspend fun readLiveCells(fromAddress: String, network: NetworkType, walletId: String): Walk {
         val script = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
         // Walks are shared only between callers that saw the same hold generation.
-        val generation = sessionMutex.withLock { holdGeneration }
+        val generation = sessionMutex.withLock { generationOf(walletId, network.name) }
         // The walk runs on the pipeline's query dispatcher, or the first caller's when none was given.
         val within = queryContext[ContinuationInterceptor]
             ?: currentCoroutineContext()[ContinuationInterceptor]
@@ -1177,22 +1181,22 @@ class SendPipeline(
     }
 
     /** A read-only quote: walk outside the lock, then filter reservations and run [use] under it. */
-    private suspend fun <T> quote(
+    private suspend fun <T : Any> quote(
         fromAddress: String,
         network: NetworkType,
         walletId: String,
         bounded: Boolean,
         use: suspend (List<Cell>) -> T,
-    ): T = onFreshWalk({
-        if (bounded) readLiveCellsBounded(fromAddress, network, walletId) else readLiveCells(fromAddress, network, walletId)
-    }) { walk ->
-        sendMutex.withLock { use(resolveSpendableCells(walk, fromAddress, network, walletId, network.name)) }
+    ): T {
+        val run: suspend () -> T = {
+            onFreshWalk({ readLiveCells(fromAddress, network, walletId) }) { walk ->
+                sendMutex.withLock { use(resolveSpendableCells(walk, fromAddress, network, walletId, network.name)) }
+            }
+        }
+        // One deadline for the whole quote (walks, stale retries, lock wait), not per walk. The shared walk is not
+        // cancelled: it belongs to the pipeline scope and other waiters keep it.
+        return if (bounded) withTimeoutOrNull(spendableReadTimeoutMs) { run() } ?: throw SpendableReadTimeoutException() else run()
     }
-
-    /** [readLiveCells] for Review and MAX: stops waiting after [spendableReadTimeoutMs]. */
-    private suspend fun readLiveCellsBounded(fromAddress: String, network: NetworkType, walletId: String): Walk =
-        withTimeoutOrNull(spendableReadTimeoutMs) { readLiveCells(fromAddress, network, walletId) }
-            ?: throw SpendableReadTimeoutException()
 
     /** Live spendable cells for an explicit sender address, as the repository read them. */
     private suspend fun getCells(address: String): Result<CellsResponse> = runCatching {

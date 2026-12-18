@@ -317,16 +317,32 @@ class SendReadsOffLockTest {
         val api = Bridge().apply { txPage = { null } }
         val h = harness(api)
         try {
-            assertFailsWith<PartialLedgerReadException> { h.pipeline.spendableSummary(ctx(this), address) }
+            val failure = assertFailsWith<Exception> { h.pipeline.spendableSummary(ctx(this), address) }
+            assertTrue(failure.message!!.contains("Failed to get transactions"), failure.message)
         } finally { h.close() }
     }
 
-    @Test fun reachingTheCellPageCapForASpendThrowsInsteadOfPlanningOnATruncatedSet() = runBlocking<Unit> {
-        // Every page is full and has a cursor: the walk can never reach the end.
+    @Test fun reachingTheCellPageCapStillReturnsTheLiveCellsSoALargeWalletCanSend() = runBlocking<Unit> {
+        // Every page is full and has a cursor: the walk stops at the cap with a partial, all-live set.
         val api = Bridge().apply { firstCellPageLost = 1_000_000 }
         val h = harness(api)
         try {
-            assertFailsWith<PartialLedgerReadException> { h.pipeline.spendableSummary(ctx(this), address) }
+            assertTrue(h.pipeline.spendableSummary(ctx(this), address).shannons > 0L)
+            assertEquals(50, api.cellCalls.get())
         } finally { h.close() }
+    }
+
+    @Test fun aHoldChangeInAnotherWalletDoesNotForceAWalkAgain() = runBlocking<Unit> {
+        val api = Bridge().apply { gateFirstTxPage = true }
+        val h = harness(api)
+        try {
+            val x = async(Dispatchers.Default) { h.pipeline.previewTransfer(ctx(this), address, preview) }
+            assertTrue(api.entered.await(5, TimeUnit.SECONDS))
+            h.pipeline.noteHeldInputs("0x" + "98".repeat(32), "other-wallet", "TESTNET", json.encodeToString(listOf(small.outPoint)),
+                LightClientFixtures.TIP_HEADER_NUMBER)
+            api.release.countDown()
+            x.await()
+            assertEquals(1, api.txCalls.get(), "wallet w1's walk stays valid when only another wallet's holds changed")
+        } finally { api.release.countDown(); h.close() }
     }
 }

@@ -379,7 +379,6 @@ class LedgerReader(
         var cellCursor: String? = cursor
         var lastCursorOut: String? = null
         var cellPages = 0
-        var cellWalkComplete = false
         while (cellPages < MAX_CELL_PAGES) {
             val pageJson = queryCells(
                 json.encodeToString(searchKey), "desc", limit, cellCursor
@@ -392,13 +391,14 @@ class LedgerReader(
             cellPages++
             if (page.objects.isEmpty() || page.objects.size < limit ||
                 page.lastCursor.isNullOrEmpty()
-            ) { cellWalkComplete = true; break }
+            ) break
             cellCursor = page.lastCursor
         }
-        if (!cellWalkComplete) {
-            // A spend must not plan over a truncated set. Balance reads have their own walk and keep their last figure.
-            logger.w(TAG, "getCells: hit $MAX_CELL_PAGES-page cap (${allCells.size} cells)")
-            throw PartialLedgerReadException("cells (more than ${MAX_CELL_PAGES * limit})")
+        if (cellPages >= MAX_CELL_PAGES) {
+            // Only live cells are in the partial set (spent ones are filtered with the complete spent set),
+            // so planning over it can understate funds but never spends a spent cell. A wallet with more
+            // cells than the cap must still be able to send.
+            logger.w(TAG, "getCells: hit $MAX_CELL_PAGES-page cap (${allCells.size} cells) — set may be incomplete")
         }
 
         val liveCells = allCells.filter { cell ->
@@ -437,10 +437,16 @@ class LedgerReader(
             onPage = { spent += spentOutpointsOf(it) },
             failOnLostPage = true,
         ) { cursor ->
-            withContext(queryContext) {
+            val page = withContext(queryContext) {
                 lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)
                     ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
             }
+            // A null FIRST page is an empty spent set that would mark every cell unspent. Say why (cold start
+            // reads "still starting up"); a page lost later throws the typed partial error in the walk.
+            if (page == null && cursor == null) {
+                throw Exception(readPathNullMessage("get transactions", lightClientReadyForRead()))
+            }
+            page
         }
         if (walk.hitCap) {
             logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete")
