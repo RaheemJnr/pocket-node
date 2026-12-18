@@ -12,6 +12,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -502,5 +503,60 @@ class BroadcastWatchdogRebroadcastTest {
         testScheduler.advanceUntilIdle()
         pass.await()
         assertTrue(rb.sent.isEmpty(), "resent after stop")
+    }
+
+    @Test
+    fun stopBeforeAQueuedLookupStartsStillReleasesTheRowForLaterChecks() = runTest {
+        val rb = FakeRebroadcaster()
+        var fetches = 0
+        val e = env(testScheduler, rb, { fetches++; TxFetchResult.NotFound }, row(), probe = { null })
+        e.clock.advance(61_000L)
+        val pass = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            e.wd.checkAll(currentTip = 10L, walletId = "w1", network = "TESTNET")
+        }
+        // The lookup is queued but has not started when stop() cancels its parent.
+        e.wd.stop()
+        testScheduler.runCurrent()
+        pass.join()
+        assertEquals(1, fetches)
+        e.wd.start()
+        testScheduler.runCurrent()
+        repeat(30) { e.check() }
+        testScheduler.runCurrent()
+        e.wd.stop()
+        assertTrue(fetches > 1, "row never checked again: its probing mark leaked (fetches=$fetches)")
+    }
+
+    @Test
+    fun aLookupFromBeforeStopCannotResendAfterStopThenStart() = runTest {
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val rb = object : TxRebroadcaster {
+            val sent = mutableListOf<String>()
+            override suspend fun connectedPeers(): Int { withContext(NonCancellable) { release.await() }; return 2 }
+            override suspend fun resend(signedTxJson: String): Result<String> { sent += signedTxJson; return Result.success("0xaa") }
+        }
+        val env = env(testScheduler, FakeRebroadcaster(), { TxFetchResult.NotFound }, row(), probe = { null })
+        val wd = BroadcastWatchdog(
+            pendingBroadcasts = env.store, statusGateway = { TxFetchResult.NotFound }, transactions = env.transactions,
+            tipSource = object : TipSource {
+                override val tipFlow: StateFlow<Long> = MutableStateFlow(0L)
+                override suspend fun fetchAndPublishTip() = 0L
+                override fun activeWalletAndNetworkOrNull() = "w1" to "TESTNET"
+            },
+            lifecycleProvider = { true }, dispatcher = StandardTestDispatcher(testScheduler), logger = NoopLogger,
+            clock = env.clock, rebroadcaster = rb, conflictProbe = { null }, inFlight = env.inFlight,
+        )
+        env.clock.advance(61_000L)
+        val pass = async { wd.checkAll(currentTip = 10L, walletId = "w1", network = "TESTNET") }
+        testScheduler.runCurrent()
+        wd.stop()
+        wd.start()
+        release.complete(Unit)
+        testScheduler.runCurrent()
+        testScheduler.advanceTimeBy(1_000L)
+        testScheduler.runCurrent()
+        wd.stop()
+        pass.await()
+        assertTrue(rb.sent.isEmpty(), "an old lookup resent after stop and start: ${rb.sent}")
     }
 }
