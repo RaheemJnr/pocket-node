@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main, codex/security-maintenance-batch-1, codex/dao-association-recovery]
+  # Nightly full run: every app unit-test variant (debug, release, playRelease).
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -43,8 +47,10 @@ jobs:
   build:
     needs: changes
     runs-on: ubuntu-latest
-    # Three sequential unit-test variants take ~40 minutes, plus setup/compilation.
-    # Keep all variants and allow headroom for slower hosted runners.
+    # Pull requests run the debug app variant plus the shared host tests (the
+    # variants share one test source set; none has variant-specific tests).
+    # Pushes to main, the nightly schedule and manual runs run every variant
+    # (`test`), which takes ~40 minutes, so keep headroom for slower runners.
     timeout-minutes: 60
 
     steps:
@@ -76,6 +82,16 @@ jobs:
             ~/.gradle/wrapper
           key: ci-android-ci-${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: ci-android-ci-${{ runner.os }}-gradle-
+
+      # Robolectric downloads android-all runtime jars into ~/.m2 on first use.
+      # Cache them so a flaky Maven fetch cannot fail an otherwise green run.
+      - name: Cache Robolectric runtime jars
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ci-android-ci-${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: ci-android-ci-${{ runner.os }}-robolectric-
 
       # This job validates Kotlin compilation and unit tests. Native release
       # ABI compilation remains a separate mobile integration check.
@@ -109,7 +125,25 @@ jobs:
       - name: Run unit tests
         if: needs.changes.outputs.code == 'true'
         working-directory: android
-        run: ./gradlew test :shared:testAndroidHostTest -x cargoBuild
+        env:
+          # Full matrix (all app variants) on main, nightly and manual runs;
+          # pull requests run the debug variant, which covers the same sources.
+          APP_TESTS: ${{ github.event_name == 'pull_request' && 'testDebugUnitTest' || 'test' }}
+        run: |
+          run_tests() {
+            ./gradlew "$APP_TESTS" :shared:testAndroidHostTest -x cargoBuild 2>&1 | tee test-run.log
+            return "${PIPESTATUS[0]}"
+          }
+          if ! run_tests; then
+            # Robolectric fetches its android-all jars over HTTP; retry once
+            # only when that download is what failed.
+            if grep -q 'MavenArtifactFetcher' test-run.log; then
+              echo '::warning::Robolectric jar download failed, retrying once'
+              run_tests
+            else
+              exit 1
+            fi
+          fi
 
       - name: Upload test results
         if: failure() && needs.changes.outputs.code == 'true'

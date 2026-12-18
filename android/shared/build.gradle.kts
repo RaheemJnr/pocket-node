@@ -167,4 +167,5 @@ class ByteBuddyAgentArgumentProvider(
 
 tasks.withType<Test>().configureEach {
     jvmArgumentProviders.add(ByteBuddyAgentArgumentProvider(byteBuddyAgent))
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
 }
