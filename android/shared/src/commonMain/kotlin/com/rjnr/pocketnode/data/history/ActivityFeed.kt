@@ -122,6 +122,17 @@ class ActivityFeed(
     }
 
     /**
+     * [close], then wait for the broadcast observer to finish. Call this before closing the
+     * database: [close] alone only requests cancellation, so a query already running can still
+     * be touching the database when the caller closes it.
+     */
+    suspend fun closeAndJoin() {
+        val job = scope.coroutineContext[Job]
+        close()
+        job?.join()
+    }
+
+    /**
      * Walk the wallet's history and cache it.
      *
      * The returned list is deliberately dropped: [LedgerReader.getTransactions]

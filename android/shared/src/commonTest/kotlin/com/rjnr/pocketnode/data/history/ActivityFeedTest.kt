@@ -26,6 +26,7 @@ import com.rjnr.pocketnode.data.storage.RoomKmpPendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.RoomKmpTransactionStore
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -66,7 +67,11 @@ class ActivityFeedTest {
     private val uiPreferences = FakeUiPreferences()
     private val progressStore = FakeSyncProgressStore()
 
-    private fun feedOver(api: FakeLightClientApi, now: Long = NOW): ActivityFeed {
+    private fun feedOver(
+        api: FakeLightClientApi, now: Long = NOW,
+        broadcasts: RoomKmpPendingBroadcastStore = broadcastStore,
+        scopeContext: kotlin.coroutines.CoroutineContext = Dispatchers.Default,
+    ): ActivityFeed {
         val ledger = LedgerReader(
             lightClient = api,
             balanceCache = balanceCache,
@@ -98,12 +103,13 @@ class ActivityFeedTest {
         return ActivityFeed(
             ledger = ledger,
             transactions = transactionStore,
-            pendingBroadcasts = broadcastStore,
+            pendingBroadcasts = broadcasts,
             balanceCache = balanceCache,
             coordinator = coordinator,
             engine = engine,
             uiPreferences = uiPreferences,
             clock = Clock { now },
+            scopeContext = scopeContext,
         )
     }
 
@@ -141,6 +147,28 @@ class ActivityFeedTest {
         createdAt = createdAt,
         lastCheckedAt = createdAt,
     )
+
+    // ---- close ----
+
+    @Test
+    fun `closeAndJoin waits for a running observer query to finish`() = runTest {
+        val finishQuery = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slowDao = object : com.rjnr.pocketnode.data.storage.PendingBroadcastRoomDao by broadcastDao {
+            override fun observeAll(walletId: String, network: String) = kotlinx.coroutines.flow.flow<List<PendingBroadcastRow>> {
+                try { kotlinx.coroutines.awaitCancellation() } finally {
+                    // A query that cannot be interrupted, still touching the database after cancel.
+                    withContext(kotlinx.coroutines.NonCancellable) { finishQuery.await() }
+                }
+            }
+        }
+        val feed = feedOver(FakeLightClientApi(), broadcasts = RoomKmpPendingBroadcastStore(slowDao), scopeContext = UnconfinedTestDispatcher(testScheduler))
+        feed.observeBroadcasts(WALLET, NETWORK)
+        val closed = async { feed.closeAndJoin() }
+        testScheduler.runCurrent()
+        assertTrue(!closed.isCompleted, "closeAndJoin returned while the observer was still running")
+        finishQuery.complete(Unit)
+        closed.await()
+    }
 
     // ---- page ----
 

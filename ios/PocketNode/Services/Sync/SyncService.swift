@@ -564,7 +564,10 @@ final class SyncService: SyncStatusProviding {
     /// whatever does own a shutdown hook later (a scene-phase handler, or the
     /// M4 network switch, which has to close one network's database before
     /// opening the other's) has one call to make rather than three.
-    func shutdown() {
+    ///
+    /// Returns once the database is closed, so a caller may reopen or delete its files. A second call is a no-op.
+    func shutdown() async {
+        guard !isShutdown else { return }
         isShutdown = true
         verificationReady = false
         verificationTask?.cancel()
@@ -576,7 +579,8 @@ final class SyncService: SyncStatusProviding {
         cachedBalanceObservation?.cancel()
         activation?.cancel()
         balanceRead?.cancel()
-        activity.close()
+        // The broadcast observer may be mid-query: wait for it to finish before the database goes away.
+        try? await activity.closeAndJoin()
         service.close()
         database.close()
     }

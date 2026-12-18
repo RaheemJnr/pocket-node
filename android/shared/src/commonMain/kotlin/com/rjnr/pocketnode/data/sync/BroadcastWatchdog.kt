@@ -14,10 +14,12 @@ import com.rjnr.pocketnode.data.send.hasSendInclusionFor
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
 import com.rjnr.pocketnode.data.storage.PendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -80,6 +82,10 @@ class BroadcastWatchdog(
     private val uncommittedChecks = mutableMapOf<String, Int>()
     private val resendOwed = mutableSetOf<String>()
     private val jsonParser = Json { ignoreUnknownKeys = true }
+    // Lookups run under their own parent so [stop] can cancel them without cancelling [scope].
+    @Volatile private var lookupParent: Job = SupervisorJob(scope.coroutineContext[Job])
+    // Bumped by stop(): a pass or lookup that began before it is never current again, even after start().
+    @Volatile private var generation = 0
     private var tipJob: Job? = null
     private var fallbackJob: Job? = null
 
@@ -108,6 +114,10 @@ class BroadcastWatchdog(
     }
 
     fun stop() {
+        // Nothing settles, writes or resends for a pass begun before this, even a lookup that cannot be interrupted.
+        generation++
+        lookupParent.cancel()
+        lookupParent = SupervisorJob(scope.coroutineContext[Job])
         tipJob?.cancel(); tipJob = null
         fallbackJob?.cancel(); fallbackJob = null
     }
@@ -127,8 +137,12 @@ class BroadcastWatchdog(
         data object NoProof : Verdict()
     }
 
-    private fun isCurrent(context: Pair<String, String>) =
-        lifecycleProvider.isAtLeastStarted() && tipSource.activeWalletAndNetworkOrNull() == context
+    /** What one [checkAll] pass is for: the wallet and network it read, and the [generation] it began in. */
+    private class PassContext(val walletId: String, val network: String, val generation: Int)
+
+    private fun isCurrent(context: PassContext) =
+        context.generation == generation && lifecycleProvider.isAtLeastStarted() &&
+            tipSource.activeWalletAndNetworkOrNull() == (context.walletId to context.network)
 
     /**
      * One foreground pass. Height never establishes rejection.
@@ -137,23 +151,33 @@ class BroadcastWatchdog(
      * longer than their timeout can interrupt, run outside it, each in its own coroutine on the
      * watchdog scope. Each one takes the mutex when it finishes, re-reads its row and applies its
      * own verdict, so a stuck lookup holds up neither the other rows nor the next pass. This call
-     * waits for the lookups only up to a bound.
+     * waits for the lookups only up to a bound; a lookup may outlive it and still settle afterwards.
      */
     @Suppress("UNUSED_PARAMETER")
     suspend fun checkAll(currentTip: Long, walletId: String, network: String) {
-        val context = walletId to network
+        val context = PassContext(walletId, network, generation)
         val jobs = mutableListOf<ProbeJob>()
         val resentThisPass = mutableSetOf<String>()
         val running = try {
             checkMutex.withLock { observePass(walletId, network, context, jobs, resentThisPass) }
             if (jobs.isEmpty()) return
             if (!isCurrent(context)) { releaseProbing(jobs); return }
-            jobs.map { job -> scope.async { runLookup(job, walletId, network, context, resentThisPass) } }
+            val parent = lookupParent
+            jobs.map { job -> scope.async(parent, start = CoroutineStart.ATOMIC) { runLookup(job, walletId, network, context, resentThisPass) } }
         } catch (t: Throwable) {
             releaseProbing(jobs)
             throw t
         }
-        withTimeoutOrNull(LOOKUP_TIMEOUT_MS + SETTLE_GRACE_MS) { running.awaitAll() }
+        try {
+            withTimeoutOrNull(LOOKUP_TIMEOUT_MS + SETTLE_GRACE_MS) { running.awaitAll() }
+        } catch (e: CancellationException) {
+            // A lookup cancelled by stop() is not this pass being cancelled.
+            currentCoroutineContext().ensureActive()
+        } catch (t: Throwable) {
+            // A failed lookup must not take the tip collector down: its row is re-evaluated next pass.
+            val msg = "checkAll: a lookup failed: ${t.message.orEmpty().take(MAX_LOGGED_ERROR)}"
+            if (t is Error) logger.e(TAG, msg) else logger.w(TAG, msg)
+        }
     }
 
     private suspend fun releaseProbing(jobs: List<ProbeJob>) {
@@ -162,7 +186,7 @@ class BroadcastWatchdog(
     }
 
     private suspend fun runLookup(
-        job: ProbeJob, walletId: String, network: String, context: Pair<String, String>,
+        job: ProbeJob, walletId: String, network: String, context: PassContext,
         resentThisPass: MutableSet<String>,
     ) {
         try {
@@ -209,7 +233,7 @@ class BroadcastWatchdog(
     }
 
     private suspend fun observePass(
-        walletId: String, network: String, context: Pair<String, String>,
+        walletId: String, network: String, context: PassContext,
         jobs: MutableList<ProbeJob>, resentThisPass: MutableSet<String>,
     ) {
         currentCoroutineContext().ensureActive()
@@ -281,7 +305,7 @@ class BroadcastWatchdog(
     /** Applies one finished lookup. Runs under [checkMutex]; the row is re-read first. */
     private suspend fun settle(
         job: ProbeJob, verdict: Verdict, walletId: String, network: String,
-        context: Pair<String, String>, resentThisPass: MutableSet<String>,
+        context: PassContext, resentThisPass: MutableSet<String>,
     ) {
         currentCoroutineContext().ensureActive()
         if (!isCurrent(context)) return
@@ -321,7 +345,7 @@ class BroadcastWatchdog(
      */
     private suspend fun reviewUncommitted(
         row: PendingBroadcastRecord, result: TxFetchResult, active: List<PendingBroadcastRecord>,
-        walletId: String, network: String, resentThisPass: MutableSet<String>, context: Pair<String, String>,
+        walletId: String, network: String, resentThisPass: MutableSet<String>, context: PassContext,
     ): ProbeJob? {
         val count = (uncommittedChecks[row.txHash] ?: 0) + 1
         uncommittedChecks[row.txHash] = count
@@ -432,7 +456,10 @@ class BroadcastWatchdog(
         const val SLOW_AFTER_MS = 360_000L
         const val SLOW_INTERVAL_MS = 60_000L
         const val LOOKUP_TIMEOUT_MS = 10_000L
-        /** How much longer than a lookup's own timeout a pass waits for it before moving on. */
+        /**
+         * How much longer than a lookup's own timeout a pass waits for it before moving on. This bounds
+         * the wait, not the lookup: one that does not return in time keeps running and settles later.
+         */
         const val SETTLE_GRACE_MS = 5_000L
         /** Resend on the 1st, 3rd, 6th and 10th uncommitted check of this process, then every 10th. */
         internal fun isBackoffStep(unknownCount: Int): Boolean =

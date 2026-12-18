@@ -462,7 +462,8 @@ class TransactionBuilder(
             // unused cells remain (100 and 1000 CKB cells, 99.999 CKB sent).
             // Select again against the real fee so the transaction takes the
             // extra input instead of being refused.
-            val unusedPlainCells = availableCells.count { it.isPlainCapacity() } > selectedCells.size
+            // Count only cells selection can use: one with a malformed capacity is skipped by selectCells.
+            val unusedPlainCells = availableCells.count { it.isPlainCapacity() && parseCapacity(it.capacity) != null } > selectedCells.size
             if (change != 0L && change < MIN_CELL_CAPACITY &&
                 (dynamicFee > selectionFee || (dynamicFee != selectionFee && unusedPlainCells))) {
                 if (reselectionsLeft-- <= 0) {

@@ -69,4 +69,17 @@ class PlainCapacitySelectionTest {
             assertFailsWith<IllegalArgumentException> { review.validatePrepared(prepared.copy(selectedCells = listOf(changed))) }
         }
     }
+
+    @Test fun malformedCapacityCellIsNotCountedAsAnUnusedCellThatCouldFundAReselection() {
+        val malformed = cell(8).copy(capacity = "0xnot-hex")
+        val only = listOf(cell(1, 100_00000000L))
+        // 99.9995 CKB leaves sub-minimum change against the selection allowance but the real fee differs.
+        val send = listOf(RecipientOutput(to, 99_99950000L))
+        // With no reselection budget the plan must not be refused because of a cell selection cannot use.
+        val withMalformed = builder.planTransfer(send, only + malformed, 0)
+        val without = builder.planTransfer(send, only, 0)
+        assertEquals(without, withMalformed)
+        // The default budget plans the same either way.
+        assertEquals(builder.planTransfer(send, only), builder.planTransfer(send, only + malformed))
+    }
 }
