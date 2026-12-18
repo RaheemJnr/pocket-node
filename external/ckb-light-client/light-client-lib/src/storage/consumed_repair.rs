@@ -48,6 +48,9 @@ pub struct ConsumedRepairStats {
     pub scripts: usize,
     pub history_txs: usize,
     pub cells_removed: usize,
+    /// Scripts whose history read failed this run. Each keeps its resume key,
+    /// is not marked done, and is retried next launch.
+    pub failed_scripts: usize,
     /// Every registered script is done.
     pub complete: bool,
 }
@@ -110,21 +113,34 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
             }
             let resume_key = [Key::Meta(REPAIR_SCRIPT_RESUME).into_vec(), suffix].concat();
             // At least one chunk per launch, so a tiny budget still progresses.
-            let progressed = stats.scripts > 0 || stats.history_txs > 0;
-            if (progressed && budget.exhausted())
-                || !self.repair_script_consumed_cells(
-                    &status,
-                    &done_key,
-                    &resume_key,
-                    chunk_rows,
-                    &budget,
-                    &mut stats,
-                )?
-            {
+            let progressed = stats.scripts > 0 || stats.history_txs > 0 || stats.failed_scripts > 0;
+            if progressed && budget.exhausted() {
                 stats.complete = false;
                 break;
             }
-            stats.scripts += 1;
+            // A read failure is isolated to its script: later scripts still run.
+            match self.repair_script_consumed_cells(
+                &status,
+                &done_key,
+                &resume_key,
+                chunk_rows,
+                &budget,
+                &mut stats,
+            ) {
+                Ok(true) => stats.scripts += 1,
+                Ok(false) => {
+                    stats.complete = false;
+                    break;
+                }
+                Err(_) => {
+                    stats.failed_scripts += 1;
+                    stats.complete = false;
+                    log::warn!(
+                        "consumed-cell repair: a history read failed, retrying next launch (failed scripts so far: {})",
+                        stats.failed_scripts
+                    );
+                }
+            }
         }
         Ok(stats)
     }
@@ -206,6 +222,7 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
                 .map(|kv| kv.value)
                 .collect();
             let mut batch = self.batch();
+            let mut removed = 0;
             for hash in &hashes {
                 let Ok(hash) = Byte32::from_slice(hash) else {
                     continue;
@@ -242,20 +259,23 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
                     .into_vec();
                     if self.get(key.clone())?.is_some() {
                         batch.delete(&key);
-                        stats.cells_removed += 1;
+                        removed += 1;
                     }
                 }
             }
-            stats.history_txs += hashes.len();
             if exhausted {
                 batch.put(done_key, &[1]);
                 batch.delete(resume_key);
                 batch.commit()?;
+                stats.cells_removed += removed;
+                stats.history_txs += hashes.len();
                 return Ok(true);
             }
             let last_key = last_key.expect("a full chunk has rows");
             batch.put(resume_key, &last_key);
             batch.commit()?;
+            stats.cells_removed += removed;
+            stats.history_txs += hashes.len();
             if budget.exhausted() {
                 return Ok(false);
             }

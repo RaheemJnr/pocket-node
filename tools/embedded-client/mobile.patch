@@ -13191,10 +13191,10 @@ index 0000000000000000000000000000000000000000..868bb95cba36a03fcd804a625d0cb8e9
 +}
 diff --git a/light-client-lib/src/bridge_core/spent_cells_tests.rs b/light-client-lib/src/bridge_core/spent_cells_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..51f6f6a9a4c91bb63662ab5f37865d0feb0ca0fc
+index 0000000000000000000000000000000000000000..1c569350e99904d7322b36868ff38012424edfd7
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/spent_cells_tests.rs
-@@ -0,0 +1,541 @@
+@@ -0,0 +1,598 @@
 +//! Regression tests: the light client never serves a cell that is already spent.
 +//! A and B: a historical replay for another script resurrecting a spent cell.
 +//! C: a registration start above the scanned point opening an unscanned gap.
@@ -13645,15 +13645,15 @@ index 0000000000000000000000000000000000000000..51f6f6a9a4c91bb63662ab5f37865d0f
 +    assert!(!first.complete);
 +    let mut failed = false;
 +    for _ in 0..20 {
-+        if storage
++        let stats = storage
 +            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
-+            .is_err()
-+        {
++            .unwrap();
++        if stats.failed_scripts > 0 {
 +            failed = true;
 +            break;
 +        }
 +    }
-+    assert!(failed, "the unreadable row surfaces as an error");
++    assert!(failed, "the unreadable row is reported as a failed script");
 +    // Not done, resume key kept.
 +    let suffix = [wallet.as_slice(), &[0u8]].concat();
 +    let done = [
@@ -13735,6 +13735,63 @@ index 0000000000000000000000000000000000000000..51f6f6a9a4c91bb63662ab5f37865d0f
 +    storage.init_genesis_block(BlockBuilder::default().build().data());
 +    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
 +    assert_eq!(cursor_of(&storage, &wallet), 50);
++}
++
++/// A read failure in one script's history must not stop the others: script A has
++/// an unreadable row, script B has a stale spent cell. One run repairs B and
++/// leaves A not done and resumable.
++#[test]
++fn repair_read_failure_is_isolated_to_its_script() {
++    let (storage, _dir) = new_storage("repair-isolated");
++    let (a, b, stranger) = (lock(1), lock(4), lock(3));
++    storage.update_filter_scripts(vec![status(&a, 1), status(&b, 1)], SetScriptsCommand::All);
++    // A: two readable history rows, then an unreadable one.
++    storage.filter_block(block(10, Some(pay(&[(&a, 100)]))).data());
++    storage.filter_block(block(20, Some(pay(&[(&a, 50)]))).data());
++    let bad_key = Key::TxLockScript(&a, 40, 0, 0, crate::storage::CellType::Output).into_vec();
++    {
++        let conn = storage.conn.lock().unwrap();
++        conn.execute(
++            "INSERT INTO kv VALUES (?1, NULL)",
++            rusqlite::params![bad_key],
++        )
++        .unwrap();
++    }
++    // B: created at 10, spent at 20, creation replayed (legacy damage).
++    let tx10 = pay(&[(&b, 100)]);
++    let b10 = block(10, Some(tx10.clone()));
++    storage.filter_block(b10.data());
++    storage.filter_block(block(20, Some(spend(&tx10, 0, &stranger))).data());
++    let only_b = [(b.clone(), ScriptType::Lock)].into_iter().collect();
++    storage
++        .filter_block_for_scripts(b10.data(), &only_b)
++        .unwrap();
++    let stale = Key::CellLockScript(&b, 10, 0, 0).into_vec();
++    assert!(has(&storage, stale.clone()));
++
++    let stats = storage
++        .repair_consumed_cells_bounded(std::time::Duration::from_secs(30), 1)
++        .unwrap();
++    assert_eq!((stats.failed_scripts, stats.complete), (1, false));
++    assert!(!has(&storage, stale), "B was repaired despite A failing");
++
++    let marker = |name: &str, script: &Script| {
++        has(
++            &storage,
++            [
++                Key::Meta(name).into_vec(),
++                script.as_slice().to_vec(),
++                vec![0],
++            ]
++            .concat(),
++        )
++    };
++    assert!(!marker("CONSUMED_REPAIR_SCRIPT_V1", &a), "A is not done");
++    assert!(
++        marker("CONSUMED_REPAIR_RESUME_V1", &a),
++        "A keeps its resume key"
++    );
++    assert!(marker("CONSUMED_REPAIR_SCRIPT_V1", &b), "B is done");
 +}
 diff --git a/light-client-lib/src/bridge_core/store_version.rs b/light-client-lib/src/bridge_core/store_version.rs
 new file mode 100644
@@ -21400,10 +21457,10 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..dc19bb99f83d5c73de3478b038946ea8
  }
 diff --git a/light-client-lib/src/storage/consumed_repair.rs b/light-client-lib/src/storage/consumed_repair.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbb06d6e121c1f996a533739fc5cd51106f74eb1
+index 0000000000000000000000000000000000000000..5a04a46938c84320ce3e9b3941e2f238c777e79b
 --- /dev/null
 +++ b/light-client-lib/src/storage/consumed_repair.rs
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,287 @@
 +//! One-off repair of live-cell rows whose spend is already stored.
 +//!
 +//! Stores written by the legacy all-scripts lane (<= 1.8.7.1) could re-insert a
@@ -21454,6 +21511,9 @@ index 0000000000000000000000000000000000000000..cbb06d6e121c1f996a533739fc5cd511
 +    pub scripts: usize,
 +    pub history_txs: usize,
 +    pub cells_removed: usize,
++    /// Scripts whose history read failed this run. Each keeps its resume key,
++    /// is not marked done, and is retried next launch.
++    pub failed_scripts: usize,
 +    /// Every registered script is done.
 +    pub complete: bool,
 +}
@@ -21516,21 +21576,34 @@ index 0000000000000000000000000000000000000000..cbb06d6e121c1f996a533739fc5cd511
 +            }
 +            let resume_key = [Key::Meta(REPAIR_SCRIPT_RESUME).into_vec(), suffix].concat();
 +            // At least one chunk per launch, so a tiny budget still progresses.
-+            let progressed = stats.scripts > 0 || stats.history_txs > 0;
-+            if (progressed && budget.exhausted())
-+                || !self.repair_script_consumed_cells(
-+                    &status,
-+                    &done_key,
-+                    &resume_key,
-+                    chunk_rows,
-+                    &budget,
-+                    &mut stats,
-+                )?
-+            {
++            let progressed = stats.scripts > 0 || stats.history_txs > 0 || stats.failed_scripts > 0;
++            if progressed && budget.exhausted() {
 +                stats.complete = false;
 +                break;
 +            }
-+            stats.scripts += 1;
++            // A read failure is isolated to its script: later scripts still run.
++            match self.repair_script_consumed_cells(
++                &status,
++                &done_key,
++                &resume_key,
++                chunk_rows,
++                &budget,
++                &mut stats,
++            ) {
++                Ok(true) => stats.scripts += 1,
++                Ok(false) => {
++                    stats.complete = false;
++                    break;
++                }
++                Err(_) => {
++                    stats.failed_scripts += 1;
++                    stats.complete = false;
++                    log::warn!(
++                        "consumed-cell repair: a history read failed, retrying next launch (failed scripts so far: {})",
++                        stats.failed_scripts
++                    );
++                }
++            }
 +        }
 +        Ok(stats)
 +    }
@@ -21612,6 +21685,7 @@ index 0000000000000000000000000000000000000000..cbb06d6e121c1f996a533739fc5cd511
 +                .map(|kv| kv.value)
 +                .collect();
 +            let mut batch = self.batch();
++            let mut removed = 0;
 +            for hash in &hashes {
 +                let Ok(hash) = Byte32::from_slice(hash) else {
 +                    continue;
@@ -21648,20 +21722,23 @@ index 0000000000000000000000000000000000000000..cbb06d6e121c1f996a533739fc5cd511
 +                    .into_vec();
 +                    if self.get(key.clone())?.is_some() {
 +                        batch.delete(&key);
-+                        stats.cells_removed += 1;
++                        removed += 1;
 +                    }
 +                }
 +            }
-+            stats.history_txs += hashes.len();
 +            if exhausted {
 +                batch.put(done_key, &[1]);
 +                batch.delete(resume_key);
 +                batch.commit()?;
++                stats.cells_removed += removed;
++                stats.history_txs += hashes.len();
 +                return Ok(true);
 +            }
 +            let last_key = last_key.expect("a full chunk has rows");
 +            batch.put(resume_key, &last_key);
 +            batch.commit()?;
++            stats.cells_removed += removed;
++            stats.history_txs += hashes.len();
 +            if budget.exhausted() {
 +                return Ok(false);
 +            }

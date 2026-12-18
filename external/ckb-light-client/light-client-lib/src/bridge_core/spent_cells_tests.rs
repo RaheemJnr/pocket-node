@@ -448,15 +448,15 @@ fn repair_read_error_leaves_the_script_resumable_and_storage_usable() {
     assert!(!first.complete);
     let mut failed = false;
     for _ in 0..20 {
-        if storage
+        let stats = storage
             .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
-            .is_err()
-        {
+            .unwrap();
+        if stats.failed_scripts > 0 {
             failed = true;
             break;
         }
     }
-    assert!(failed, "the unreadable row surfaces as an error");
+    assert!(failed, "the unreadable row is reported as a failed script");
     // Not done, resume key kept.
     let suffix = [wallet.as_slice(), &[0u8]].concat();
     let done = [
@@ -538,4 +538,61 @@ fn no_record_and_no_cells_keeps_the_requested_start() {
     storage.init_genesis_block(BlockBuilder::default().build().data());
     storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
     assert_eq!(cursor_of(&storage, &wallet), 50);
+}
+
+/// A read failure in one script's history must not stop the others: script A has
+/// an unreadable row, script B has a stale spent cell. One run repairs B and
+/// leaves A not done and resumable.
+#[test]
+fn repair_read_failure_is_isolated_to_its_script() {
+    let (storage, _dir) = new_storage("repair-isolated");
+    let (a, b, stranger) = (lock(1), lock(4), lock(3));
+    storage.update_filter_scripts(vec![status(&a, 1), status(&b, 1)], SetScriptsCommand::All);
+    // A: two readable history rows, then an unreadable one.
+    storage.filter_block(block(10, Some(pay(&[(&a, 100)]))).data());
+    storage.filter_block(block(20, Some(pay(&[(&a, 50)]))).data());
+    let bad_key = Key::TxLockScript(&a, 40, 0, 0, crate::storage::CellType::Output).into_vec();
+    {
+        let conn = storage.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv VALUES (?1, NULL)",
+            rusqlite::params![bad_key],
+        )
+        .unwrap();
+    }
+    // B: created at 10, spent at 20, creation replayed (legacy damage).
+    let tx10 = pay(&[(&b, 100)]);
+    let b10 = block(10, Some(tx10.clone()));
+    storage.filter_block(b10.data());
+    storage.filter_block(block(20, Some(spend(&tx10, 0, &stranger))).data());
+    let only_b = [(b.clone(), ScriptType::Lock)].into_iter().collect();
+    storage
+        .filter_block_for_scripts(b10.data(), &only_b)
+        .unwrap();
+    let stale = Key::CellLockScript(&b, 10, 0, 0).into_vec();
+    assert!(has(&storage, stale.clone()));
+
+    let stats = storage
+        .repair_consumed_cells_bounded(std::time::Duration::from_secs(30), 1)
+        .unwrap();
+    assert_eq!((stats.failed_scripts, stats.complete), (1, false));
+    assert!(!has(&storage, stale), "B was repaired despite A failing");
+
+    let marker = |name: &str, script: &Script| {
+        has(
+            &storage,
+            [
+                Key::Meta(name).into_vec(),
+                script.as_slice().to_vec(),
+                vec![0],
+            ]
+            .concat(),
+        )
+    };
+    assert!(!marker("CONSUMED_REPAIR_SCRIPT_V1", &a), "A is not done");
+    assert!(
+        marker("CONSUMED_REPAIR_RESUME_V1", &a),
+        "A keeps its resume key"
+    );
+    assert!(marker("CONSUMED_REPAIR_SCRIPT_V1", &b), "B is done");
 }
