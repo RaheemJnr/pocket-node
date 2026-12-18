@@ -258,7 +258,7 @@ class SendSweepWarningTest {
         runCurrent()
 
         assertEquals("", vm.uiState.value.amountCkb)
-        coVerify(exactly = 0) { repository.getCells() }
+        coVerify(exactly = 0) { repository.maxSendable(any(), any()) }
         endNonLive()
     }
 

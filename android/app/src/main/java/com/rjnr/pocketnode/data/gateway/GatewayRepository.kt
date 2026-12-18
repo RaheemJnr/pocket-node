@@ -1357,6 +1357,10 @@ class GatewayRepository @Inject constructor(
         recipients: List<RecipientOutput>,
     ): TransferPlan = sendPipeline.previewTransfer(sendContext(), fromAddress, recipients)
 
+    /** @see SendPipeline.maxSendable: bounded, shares the cell walk, honours reservations. */
+    suspend fun maxSendable(fromAddress: String, recipientAddress: String?): Long =
+        sendPipeline.maxSendable(sendContext(), fromAddress, recipientAddress)
+
     suspend fun previewBatches(fromAddress: String, batches: List<List<RecipientOutput>>): List<Long> =
         sendPipeline.previewBatches(sendContext(), fromAddress, batches)
 

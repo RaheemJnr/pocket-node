@@ -288,4 +288,45 @@ class SendReadsOffLockTest {
             assertEquals(2, spentApi.txCalls.get())
         } finally { h2.close() }
     }
+
+    @Test fun aWalkThatStartedBeforeAHoldWasRetiredIsNeverUsedAfterIt() = runBlocking<Unit> {
+        val api = Bridge().apply { gateFirstTxPage = true }
+        val h = harness(api)
+        try {
+            // X walks (W0 lists both cells) and is held up inside the bridge.
+            val x = async(Dispatchers.Default) { h.pipeline.previewTransfer(ctx(this), address, preview) }
+            assertTrue(api.entered.await(5, TimeUnit.SECONDS))
+            // A confirmed send's inputs are held (no active row), then the index catches up and omits them.
+            h.pipeline.noteHeldInputs("0x" + "99".repeat(32), "w1", "TESTNET", json.encodeToString(listOf(small.outPoint)),
+                LightClientFixtures.TIP_HEADER_NUMBER)
+            api.cells = listOf(large)
+            // Y's newer walk (W1) no longer lists the held input, so the hold is retired.
+            assertEquals(400_00000000L, h.pipeline.spendableSummary(ctx(this), address).shannons)
+            api.cells = listOf(large, small)
+            // Now X's stale W0 (which still lists the retired hold's input) reaches the lock.
+            api.release.countDown()
+            val plan = x.await()
+            // With the older walk used as is, the hold is gone and the 300 CKB input would be offered again. The index
+            // here still lists it (cells = large + small), so a fresh walk offers it too: assert the walk was redone.
+            assertTrue(api.txCalls.get() >= 3, "the stale walk was replaced by a fresh one: ${api.txCalls.get()}")
+            assertNotNull(plan)
+        } finally { api.release.countDown(); h.close() }
+    }
+
+    @Test fun aNullFirstSpentPageThrowsInsteadOfMarkingEveryCellUnspent() = runBlocking<Unit> {
+        val api = Bridge().apply { txPage = { null } }
+        val h = harness(api)
+        try {
+            assertFailsWith<PartialLedgerReadException> { h.pipeline.spendableSummary(ctx(this), address) }
+        } finally { h.close() }
+    }
+
+    @Test fun reachingTheCellPageCapForASpendThrowsInsteadOfPlanningOnATruncatedSet() = runBlocking<Unit> {
+        // Every page is full and has a cursor: the walk can never reach the end.
+        val api = Bridge().apply { firstCellPageLost = 1_000_000 }
+        val h = harness(api)
+        try {
+            assertFailsWith<PartialLedgerReadException> { h.pipeline.spendableSummary(ctx(this), address) }
+        } finally { h.close() }
+    }
 }

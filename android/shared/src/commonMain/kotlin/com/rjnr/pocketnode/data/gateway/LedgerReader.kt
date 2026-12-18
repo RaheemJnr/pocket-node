@@ -379,23 +379,26 @@ class LedgerReader(
         var cellCursor: String? = cursor
         var lastCursorOut: String? = null
         var cellPages = 0
+        var cellWalkComplete = false
         while (cellPages < MAX_CELL_PAGES) {
             val pageJson = queryCells(
                 json.encodeToString(searchKey), "desc", limit, cellCursor
             ) ?: if (cellPages == 0) {
                 throw Exception(readPathNullMessage("get cells", lightClientReadyForRead()))
-            } else throw PartialLedgerReadException("get cells")
+            } else throw PartialLedgerReadException("cells")
             val page = json.decodeFromString<JniPagination<JniCell>>(pageJson)
             allCells.addAll(page.objects)
             lastCursorOut = page.lastCursor
             cellPages++
             if (page.objects.isEmpty() || page.objects.size < limit ||
                 page.lastCursor.isNullOrEmpty()
-            ) break
+            ) { cellWalkComplete = true; break }
             cellCursor = page.lastCursor
         }
-        if (cellPages >= MAX_CELL_PAGES) {
-            logger.w(TAG, "getCells: hit $MAX_CELL_PAGES-page cap (${allCells.size} cells) — set may be incomplete")
+        if (!cellWalkComplete) {
+            // A spend must not plan over a truncated set. Balance reads have their own walk and keep their last figure.
+            logger.w(TAG, "getCells: hit $MAX_CELL_PAGES-page cap (${allCells.size} cells)")
+            throw PartialLedgerReadException("cells (more than ${MAX_CELL_PAGES * limit})")
         }
 
         val liveCells = allCells.filter { cell ->

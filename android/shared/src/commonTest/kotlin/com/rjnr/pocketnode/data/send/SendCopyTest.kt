@@ -199,4 +199,14 @@ class SendCopyTest {
     fun aBalanceOfZeroWarnsAboutNothing() {
         assertNull(sweepWarning(balanceShannons = 0L, amountShannons = 61 * ckb, feeShannons = 0L))
     }
+
+    @Test fun aReadTimeoutAndALostPageMapToUserCopyNotRawText() {
+        val timeout = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException().message!!)
+        assertTrue(timeout.contains("still syncing"), timeout)
+        assertTrue(!timeout.contains("Transaction failed"), timeout)
+        for (what in listOf("cells", "transaction history", "cells (more than 5000)")) {
+            val lost = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.PartialLedgerReadException(what).message!!)
+            assertTrue(lost.contains("Could not fetch your available funds"), lost)
+        }
+    }
 }

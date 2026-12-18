@@ -113,8 +113,12 @@ class TransactionWalkTest {
         kotlin.test.assertFailsWith<PartialLedgerReadException> {
             walkAllPages(1, 5, failOnLostPage = true) { if (calls++ == 0) page(listOf(interaction("h", "output", 1)), "cursor") else null }
         }
-        // A null FIRST page keeps today's behaviour: an empty walk, not an error.
-        assertEquals(0, walkAllPages<JniTxWithCell>(1, 5, failOnLostPage = true) { null }.items.size)
+        // A null FIRST page throws too: an empty set would mark every cell unspent.
+        kotlin.test.assertFailsWith<PartialLedgerReadException> {
+            walkAllPages<JniTxWithCell>(1, 5, failOnLostPage = true) { null }
+        }
+        // The history walk does not opt in and keeps ending quietly.
+        assertEquals(0, walkAllPages<JniTxWithCell>(1, 5) { null }.items.size)
     }
 
     // --- netShannonsByTx: correct over the COMPLETE set ---

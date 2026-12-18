@@ -39,7 +39,7 @@ data class WalkResult<T>(
 suspend fun <T> walkAllPages(
     pageLimit: Int,
     maxPages: Int,
-    /** When true, a null page AFTER the first throws [PartialLedgerReadException] instead of ending the walk with a partial set. */
+    /** When true, a null page (the first included) throws [PartialLedgerReadException]: an empty or partial set must not be mistaken for a complete one. */
     failOnLostPage: Boolean = false,
     fetchPage: suspend (cursor: String?) -> JniPagination<T>?,
 ): WalkResult<T> {
@@ -47,8 +47,8 @@ suspend fun <T> walkAllPages(
     var cursor: String? = null
     var pages = 0
     while (pages < maxPages) {
-        val page = fetchPage(cursor) ?: if (failOnLostPage && pages > 0) {
-            throw PartialLedgerReadException("read your transaction history")
+        val page = fetchPage(cursor) ?: if (failOnLostPage) {
+            throw PartialLedgerReadException("transaction history")
         } else break
         all.addAll(page.objects)
         pages++

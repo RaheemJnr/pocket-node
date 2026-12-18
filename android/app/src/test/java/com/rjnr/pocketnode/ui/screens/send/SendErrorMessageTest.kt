@@ -60,4 +60,15 @@ class SendErrorMessageTest {
     fun `null message falls back without crashing`() {
         assertTrue(mapSendErrorMessage(null).isNotBlank())
     }
+
+    @Test
+    fun `a read timeout and a lost page map to user copy, not raw text`() {
+        val timeout = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException().message)
+        assertTrue(timeout, timeout.contains("still syncing"))
+        assertFalse(timeout.contains("Transaction failed"))
+        for (what in listOf("cells", "transaction history", "cells (more than 5000)")) {
+            val lost = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.PartialLedgerReadException(what).message)
+            assertTrue(lost, lost.contains("Could not fetch your available funds"))
+        }
+    }
 }

@@ -30,20 +30,23 @@ fun readPathNullMessage(operation: String, lightClientReady: Boolean): String =
     }
 
 /**
- * A cursor walk lost a page AFTER its first one (a busy or restarting bridge).
- * The pages already read are a partial set, and planning a send or quoting a
+ * A cursor walk lost a page (a busy or restarting bridge), or hit its page cap
+ * before the end. The pages already read are a partial set, and planning a send or quoting a
  * balance over a partial set gives a false "insufficient balance" or a wrong
  * fee, so the walk throws instead of returning what it has. Nothing is marked
- * Failed because of it; callers show the same transient "try again" copy as a
- * null first page.
+ * Failed because of it. The text starts with "Failed to get cells" so both
+ * send-error mappers show the existing "could not fetch your available funds"
+ * copy.
  */
-class PartialLedgerReadException(operation: String) :
-    Exception(readPathNullMessage(operation, lightClientReady = true))
+class PartialLedgerReadException(what: String) :
+    Exception("Failed to get cells - the $what read was cut short (transient); please try again")
 
 /**
  * A user-facing read (Review, MAX) waited longer than its bound for the shared
  * spendable-cells walk. The walk keeps running for other waiters; this caller
- * gets the transient "try again" copy and nothing is marked Failed.
+ * gets the transient copy and nothing is marked Failed. The text contains
+ * "sync" so both send-error mappers show the existing "wallet is still
+ * syncing, please wait" copy.
  */
 class SpendableReadTimeoutException :
-    Exception(readPathNullMessage("read your spendable cells in time", lightClientReady = true))
+    Exception("Still syncing: your spendable cells were not read in time (transient); please try again")

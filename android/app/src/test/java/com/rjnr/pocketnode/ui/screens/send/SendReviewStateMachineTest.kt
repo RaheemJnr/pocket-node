@@ -792,11 +792,10 @@ class SendReviewStateMachineTest {
 
     @Test fun `late non cooperative MAX cannot replace manual reviewed amount`() = runTest(testDispatcher) {
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        coEvery { repository.getCells() } coAnswers {
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(plannedTransfer.selectedCells, null))
+            279_99999000L
         }
-        every { transactionBuilder.calculateMaxSendable(any(), any()) } returns 279_99999000L
         val vm = newViewModel(); runCurrent()
         try {
             vm.setMaxAmount(); runCurrent()
@@ -809,12 +808,8 @@ class SendReviewStateMachineTest {
 
     @Test fun `oversized MAX shows refusal and preserves entered amount`() = runTest(testDispatcher) {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
-        val base = plannedTransfer.selectedCells.first()
-        val many = List(12000) { base.copy(outPoint = base.outPoint.copy(index = "0x${it.toString(16)}"), capacity = "0x2540be400") }
-        coEvery { repository.getCells() } coAnswers {
-            kotlinx.coroutines.yield()
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(many, null))
-        }
+        // The size refusal comes from the pipeline's builder; the view model shows it and keeps the amount.
+        coEvery { repository.maxSendable(any(), any()) } throws IllegalStateException("Transaction too large: 2000000 bytes")
         val vm = newViewModel(); runCurrent()
         try {
             vm.fillForm()
@@ -824,23 +819,31 @@ class SendReviewStateMachineTest {
         } finally { androidx.lifecycle.ViewModelStore().apply { put("max-size", vm); clear() }; runCurrent() }
     }
 
-    @Test fun `MAX quotes only observed empty cells at its captured source lock`() = runTest(testDispatcher) {
-        transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
-        val base = plannedTransfer.selectedCells.first()
-        val protected = listOf(base.copy(data = "0x01"), base.copy(data = "0x00"), base.copy(data = ""),
-            base.copy(type = base.lock), base.copy(lock = base.lock.copy(args = "0x" + "bb".repeat(20))))
-        coEvery { repository.getCells() } coAnswers {
-            // Force the suspend resume path so MockK does not double-box inline Result.
+    @Test fun `MAX asks the pipeline for the captured source and shows its amount`() = runTest(testDispatcher) {
+        // Which cells count (proven plain capacity, unreserved) is the pipeline's rule, pinned in SendPipelineTest.
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.yield()
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(plannedTransfer.selectedCells + protected, null))
+            279_99999000L
         }
         val vm = newViewModel(); runCurrent()
         try {
             vm.setMaxAmount(); runCurrent()
             assertNull("MAX read must succeed: ${vm.uiState.value.error}", vm.uiState.value.error)
-            // Four empty 70 CKB cells minus the 1000-shannon fee, with exact integer accounting.
             assertEquals("279.99999", vm.uiState.value.amountCkb)
+            coVerify(exactly = 1) { repository.maxSendable(any(), any()) }
         } finally { androidx.lifecycle.ViewModelStore().apply { put("plainMax", vm); clear() }; runCurrent() }
+    }
+
+    @Test fun `MAX timeout and lost page show user copy not raw text`() = runTest(testDispatcher) {
+        coEvery { repository.maxSendable(any(), any()) } throws com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException()
+        val vm = newViewModel(); runCurrent()
+        try {
+            vm.setMaxAmount(); runCurrent()
+            assertTrue(vm.uiState.value.error.toString().contains("still syncing"))
+            coEvery { repository.maxSendable(any(), any()) } throws com.rjnr.pocketnode.data.gateway.PartialLedgerReadException("cells")
+            vm.setMaxAmount(); runCurrent()
+            assertTrue(vm.uiState.value.error.toString().contains("Could not fetch your available funds"))
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("maxCopy", vm); clear() }; runCurrent() }
     }
 
     private fun feeContact(address: String) = com.rjnr.pocketnode.data.database.entity.ContactEntity(
@@ -941,9 +944,9 @@ class SendReviewStateMachineTest {
     @Test fun `late MAX cannot restore amount or estimate after selecting contact`() = runTest(testDispatcher) {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        coEvery { repository.getCells() } coAnswers {
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(plannedTransfer.selectedCells, null))
+            279_99999000L
         }
         val custom = feeContact(com.rjnr.pocketnode.data.wallet.AddressUtils.encode(
             Script("0x" + "42".repeat(32), "data2", "0x" + "bb".repeat(1024)), NetworkType.TESTNET))
@@ -965,27 +968,27 @@ class SendReviewStateMachineTest {
         val base = plannedTransfer.selectedCells.first()
         val custom = base.lock.copy(codeHash = "0x" + "42".repeat(32), args = "0x" + "bb".repeat(1024))
         val recipient = com.rjnr.pocketnode.data.wallet.AddressUtils.encode(custom, NetworkType.TESTNET)
-        val cells = listOf(base.copy(capacity = "0x${2000_00000000L.toString(16)}"))
-        coEvery { repository.getCells() } coAnswers {
+        // The destination-size fee maths is the pipeline's (SendPipelineTest); here the destination must reach it.
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.yield()
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(cells, null))
+            1999_99998439L
         }
         val vm = newViewModel(); runCurrent()
         try {
             vm.updateRecipient(recipient); vm.setMaxAmount(); runCurrent()
             assertNull(vm.uiState.value.error)
             assertEquals("1999.99998439", vm.uiState.value.amountCkb)
+            coVerify { repository.maxSendable(any(), recipient) }
             assertEquals(1561L, vm.uiState.value.estimatedFee)
         } finally { androidx.lifecycle.ViewModelStore().apply { put("customMax", vm); clear() }; runCurrent() }
     }
 
     @Test fun `MAX result for edited destination cannot replace current amount`() = runTest(testDispatcher) {
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        coEvery { repository.getCells() } coAnswers {
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
-            Result.success(com.rjnr.pocketnode.data.gateway.models.CellsResponse(plannedTransfer.selectedCells, null))
+            279_99999000L
         }
-        every { transactionBuilder.calculateMaxSendable(any(), any()) } returns 279_99999000L
         val vm = newViewModel(); runCurrent()
         try {
             vm.fillForm(); vm.setMaxAmount(); runCurrent()
@@ -997,7 +1000,7 @@ class SendReviewStateMachineTest {
     }
 
     @Test fun `failed MAX preserves amount and reports unresolved cells`() = runTest(testDispatcher) {
-        coEvery { repository.getCells() } returns Result.failure(IllegalStateException("Cell data unavailable"))
+        coEvery { repository.maxSendable(any(), any()) } throws IllegalStateException("Cell data unavailable")
         val vm = newViewModel(); runCurrent()
         try {
             vm.updateAmount("123")
@@ -1009,9 +1012,9 @@ class SendReviewStateMachineTest {
 
     @Test fun `late failed MAX cannot replace new draft or publish error`() = runTest(testDispatcher) {
         val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        coEvery { repository.getCells() } coAnswers {
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
-            Result.failure(IllegalStateException("Cell data unavailable"))
+            throw IllegalStateException("Cell data unavailable")
         }
         val vm = newViewModel(); runCurrent()
         try {
@@ -1485,12 +1488,10 @@ class SendReviewStateMachineTest {
         transactionBuilder = TransactionBuilder(com.rjnr.pocketnode.data.validation.NetworkValidator())
         val signed = mutableListOf<com.rjnr.pocketnode.data.gateway.models.Transaction>()
         recordingPipeline(backgroundScope, signed)
-        // Capture through the real repository while active, then emulate late delivery.
-        // MockK originalCall retains its original continuation and cannot re-enter a cancelled read.
-        val lateCells = repository.getCells().getOrThrow()
-        coEvery { repository.getCells() } coAnswers {
+        // Late MAX delivery: the pipeline's answer arrives only after the review was built.
+        coEvery { repository.maxSendable(any(), any()) } coAnswers {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gate.await() }
-            Result.success(lateCells)
+            209_99999000L
         }
         val vm = newViewModel(); runCurrent()
         try {
