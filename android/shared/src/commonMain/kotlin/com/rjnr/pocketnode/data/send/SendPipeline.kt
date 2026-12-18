@@ -1097,7 +1097,6 @@ class SendPipeline(
                     heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock, bumpGeneration(walletId, network))
                 }
             }
-            var retired = false
             // Read the tip only when something is held, so an ordinary send is unchanged.
             var tip: Long? = null
             val held = mutableSetOf<OutPoint>()
@@ -1112,13 +1111,13 @@ class SendPipeline(
                 val walkIsNewer = walkGeneration >= entry.notedGeneration
                 if (expired || (walkIsNewer && entry.inputs.none { it in live }) || pendingBroadcasts.getFailedRow(hash) != null) {
                     iterator.remove()
-                    retired = true
+                    // Publish at once, before the next suspension (tip or failed-row lookup): if this quote is
+                    // cancelled or a lookup throws, older walks must already be refused.
+                    bumpGeneration(walletId, network)
                 } else {
                     held += entry.inputs
                 }
             }
-            // Walks that started before this retirement must not be used after it.
-            if (retired) bumpGeneration(walletId, network)
             held
         }
     }
