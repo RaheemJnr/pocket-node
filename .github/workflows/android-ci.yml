@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main, codex/security-maintenance-batch-1, codex/dao-association-recovery]
+  # Nightly full run: every app unit-test variant (debug, release, playRelease).
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -14,10 +18,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  changes:
+    # Website, docs and Markdown-only PRs skip the Android and Rust test runs.
+    # Pushes to main always run everything. The required `build` check still
+    # reports (its heavy steps are skipped), so branch protection is satisfied.
     runs-on: ubuntu-latest
-    # Three sequential unit-test variants take ~40 minutes, plus setup/compilation.
-    # Keep all variants and allow headroom for slower hosted runners.
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ github.event_name != 'pull_request' || steps.filter.outputs.code == 'true' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Filter changed paths
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        with:
+          predicate-quantifier: 'every'
+          filters: |
+            code:
+              - '**'
+              - '!website/**'
+              - '!docs/**'
+              - '!**/*.md'
+
+  build:
+    needs: changes
+    runs-on: ubuntu-latest
+    # Pull requests run the debug app variant plus the shared host tests (the
+    # variants share one test source set; none has variant-specific tests).
+    # Pushes to main, the nightly schedule and manual runs run every variant
+    # (`test`), which takes ~40 minutes, so keep headroom for slower runners.
     timeout-minutes: 60
 
     steps:
@@ -33,6 +66,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Android SDK
+        if: needs.changes.outputs.code == 'true'
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           # The legacy 'tools' package (the action's default) no longer exists in
@@ -40,6 +74,7 @@ jobs:
           packages: platform-tools
 
       - name: Cache Gradle
+        if: needs.changes.outputs.code == 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -48,10 +83,21 @@ jobs:
           key: ci-android-ci-${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: ci-android-ci-${{ runner.os }}-gradle-
 
+      # Robolectric downloads android-all runtime jars into ~/.m2 on first use.
+      # Cache them so a flaky Maven fetch cannot fail an otherwise green run.
+      - name: Cache Robolectric runtime jars
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ci-android-ci-${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: ci-android-ci-${{ runner.os }}-robolectric-
+
       # This job validates Kotlin compilation and unit tests. Native release
       # ABI compilation remains a separate mobile integration check.
 
       - name: Create dummy google-services.json
+        if: needs.changes.outputs.code == 'true'
         run: |
           cat > android/app/google-services.json << 'GSEOF'
           {
@@ -77,11 +123,30 @@ jobs:
           PYEOF
 
       - name: Run unit tests
+        if: needs.changes.outputs.code == 'true'
         working-directory: android
-        run: ./gradlew test :shared:testAndroidHostTest -x cargoBuild
+        env:
+          # Full matrix (all app variants) on main, nightly and manual runs;
+          # pull requests run the debug variant, which covers the same sources.
+          APP_TESTS: ${{ github.event_name == 'pull_request' && 'testDebugUnitTest' || 'test' }}
+        run: |
+          run_tests() {
+            ./gradlew "$APP_TESTS" :shared:testAndroidHostTest -x cargoBuild 2>&1 | tee test-run.log
+            return "${PIPESTATUS[0]}"
+          }
+          if ! run_tests; then
+            # Robolectric fetches its android-all jars over HTTP; retry once
+            # only when that download is what failed.
+            if grep -q 'MavenArtifactFetcher' test-run.log; then
+              echo '::warning::Robolectric jar download failed, retrying once'
+              run_tests
+            else
+              exit 1
+            fi
+          fi
 
       - name: Upload test results
-        if: failure()
+        if: failure() && needs.changes.outputs.code == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-results
@@ -91,6 +156,8 @@ jobs:
           retention-days: 7
 
   rust-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
