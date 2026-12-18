@@ -43,9 +43,11 @@ object SharedRuntime {
      * `Dispatchers.Default`, the context the shared classes' own parameters
      * already default to.
      *
-     * Not `Dispatchers.IO`: that is JVM-only in kotlinx-coroutines and invisible
-     * from `commonMain`, the same constraint
+     * Not `Dispatchers.IO`: it exists on JVM and Kotlin/Native but is not
+     * declared in `commonMain`, the same constraint
      * [com.rjnr.pocketnode.data.storage.createPocketNodeCoreDatabase] documents.
+     * Blocking bridge reads on iOS get `IosRuntime.ioContext` (iosMain) instead,
+     * so they do not park the few threads this dispatcher has.
      */
     val defaultContext: CoroutineContext = Dispatchers.Default
 
