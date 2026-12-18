@@ -100,6 +100,61 @@ pub(crate) fn repair_pending<S: LightClientStorage>(
     !matches!(storage.get(done_key), Ok(Some(_)))
 }
 
+/// Stages the done marker for a script registered with no stored rows at all.
+///
+/// The repair only targets rows the legacy all-scripts lane wrote. That lane is
+/// retired and every block commits its cell and history rows together, so a
+/// script that holds no cell row and no history row at registration cannot
+/// hold a stale-spent row, and every later row comes from the current code.
+/// Call it before the registration batch commits, while the matched-blocks write
+/// lock is held, so no indexing can land between the probe and the commit.
+///
+/// Conservative on purpose: any row under either prefix blocks it, including a
+/// longer neighbouring script's row, and so does a retained dormant record (a
+/// previously unregistered script must wait for the real repair). The marker is
+/// written only when absent. A failed read stages nothing.
+pub(crate) fn stage_done_for_fresh_script<S: LightClientStorage + ?Sized>(
+    storage: &S,
+    batch: &mut S::Batch,
+    script: &ckb_types::packed::Script,
+    script_type: &ScriptType,
+    dormant_key: &[u8],
+) {
+    let (cell_prefix, history_prefix) = match script_type {
+        ScriptType::Lock => (KeyPrefix::CellLockScript, KeyPrefix::TxLockScript),
+        ScriptType::Type => (KeyPrefix::CellTypeScript, KeyPrefix::TxTypeScript),
+    };
+    let raw = super::extract_raw_data(script);
+    let suffix = [
+        script.as_slice(),
+        match script_type {
+            ScriptType::Lock => &[0],
+            ScriptType::Type => &[1],
+        },
+    ]
+    .concat();
+    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
+    match (storage.get(done_key.clone()), storage.get(dormant_key.to_vec())) {
+        (Ok(None), Ok(None)) => {}
+        _ => return,
+    }
+    for kind in [cell_prefix, history_prefix] {
+        let prefix = [vec![kind as u8], raw.clone()].concat();
+        let starts = prefix.clone();
+        let rows = storage.try_collect_iterator(
+            IteratorStart::From(prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(|_, _| Some(Vec::new())),
+            1,
+        );
+        if !matches!(rows, Ok(ref rows) if rows.is_empty()) {
+            return;
+        }
+    }
+    batch.put(&done_key, &[1]);
+}
+
 pub(crate) trait ConsumedRepair: LightClientStorage {
     fn repair_consumed_cells(&self) -> Result<ConsumedRepairStats> {
         self.repair_consumed_cells_bounded(LAUNCH_BUDGET, CHUNK_ROWS)

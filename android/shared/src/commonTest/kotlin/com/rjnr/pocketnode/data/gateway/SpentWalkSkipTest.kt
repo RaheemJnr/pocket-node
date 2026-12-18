@@ -13,6 +13,10 @@ import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -97,13 +101,37 @@ class SpentWalkSkipTest {
         }
     }
 
+    /**
+     * The same wallet, one cell spent. While the repair is pending the light
+     * client may still serve that cell and the walk removes it. Once the repair
+     * is done the light client no longer serves it, so the walk is not needed.
+     * Both modes must report the same balance.
+     */
     @Test
-    fun `balance is identical with the walk skipped and with the walk run`() = runTest {
-        val skipped = balance(api(scriptsJson("\"repair_pending\":false")))
-        val walked = balance(api(scriptsJson("\"repair_pending\":true")))
+    fun `balance is identical when a spent cell is removed by the walk or absent from get cells`() = runTest {
+        val unspentOnly = json.parseToJsonElement(LightClientFixtures.GET_CELLS_PAGE).jsonObject.let { page ->
+            JsonObject(page + ("objects" to JsonArray(page.getValue("objects").jsonArray.drop(1)))).toString()
+        }
+        val pendingApi = FakeLightClientApi()
+            .enqueue("getScripts", scriptsJson("\"repair_pending\":true"))
+            .enqueue("getCellsCapacity", LightClientFixtures.CELLS_CAPACITY)
+            .enqueue("getCells", LightClientFixtures.GET_CELLS_PAGE)
+            .enqueue("getTransactions", LedgerReaderTest.SPENDS_FIRST_RECORDED_CELL)
+        val doneApi = FakeLightClientApi()
+            .enqueue("getScripts", scriptsJson("\"repair_pending\":false"))
+            .enqueue("getCellsCapacity", LightClientFixtures.CELLS_CAPACITY)
+            .enqueue("getCells", unspentOnly)
+            .enqueue("getTransactions", LedgerReaderTest.SPENDS_FIRST_RECORDED_CELL)
+
+        val walked = balance(pendingApi)
+        val skipped = balance(doneApi)
+
+        // The ascending one-page probe of the zero-cell rescue is not the spent walk.
+        fun walks(api: FakeLightClientApi) = api.callsTo("getTransactions").count { it.args[1] == "desc" }
+        assertTrue(walks(pendingApi) > 0)
+        assertEquals(0, walks(doneApi))
+        assertEquals("0x${LightClientFixtures.GET_CELLS_SECOND_CAPACITY.toString(16)}", walked)
         assertEquals(walked, skipped)
-        val expected = LightClientFixtures.GET_CELLS_FIRST_CAPACITY + LightClientFixtures.GET_CELLS_SECOND_CAPACITY
-        assertEquals("0x${expected.toString(16)}", skipped)
     }
 
     @Test
@@ -113,7 +141,7 @@ class SpentWalkSkipTest {
     }
 
     @Test
-    fun `done is cached so later reads add no status call, pending is asked again`() = runTest {
+    fun `done is cached so later reads add no status call and pending is asked again`() = runTest {
         val doneApi = FakeLightClientApi().enqueue("getScripts", scriptsJson("\"repair_pending\":false"))
         val done = SpentFilterPolicy(doneApi, json, NoopLogger)
         assertFalse(done.needsSpentWalk(searchKey))

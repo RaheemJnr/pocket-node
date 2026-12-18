@@ -30,6 +30,46 @@ class GapLimitPlainCapacityTest {
     @After fun cleanup() { DaoUnlockShadowLightClientNative.cellsPage = null }
 
     @Test fun sweepPreviewAndChosenTransactionInputsPreserveDataCells() = runTest {
+        val ledger = mockk<LedgerReader>()
+        coEvery { ledger.spentOutpointsForRead(any()) } returns mutableSetOf()
+        sweepPreservesDataCells(ledger)
+    }
+
+    /** With the repair done the sweep walks no history and finds the same cells. */
+    @Test fun sweepSkipsTheHistoryWalkWhenTheRepairIsDone() = runTest {
+        val api = mockk<LightClientApi>()
+        every { api.getScripts() } returns
+            """[{"script":${json.encodeToString(candidate)},"script_type":"lock","block_number":"0x1","repair_pending":false}]"""
+        every { api.getTransactions(any(), any(), any(), any()) } throws AssertionError("history must not be walked")
+        sweepPreservesDataCells(realLedger(api))
+        verify(exactly = 0) { api.getTransactions(any(), any(), any(), any()) }
+    }
+
+    /** With the repair pending the walk still runs and the same cells are found. */
+    @Test fun sweepWalksHistoryWhileTheRepairIsPending() = runTest {
+        val api = mockk<LightClientApi>()
+        every { api.getScripts() } returns
+            """[{"script":${json.encodeToString(candidate)},"script_type":"lock","block_number":"0x1","repair_pending":true}]"""
+        every { api.getTransactions(any(), any(), any(), any()) } returns
+            json.encodeToString(JniPagination<JniTxWithCell>(emptyList(), null))
+        sweepPreservesDataCells(realLedger(api))
+        verify(atLeast = 1) { api.getTransactions(any(), any(), any(), any()) }
+    }
+
+    private fun realLedger(api: LightClientApi) = LedgerReader(
+        lightClient = api,
+        balanceCache = mockk(relaxed = true),
+        transactionStore = mockk(relaxed = true),
+        headerCache = mockk(relaxed = true),
+        walletRegistry = mockk(relaxed = true),
+        candidates = mockk(relaxed = true),
+        syncPreferences = mockk(relaxed = true),
+        uiPreferences = mockk(relaxed = true),
+        json = Json { ignoreUnknownKeys = true },
+        logger = NoopLogger,
+    )
+
+    private suspend fun sweepPreservesDataCells(ledger: LedgerReader) {
         val safe = cell(1)
         val cells = listOf(safe, cell(2, "0x01"), cell(3, "0x00"), cell(4, ""), cell(5, null),
             cell(6, type = source), cell(7, lock = source))
@@ -38,8 +78,6 @@ class GapLimitPlainCapacityTest {
         coEvery { database.subAccountCandidateDao().getForParent("synthetic") } returns listOf(
             SubAccountCandidateEntity("synthetic", "m/44'/309'/0'/0/1", 0, candidate.args,
                 SubAccountCandidateEntity.STATE_FOUND, 0))
-        val ledger = mockk<LedgerReader>()
-        coEvery { ledger.spentOutpointsForRead(any()) } returns mutableSetOf()
         val pending = mockk<PendingBroadcastDao>()
         coEvery { pending.getActive(any(), any()) } returns emptyList()
         val realBuilder = TransactionBuilder(NetworkValidator())

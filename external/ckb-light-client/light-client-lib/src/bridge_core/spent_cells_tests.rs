@@ -241,6 +241,25 @@ fn dormant_script_cannot_be_reregistered_above_its_coverage() {
     assert_eq!(cursor_of(&storage, &wallet), 10);
 }
 
+/// A store written before the done markers existed: registration of an empty
+/// script now marks it done, so the legacy-damage tests forget those markers.
+fn forget_done_markers(storage: &crate::storage::Storage) {
+    let prefix = Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec();
+    let keys: Vec<Vec<u8>> = storage
+        .iterator_collect(
+            crate::storage::IteratorMode::From(&prefix, crate::storage::Direction::Forward),
+            |(key, _)| key.starts_with(&prefix),
+        )
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let mut batch = storage.batch();
+    for key in keys {
+        batch.delete(&key);
+    }
+    batch.commit().unwrap();
+}
+
 /// Damaged store as written by <= 1.8.7.1: the wallet's cell row is back
 /// although its spend (change to the wallet) is in the wallet's history.
 fn damaged_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script, Script) {
@@ -262,6 +281,7 @@ fn damaged_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Scr
         &storage,
         Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
     ));
+    forget_done_markers(&storage);
     (storage, dir, wallet, other)
 }
 
@@ -325,6 +345,7 @@ fn wallet_registered_later_is_repaired_once() {
     storage.update_min_filtered_block_number(30);
     // The wallet is not registered at the first launch.
     storage.update_filter_scripts(vec![status(&other, 30)], SetScriptsCommand::All);
+    forget_done_markers(&storage);
     let first = storage.repair_consumed_cells().unwrap();
     assert_eq!((first.scripts, first.complete), (1, true));
     assert!(
@@ -569,6 +590,7 @@ fn repair_read_failure_is_isolated_to_its_script() {
     storage
         .filter_block_for_scripts(b10.data(), &only_b)
         .unwrap();
+    forget_done_markers(&storage);
     let stale = Key::CellLockScript(&b, 10, 0, 0).into_vec();
     assert!(has(&storage, stale.clone()));
 
@@ -613,4 +635,75 @@ fn clearing_lock_poison_after_a_caught_panic_keeps_storage_usable() {
     StorageBackend::clear_lock_poison(&storage);
     assert!(!storage.conn.is_poisoned());
     assert_eq!(storage.get_filter_scripts().len(), 1);
+}
+
+fn repair_done(storage: &crate::storage::Storage, script: &Script) -> bool {
+    !crate::storage::consumed_repair::repair_pending(storage, script.as_slice(), &ScriptType::Lock)
+}
+
+/// A script registered with no stored rows cannot hold a stale-spent row, so it
+/// is done at registration and needs no repair.
+#[test]
+fn fresh_script_is_done_at_registration() {
+    let (storage, _dir) = new_storage("fresh-done");
+    let wallet = lock(1);
+    assert!(!repair_done(&storage, &wallet));
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    assert!(repair_done(&storage, &wallet));
+}
+
+#[test]
+fn script_with_cells_only_is_not_marked_done() {
+    let (storage, _dir) = new_storage("cells-only");
+    let wallet = lock(1);
+    StorageBackend::put(
+        &storage,
+        Key::CellLockScript(&wallet, 10, 0, 0).into_vec(),
+        vec![0u8; 32],
+    )
+    .unwrap();
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    assert!(!repair_done(&storage, &wallet));
+}
+
+#[test]
+fn script_with_history_only_is_not_marked_done() {
+    let (storage, _dir) = new_storage("history-only");
+    let wallet = lock(1);
+    StorageBackend::put(
+        &storage,
+        Key::TxLockScript(&wallet, 10, 0, 0, crate::storage::CellType::Output).into_vec(),
+        vec![0u8; 32],
+    )
+    .unwrap();
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
+    assert!(!repair_done(&storage, &wallet));
+}
+
+/// A longer neighbouring script shares the raw prefix: any row under the prefix
+/// blocks the marker.
+#[test]
+fn neighbour_prefix_row_blocks_the_marker() {
+    let (storage, _dir) = new_storage("neighbour");
+    let wallet = lock(1);
+    let neighbour = Script::new_builder().args(vec![1u8, 9].pack()).build();
+    StorageBackend::put(
+        &storage,
+        Key::CellLockScript(&neighbour, 10, 0, 0).into_vec(),
+        vec![0u8; 32],
+    )
+    .unwrap();
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    assert!(!repair_done(&storage, &wallet));
+}
+
+/// A marker already present is never rewritten, and an existing one is kept.
+#[test]
+fn existing_marker_is_kept_when_rows_exist() {
+    let (storage, _dir) = new_storage("marker-kept");
+    let wallet = lock(1);
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    storage.filter_block(block(10, Some(pay(&[(&wallet, 100)]))).data());
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
+    assert!(repair_done(&storage, &wallet));
 }

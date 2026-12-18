@@ -77,8 +77,12 @@ impl Storage {
     /// `row_limit` rows (SQL `LIMIT`) so a page costs O(page), not O(remaining).
     /// `exclusive` makes `start` itself excluded (strict `>` / `<`), which is how
     /// a cursor resumes: it stays correct if the cursor row was deleted since the
-    /// previous page. Rows stop at the first one `predicate` rejects. The second
-    /// value is true when more rows may follow (the page was full of accepted rows).
+    /// previous page. Rows stop at the first one `predicate` rejects.
+    ///
+    /// Returns the accepted rows, whether more rows may follow, and the key of
+    /// the last row SQL returned. `more` counts every row SQL returned, whether
+    /// or not its value could be read, so one undecodable row never looks like
+    /// the end of the scan; such a row is skipped as the old full scan skipped it.
     pub fn iterator_page<F>(
         &self,
         start: &[u8],
@@ -86,7 +90,7 @@ impl Storage {
         exclusive: bool,
         row_limit: usize,
         mut predicate: F,
-    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool)
+    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool, Option<Vec<u8>>)
     where
         F: FnMut(&(Vec<u8>, Vec<u8>)) -> bool,
     {
@@ -108,22 +112,32 @@ impl Storage {
         let mut stmt = conn.prepare_cached(&sql).expect("prepare iterator page");
         let iter = stmt
             .query_map(rusqlite::params![start, row_limit as i64], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                let key = row.get::<_, Vec<u8>>(0)?;
+                Ok((key, row.get::<_, Vec<u8>>(1).ok()))
             })
             .expect("query map");
         let mut results = Vec::new();
+        let mut rows_read = 0usize;
+        let mut last_key = None;
         let mut rejected = false;
         for item in iter {
-            if let Ok(kv) = item {
-                if !predicate(&kv) {
-                    rejected = true;
-                    break;
-                }
-                results.push(kv);
+            rows_read += 1;
+            let Ok((key, value)) = item else {
+                continue;
+            };
+            last_key = Some(key.clone());
+            let Some(value) = value else {
+                continue;
+            };
+            let kv = (key, value);
+            if !predicate(&kv) {
+                rejected = true;
+                break;
             }
+            results.push(kv);
         }
-        let more = !rejected && results.len() >= row_limit;
-        (results, more)
+        let more = !rejected && rows_read >= row_limit;
+        (results, more, last_key)
     }
 
     pub fn new<P: AsRef<Path>>(path: P) -> Self {

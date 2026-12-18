@@ -145,9 +145,11 @@ class LedgerReader(
         // Convert to balance response
         var capacityVal = 0L
 
-        // The light client's getCellsCapacity may include spent cells
-        // We need to calculate the true balance by getting live cells only
-        logger.d(TAG, "🔍 Calculating true balance by filtering out spent cells...")
+        // The raw capacity is never the balance: it counts cells that are not plain
+        // spendable capacity (typed, with data, other locks). Sum the live plain
+        // cells instead, and subtract the spent set while the light client's
+        // spent-cell repair is pending or unknown (see spentOutpointsForRead).
+        logger.d(TAG, "🔍 Calculating true balance from live plain cells...")
 
         try {
             // ALL spent outpoints, cursor-walked (see fetchAllSpentOutpoints

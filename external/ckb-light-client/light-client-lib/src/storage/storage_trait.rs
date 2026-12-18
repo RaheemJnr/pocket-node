@@ -252,6 +252,13 @@ pub trait LightClientStorage: StorageBackend {
                         .concat(),
                     );
                     batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
+                    super::consumed_repair::stage_done_for_fresh_script(
+                        self,
+                        &mut batch,
+                        &ss.script,
+                        &ss.script_type,
+                        &dormant_coverage_key(&key[key_prefix.len()..]),
+                    );
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -314,6 +321,13 @@ pub trait LightClientStorage: StorageBackend {
                         .concat(),
                     );
                     batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
+                    super::consumed_repair::stage_done_for_fresh_script(
+                        self,
+                        &mut batch,
+                        &ss.script,
+                        &ss.script_type,
+                        &dormant_coverage_key(&key[key_prefix.len()..]),
+                    );
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),

@@ -27,6 +27,9 @@ import kotlin.coroutines.CoroutineContext
  * Repair only goes pending to done, so a done answer is cached for the process
  * and costs no native call afterwards. A pending or unknown answer is never
  * cached, so the next read asks again.
+ *
+ * [json] must ignore unknown keys: `get_scripts` carries fields this class does
+ * not read (both apps' injected Json already does).
  */
 class SpentFilterPolicy(
     private val lightClient: LightClientApi,
@@ -65,8 +68,7 @@ class SpentFilterPolicy(
     }
 
     private fun repairedFrom(raw: String, searchKey: JniSearchKey): Boolean? {
-        val lenient = Json(from = json) { ignoreUnknownKeys = true }
-        val entry = lenient.decodeFromString<List<ScriptRepair>>(raw).firstOrNull {
+        val entry = json.decodeFromString<List<ScriptRepair>>(raw).firstOrNull {
             it.scriptType == searchKey.scriptType && sameScript(it.script, searchKey.script)
         } ?: return null
         return entry.repairPending?.not()

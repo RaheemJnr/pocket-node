@@ -542,10 +542,10 @@ where
     let mut start = from_key;
     let mut exclusive = exclusive;
     loop {
-        let (rows, more) = storage.iterator_page(&start, direction, exclusive, chunk, |(key, _)| {
-            key.starts_with(prefix)
-        });
-        let next = rows.last().map(|(key, _)| key.clone());
+        let (rows, more, next) =
+            storage.iterator_page(&start, direction, exclusive, chunk, |(key, _)| {
+                key.starts_with(prefix)
+            });
         for (key, value) in rows {
             if let Step::Stop = visit(key, value)? {
                 return Ok(());
@@ -711,7 +711,8 @@ pub fn get_cells(
             block_number: block_number.into(),
             tx_index: tx_index.into(),
         });
-        Ok(Step::Continue)
+        // Stop on the row that fills the page, so no extra chunk is read.
+        Ok(if cells.len() >= limit { Step::Stop } else { Step::Continue })
     })?;
 
     let result = Pagination {
@@ -890,7 +891,7 @@ pub fn get_transactions(
             io_type,
             io_capacity: io_capacity.into(),
         }));
-        Ok(Step::Continue)
+        Ok(if txs.len() >= limit { Step::Stop } else { Step::Continue })
     })?;
 
     let result = Pagination {
@@ -1467,7 +1468,7 @@ mod tests {
         let storage = big_store(&dir);
         let prefix = [0x20u8, 0xAA];
         let mut seen = 0usize;
-        let (rows, more) = storage.iterator_page(&prefix, Direction::Forward, false, 100, |_| {
+        let (rows, more, _) = storage.iterator_page(&prefix, Direction::Forward, false, 100, |_| {
             seen += 1;
             true
         });
@@ -1493,5 +1494,256 @@ mod tests {
         assert!(!repair_pending(&storage, raw, &storage::ScriptType::Lock));
         // The marker is per script type.
         assert!(repair_pending(&storage, raw, &storage::ScriptType::Type));
+    }
+
+    // ---- adversarial paging tests ----
+    fn r655_old_page(
+        storage: &Storage,
+        prefix: &[u8],
+        direction: Direction,
+        cursor: Option<&[u8]>,
+        limit: usize,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let (from, skip) = match cursor {
+            Some(c) => (c.to_vec(), 1),
+            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), 0),
+            None => ([prefix, &[0xffu8; 100][..]].concat(), 0),
+        };
+        let items = storage.iterator_collect(IteratorMode::From(&from, direction), |(k, _)| {
+            k.starts_with(prefix)
+        });
+        let mut out = Vec::new();
+        let mut last = Vec::new();
+        for (k, _) in items.into_iter().skip(skip) {
+            if out.len() >= limit {
+                break;
+            }
+            if !keep(&k) {
+                continue;
+            }
+            last = k.clone();
+            out.push(k);
+        }
+        (out, last)
+    }
+
+    fn r655_new_page(
+        storage: &Storage,
+        prefix: &[u8],
+        direction: Direction,
+        cursor: Option<&[u8]>,
+        limit: usize,
+        keep: &dyn Fn(&[u8]) -> bool,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let (from, exclusive) = match cursor {
+            Some(c) => (c.to_vec(), true),
+            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), false),
+            None => ([prefix, &[0xffu8; 100][..]].concat(), false),
+        };
+        let mut out = Vec::new();
+        let mut last = Vec::new();
+        scan_page(storage, prefix, direction, from, exclusive, limit, |k, _| {
+            if out.len() >= limit {
+                return Ok(Step::Stop);
+            }
+            if !keep(&k) {
+                return Ok(Step::Continue);
+            }
+            last = k.clone();
+            out.push(k);
+            Ok(Step::Continue)
+        })
+        .unwrap();
+        (out, last)
+    }
+
+    /// Kotlin-style driver: stop on a short page or an empty cursor.
+    fn r655_drive(
+        page: &dyn Fn(Option<&[u8]>) -> (Vec<Vec<u8>>, Vec<u8>),
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        for _ in 0..100_000 {
+            let (rows, last) = page(cursor.as_deref());
+            let n = rows.len();
+            all.extend(rows);
+            if n == 0 || n < limit || last.is_empty() {
+                break;
+            }
+            cursor = Some(last);
+        }
+        all
+    }
+
+    fn r655_n(k: &[u8]) -> u32 {
+        u32::from_be_bytes(k[2..6].try_into().unwrap())
+    }
+
+    #[test]
+    fn r655_differential_with_skipped_rows_both_orders_many_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        let patterns: Vec<(&str, Box<dyn Fn(&[u8]) -> bool>)> = vec![
+            ("all", Box::new(|_k: &[u8]| true)),
+            ("mod3", Box::new(|k: &[u8]| r655_n(k) % 3 != 0)),
+            (
+                "runs",
+                Box::new(|k: &[u8]| {
+                    let n = r655_n(k);
+                    !(1000..1700).contains(&n) && !(9950..10000).contains(&n) && n >= 25
+                }),
+            ),
+            ("sparse", Box::new(|k: &[u8]| r655_n(k) % 997 == 0)),
+            ("none", Box::new(|_k: &[u8]| false)),
+        ];
+        for (label, keep) in &patterns {
+            for direction in [Direction::Forward, Direction::Reverse] {
+                for limit in [0usize, 1, 2, 7, 100, 101, 9_999, 10_000, 20_000] {
+                    let mut c_old: Option<Vec<u8>> = None;
+                    let mut c_new: Option<Vec<u8>> = None;
+                    for _ in 0..200 {
+                        let o = r655_old_page(&storage, &prefix, direction, c_old.as_deref(), limit, keep.as_ref());
+                        let n = r655_new_page(&storage, &prefix, direction, c_new.as_deref(), limit, keep.as_ref());
+                        assert_eq!(o, n, "{label} {direction:?} limit {limit}");
+                        if n.0.is_empty() || n.1.is_empty() {
+                            break;
+                        }
+                        c_old = Some(o.1);
+                        c_new = Some(n.1);
+                    }
+                    if limit == 0 {
+                        continue;
+                    }
+                    let all_new = r655_drive(
+                        &|c| r655_new_page(&storage, &prefix, direction, c, limit, keep.as_ref()),
+                        limit,
+                    );
+                    let mut expected: Vec<Vec<u8>> = (0u32..10_000)
+                        .map(|i| [&prefix[..], &i.to_be_bytes()].concat())
+                        .filter(|k| keep(k))
+                        .collect();
+                    if matches!(direction, Direction::Reverse) {
+                        expected.reverse();
+                    }
+                    assert_eq!(all_new, expected, "full walk {label} {direction:?} limit {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r655_deletes_between_pages_never_skip_or_duplicate() {
+        use rand::{Rng, SeedableRng};
+        for seed in 0u64..6 {
+            for direction in [Direction::Forward, Direction::Reverse] {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+                let dir = tempfile::tempdir().unwrap();
+                let storage = big_store(&dir);
+                let prefix = [0x20u8, 0xAA];
+                let keep = |k: &[u8]| r655_n(k) % 4 != 1;
+                let limit = 50;
+                let mut cursor: Option<Vec<u8>> = None;
+                let mut seen: Vec<Vec<u8>> = Vec::new();
+                let mut deleted: std::collections::HashSet<Vec<u8>> = Default::default();
+                loop {
+                    let (rows, last) =
+                        r655_new_page(&storage, &prefix, direction, cursor.as_deref(), limit, &keep);
+                    seen.extend(rows.iter().cloned());
+                    if rows.len() < limit || last.is_empty() {
+                        break;
+                    }
+                    let mut dels: Vec<Vec<u8>> = vec![last.clone()];
+                    let n = r655_n(&last);
+                    for d in 1..4u32 {
+                        let m = match direction {
+                            Direction::Forward => n.saturating_add(d),
+                            Direction::Reverse => n.saturating_sub(d),
+                        };
+                        if m < 10_000 && rng.gen_bool(0.5) {
+                            dels.push([&prefix[..], &m.to_be_bytes()].concat());
+                        }
+                    }
+                    for _ in 0..3 {
+                        let m: u32 = rng.gen_range(0..10_000);
+                        dels.push([&prefix[..], &m.to_be_bytes()].concat());
+                    }
+                    let mut batch = storage::StorageBackend::batch(&storage);
+                    for k in &dels {
+                        storage::BatchWriter::delete(&mut batch, k);
+                        deleted.insert(k.clone());
+                    }
+                    storage::BatchWriter::commit(batch).unwrap();
+                    cursor = Some(last);
+                }
+                let set: std::collections::HashSet<_> = seen.iter().cloned().collect();
+                assert_eq!(set.len(), seen.len(), "duplicate row seed {seed} {direction:?}");
+                for w in seen.windows(2) {
+                    match direction {
+                        Direction::Forward => assert!(w[0] < w[1]),
+                        Direction::Reverse => assert!(w[0] > w[1]),
+                    }
+                }
+                for i in 0u32..10_000 {
+                    let k = [&prefix[..], &i.to_be_bytes()].concat();
+                    if keep(&k) && !deleted.contains(&k) {
+                        assert!(set.contains(&k), "live kept row {i} skipped seed {seed} {direction:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r655_full_page_reads_no_extra_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        let mut visited = 0usize;
+        scan_page(&storage, &prefix, Direction::Forward, prefix.to_vec(), false, 100, |_, _| {
+            visited += 1;
+            Ok(if visited >= 100 { Step::Stop } else { Step::Continue })
+        })
+        .unwrap();
+        assert_eq!(visited, 100);
+    }
+
+    #[test]
+    fn r655_undecodable_row_does_not_truncate_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        {
+            let conn = storage.conn.lock().unwrap();
+            let k = [&prefix[..], &50u32.to_be_bytes()].concat();
+            conn.execute("UPDATE kv SET value = 'text' WHERE key = ?1", rusqlite::params![k])
+                .unwrap();
+        }
+        let keep = |_: &[u8]| true;
+        let old = r655_drive(
+            &|c| r655_old_page(&storage, &prefix, Direction::Forward, c, 100, &keep),
+            100,
+        );
+        let new = r655_drive(
+            &|c| r655_new_page(&storage, &prefix, Direction::Forward, c, 100, &keep),
+            100,
+        );
+        println!("r655: old walk {} rows, new walk {} rows", old.len(), new.len());
+        assert_eq!(old.len(), new.len(), "paged walk truncated by one undecodable row");
+    }
+
+    #[test]
+    fn r655_from_key_for_cursor_forms() {
+        let prefix = [0x20u8, 0xAA];
+        let (k, excl) = from_key_for(&prefix, Direction::Reverse, "0x");
+        assert!(k.is_empty() && excl);
+        let (k, excl) = from_key_for(&prefix, Direction::Forward, "0x20aa00000001");
+        assert_eq!(k, vec![0x20, 0xAA, 0, 0, 0, 1]);
+        assert!(excl);
+        let (k, excl) = from_key_for(&prefix, Direction::Forward, "garbage");
+        assert_eq!(k, prefix.to_vec());
+        assert!(!excl);
     }
 }
