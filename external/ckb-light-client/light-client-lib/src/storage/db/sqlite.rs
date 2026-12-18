@@ -251,6 +251,63 @@ impl StorageBackend for Storage {
         Storage::batch(self)
     }
 
+    fn try_collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        use crate::error::Error;
+        // Every failure below returns while the guard is dropped normally, so the
+        // connection mutex is never poisoned by a failed read.
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| Error::runtime("storage lock poisoned"))?;
+            let (order_clause, comparison) = match (direction, &start) {
+                (IteratorDirection::Forward, IteratorStart::From(_)) => ("ASC", ">="),
+                (IteratorDirection::Reverse, IteratorStart::From(_)) => ("DESC", "<="),
+                (IteratorDirection::Forward, IteratorStart::After(_)) => ("ASC", ">"),
+                (IteratorDirection::Reverse, IteratorStart::After(_)) => ("DESC", "<"),
+            };
+            let query = format!(
+                "SELECT key, value FROM kv WHERE key {} ? ORDER BY key {}",
+                comparison, order_clause
+            );
+            let mut stmt = conn
+                .prepare(&query)
+                .map_err(|e| Error::runtime(format!("Failed to prepare iterator: {}", e)))?;
+            let query_rows = stmt
+                .query_map(rusqlite::params![start.key()], |row| {
+                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(|e| Error::runtime(format!("Failed to query iterator: {}", e)))?;
+            let mut rows = Vec::new();
+            for row in query_rows {
+                let (key, value) =
+                    row.map_err(|e| Error::runtime(format!("Failed to read a row: {}", e)))?;
+                if !take_while_fn(&key) {
+                    break;
+                }
+                rows.push((key, value));
+            }
+            rows
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|(key, value)| {
+                filter_map_fn(&key, &value).map(|transformed_value| KVPair {
+                    key,
+                    value: transformed_value,
+                })
+            })
+            .take(limit)
+            .collect())
+    }
+
     fn collect_iterator(
         &self,
         start: IteratorStart,

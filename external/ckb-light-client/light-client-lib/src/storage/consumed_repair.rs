@@ -184,7 +184,10 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
         loop {
             let starts = prefix.clone();
             let counter = Arc::new(AtomicUsize::new(0));
-            let rows = self.collect_iterator(
+            // Fallible read: a failure must never look like the end of history.
+            // Nothing is committed for this chunk, the resume key stays, and the
+            // done marker is only written after a successful exhaustion.
+            let rows = self.try_collect_iterator(
                 start,
                 IteratorDirection::Forward,
                 // Bound the rows read per chunk: the backend stops at the first false.
@@ -193,7 +196,7 @@ pub(crate) trait ConsumedRepair: LightClientStorage {
                 }),
                 Box::new(|_, value| Some(value.to_vec())),
                 usize::MAX,
-            );
+            )?;
             let exhausted = rows.len() < chunk_rows;
             let last_key = rows.last().map(|kv| kv.key.clone());
             let hashes: HashSet<Vec<u8>> = rows

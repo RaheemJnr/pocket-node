@@ -117,7 +117,13 @@ pub trait LightClientStorage: StorageBackend {
         // the start never moves above what the script has scanned.
         if !matches!(command, SetScriptsCommand::Delete) {
             for status in scripts.iter_mut() {
-                let Some(point) = self.script_scanned_point(&status.script, &status.script_type)
+                // No cursor and no dormant record (a wallet removed before dormant
+                // records existed) but cells kept: coverage cannot be proved, so
+                // rewind to the lowest retained cell. Nothing retained: keep the
+                // request.
+                let Some(point) = self
+                    .script_scanned_point(&status.script, &status.script_type)
+                    .or_else(|| self.script_lowest_cell_block(&status.script, &status.script_type))
                 else {
                     continue;
                 };
@@ -474,6 +480,34 @@ pub trait LightClientStorage: StorageBackend {
                 1,
             )
             .is_empty()
+    }
+
+    /// The block of the lowest live-cell row the script keeps (exact script match).
+    fn script_lowest_cell_block(&self, script: &Script, kind: &ScriptType) -> Option<u64> {
+        let prefix = [
+            vec![match kind {
+                ScriptType::Lock => KeyPrefix::CellLockScript as u8,
+                ScriptType::Type => KeyPrefix::CellTypeScript as u8,
+            }],
+            super::extract_raw_data(script),
+        ]
+        .concat();
+        let row_len = prefix.len() + 16;
+        let starts = prefix.clone();
+        let prefix_len = prefix.len();
+        // Keys sort by block number right after the script, so the first exact
+        // row is the lowest.
+        self.collect_iterator(
+            IteratorStart::From(prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
+            1,
+        )
+        .first()
+        .and_then(|kv| kv.key.get(prefix_len..prefix_len + 8))
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(u64::from_be_bytes)
     }
 
     /// Unregistering a script keeps its cells, so remember how far they were

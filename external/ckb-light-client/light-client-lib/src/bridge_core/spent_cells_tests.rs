@@ -11,7 +11,7 @@ use crate::storage::{
 use crate::tests::utils::new_storage;
 use ckb_types::{
     core::{BlockBuilder, BlockView, EpochNumberWithFraction, TransactionBuilder, TransactionView},
-    packed::{CellInput, CellOutput, OutPoint, Script},
+    packed::{Byte32, CellInput, CellOutput, OutPoint, Script},
 };
 
 fn block(n: u64, tx: Option<TransactionView>) -> BlockView {
@@ -422,4 +422,120 @@ fn reorg_lowers_dormant_coverage() {
     storage.rollback_to_block(8);
     storage.update_filter_scripts(vec![status(&wallet, 30)], SetScriptsCommand::Partial);
     assert_eq!(cursor_of(&storage, &wallet), 7);
+}
+
+/// A read failure mid-repair is never taken for the end of history: the script is
+/// not marked done, the resume key stays, and storage keeps working (the failed
+/// read must not poison the connection lock). Once readable, a later run finishes.
+#[test]
+fn repair_read_error_leaves_the_script_resumable_and_storage_usable() {
+    let (storage, _dir, wallet, _other) = damaged_store("repair-read-error");
+    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
+    // An unreadable history row after the damaged ones (a NULL value fails the read).
+    let bad_key = Key::TxLockScript(&wallet, 40, 0, 0, crate::storage::CellType::Output).into_vec();
+    {
+        let conn = storage.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv VALUES (?1, NULL)",
+            rusqlite::params![bad_key.clone()],
+        )
+        .unwrap();
+    }
+    // One row per chunk: the first launch makes progress and leaves a resume key.
+    let first = storage
+        .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
+        .unwrap();
+    assert!(!first.complete);
+    let mut failed = false;
+    for _ in 0..20 {
+        if storage
+            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
+            .is_err()
+        {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed, "the unreadable row surfaces as an error");
+    // Not done, resume key kept.
+    let suffix = [wallet.as_slice(), &[0u8]].concat();
+    let done = [
+        Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec(),
+        suffix.clone(),
+    ]
+    .concat();
+    let resume = [Key::Meta("CONSUMED_REPAIR_RESUME_V1").into_vec(), suffix].concat();
+    assert!(!has(&storage, done));
+    assert!(has(&storage, resume));
+    // Init-style reads still work: the connection lock is not poisoned.
+    assert_eq!(storage.get_filter_scripts().len(), 1);
+    assert!(storage.get_transaction(&Byte32::default()).is_none());
+    // The row becomes readable: the next launches finish and repair the cell.
+    {
+        let conn = storage.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![bad_key])
+            .unwrap();
+    }
+    let mut complete = false;
+    for _ in 0..50 {
+        if storage
+            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
+            .unwrap()
+            .complete
+        {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete);
+    assert!(!has(&storage, stale));
+}
+
+/// A wallet removed before dormant records existed keeps cells but has neither a
+/// cursor nor a dormant record. A cell created at 10 and spent at 20 while the
+/// wallet was absent must be gone after a re-import at 50: the start is rewound
+/// to the lowest retained cell, so block 20 is scanned.
+#[test]
+fn reimport_without_a_coverage_record_rewinds_to_the_lowest_retained_cell() {
+    let (storage, _dir) = new_storage("spent-no-record");
+    let wallet = lock(1);
+    let stranger = lock(3);
+    scoped_wallet_with_cell(&storage, &wallet);
+    let cell = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
+    // Removed by an older build: no dormant record is kept.
+    storage.update_filter_scripts(vec![status(&wallet, 10)], SetScriptsCommand::Delete);
+    let suffix = [wallet.as_slice(), &[0u8]].concat();
+    StorageBackend::delete(
+        &storage,
+        &[Key::Meta("HISTORY_DORMANT_V1").into_vec(), suffix].concat(),
+    )
+    .unwrap();
+    assert!(has(&storage, cell.clone()));
+
+    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
+    assert!(cursor_of(&storage, &wallet) <= 10, "rewound to the cell");
+
+    // The scan reaches block 20, which spent the cell while the wallet was absent.
+    let tx10 = pay(&[(&wallet, 100)]);
+    let b20 = block(20, Some(spend(&tx10, 0, &stranger)));
+    let id = ScanIdentity::registered(&storage, &wallet, ScriptType::Lock).unwrap();
+    let st = storage.scan_state(&id).unwrap().unwrap();
+    let hash: [u8; 32] = b20.hash().as_slice().try_into().unwrap();
+    let range = storage
+        .begin_scan_range(&id, st.epoch, st.settled + 1, 100, [9; 32], vec![hash])
+        .unwrap();
+    storage
+        .index_scan_range(&id, st.epoch, range.id, vec![b20.data()])
+        .unwrap();
+    assert!(!has(&storage, cell), "the spent cell is gone");
+}
+
+/// No retained cells and no record: the requested start is kept.
+#[test]
+fn no_record_and_no_cells_keeps_the_requested_start() {
+    let (storage, _dir) = new_storage("spent-no-record-no-cells");
+    let wallet = lock(1);
+    storage.init_genesis_block(BlockBuilder::default().build().data());
+    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
+    assert_eq!(cursor_of(&storage, &wallet), 50);
 }
