@@ -474,4 +474,33 @@ class BroadcastWatchdogRebroadcastTest {
         e.check() // must not throw
         assertEquals("BROADCAST", e.store.byHash.getValue("0xaa").state)
     }
+
+    @Test
+    fun aResendThatWasBlockedAcrossStopDoesNotGoOut() = runTest {
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val rb = object : TxRebroadcaster {
+            val sent = mutableListOf<String>()
+            override suspend fun connectedPeers(): Int { withContext(NonCancellable) { release.await() }; return 2 }
+            override suspend fun resend(signedTxJson: String): Result<String> { sent += signedTxJson; return Result.success("0xaa") }
+        }
+        val env = env(testScheduler, FakeRebroadcaster(), { TxFetchResult.NotFound }, row(), probe = { null })
+        val wd = BroadcastWatchdog(
+            pendingBroadcasts = env.store, statusGateway = { TxFetchResult.NotFound }, transactions = env.transactions,
+            tipSource = object : TipSource {
+                override val tipFlow: StateFlow<Long> = MutableStateFlow(0L)
+                override suspend fun fetchAndPublishTip() = 0L
+                override fun activeWalletAndNetworkOrNull() = "w1" to "TESTNET"
+            },
+            lifecycleProvider = { true }, dispatcher = StandardTestDispatcher(testScheduler), logger = NoopLogger,
+            clock = env.clock, rebroadcaster = rb, conflictProbe = { null }, inFlight = env.inFlight,
+        )
+        env.clock.advance(61_000L)
+        val pass = async { wd.checkAll(currentTip = 10L, walletId = "w1", network = "TESTNET") }
+        testScheduler.runCurrent()
+        wd.stop()
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        pass.await()
+        assertTrue(rb.sent.isEmpty(), "resent after stop")
+    }
 }
