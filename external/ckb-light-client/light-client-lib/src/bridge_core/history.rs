@@ -1354,3 +1354,7 @@ mod tests {
 #[cfg(test)]
 #[path = "history_crash_tests.rs"]
 mod crash_tests;
+
+#[cfg(test)]
+#[path = "spent_cells_tests.rs"]
+mod spent_cells_tests;

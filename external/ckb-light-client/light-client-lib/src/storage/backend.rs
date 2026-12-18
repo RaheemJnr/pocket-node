@@ -87,4 +87,24 @@ pub trait StorageBackend: Send + Sync {
         filter_map_fn: FilterMapFn,
         limit: usize,
     ) -> Vec<KVPair>;
+
+    /// Clears a poisoned connection lock after a caught panic, so storage stays
+    /// usable. No-op for backends without a lock that can poison.
+    fn clear_lock_poison(&self) {}
+
+    /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
+    /// failure instead of panicking or returning a short result, and never
+    /// panics while holding the backend's connection lock (so a failure cannot
+    /// poison it). For work that must tell "no more rows" from "read failed".
+    /// Backends without a fallible path fall back to `collect_iterator`.
+    fn try_collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take_while_fn: TakeWhileFn,
+        filter_map_fn: FilterMapFn,
+        limit: usize,
+    ) -> Result<Vec<KVPair>> {
+        Ok(self.collect_iterator(start, direction, take_while_fn, filter_map_fn, limit))
+    }
 }

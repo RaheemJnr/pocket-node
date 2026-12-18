@@ -8336,10 +8336,10 @@ index 0000000000000000000000000000000000000000..02fbd4011c922bbdfd7fbc8888949ab3
 +}
 diff --git a/light-client-lib/src/bridge_core/history.rs b/light-client-lib/src/bridge_core/history.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..26d865baf10c89752281bada430830e6c806cd49
+index 0000000000000000000000000000000000000000..36af740c2bb2e60ef2a8037ca91fdb70779d1920
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history.rs
-@@ -0,0 +1,1356 @@
+@@ -0,0 +1,1360 @@
 +//! Bounded authoritative history from a consistent SQLite read under the chain guard.
 +use super::{types::*, BridgeError};
 +use crate::{
@@ -9696,6 +9696,10 @@ index 0000000000000000000000000000000000000000..26d865baf10c89752281bada430830e6
 +#[cfg(test)]
 +#[path = "history_crash_tests.rs"]
 +mod crash_tests;
++
++#[cfg(test)]
++#[path = "spent_cells_tests.rs"]
++mod spent_cells_tests;
 diff --git a/light-client-lib/src/bridge_core/history_crash_tests.rs b/light-client-lib/src/bridge_core/history_crash_tests.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..4bec7834d4831103d82d9ad9dc7cfa63e7a2c849
@@ -10739,10 +10743,10 @@ index 0000000000000000000000000000000000000000..4bec7834d4831103d82d9ad9dc7cfa63
 +}
 diff --git a/light-client-lib/src/bridge_core/lifecycle.rs b/light-client-lib/src/bridge_core/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..944ab08fd80e0ef4ac899935ce41fa80040e1ac7
+index 0000000000000000000000000000000000000000..938eaa2ff7460c27cb73229306713e058f41d2dd
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/lifecycle.rs
-@@ -0,0 +1,979 @@
+@@ -0,0 +1,1001 @@
 +//! Lifecycle management for the platform bridges
 +//!
 +//! Implements init/start/stop/status functions that mirror light-client-bin/src/subcmds.rs.
@@ -10950,6 +10954,28 @@ index 0000000000000000000000000000000000000000..944ab08fd80e0ef4ac899935ce41fa80
 +    storage
 +        .prepare_scoped_scans()
 +        .map_err(|error| BridgeError::Storage(error.to_string()))?;
++
++    // Drop live-cell rows whose spend is already stored (see consumed_repair).
++    // It must never block init: an error or a panic is logged and the repair
++    // retries on the next launch.
++    {
++        use crate::storage::consumed_repair::ConsumedRepair;
++        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            storage.repair_consumed_cells()
++        })) {
++            Ok(Ok(stats)) => info!(
++                "Consumed-cell repair: scripts={} history_txs={} cells_removed={} complete={}",
++                stats.scripts, stats.history_txs, stats.cells_removed, stats.complete
++            ),
++            Ok(Err(error)) => warn!("Consumed-cell repair deferred: {}", error),
++            Err(_) => {
++                // A panic under the connection lock would poison it and fail the
++                // next storage read; clear it so init continues.
++                crate::storage::StorageBackend::clear_lock_poison(&storage);
++                warn!("Consumed-cell repair deferred: it panicked; storage lock poison cleared");
++            }
++        }
++    }
 +
 +    // Initialize network components
 +    info!("Initializing network state...");
@@ -13167,6 +13193,628 @@ index 0000000000000000000000000000000000000000..868bb95cba36a03fcd804a625d0cb8e9
 +            rpc_error_response(-32601, &error_msg)
 +        }
 +    }
++}
+diff --git a/light-client-lib/src/bridge_core/spent_cells_tests.rs b/light-client-lib/src/bridge_core/spent_cells_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f195864423cce
+--- /dev/null
++++ b/light-client-lib/src/bridge_core/spent_cells_tests.rs
+@@ -0,0 +1,616 @@
++//! Regression tests: the light client never serves a cell that is already spent.
++//! A and B: a historical replay for another script resurrecting a spent cell.
++//! C: a registration start above the scanned point opening an unscanned gap.
++use super::*;
++use crate::storage::consumed_repair::ConsumedRepair;
++use crate::storage::scan::{ScanIdentity, ScanStorage};
++use crate::storage::{
++    BatchWriter, HeaderWithExtension, Key, LightClientStorage, ScriptStatus, ScriptType,
++    SetScriptsCommand, StorageBackend,
++};
++use crate::tests::utils::new_storage;
++use ckb_types::{
++    core::{BlockBuilder, BlockView, EpochNumberWithFraction, TransactionBuilder, TransactionView},
++    packed::{Byte32, CellInput, CellOutput, OutPoint, Script},
++};
++
++fn block(n: u64, tx: Option<TransactionView>) -> BlockView {
++    let b = BlockBuilder::default()
++        .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
++        .number(n);
++    match tx {
++        Some(tx) => b.transaction(tx).build(),
++        None => b.build(),
++    }
++}
++
++fn lock(byte: u8) -> Script {
++    Script::new_builder().args(vec![byte].pack()).build()
++}
++
++fn pay(outputs: &[(&Script, u64)]) -> TransactionView {
++    let mut b = TransactionBuilder::default();
++    for (s, cap) in outputs {
++        b = b
++            .output(
++                CellOutput::new_builder()
++                    .capacity(*cap)
++                    .lock((*s).clone())
++                    .build(),
++            )
++            .output_data(Vec::<u8>::new().pack());
++    }
++    b.build()
++}
++
++fn spend(prev: &TransactionView, index: u32, to: &Script) -> TransactionView {
++    TransactionBuilder::default()
++        .input(
++            CellInput::new_builder()
++                .previous_output(OutPoint::new(prev.hash(), index))
++                .build(),
++        )
++        .output(
++            CellOutput::new_builder()
++                .capacity(50u64)
++                .lock(to.clone())
++                .build(),
++        )
++        .output_data(Vec::<u8>::new().pack())
++        .build()
++}
++
++fn has(storage: &crate::storage::Storage, key: Vec<u8>) -> bool {
++    StorageBackend::get(storage, key).unwrap().is_some()
++}
++
++fn status(script: &Script, block_number: u64) -> ScriptStatus {
++    ScriptStatus {
++        script: script.clone(),
++        script_type: ScriptType::Lock,
++        block_number,
++    }
++}
++
++fn cursor_of(storage: &crate::storage::Storage, script: &Script) -> u64 {
++    storage
++        .get_filter_scripts()
++        .into_iter()
++        .find(|s| s.script == *script)
++        .map(|s| s.block_number)
++        .expect("registered")
++}
++
++/// A: a second script registered below a caught-up wallet replays old blocks.
++/// The replay must not index them for the wallet, whose cursor is past them.
++#[test]
++fn replay_for_another_script_does_not_resurrect_spent_cell() {
++    let (storage, _dir) = new_storage("spent-a");
++    let (wallet, other, stranger) = (lock(1), lock(2), lock(3));
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let tx10 = pay(&[(&wallet, 100), (&other, 200)]);
++    let b10 = block(10, Some(tx10.clone()));
++    storage.filter_block(b10.data());
++    storage.filter_block(block(20, Some(spend(&tx10, 0, &stranger))).data());
++    storage.update_block_number(1000);
++    storage.update_min_filtered_block_number(1000);
++    let wallet_cell = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    assert!(!has(&storage, wallet_cell.clone()), "spent at 20");
++
++    storage.update_filter_scripts(vec![status(&other, 1)], SetScriptsCommand::Partial);
++    storage.add_matched_blocks(2, 99, vec![(b10.hash(), true)]);
++    storage.update_min_filtered_block_number(100);
++    assert!(storage.index_matched_range(2, 99, vec![b10.data()]));
++
++    assert!(
++        !has(&storage, wallet_cell),
++        "replay must not resurrect the wallet cell"
++    );
++    assert!(
++        has(&storage, Key::CellLockScript(&other, 10, 0, 1).into_vec()),
++        "the replayed script still gets its own cell"
++    );
++}
++
++/// B: the creating block lies below the wallet's start, so its spend was
++/// indexed without resolving the input. A replay must not index the creation.
++#[test]
++fn creation_replayed_after_spend_is_not_resurrected() {
++    let (storage, _dir) = new_storage("spent-b");
++    let (wallet, other) = (lock(1), lock(2));
++    storage.update_filter_scripts(vec![status(&wallet, 15)], SetScriptsCommand::All);
++    let tx10 = pay(&[(&wallet, 100), (&other, 200)]);
++    let b10 = block(10, Some(tx10.clone()));
++    storage.filter_block(block(20, Some(spend(&tx10, 0, &wallet))).data());
++    storage.filter_block(block(30, Some(pay(&[(&wallet, 300)]))).data());
++    storage.update_block_number(1000);
++    storage.update_min_filtered_block_number(1000);
++
++    storage.update_filter_scripts(vec![status(&other, 1)], SetScriptsCommand::Partial);
++    storage.add_matched_blocks(2, 99, vec![(b10.hash(), true)]);
++    storage.update_min_filtered_block_number(100);
++    assert!(storage.index_matched_range(2, 99, vec![b10.data()]));
++
++    assert!(!has(
++        &storage,
++        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
++    ));
++    assert!(
++        has(&storage, Key::CellLockScript(&wallet, 20, 0, 0).into_vec()),
++        "change kept"
++    );
++    assert!(
++        has(&storage, Key::CellLockScript(&wallet, 30, 0, 0).into_vec()),
++        "live kept"
++    );
++}
++
++/// Scoped store with a wallet cell at block 10, scanned (settled) through 10.
++fn scoped_wallet_with_cell(storage: &crate::storage::Storage, wallet: &Script) -> ScanIdentity {
++    storage.init_genesis_block(BlockBuilder::default().build().data());
++    storage.update_filter_scripts(vec![status(wallet, 1)], SetScriptsCommand::All);
++    storage.prepare_scoped_scans().unwrap();
++    let id = ScanIdentity::registered(storage, wallet, ScriptType::Lock).unwrap();
++    let st = storage.scan_state(&id).unwrap().unwrap();
++    let b10 = block(10, Some(pay(&[(wallet, 100)])));
++    let hash: [u8; 32] = b10.hash().as_slice().try_into().unwrap();
++    let range = storage
++        .begin_scan_range(&id, st.epoch, 2, 10, [9; 32], vec![hash])
++        .unwrap();
++    storage
++        .index_scan_range(&id, st.epoch, range.id, vec![b10.data()])
++        .unwrap();
++    id
++}
++
++/// C: a start above the scanned point, with cells kept, is clamped. A spend
++/// inside the skipped range can no longer hide behind a served live cell.
++#[test]
++fn forward_registration_is_clamped_to_the_settled_point() {
++    let (storage, _dir) = new_storage("spent-c");
++    let wallet = lock(1);
++    let id = scoped_wallet_with_cell(&storage, &wallet);
++    let wallet_cell = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    assert!(has(&storage, wallet_cell.clone()));
++    assert_eq!(storage.scan_state(&id).unwrap().unwrap().settled, 10);
++
++    for command in [SetScriptsCommand::All, SetScriptsCommand::Partial] {
++        storage.update_filter_scripts(vec![status(&wallet, 50)], command);
++        let id = ScanIdentity::registered(&storage, &wallet, ScriptType::Lock).unwrap();
++        let st = storage.scan_state(&id).unwrap().unwrap();
++        assert_eq!((st.floor, st.settled), (1, 10), "no gap between 10 and 50");
++        assert_eq!(cursor_of(&storage, &wallet), 10);
++        assert!(
++            has(&storage, wallet_cell.clone()),
++            "cell below the clamp is kept"
++        );
++    }
++    // The scan continues contiguously from 11.
++    let id = ScanIdentity::registered(&storage, &wallet, ScriptType::Lock).unwrap();
++    let st = storage.scan_state(&id).unwrap().unwrap();
++    assert!(storage
++        .begin_scan_range(&id, st.epoch, 11, 100, [9; 32], vec![])
++        .is_ok());
++}
++
++/// A start below the settled point still rewinds.
++#[test]
++fn backward_registration_still_rewinds() {
++    let (storage, _dir) = new_storage("spent-rewind");
++    let wallet = lock(1);
++    scoped_wallet_with_cell(&storage, &wallet);
++    storage.update_filter_scripts(vec![status(&wallet, 5)], SetScriptsCommand::Partial);
++    assert_eq!(cursor_of(&storage, &wallet), 5);
++    assert!(!has(
++        &storage,
++        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
++    ));
++}
++
++/// A script without kept cells may still start later: nothing is skipped over.
++#[test]
++fn forward_registration_without_cells_is_allowed() {
++    let (storage, _dir) = new_storage("spent-nocells");
++    let wallet = lock(1);
++    storage.init_genesis_block(BlockBuilder::default().build().data());
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    storage.prepare_scoped_scans().unwrap();
++    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
++    assert_eq!(cursor_of(&storage, &wallet), 50);
++}
++
++/// An unregistered script keeps a dormant coverage record, so registering it
++/// again cannot skip over history that was never scanned.
++#[test]
++fn dormant_script_cannot_be_reregistered_above_its_coverage() {
++    let (storage, _dir) = new_storage("spent-dormant");
++    let wallet = lock(1);
++    scoped_wallet_with_cell(&storage, &wallet);
++    storage.update_filter_scripts(vec![status(&wallet, 10)], SetScriptsCommand::Delete);
++    assert!(storage.get_filter_scripts().is_empty());
++    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::Partial);
++    assert_eq!(cursor_of(&storage, &wallet), 10);
++    assert!(has(
++        &storage,
++        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
++    ));
++    // Same through an ALL that drops the script and a later ALL that returns it.
++    storage.update_filter_scripts(vec![], SetScriptsCommand::All);
++    assert!(storage.get_filter_scripts().is_empty());
++    storage.update_filter_scripts(vec![status(&wallet, 70)], SetScriptsCommand::All);
++    assert_eq!(cursor_of(&storage, &wallet), 10);
++}
++
++/// Damaged store as written by <= 1.8.7.1: the wallet's cell row is back
++/// although its spend (change to the wallet) is in the wallet's history.
++fn damaged_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script, Script) {
++    let (storage, dir) = new_storage(name);
++    let (wallet, other) = (lock(1), lock(2));
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let tx10 = pay(&[(&wallet, 100), (&other, 200)]);
++    let b10 = block(10, Some(tx10.clone()));
++    storage.filter_block(b10.data());
++    // Spent at 20 to the wallet's own change, plus a live cell at 30.
++    storage.filter_block(block(20, Some(spend(&tx10, 0, &wallet))).data());
++    storage.filter_block(block(30, Some(pay(&[(&wallet, 300)]))).data());
++    // The old global replay: the creation is indexed again for the wallet.
++    let scripts = [(wallet.clone(), ScriptType::Lock)].into_iter().collect();
++    storage
++        .filter_block_for_scripts(b10.data(), &scripts)
++        .unwrap();
++    assert!(has(
++        &storage,
++        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
++    ));
++    (storage, dir, wallet, other)
++}
++
++#[test]
++fn repair_removes_consumed_cells_once_and_keeps_live_ones() {
++    let (storage, _dir, wallet, other) = damaged_store("repair");
++    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    let change = Key::CellLockScript(&wallet, 20, 0, 0).into_vec();
++    let live = Key::CellLockScript(&wallet, 30, 0, 0).into_vec();
++    let other_cell = Key::CellLockScript(&other, 10, 0, 1).into_vec();
++    let before_other = has(&storage, other_cell.clone());
++
++    let first = storage.repair_consumed_cells().unwrap();
++    assert_eq!((first.cells_removed, first.complete), (1, true));
++    assert!(!has(&storage, stale));
++    assert!(has(&storage, change.clone()) && has(&storage, live.clone()));
++    assert_eq!(has(&storage, other_cell), before_other);
++
++    // The per-script marker skips later runs.
++    let second = storage.repair_consumed_cells().unwrap();
++    assert_eq!(
++        (second.cells_removed, second.scripts, second.complete),
++        (0, 0, true)
++    );
++    assert!(has(&storage, change) && has(&storage, live));
++}
++
++/// A pending send's inputs live only in pending/fetched state, never in the
++/// script's history, so the repair can never touch them.
++#[test]
++fn repair_never_touches_pending_send_inputs() {
++    let (storage, _dir) = new_storage("repair-pending");
++    let (wallet, stranger) = (lock(1), lock(3));
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let tx10 = pay(&[(&wallet, 100)]);
++    storage.filter_block(block(10, Some(tx10.clone())).data());
++    // A broadcast send spending that cell, stored as a fetched transaction
++    // (no history rows), as the app's own pending send is.
++    let pending = spend(&tx10, 0, &stranger);
++    storage.add_fetched_tx(
++        &pending.data(),
++        &HeaderWithExtension {
++            header: block(40, None).header().data(),
++            extension: None,
++        },
++    );
++    assert!(storage.get_transaction(&pending.hash()).is_some());
++    let cell = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    let stats = storage.repair_consumed_cells().unwrap();
++    assert_eq!(stats.cells_removed, 0);
++    assert!(has(&storage, cell), "the pending send's input stays live");
++}
++
++/// A script registered after the first run is repaired on the launch it first
++/// appears, and only once.
++#[test]
++fn wallet_registered_later_is_repaired_once() {
++    let (storage, _dir, wallet, other) = damaged_store("repair-later");
++    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    storage.update_block_number(30);
++    storage.update_min_filtered_block_number(30);
++    // The wallet is not registered at the first launch.
++    storage.update_filter_scripts(vec![status(&other, 30)], SetScriptsCommand::All);
++    let first = storage.repair_consumed_cells().unwrap();
++    assert_eq!((first.scripts, first.complete), (1, true));
++    assert!(
++        has(&storage, stale.clone()),
++        "dormant wallet not walked yet"
++    );
++    // Switched back later: the next launch repairs it.
++    storage.update_filter_scripts(vec![status(&wallet, 30)], SetScriptsCommand::Partial);
++    let second = storage.repair_consumed_cells().unwrap();
++    assert_eq!((second.scripts, second.cells_removed), (1, 1));
++    assert!(!has(&storage, stale));
++    let third = storage.repair_consumed_cells().unwrap();
++    assert_eq!(
++        (third.scripts, third.cells_removed, third.complete),
++        (0, 0, true)
++    );
++}
++
++/// A corrupt history transaction must never panic or block init: it is skipped.
++#[test]
++fn repair_skips_a_corrupt_history_transaction() {
++    let (storage, _dir) = new_storage("repair-corrupt");
++    let wallet = lock(1);
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let t10 = pay(&[(&wallet, 100)]);
++    storage.filter_block(block(10, Some(t10.clone())).data());
++    let live = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    let mut batch = storage.batch();
++    batch.put(&Key::TxHash(&t10.hash()).into_vec(), &[0u8; 14]);
++    batch.commit().unwrap();
++    let stats = storage.repair_consumed_cells().unwrap();
++    assert_eq!((stats.cells_removed, stats.complete), (0, true));
++    assert!(has(&storage, live));
++}
++
++/// Out of budget mid-script: progress is kept, the next launch resumes, and the
++/// result matches an unbounded run.
++#[test]
++fn repair_resumes_after_running_out_of_budget() {
++    let (storage, _dir, wallet, _other) = damaged_store("repair-resume");
++    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    let mut runs = 0;
++    loop {
++        // One history row per chunk and no time: one chunk per launch.
++        let stats = storage
++            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
++            .unwrap();
++        runs += 1;
++        if stats.complete {
++            break;
++        }
++        assert!(runs < 50, "must finish");
++    }
++    assert!(runs > 1, "work was split across launches");
++    assert!(!has(&storage, stale));
++    assert!(has(
++        &storage,
++        Key::CellLockScript(&wallet, 20, 0, 0).into_vec()
++    ));
++    assert!(has(
++        &storage,
++        Key::CellLockScript(&wallet, 30, 0, 0).into_vec()
++    ));
++}
++
++/// A longer script that shares this script's raw prefix does not count as
++/// "keeps cell rows": the script has none.
++#[test]
++fn cell_rows_check_is_exact_not_a_prefix() {
++    let (storage, _dir) = new_storage("spent-exact");
++    let wallet = lock(1);
++    let longer = Script::new_builder().args(vec![1u8, 2u8].pack()).build();
++    storage.init_genesis_block(BlockBuilder::default().build().data());
++    storage.update_filter_scripts(
++        vec![status(&wallet, 1), status(&longer, 1)],
++        SetScriptsCommand::All,
++    );
++    storage.filter_block(block(10, Some(pay(&[(&longer, 100)]))).data());
++    assert!(has(
++        &storage,
++        Key::CellLockScript(&longer, 10, 0, 0).into_vec()
++    ));
++    assert!(!storage.script_has_cell_rows(&wallet, &ScriptType::Lock));
++    assert!(storage.script_has_cell_rows(&longer, &ScriptType::Lock));
++}
++
++/// A reorg lowers a dormant script's coverage, so re-registering it rewinds
++/// over the fork instead of resuming above it.
++#[test]
++fn reorg_lowers_dormant_coverage() {
++    let (storage, _dir) = new_storage("spent-dormant-reorg");
++    let wallet = lock(1);
++    scoped_wallet_with_cell(&storage, &wallet);
++    storage.update_filter_scripts(vec![status(&wallet, 10)], SetScriptsCommand::Delete);
++    storage.rollback_to_block(8);
++    storage.update_filter_scripts(vec![status(&wallet, 30)], SetScriptsCommand::Partial);
++    assert_eq!(cursor_of(&storage, &wallet), 7);
++}
++
++/// A read failure mid-repair is never taken for the end of history: the script is
++/// not marked done, the resume key stays, and storage keeps working (the failed
++/// read must not poison the connection lock). Once readable, a later run finishes.
++#[test]
++fn repair_read_error_leaves_the_script_resumable_and_storage_usable() {
++    let (storage, _dir, wallet, _other) = damaged_store("repair-read-error");
++    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    // An unreadable history row after the damaged ones (a NULL value fails the read).
++    let bad_key = Key::TxLockScript(&wallet, 40, 0, 0, crate::storage::CellType::Output).into_vec();
++    {
++        let conn = storage.conn.lock().unwrap();
++        conn.execute(
++            "INSERT INTO kv VALUES (?1, NULL)",
++            rusqlite::params![bad_key.clone()],
++        )
++        .unwrap();
++    }
++    // One row per chunk: the first launch makes progress and leaves a resume key.
++    let first = storage
++        .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
++        .unwrap();
++    assert!(!first.complete);
++    let mut failed = false;
++    for _ in 0..20 {
++        let stats = storage
++            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
++            .unwrap();
++        if stats.failed_scripts > 0 {
++            failed = true;
++            break;
++        }
++    }
++    assert!(failed, "the unreadable row is reported as a failed script");
++    // Not done, resume key kept.
++    let suffix = [wallet.as_slice(), &[0u8]].concat();
++    let done = [
++        Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec(),
++        suffix.clone(),
++    ]
++    .concat();
++    let resume = [Key::Meta("CONSUMED_REPAIR_RESUME_V1").into_vec(), suffix].concat();
++    assert!(!has(&storage, done));
++    assert!(has(&storage, resume));
++    // Init-style reads still work: the connection lock is not poisoned.
++    assert_eq!(storage.get_filter_scripts().len(), 1);
++    assert!(storage.get_transaction(&Byte32::default()).is_none());
++    // The row becomes readable: the next launches finish and repair the cell.
++    {
++        let conn = storage.conn.lock().unwrap();
++        conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![bad_key])
++            .unwrap();
++    }
++    let mut complete = false;
++    for _ in 0..50 {
++        if storage
++            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
++            .unwrap()
++            .complete
++        {
++            complete = true;
++            break;
++        }
++    }
++    assert!(complete);
++    assert!(!has(&storage, stale));
++}
++
++/// A wallet removed before dormant records existed keeps cells but has neither a
++/// cursor nor a dormant record. A cell created at 10 and spent at 20 while the
++/// wallet was absent must be gone after a re-import at 50: the start is rewound
++/// to the lowest retained cell, so block 20 is scanned.
++#[test]
++fn reimport_without_a_coverage_record_rewinds_to_the_lowest_retained_cell() {
++    let (storage, _dir) = new_storage("spent-no-record");
++    let wallet = lock(1);
++    let stranger = lock(3);
++    scoped_wallet_with_cell(&storage, &wallet);
++    let cell = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
++    // Removed by an older build: no dormant record is kept.
++    storage.update_filter_scripts(vec![status(&wallet, 10)], SetScriptsCommand::Delete);
++    let suffix = [wallet.as_slice(), &[0u8]].concat();
++    StorageBackend::delete(
++        &storage,
++        &[Key::Meta("HISTORY_DORMANT_V1").into_vec(), suffix].concat(),
++    )
++    .unwrap();
++    assert!(has(&storage, cell.clone()));
++
++    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
++    assert!(cursor_of(&storage, &wallet) <= 10, "rewound to the cell");
++
++    // The scan reaches block 20, which spent the cell while the wallet was absent.
++    let tx10 = pay(&[(&wallet, 100)]);
++    let b20 = block(20, Some(spend(&tx10, 0, &stranger)));
++    let id = ScanIdentity::registered(&storage, &wallet, ScriptType::Lock).unwrap();
++    let st = storage.scan_state(&id).unwrap().unwrap();
++    let hash: [u8; 32] = b20.hash().as_slice().try_into().unwrap();
++    let range = storage
++        .begin_scan_range(&id, st.epoch, st.settled + 1, 100, [9; 32], vec![hash])
++        .unwrap();
++    storage
++        .index_scan_range(&id, st.epoch, range.id, vec![b20.data()])
++        .unwrap();
++    assert!(!has(&storage, cell), "the spent cell is gone");
++}
++
++/// No retained cells and no record: the requested start is kept.
++#[test]
++fn no_record_and_no_cells_keeps_the_requested_start() {
++    let (storage, _dir) = new_storage("spent-no-record-no-cells");
++    let wallet = lock(1);
++    storage.init_genesis_block(BlockBuilder::default().build().data());
++    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
++    assert_eq!(cursor_of(&storage, &wallet), 50);
++}
++
++/// A read failure in one script's history must not stop the others: script A has
++/// an unreadable row, script B has a stale spent cell. One run repairs B and
++/// leaves A not done and resumable.
++#[test]
++fn repair_read_failure_is_isolated_to_its_script() {
++    let (storage, _dir) = new_storage("repair-isolated");
++    let (a, b, stranger) = (lock(1), lock(4), lock(3));
++    storage.update_filter_scripts(vec![status(&a, 1), status(&b, 1)], SetScriptsCommand::All);
++    // A: two readable history rows, then an unreadable one.
++    storage.filter_block(block(10, Some(pay(&[(&a, 100)]))).data());
++    storage.filter_block(block(20, Some(pay(&[(&a, 50)]))).data());
++    let bad_key = Key::TxLockScript(&a, 40, 0, 0, crate::storage::CellType::Output).into_vec();
++    {
++        let conn = storage.conn.lock().unwrap();
++        conn.execute(
++            "INSERT INTO kv VALUES (?1, NULL)",
++            rusqlite::params![bad_key],
++        )
++        .unwrap();
++    }
++    // B: created at 10, spent at 20, creation replayed (legacy damage).
++    let tx10 = pay(&[(&b, 100)]);
++    let b10 = block(10, Some(tx10.clone()));
++    storage.filter_block(b10.data());
++    storage.filter_block(block(20, Some(spend(&tx10, 0, &stranger))).data());
++    let only_b = [(b.clone(), ScriptType::Lock)].into_iter().collect();
++    storage
++        .filter_block_for_scripts(b10.data(), &only_b)
++        .unwrap();
++    let stale = Key::CellLockScript(&b, 10, 0, 0).into_vec();
++    assert!(has(&storage, stale.clone()));
++
++    let stats = storage
++        .repair_consumed_cells_bounded(std::time::Duration::from_secs(30), 1)
++        .unwrap();
++    assert_eq!((stats.failed_scripts, stats.complete), (1, false));
++    assert!(!has(&storage, stale), "B was repaired despite A failing");
++
++    let marker = |name: &str, script: &Script| {
++        has(
++            &storage,
++            [
++                Key::Meta(name).into_vec(),
++                script.as_slice().to_vec(),
++                vec![0],
++            ]
++            .concat(),
++        )
++    };
++    assert!(!marker("CONSUMED_REPAIR_SCRIPT_V1", &a), "A is not done");
++    assert!(
++        marker("CONSUMED_REPAIR_RESUME_V1", &a),
++        "A keeps its resume key"
++    );
++    assert!(marker("CONSUMED_REPAIR_SCRIPT_V1", &b), "B is done");
++}
++
++/// A panic under the connection lock poisons it. Clearing the poison after a
++/// caught panic keeps storage usable, so init can continue.
++#[test]
++fn clearing_lock_poison_after_a_caught_panic_keeps_storage_usable() {
++    let (storage, _dir) = new_storage("spent-poison");
++    let wallet = lock(1);
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let _guard = storage.conn.lock().unwrap();
++        panic!("simulated failure under the storage lock");
++    }));
++    assert!(caught.is_err());
++    assert!(storage.conn.is_poisoned());
++    StorageBackend::clear_lock_poison(&storage);
++    assert!(!storage.conn.is_poisoned());
++    assert_eq!(storage.get_filter_scripts().len(), 1);
 +}
 diff --git a/light-client-lib/src/bridge_core/store_version.rs b/light-client-lib/src/bridge_core/store_version.rs
 new file mode 100644
@@ -20792,7 +21440,7 @@ index 4f9fbd4e8af82bd00b76a38413f0aaecfa72d0ff..4695df0ea70c71d8a79c8e42b909e998
  pub enum CellType {
      Input,
 diff --git a/light-client-lib/src/storage/backend.rs b/light-client-lib/src/storage/backend.rs
-index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..15b6fb3018b9d934f9d7c79e4e422bf063321238 100644
+index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c88d63f34d 100644
 --- a/light-client-lib/src/storage/backend.rs
 +++ b/light-client-lib/src/storage/backend.rs
 @@ -22,6 +22,13 @@ pub trait BatchWriter {
@@ -20809,6 +21457,324 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..15b6fb3018b9d934f9d7c79e4e422bf0
      /// Add a delete operation to the batch
      fn delete(&mut self, key: &[u8]);
  
+@@ -80,4 +87,24 @@ pub trait StorageBackend: Send + Sync {
+         filter_map_fn: FilterMapFn,
+         limit: usize,
+     ) -> Vec<KVPair>;
++
++    /// Clears a poisoned connection lock after a caught panic, so storage stays
++    /// usable. No-op for backends without a lock that can poison.
++    fn clear_lock_poison(&self) {}
++
++    /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
++    /// failure instead of panicking or returning a short result, and never
++    /// panics while holding the backend's connection lock (so a failure cannot
++    /// poison it). For work that must tell "no more rows" from "read failed".
++    /// Backends without a fallible path fall back to `collect_iterator`.
++    fn try_collect_iterator(
++        &self,
++        start: IteratorStart,
++        direction: IteratorDirection,
++        take_while_fn: TakeWhileFn,
++        filter_map_fn: FilterMapFn,
++        limit: usize,
++    ) -> Result<Vec<KVPair>> {
++        Ok(self.collect_iterator(start, direction, take_while_fn, filter_map_fn, limit))
++    }
+ }
+diff --git a/light-client-lib/src/storage/consumed_repair.rs b/light-client-lib/src/storage/consumed_repair.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a04a46938c84320ce3e9b3941e2f238c777e79b
+--- /dev/null
++++ b/light-client-lib/src/storage/consumed_repair.rs
+@@ -0,0 +1,287 @@
++//! One-off repair of live-cell rows whose spend is already stored.
++//!
++//! Stores written by the legacy all-scripts lane (<= 1.8.7.1) could re-insert a
++//! cell whose spend was indexed earlier (a replay for another script, or a
++//! creation indexed after its spend). The consuming transaction is still in the
++//! script's own history, which is the independent proof: history rows are only
++//! written by block indexing and removed by rollback, so a history transaction
++//! is on the indexed chain and every outpoint it consumes is spent.
++//!
++//! Pending sends and fetched transactions add no history rows, so they can never
++//! delete anything here. The markers only skip work; deleting an absent key is a
++//! no-op, so a partial or repeated run is safe.
++//!
++//! Every launch checks each registered script's own marker (one read), so a
++//! wallet registered later is repaired the launch it first appears. Work is
++//! bounded per launch by a wall-clock budget checked per chunk; deletes commit
++//! per chunk together with a resume key, and a script that runs out of budget
++//! continues next launch. Reads never panic: unreadable transactions are skipped.
++use super::{
++    BatchWriter, IteratorDirection, IteratorStart, Key, KeyPrefix, LightClientStorage,
++    ScriptStatus, ScriptType,
++};
++use crate::error::Result;
++use ckb_types::{
++    core::BlockNumber,
++    packed::{Byte32, Transaction},
++    prelude::*,
++};
++use std::{
++    collections::HashSet,
++    sync::{
++        atomic::{AtomicUsize, Ordering},
++        Arc,
++    },
++    time::Duration,
++};
++
++const REPAIR_SCRIPT_DONE: &str = "CONSUMED_REPAIR_SCRIPT_V1";
++const REPAIR_SCRIPT_RESUME: &str = "CONSUMED_REPAIR_RESUME_V1";
++/// History rows read per chunk (one commit per chunk).
++const CHUNK_ROWS: usize = 2_000;
++/// Wall-clock budget per launch.
++const LAUNCH_BUDGET: Duration = Duration::from_secs(2);
++
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct ConsumedRepairStats {
++    /// Scripts finished this run.
++    pub scripts: usize,
++    pub history_txs: usize,
++    pub cells_removed: usize,
++    /// Scripts whose history read failed this run. Each keeps its resume key,
++    /// is not marked done, and is retried next launch.
++    pub failed_scripts: usize,
++    /// Every registered script is done.
++    pub complete: bool,
++}
++
++/// Wall-clock budget; on wasm there is no clock and only the chunking bounds work.
++pub(crate) struct Budget {
++    #[cfg(not(target_arch = "wasm32"))]
++    deadline: std::time::Instant,
++}
++
++impl Budget {
++    fn new(_limit: Duration) -> Self {
++        Self {
++            #[cfg(not(target_arch = "wasm32"))]
++            deadline: std::time::Instant::now() + _limit,
++        }
++    }
++
++    fn exhausted(&self) -> bool {
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            std::time::Instant::now() >= self.deadline
++        }
++        #[cfg(target_arch = "wasm32")]
++        {
++            false
++        }
++    }
++}
++
++pub(crate) trait ConsumedRepair: LightClientStorage {
++    fn repair_consumed_cells(&self) -> Result<ConsumedRepairStats> {
++        self.repair_consumed_cells_bounded(LAUNCH_BUDGET, CHUNK_ROWS)
++    }
++
++    fn repair_consumed_cells_bounded(
++        &self,
++        limit: Duration,
++        chunk_rows: usize,
++    ) -> Result<ConsumedRepairStats> {
++        // A zero chunk would never read a row, so it could never finish.
++        let chunk_rows = chunk_rows.max(1);
++        let budget = Budget::new(limit);
++        let mut stats = ConsumedRepairStats {
++            complete: true,
++            ..Default::default()
++        };
++        for status in self.get_filter_scripts() {
++            let suffix = [
++                status.script.as_slice(),
++                match status.script_type {
++                    ScriptType::Lock => &[0],
++                    ScriptType::Type => &[1],
++                },
++            ]
++            .concat();
++            let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix.clone()].concat();
++            if self.get(done_key.clone())?.is_some() {
++                continue;
++            }
++            let resume_key = [Key::Meta(REPAIR_SCRIPT_RESUME).into_vec(), suffix].concat();
++            // At least one chunk per launch, so a tiny budget still progresses.
++            let progressed = stats.scripts > 0 || stats.history_txs > 0 || stats.failed_scripts > 0;
++            if progressed && budget.exhausted() {
++                stats.complete = false;
++                break;
++            }
++            // A read failure is isolated to its script: later scripts still run.
++            match self.repair_script_consumed_cells(
++                &status,
++                &done_key,
++                &resume_key,
++                chunk_rows,
++                &budget,
++                &mut stats,
++            ) {
++                Ok(true) => stats.scripts += 1,
++                Ok(false) => {
++                    stats.complete = false;
++                    break;
++                }
++                Err(_) => {
++                    stats.failed_scripts += 1;
++                    stats.complete = false;
++                    log::warn!(
++                        "consumed-cell repair: a history read failed, retrying next launch (failed scripts so far: {})",
++                        stats.failed_scripts
++                    );
++                }
++            }
++        }
++        Ok(stats)
++    }
++
++    /// Reads a stored transaction without ever panicking: a truncated or
++    /// unreadable value is skipped, never fatal to startup.
++    fn read_transaction_lenient(
++        &self,
++        hash: &Byte32,
++    ) -> Result<Option<(BlockNumber, u32, Transaction)>> {
++        let Some(value) = self.get(Key::TxHash(hash).into_vec())? else {
++            return Ok(None);
++        };
++        let (Some(block), Some(index), Some(body)) = (
++            value.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()),
++            value.get(8..12).and_then(|b| <[u8; 4]>::try_from(b).ok()),
++            value.get(12..),
++        ) else {
++            return Ok(None);
++        };
++        Ok(Transaction::from_slice(body).ok().map(|tx| {
++            (
++                BlockNumber::from_be_bytes(block),
++                u32::from_be_bytes(index),
++                tx,
++            )
++        }))
++    }
++
++    /// Walks the script's history in chunks. Returns true once the whole history
++    /// has been read and the done marker written; false if the budget ran out
++    /// (the resume key keeps the progress).
++    fn repair_script_consumed_cells(
++        &self,
++        status: &ScriptStatus,
++        done_key: &[u8],
++        resume_key: &[u8],
++        chunk_rows: usize,
++        budget: &Budget,
++        stats: &mut ConsumedRepairStats,
++    ) -> Result<bool> {
++        let (history_prefix, cell_kind) = match status.script_type {
++            ScriptType::Lock => (KeyPrefix::TxLockScript, KeyPrefix::CellLockScript),
++            ScriptType::Type => (KeyPrefix::TxTypeScript, KeyPrefix::CellTypeScript),
++        };
++        let prefix = [
++            vec![history_prefix as u8],
++            super::extract_raw_data(&status.script),
++        ]
++        .concat();
++        // height(8) + tx index(4) + cell index(4) + cell type(1)
++        let row_len = prefix.len() + 17;
++        let mut start = match self.get(resume_key.to_vec())? {
++            Some(last) => IteratorStart::After(last),
++            None => IteratorStart::From(prefix.clone()),
++        };
++        loop {
++            let starts = prefix.clone();
++            let counter = Arc::new(AtomicUsize::new(0));
++            // Fallible read: a failure must never look like the end of history.
++            // Nothing is committed for this chunk, the resume key stays, and the
++            // done marker is only written after a successful exhaustion.
++            let rows = self.try_collect_iterator(
++                start,
++                IteratorDirection::Forward,
++                // Bound the rows read per chunk: the backend stops at the first false.
++                Box::new(move |key| {
++                    key.starts_with(&starts) && counter.fetch_add(1, Ordering::Relaxed) < chunk_rows
++                }),
++                Box::new(|_, value| Some(value.to_vec())),
++                usize::MAX,
++            )?;
++            let exhausted = rows.len() < chunk_rows;
++            let last_key = rows.last().map(|kv| kv.key.clone());
++            let hashes: HashSet<Vec<u8>> = rows
++                .into_iter()
++                // Longer neighbouring scripts share the raw prefix: skip their rows.
++                .filter(|kv| kv.key.len() == row_len)
++                .map(|kv| kv.value)
++                .collect();
++            let mut batch = self.batch();
++            let mut removed = 0;
++            for hash in &hashes {
++                let Ok(hash) = Byte32::from_slice(hash) else {
++                    continue;
++                };
++                let Some((_, _, tx)) = self.read_transaction_lenient(&hash)? else {
++                    continue;
++                };
++                for input in tx.raw().inputs() {
++                    let previous = input.previous_output();
++                    let index: u32 = previous.index().unpack();
++                    let Some((block, tx_index, previous_tx)) =
++                        self.read_transaction_lenient(&previous.tx_hash())?
++                    else {
++                        continue;
++                    };
++                    let Some(output) = previous_tx.raw().outputs().get(index as usize) else {
++                        continue;
++                    };
++                    let owned = match status.script_type {
++                        ScriptType::Lock => output.lock() == status.script,
++                        ScriptType::Type => {
++                            output.type_().to_opt().as_ref() == Some(&status.script)
++                        }
++                    };
++                    if !owned {
++                        continue;
++                    }
++                    let key = match cell_kind {
++                        KeyPrefix::CellLockScript => {
++                            Key::CellLockScript(&status.script, block, tx_index, index)
++                        }
++                        _ => Key::CellTypeScript(&status.script, block, tx_index, index),
++                    }
++                    .into_vec();
++                    if self.get(key.clone())?.is_some() {
++                        batch.delete(&key);
++                        removed += 1;
++                    }
++                }
++            }
++            if exhausted {
++                batch.put(done_key, &[1]);
++                batch.delete(resume_key);
++                batch.commit()?;
++                stats.cells_removed += removed;
++                stats.history_txs += hashes.len();
++                return Ok(true);
++            }
++            let last_key = last_key.expect("a full chunk has rows");
++            batch.put(resume_key, &last_key);
++            batch.commit()?;
++            stats.cells_removed += removed;
++            stats.history_txs += hashes.len();
++            if budget.exhausted() {
++                return Ok(false);
++            }
++            start = IteratorStart::After(last_key);
++        }
++    }
++}
++
++impl<S: LightClientStorage + ?Sized> ConsumedRepair for S {}
 diff --git a/light-client-lib/src/storage/db/mod.rs b/light-client-lib/src/storage/db/mod.rs
 index 38c18a5dd9258f9140dd9018db640dc2d4b88a56..8b477fffae8c905a0db8f10005e542af5189b811 100644
 --- a/light-client-lib/src/storage/db/mod.rs
@@ -20836,7 +21802,7 @@ index 38c18a5dd9258f9140dd9018db640dc2d4b88a56..8b477fffae8c905a0db8f10005e542af
  mod browser;
  #[cfg(target_arch = "wasm32")]
 diff --git a/light-client-lib/src/storage/db/sqlite.rs b/light-client-lib/src/storage/db/sqlite.rs
-index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8c2844002851013971a70499dba28173d62ca5f0 100644
+index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e302c46bee 100644
 --- a/light-client-lib/src/storage/db/sqlite.rs
 +++ b/light-client-lib/src/storage/db/sqlite.rs
 @@ -16,7 +16,7 @@ use ckb_types::{
@@ -21034,7 +22000,75 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8c2844002851013971a70499dba28173
              .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
          Ok(())
      }
-@@ -201,13 +266,15 @@ impl StorageBackend for Storage {
+@@ -186,6 +251,67 @@ impl StorageBackend for Storage {
+         Storage::batch(self)
+     }
+ 
++    fn clear_lock_poison(&self) {
++        self.conn.clear_poison();
++    }
++
++    fn try_collect_iterator(
++        &self,
++        start: IteratorStart,
++        direction: IteratorDirection,
++        take_while_fn: TakeWhileFn,
++        filter_map_fn: FilterMapFn,
++        limit: usize,
++    ) -> Result<Vec<KVPair>> {
++        use crate::error::Error;
++        // Every failure below returns while the guard is dropped normally, so the
++        // connection mutex is never poisoned by a failed read.
++        let rows: Vec<(Vec<u8>, Vec<u8>)> = {
++            let conn = self
++                .conn
++                .lock()
++                .map_err(|_| Error::runtime("storage lock poisoned"))?;
++            let (order_clause, comparison) = match (direction, &start) {
++                (IteratorDirection::Forward, IteratorStart::From(_)) => ("ASC", ">="),
++                (IteratorDirection::Reverse, IteratorStart::From(_)) => ("DESC", "<="),
++                (IteratorDirection::Forward, IteratorStart::After(_)) => ("ASC", ">"),
++                (IteratorDirection::Reverse, IteratorStart::After(_)) => ("DESC", "<"),
++            };
++            let query = format!(
++                "SELECT key, value FROM kv WHERE key {} ? ORDER BY key {}",
++                comparison, order_clause
++            );
++            let mut stmt = conn
++                .prepare(&query)
++                .map_err(|e| Error::runtime(format!("Failed to prepare iterator: {}", e)))?;
++            let query_rows = stmt
++                .query_map(rusqlite::params![start.key()], |row| {
++                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
++                })
++                .map_err(|e| Error::runtime(format!("Failed to query iterator: {}", e)))?;
++            let mut rows = Vec::new();
++            for row in query_rows {
++                let (key, value) =
++                    row.map_err(|e| Error::runtime(format!("Failed to read a row: {}", e)))?;
++                if !take_while_fn(&key) {
++                    break;
++                }
++                rows.push((key, value));
++            }
++            rows
++        };
++        Ok(rows
++            .into_iter()
++            .filter_map(|(key, value)| {
++                filter_map_fn(&key, &value).map(|transformed_value| KVPair {
++                    key,
++                    value: transformed_value,
++                })
++            })
++            .take(limit)
++            .collect())
++    }
++
+     fn collect_iterator(
+         &self,
+         start: IteratorStart,
+@@ -201,13 +327,15 @@ impl StorageBackend for Storage {
          let rows: Vec<(Vec<u8>, Vec<u8>)> = {
              let conn = self.conn.lock().unwrap();
  
@@ -21054,7 +22088,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8c2844002851013971a70499dba28173
                  comparison, order_clause
              );
  
-@@ -222,10 +289,8 @@ impl StorageBackend for Storage {
+@@ -222,10 +350,8 @@ impl StorageBackend for Storage {
  
              // Collect rows that pass the take_while condition.
              // We need to eagerly collect because the lock must be released before filter_map_fn runs.
@@ -21065,7 +22099,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8c2844002851013971a70499dba28173
                  .take_while(|(key, _)| take_while_fn(key))
                  .collect()
          };
-@@ -295,3 +360,107 @@ impl CellProvider for Storage {
+@@ -295,3 +421,107 @@ impl CellProvider for Storage {
          CellStatus::Unknown
      }
  }
@@ -21174,20 +22208,21 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8c2844002851013971a70499dba28173
 +    }
 +}
 diff --git a/light-client-lib/src/storage/mod.rs b/light-client-lib/src/storage/mod.rs
-index 5ef7fb0d8277467881bd491790401c530b8789b1..725ee4b90bc140717cda75c997867205049f6982 100644
+index 5ef7fb0d8277467881bd491790401c530b8789b1..ace1047ffb82c23f025595151c319ff252bd4a8b 100644
 --- a/light-client-lib/src/storage/mod.rs
 +++ b/light-client-lib/src/storage/mod.rs
-@@ -17,6 +17,9 @@ use ckb_types::{
+@@ -17,6 +17,10 @@ use ckb_types::{
  
  mod backend;
  mod db;
 +#[cfg(not(target_arch = "wasm32"))]
 +pub use db::{Direction, IteratorMode};
++pub(crate) mod consumed_repair;
 +pub(crate) mod scan;
  mod storage_trait;
  
  // Re-export storage backend trait (low-level KV operations)
-@@ -96,7 +99,7 @@ pub enum SetScriptsCommand {
+@@ -96,7 +100,7 @@ pub enum SetScriptsCommand {
      Delete,
  }
  
@@ -21196,7 +22231,7 @@ index 5ef7fb0d8277467881bd491790401c530b8789b1..725ee4b90bc140717cda75c997867205
  pub enum ScriptType {
      Lock,
      Type,
-@@ -154,6 +157,10 @@ impl StorageWithChainData {
+@@ -154,6 +158,10 @@ impl StorageWithChainData {
          &self.peers
      }
  
@@ -21954,7 +22989,7 @@ index 0000000000000000000000000000000000000000..3f4f4e6c3263b6d462907fa6374fbe86
 +
 +impl<S: LightClientStorage + ?Sized> ScanStorage for S {}
 diff --git a/light-client-lib/src/storage/storage_trait.rs b/light-client-lib/src/storage/storage_trait.rs
-index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa8119689a2f98e0 100644
+index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a85edd750 100644
 --- a/light-client-lib/src/storage/storage_trait.rs
 +++ b/light-client-lib/src/storage/storage_trait.rs
 @@ -3,6 +3,7 @@
@@ -21965,7 +23000,20 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
  use std::collections::{HashMap, HashSet};
  
  use super::{
-@@ -81,12 +82,56 @@ pub trait LightClientStorage: StorageBackend {
+@@ -22,6 +23,12 @@ use ckb_types::{
+     U256,
+ };
+ 
++/// Kept when a script is unregistered while its cells remain: the block those
++/// cells were scanned through.
++fn dormant_coverage_key(suffix: &[u8]) -> Vec<u8> {
++    [Key::Meta("HISTORY_DORMANT_V1").into_vec(), suffix.to_vec()].concat()
++}
++
+ /// High-level storage trait that provides business logic
+ ///
+ /// This trait extends `StorageBackend` with higher-level operations.
+@@ -81,12 +88,85 @@ pub trait LightClientStorage: StorageBackend {
  
      /// Update filter scripts
      fn update_filter_scripts(&self, scripts: Vec<ScriptStatus>, command: SetScriptsCommand) {
@@ -21990,7 +23038,36 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +                effective.push(status);
 +            }
 +        }
-+        let scripts = effective;
++        let mut scripts = effective;
++        // A start above what a script has really scanned would open an unscanned
++        // gap over the cells it already keeps: a spend inside the gap is never
++        // seen and the cell is served as live. Clamp it to the scanned point.
++        // A balance the user had is never hidden to honour a later start, so
++        // the start never moves above what the script has scanned.
++        if !matches!(command, SetScriptsCommand::Delete) {
++            for status in scripts.iter_mut() {
++                // No cursor and no dormant record (a wallet removed before dormant
++                // records existed) but cells kept: coverage cannot be proved, so
++                // rewind to the lowest retained cell. Nothing retained: keep the
++                // request.
++                let Some(point) = self
++                    .script_scanned_point(&status.script, &status.script_type)
++                    .or_else(|| self.script_lowest_cell_block(&status.script, &status.script_type))
++                else {
++                    continue;
++                };
++                if status.block_number > point
++                    && self.script_has_cell_rows(&status.script, &status.script_type)
++                {
++                    log::warn!(
++                        "registration start {} is above the scanned point {}; clamped",
++                        status.block_number,
++                        point
++                    );
++                    status.block_number = point;
++                }
++            }
++        }
 +        // Track the resulting set, including PARTIAL's untouched scripts and
 +        // any conservative clamp applied while rewinding each new registration.
 +        let mut resulting: HashMap<Vec<u8>, u64> = self
@@ -22022,10 +23099,11 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                  should_filter_genesis_block = scripts.iter().any(|ss| ss.block_number == 0);
  
                  // Delete all existing filter scripts
-@@ -101,10 +146,35 @@ pub trait LightClientStorage: StorageBackend {
+@@ -101,10 +181,36 @@ pub trait LightClientStorage: StorageBackend {
  
                  for kv in existing_keys {
                      batch.delete(&kv.key);
++                    self.stage_dormant_coverage(&mut batch, &kv.key[key_prefix.len()..]);
 +                    let mut registration_key = registration_prefix.clone();
 +                    registration_key.extend_from_slice(&kv.key[key_prefix.len()..]);
 +                    batch.delete(&registration_key);
@@ -22059,7 +23137,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -114,7 +184,46 @@ pub trait LightClientStorage: StorageBackend {
+@@ -114,7 +220,47 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -22094,6 +23172,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +                        ]
 +                        .concat(),
 +                    );
++                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -22106,7 +23185,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                  }
              }
              SetScriptsCommand::Partial => {
-@@ -124,7 +233,9 @@ pub trait LightClientStorage: StorageBackend {
+@@ -124,7 +270,9 @@ pub trait LightClientStorage: StorageBackend {
                  let min_script_block_number = scripts.iter().map(|ss| ss.block_number).min();
                  should_filter_genesis_block = min_script_block_number == Some(0);
  
@@ -22117,7 +23196,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -134,7 +245,46 @@ pub trait LightClientStorage: StorageBackend {
+@@ -134,7 +282,47 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -22152,6 +23231,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +                        ]
 +                        .concat(),
 +                    );
++                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -22164,11 +23244,12 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                  }
              }
              SetScriptsCommand::Delete => {
-@@ -152,19 +302,245 @@ pub trait LightClientStorage: StorageBackend {
+@@ -152,19 +340,366 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
 +                    resulting.remove(&key);
++                    self.stage_dormant_coverage(&mut batch, &key[key_prefix.len()..]);
                      batch.delete(&key);
 +                    let mut registration_key = registration_prefix.clone();
 +                    registration_key.extend_from_slice(&key[key_prefix.len()..]);
@@ -22230,7 +23311,8 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +                return;
 +            }
              let block = self.get_genesis_block();
-             self.filter_block(block);
+-            self.filter_block(block);
++            self.filter_block_unscanned(block);
 +            // Genesis filtering commits its own index batch. A crash before this
 +            // marker removal causes a safe repeat on the next recovery registration.
 +            let mut settled = self.batch();
@@ -22240,6 +23322,126 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +            settled
 +                .commit()
 +                .expect("genesis completion commit should be ok");
++        }
++    }
++
++    /// The block through which a script's indexed rows are really scanned: its
++    /// settled scan point while registered, or the dormant record kept when it
++    /// was unregistered with cells still retained. `None` if nothing is known.
++    fn script_scanned_point(&self, script: &Script, kind: &ScriptType) -> Option<u64> {
++        let suffix = [
++            script.as_slice(),
++            match kind {
++                ScriptType::Lock => &[0],
++                ScriptType::Type => &[1],
++            },
++        ]
++        .concat();
++        let cursor = StorageBackend::get(
++            self,
++            [Key::Meta(FILTER_SCRIPTS_KEY).into_vec(), suffix.clone()].concat(),
++        )
++        .ok()
++        .flatten();
++        let Some(cursor) = cursor else {
++            let dormant = StorageBackend::get(self, dormant_coverage_key(&suffix))
++                .ok()
++                .flatten()?;
++            return Some(u64::from_be_bytes(dormant.as_slice().try_into().ok()?));
++        };
++        let cursor = u64::from_be_bytes(cursor.as_slice().try_into().ok()?);
++        if StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
++            .ok()
++            .flatten()
++            .is_some()
++        {
++            let kind = match kind {
++                ScriptType::Lock => ScriptType::Lock,
++                ScriptType::Type => ScriptType::Type,
++            };
++            if let Some(state) = ScanIdentity::registered(self, script, kind)
++                .ok()
++                .and_then(|identity| self.scan_state(&identity).ok().flatten())
++            {
++                return Some(state.settled.min(cursor));
++            }
++        }
++        Some(cursor)
++    }
++
++    /// Whether the script still has any kept live-cell row. Exact match on the
++    /// full script: a longer script sharing the raw prefix does not count.
++    fn script_has_cell_rows(&self, script: &Script, kind: &ScriptType) -> bool {
++        let prefix = [
++            vec![match kind {
++                ScriptType::Lock => KeyPrefix::CellLockScript as u8,
++                ScriptType::Type => KeyPrefix::CellTypeScript as u8,
++            }],
++            super::extract_raw_data(script),
++        ]
++        .concat();
++        // height(8) + tx index(4) + output index(4)
++        let row_len = prefix.len() + 16;
++        let starts = prefix.clone();
++        !self
++            .collect_iterator(
++                IteratorStart::From(prefix),
++                IteratorDirection::Forward,
++                Box::new(move |key| key.starts_with(&starts)),
++                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
++                1,
++            )
++            .is_empty()
++    }
++
++    /// The block of the lowest live-cell row the script keeps (exact script match).
++    fn script_lowest_cell_block(&self, script: &Script, kind: &ScriptType) -> Option<u64> {
++        let prefix = [
++            vec![match kind {
++                ScriptType::Lock => KeyPrefix::CellLockScript as u8,
++                ScriptType::Type => KeyPrefix::CellTypeScript as u8,
++            }],
++            super::extract_raw_data(script),
++        ]
++        .concat();
++        let row_len = prefix.len() + 16;
++        let starts = prefix.clone();
++        let prefix_len = prefix.len();
++        // Keys sort by block number right after the script, so the first exact
++        // row is the lowest.
++        self.collect_iterator(
++            IteratorStart::From(prefix),
++            IteratorDirection::Forward,
++            Box::new(move |key| key.starts_with(&starts)),
++            Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
++            1,
++        )
++        .first()
++        .and_then(|kv| kv.key.get(prefix_len..prefix_len + 8))
++        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
++        .map(u64::from_be_bytes)
++    }
++
++    /// Unregistering a script keeps its cells, so remember how far they were
++    /// scanned: a later registration may not start above it (see the clamp in
++    /// `update_filter_scripts`). Only written while cells are retained.
++    fn stage_dormant_coverage(&self, batch: &mut Self::Batch, suffix: &[u8]) {
++        let Some((&kind, script)) = suffix.split_last() else {
++            return;
++        };
++        let (Ok(script), true) = (Script::from_slice(script), kind <= 1) else {
++            return;
++        };
++        let kind = if kind == 0 {
++            ScriptType::Lock
++        } else {
++            ScriptType::Type
++        };
++        let Some(point) = self.script_scanned_point(&script, &kind) else {
++            return;
++        };
++        if self.script_has_cell_rows(&script, &kind) {
++            batch.put(&dormant_coverage_key(suffix), &point.to_be_bytes());
 +        }
 +    }
 +
@@ -22413,7 +23615,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
          }
      }
  
-@@ -252,11 +628,148 @@ pub trait LightClientStorage: StorageBackend {
+@@ -252,11 +787,156 @@ pub trait LightClientStorage: StorageBackend {
          StorageBackend::put(self, key, value).expect("db put matched blocks should be ok");
      }
  
@@ -22498,6 +23700,14 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +    ) -> bool {
 +        // A delayed response may belong to discarded/replaced work. Validate the
 +        // entire identity before any index mutation, including durable ordering.
++        // The all-scripts lane is retired: scoped stores index matched blocks
++        // per script (`index_scan_range`) and never carry global matched work.
++        if StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
++            .expect("read scan epoch")
++            .is_some()
++        {
++            return false;
++        }
 +        let Some(earliest) = self.get_earliest_matched_blocks() else {
 +            return false;
 +        };
@@ -22537,7 +23747,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
 +        }
 +        blocks.sort_by_key(|block| Unpack::<u64>::unpack(&block.header().raw().number()));
 +        for block in blocks {
-+            self.filter_block(block);
++            self.filter_block_unscanned(block);
 +        }
 +        let mut batch = self.batch();
 +        for status in self
@@ -22564,7 +23774,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
      }
  
      /// Cleanup invalid matched blocks
-@@ -477,22 +990,53 @@ pub trait LightClientStorage: StorageBackend {
+@@ -477,22 +1157,53 @@ pub trait LightClientStorage: StorageBackend {
          batch.commit().expect("batch commit should be ok");
      }
  
@@ -22632,9 +23842,35 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
      }
  
      /// Filter and store block data
-@@ -504,11 +1048,22 @@ pub trait LightClientStorage: StorageBackend {
+@@ -503,12 +1214,48 @@ pub trait LightClientStorage: StorageBackend {
+     /// - Creates new UTXO entries (cells created as outputs)
      /// - Records transaction history for matched scripts
      /// - Stores the matched transactions
++    ///
++    /// Only scripts whose scan has not passed this block are indexed. A
++    /// historical replay for a newly registered script must never recreate a
++    /// cell of a script that is already caught up (its spend would not be
++    /// replayed), and must never index a creation after its spend.
++    fn filter_block_unscanned(&self, block: Block) {
++        let number: BlockNumber = block.header().raw().number().unpack();
++        let scripts = self
++            .get_filter_scripts()
++            .into_iter()
++            // A cursor at this very block is included: a rollback leaves the
++            // cursor at the first block it removed, and the genesis block is
++            // filtered at registration with cursor 0. Re-indexing it is safe
++            // because nothing after the cursor has been indexed for the script.
++            .filter(|ss| ss.block_number <= number)
++            .map(|ss| (ss.script, ss.script_type))
++            .collect();
++        self.filter_block_for_scripts(block, &scripts)
++            .expect("index block");
++    }
++
++    /// Index a block for every registered script, whatever its cursor. Test
++    /// helper only: production code must use `filter_block_unscanned` or a
++    /// per-script scan lane, so a replay can never resurrect a spent cell.
++    #[cfg(test)]
      fn filter_block(&self, block: Block) {
 -        let scripts: HashSet<(packed::Script, ScriptType)> = self
 +        let scripts = self
@@ -22656,7 +23892,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
          let block_number: BlockNumber = block.header().raw().number().unpack();
          let mut filter_matched = false;
          let mut batch = self.batch();
-@@ -674,152 +1229,180 @@ pub trait LightClientStorage: StorageBackend {
+@@ -674,152 +1421,180 @@ pub trait LightClientStorage: StorageBackend {
                  block_hash.as_slice(),
              );
          }
@@ -22971,10 +24207,33 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
                      let mut key = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
                      key.extend_from_slice(script.as_slice());
                      key.extend_from_slice(match ss.script_type {
-@@ -832,6 +1415,10 @@ pub trait LightClientStorage: StorageBackend {
+@@ -832,6 +1607,33 @@ pub trait LightClientStorage: StorageBackend {
              }
          }
  
++        // A dormant script's coverage cannot claim blocks the fork removed: lower
++        // its record so a later registration rewinds over the fork.
++        let dormant_prefix = Key::Meta("HISTORY_DORMANT_V1").into_vec();
++        let starts = dormant_prefix.clone();
++        let lowered = to_number.saturating_sub(1);
++        for kv in self.collect_iterator(
++            IteratorStart::From(dormant_prefix),
++            IteratorDirection::Forward,
++            Box::new(move |key| key.starts_with(&starts)),
++            Box::new(|_key, value| Some(value.to_vec())),
++            usize::MAX,
++        ) {
++            let recorded = kv
++                .value
++                .as_slice()
++                .try_into()
++                .map(u64::from_be_bytes)
++                .unwrap_or(u64::MAX);
++            if recorded > lowered {
++                batch.put(&kv.key, &lowered.to_be_bytes());
++            }
++        }
++
 +        let scoped = self
 +            .stage_scoped_rollback(&mut batch, to_number)
 +            .expect("stage scoped rollback");
@@ -22982,7 +24241,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..f498766aad934d1744514e02fa811968
          // we should also sync block filters again
          if self.get_min_filtered_block_number() >= to_number {
              batch.put(
-@@ -841,6 +1428,10 @@ pub trait LightClientStorage: StorageBackend {
+@@ -841,6 +1643,10 @@ pub trait LightClientStorage: StorageBackend {
          }
  
          batch.commit().expect("batch commit should be ok");
@@ -25333,7 +26592,7 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +    assert_eq!(peers.matched_blocks().read().await.len(), 1);
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
-index db9e610e8efe9f2330c4ce4a475e002b24399f2d..91c35315ebf5d206dc1ea7edb8f6d20529842d93 100644
+index db9e610e8efe9f2330c4ce4a475e002b24399f2d..b3be1dfb27877b877f2bd65abf2380b67a1e5b12 100644
 --- a/light-client-lib/src/tests/storage.rs
 +++ b/light-client-lib/src/tests/storage.rs
 @@ -3,6 +3,348 @@ use ckb_types::packed::Script;
@@ -25685,7 +26944,7 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..91c35315ebf5d206dc1ea7edb8f6d205
  #[test]
  fn test_forget_update_min_filtred_number() {
      let (storage, _tmp_dir) = new_storage("forget_update_min_filtred_block");
-@@ -24,3 +366,1672 @@ fn test_forget_update_min_filtred_number() {
+@@ -24,3 +366,1684 @@ fn test_forget_update_min_filtred_number() {
      );
      assert_eq!(storage.get_min_filtered_block_number(), 33);
  }
@@ -26422,13 +27681,25 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..91c35315ebf5d206dc1ea7edb8f6d205
 +        storage.filter_block(block(10u64).transaction(spend.clone()).build().data());
 +        storage.filter_block(block(15u64).transaction(spend_again.clone()).build().data());
 +        storage.update_block_number(20);
-+        // A registration at the current cursor and the maximum start do not undo cells.
++        // A registration at the current cursor does not undo cells. A start above
++        // the scanned point is clamped to it: it must never open an unscanned gap
++        // over the cells the script keeps.
 +        for height in [20, u64::MAX] {
 +            storage
 +                .update_filter_scripts(vec![status(selected, height)], SetScriptsCommand::Partial);
 +            assert!(StorageBackend::get(&storage, cell(selected, 15))
 +                .unwrap()
 +                .is_some());
++            let cursor = storage
++                .get_filter_scripts()
++                .into_iter()
++                .find(|s| s.script_type == *selected)
++                .map(|s| s.block_number);
++            assert_eq!(
++                cursor,
++                Some(20),
++                "start {height} clamps to the scanned point"
++            );
 +        }
 +        storage.update_filter_scripts(vec![status(selected, 5)], SetScriptsCommand::Partial);
 +        assert!(

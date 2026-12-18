@@ -5,6 +5,7 @@ import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
+import com.rjnr.pocketnode.data.gateway.effectiveRegisteredStart
 import com.rjnr.pocketnode.data.gateway.SyncPollSource
 import com.rjnr.pocketnode.data.gateway.SyncProgress
 import com.rjnr.pocketnode.data.gateway.models.AccountStatusResponse
@@ -257,6 +258,9 @@ class SingleWalletSyncService(
         )
 
         var landed = false
+        // The start the light client really runs from (it may clamp a later
+        // request to an unfinished earlier scan); the request until read back.
+        var runsFrom = startBlock
         try {
             val ok = setScriptsLocked(
                 listOf(status),
@@ -291,10 +295,18 @@ class SingleWalletSyncService(
                     }
                     syncPreferences.setInitialSyncCompleted(true, walletId = id)
                 },
+                // Before any bookkeeping that can throw, so the `finally` below
+                // records the start the light client really runs from.
+                onReported = { reported ->
+                    runsFrom = effectiveRegisteredStart(startBlock, reported?.get(status.script.args))
+                },
             )
             if (!ok) {
                 logger.w(TAG, "registerWallet: light client refused the registration")
                 return null
+            }
+            if (runsFrom != startBlock) {
+                logger.i(TAG, "registerWallet: light client runs from $runsFrom, not the requested $startBlock")
             }
         } finally {
             if (landed) {
@@ -315,15 +327,15 @@ class SingleWalletSyncService(
                         SyncProgressRecord(
                             walletId = id,
                             network = net.name,
-                            lightStartBlockNumber = startBlock,
-                            localSavedBlockNumber = startBlock,
+                            lightStartBlockNumber = runsFrom,
+                            localSavedBlockNumber = runsFrom,
                             updatedAt = clock.nowMs(),
                         )
                     )
                 }
             }
         }
-        return startBlock
+        return runsFrom
     }
 
     /**

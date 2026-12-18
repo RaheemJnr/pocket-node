@@ -206,6 +206,28 @@ pub fn init(
         .prepare_scoped_scans()
         .map_err(|error| BridgeError::Storage(error.to_string()))?;
 
+    // Drop live-cell rows whose spend is already stored (see consumed_repair).
+    // It must never block init: an error or a panic is logged and the repair
+    // retries on the next launch.
+    {
+        use crate::storage::consumed_repair::ConsumedRepair;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            storage.repair_consumed_cells()
+        })) {
+            Ok(Ok(stats)) => info!(
+                "Consumed-cell repair: scripts={} history_txs={} cells_removed={} complete={}",
+                stats.scripts, stats.history_txs, stats.cells_removed, stats.complete
+            ),
+            Ok(Err(error)) => warn!("Consumed-cell repair deferred: {}", error),
+            Err(_) => {
+                // A panic under the connection lock would poison it and fail the
+                // next storage read; clear it so init continues.
+                crate::storage::StorageBackend::clear_lock_poison(&storage);
+                warn!("Consumed-cell repair deferred: it panicked; storage lock poison cleared");
+            }
+        }
+    }
+
     // Initialize network components
     info!("Initializing network state...");
     let pending_txs = Arc::new(RwLock::new(PendingTxs::default()));

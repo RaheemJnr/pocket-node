@@ -23,6 +23,12 @@ use ckb_types::{
     U256,
 };
 
+/// Kept when a script is unregistered while its cells remain: the block those
+/// cells were scanned through.
+fn dormant_coverage_key(suffix: &[u8]) -> Vec<u8> {
+    [Key::Meta("HISTORY_DORMANT_V1").into_vec(), suffix.to_vec()].concat()
+}
+
 /// High-level storage trait that provides business logic
 ///
 /// This trait extends `StorageBackend` with higher-level operations.
@@ -103,7 +109,36 @@ pub trait LightClientStorage: StorageBackend {
                 effective.push(status);
             }
         }
-        let scripts = effective;
+        let mut scripts = effective;
+        // A start above what a script has really scanned would open an unscanned
+        // gap over the cells it already keeps: a spend inside the gap is never
+        // seen and the cell is served as live. Clamp it to the scanned point.
+        // A balance the user had is never hidden to honour a later start, so
+        // the start never moves above what the script has scanned.
+        if !matches!(command, SetScriptsCommand::Delete) {
+            for status in scripts.iter_mut() {
+                // No cursor and no dormant record (a wallet removed before dormant
+                // records existed) but cells kept: coverage cannot be proved, so
+                // rewind to the lowest retained cell. Nothing retained: keep the
+                // request.
+                let Some(point) = self
+                    .script_scanned_point(&status.script, &status.script_type)
+                    .or_else(|| self.script_lowest_cell_block(&status.script, &status.script_type))
+                else {
+                    continue;
+                };
+                if status.block_number > point
+                    && self.script_has_cell_rows(&status.script, &status.script_type)
+                {
+                    log::warn!(
+                        "registration start {} is above the scanned point {}; clamped",
+                        status.block_number,
+                        point
+                    );
+                    status.block_number = point;
+                }
+            }
+        }
         // Track the resulting set, including PARTIAL's untouched scripts and
         // any conservative clamp applied while rewinding each new registration.
         let mut resulting: HashMap<Vec<u8>, u64> = self
@@ -146,6 +181,7 @@ pub trait LightClientStorage: StorageBackend {
 
                 for kv in existing_keys {
                     batch.delete(&kv.key);
+                    self.stage_dormant_coverage(&mut batch, &kv.key[key_prefix.len()..]);
                     let mut registration_key = registration_prefix.clone();
                     registration_key.extend_from_slice(&kv.key[key_prefix.len()..]);
                     batch.delete(&registration_key);
@@ -215,6 +251,7 @@ pub trait LightClientStorage: StorageBackend {
                         ]
                         .concat(),
                     );
+                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -276,6 +313,7 @@ pub trait LightClientStorage: StorageBackend {
                         ]
                         .concat(),
                     );
+                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -303,6 +341,7 @@ pub trait LightClientStorage: StorageBackend {
                     ]
                     .concat();
                     resulting.remove(&key);
+                    self.stage_dormant_coverage(&mut batch, &key[key_prefix.len()..]);
                     batch.delete(&key);
                     let mut registration_key = registration_prefix.clone();
                     registration_key.extend_from_slice(&key[key_prefix.len()..]);
@@ -361,7 +400,7 @@ pub trait LightClientStorage: StorageBackend {
                 return;
             }
             let block = self.get_genesis_block();
-            self.filter_block(block);
+            self.filter_block_unscanned(block);
             // Genesis filtering commits its own index batch. A crash before this
             // marker removal causes a safe repeat on the next recovery registration.
             let mut settled = self.batch();
@@ -371,6 +410,126 @@ pub trait LightClientStorage: StorageBackend {
             settled
                 .commit()
                 .expect("genesis completion commit should be ok");
+        }
+    }
+
+    /// The block through which a script's indexed rows are really scanned: its
+    /// settled scan point while registered, or the dormant record kept when it
+    /// was unregistered with cells still retained. `None` if nothing is known.
+    fn script_scanned_point(&self, script: &Script, kind: &ScriptType) -> Option<u64> {
+        let suffix = [
+            script.as_slice(),
+            match kind {
+                ScriptType::Lock => &[0],
+                ScriptType::Type => &[1],
+            },
+        ]
+        .concat();
+        let cursor = StorageBackend::get(
+            self,
+            [Key::Meta(FILTER_SCRIPTS_KEY).into_vec(), suffix.clone()].concat(),
+        )
+        .ok()
+        .flatten();
+        let Some(cursor) = cursor else {
+            let dormant = StorageBackend::get(self, dormant_coverage_key(&suffix))
+                .ok()
+                .flatten()?;
+            return Some(u64::from_be_bytes(dormant.as_slice().try_into().ok()?));
+        };
+        let cursor = u64::from_be_bytes(cursor.as_slice().try_into().ok()?);
+        if StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let kind = match kind {
+                ScriptType::Lock => ScriptType::Lock,
+                ScriptType::Type => ScriptType::Type,
+            };
+            if let Some(state) = ScanIdentity::registered(self, script, kind)
+                .ok()
+                .and_then(|identity| self.scan_state(&identity).ok().flatten())
+            {
+                return Some(state.settled.min(cursor));
+            }
+        }
+        Some(cursor)
+    }
+
+    /// Whether the script still has any kept live-cell row. Exact match on the
+    /// full script: a longer script sharing the raw prefix does not count.
+    fn script_has_cell_rows(&self, script: &Script, kind: &ScriptType) -> bool {
+        let prefix = [
+            vec![match kind {
+                ScriptType::Lock => KeyPrefix::CellLockScript as u8,
+                ScriptType::Type => KeyPrefix::CellTypeScript as u8,
+            }],
+            super::extract_raw_data(script),
+        ]
+        .concat();
+        // height(8) + tx index(4) + output index(4)
+        let row_len = prefix.len() + 16;
+        let starts = prefix.clone();
+        !self
+            .collect_iterator(
+                IteratorStart::From(prefix),
+                IteratorDirection::Forward,
+                Box::new(move |key| key.starts_with(&starts)),
+                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
+                1,
+            )
+            .is_empty()
+    }
+
+    /// The block of the lowest live-cell row the script keeps (exact script match).
+    fn script_lowest_cell_block(&self, script: &Script, kind: &ScriptType) -> Option<u64> {
+        let prefix = [
+            vec![match kind {
+                ScriptType::Lock => KeyPrefix::CellLockScript as u8,
+                ScriptType::Type => KeyPrefix::CellTypeScript as u8,
+            }],
+            super::extract_raw_data(script),
+        ]
+        .concat();
+        let row_len = prefix.len() + 16;
+        let starts = prefix.clone();
+        let prefix_len = prefix.len();
+        // Keys sort by block number right after the script, so the first exact
+        // row is the lowest.
+        self.collect_iterator(
+            IteratorStart::From(prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
+            1,
+        )
+        .first()
+        .and_then(|kv| kv.key.get(prefix_len..prefix_len + 8))
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(u64::from_be_bytes)
+    }
+
+    /// Unregistering a script keeps its cells, so remember how far they were
+    /// scanned: a later registration may not start above it (see the clamp in
+    /// `update_filter_scripts`). Only written while cells are retained.
+    fn stage_dormant_coverage(&self, batch: &mut Self::Batch, suffix: &[u8]) {
+        let Some((&kind, script)) = suffix.split_last() else {
+            return;
+        };
+        let (Ok(script), true) = (Script::from_slice(script), kind <= 1) else {
+            return;
+        };
+        let kind = if kind == 0 {
+            ScriptType::Lock
+        } else {
+            ScriptType::Type
+        };
+        let Some(point) = self.script_scanned_point(&script, &kind) else {
+            return;
+        };
+        if self.script_has_cell_rows(&script, &kind) {
+            batch.put(&dormant_coverage_key(suffix), &point.to_be_bytes());
         }
     }
 
@@ -707,6 +866,14 @@ pub trait LightClientStorage: StorageBackend {
     ) -> bool {
         // A delayed response may belong to discarded/replaced work. Validate the
         // entire identity before any index mutation, including durable ordering.
+        // The all-scripts lane is retired: scoped stores index matched blocks
+        // per script (`index_scan_range`) and never carry global matched work.
+        if StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
+            .expect("read scan epoch")
+            .is_some()
+        {
+            return false;
+        }
         let Some(earliest) = self.get_earliest_matched_blocks() else {
             return false;
         };
@@ -746,7 +913,7 @@ pub trait LightClientStorage: StorageBackend {
         }
         blocks.sort_by_key(|block| Unpack::<u64>::unpack(&block.header().raw().number()));
         for block in blocks {
-            self.filter_block(block);
+            self.filter_block_unscanned(block);
         }
         let mut batch = self.batch();
         for status in self
@@ -1047,6 +1214,31 @@ pub trait LightClientStorage: StorageBackend {
     /// - Creates new UTXO entries (cells created as outputs)
     /// - Records transaction history for matched scripts
     /// - Stores the matched transactions
+    ///
+    /// Only scripts whose scan has not passed this block are indexed. A
+    /// historical replay for a newly registered script must never recreate a
+    /// cell of a script that is already caught up (its spend would not be
+    /// replayed), and must never index a creation after its spend.
+    fn filter_block_unscanned(&self, block: Block) {
+        let number: BlockNumber = block.header().raw().number().unpack();
+        let scripts = self
+            .get_filter_scripts()
+            .into_iter()
+            // A cursor at this very block is included: a rollback leaves the
+            // cursor at the first block it removed, and the genesis block is
+            // filtered at registration with cursor 0. Re-indexing it is safe
+            // because nothing after the cursor has been indexed for the script.
+            .filter(|ss| ss.block_number <= number)
+            .map(|ss| (ss.script, ss.script_type))
+            .collect();
+        self.filter_block_for_scripts(block, &scripts)
+            .expect("index block");
+    }
+
+    /// Index a block for every registered script, whatever its cursor. Test
+    /// helper only: production code must use `filter_block_unscanned` or a
+    /// per-script scan lane, so a replay can never resurrect a spent cell.
+    #[cfg(test)]
     fn filter_block(&self, block: Block) {
         let scripts = self
             .get_filter_scripts()
@@ -1412,6 +1604,29 @@ pub trait LightClientStorage: StorageBackend {
                     let value = to_number.to_be_bytes().to_vec();
                     batch.put(&key, &value);
                 }
+            }
+        }
+
+        // A dormant script's coverage cannot claim blocks the fork removed: lower
+        // its record so a later registration rewinds over the fork.
+        let dormant_prefix = Key::Meta("HISTORY_DORMANT_V1").into_vec();
+        let starts = dormant_prefix.clone();
+        let lowered = to_number.saturating_sub(1);
+        for kv in self.collect_iterator(
+            IteratorStart::From(dormant_prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(|_key, value| Some(value.to_vec())),
+            usize::MAX,
+        ) {
+            let recorded = kv
+                .value
+                .as_slice()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .unwrap_or(u64::MAX);
+            if recorded > lowered {
+                batch.put(&kv.key, &lowered.to_be_bytes());
             }
         }
 

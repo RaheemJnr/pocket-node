@@ -118,6 +118,22 @@ internal fun clampPartialRewinds(
 }
 
 /**
+ * The start block the light client really runs a registration from. It clamps a
+ * start above what a wallet has already scanned (it never skips a block range
+ * over kept cells), so a resync to a later start while an earlier scan is
+ * unfinished continues the earlier scan. Progress and the saved start must
+ * describe that, not the request. Only ever lower than the request: a reading
+ * above it (the scan moved on) or no reading keeps the request, and nothing is
+ * ever reset to 0 or the tip. A wallet that asked for a later start is never
+ * recorded at 0 (the light client reports 0 transiently, e.g. while a genesis
+ * pass is pending): the app never writes a 0 sync point it did not choose.
+ */
+internal fun effectiveRegisteredStart(requested: Long, reported: Long?): Long {
+    val effective = if (reported != null && reported < requested) reported else requested
+    return if (requested > 0L) maxOf(effective, 1L) else effective
+}
+
+/**
  * #382: the mode-derived historical sync start for a wallet — what a fresh
  * registration would use — ignoring any saved resume progress. Mirrors the
  * guards both registration paths apply: a future block resets to the RECENT
@@ -235,6 +251,21 @@ class SyncCoordinator(
 
     private suspend fun getScriptsRaw(): String? =
         withContext(queryContext) { lightClient.getScripts() }
+
+    /**
+     * What the light client reports for each registered script right after a
+     * set landed, by script args. Null when unreadable: callers then keep
+     * the requested start. The read stays outside runCatching so a cancelled
+     * caller still throws; only the decode is guarded.
+     */
+    private suspend fun reportedStartsByArgs(): Map<String, Long>? {
+        val raw = getScriptsRaw() ?: return null
+        return runCatching {
+            json.decodeFromString<List<JniScriptStatus>>(raw).associate { st ->
+                st.script.args to (st.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@runCatching null)
+            }
+        }.getOrNull()
+    }
 
     @Serializable
     private data class UnseededFlag(
@@ -395,7 +426,11 @@ class SyncCoordinator(
          * moment the light client accepted the set, before the bookkeeping
          * writes, so a caller can tell "refused" from "landed, then a write
          * failed". [forActiveWallet] is the active wallet a
-         * CMD_SET_SCRIPTS_ALL set was computed for.
+         * CMD_SET_SCRIPTS_ALL set was computed for. [onReported] gets the one
+         * read-back of what the light client reports per script args (null when
+         * unreadable) right after [onLanded], before any fallible bookkeeping,
+         * so a caller can record the effective start even if a later write
+         * throws ([effectiveRegisteredStart]).
          */
         suspend fun setScriptsLocked(
             statuses: List<JniScriptStatus>,
@@ -404,9 +439,10 @@ class SyncCoordinator(
             network: NetworkType,
             forActiveWallet: String? = null,
             onLanded: () -> Unit = {},
+            onReported: (Map<String, Long>?) -> Unit = {},
         ): Boolean = setScriptsAndRecordLocked(
             statuses, walletIds, cmd, network, allowRewind = false,
-            onLanded = onLanded, forActiveWallet = forActiveWallet,
+            onLanded = onLanded, forActiveWallet = forActiveWallet, onReported = onReported,
         )
     }
 
@@ -487,6 +523,7 @@ class SyncCoordinator(
         allowRewind: Boolean,
         onLanded: () -> Unit = {},
         forActiveWallet: String? = null,
+        onReported: (Map<String, Long>?) -> Unit = {},
     ): Boolean {
         require(statuses.size == walletIds.size) {
             "setScriptsAndRecord: statuses (${statuses.size}) and walletIds (${walletIds.size}) must be parallel"
@@ -564,6 +601,15 @@ class SyncCoordinator(
         // The set has landed: from here on a failure must not be treated as
         // "nothing registered" (no rollback, #539).
         onLanded()
+        // One read-back of what the light client really runs (it may clamp a
+        // start above a wallet's scanned point), handed out before anything
+        // below can throw. Non-cancellable: the set already landed.
+        val reported = if (walletIds.any { it.isNotEmpty() }) {
+            withContext(NonCancellable) { reportedStartsByArgs() }
+        } else {
+            null
+        }
+        onReported(reported)
         if (cmd == CMD_SET_SCRIPTS_ALL) {
             registeredActiveWalletId = forActiveWallet
         }
@@ -584,12 +630,18 @@ class SyncCoordinator(
         }
         val now = clock.nowMs()
         val newMapping = mutableMapOf<String, String>()
+        // The light client may have clamped a start above what a wallet already
+        // scanned: record the start it really runs from, so progress is honest.
         effectiveStatuses.zip(effectiveWalletIds).forEach { (status, walletId) ->
             if (walletId.isEmpty()) return@forEach
             newMapping[status.script.args] = walletId
             // Malformed block number from the node: skip this script's row
             // rather than abort registration for every wallet (#321).
-            val startBlock = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
+            val requestedStart = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
+            val startBlock = effectiveRegisteredStart(requestedStart, reported?.get(status.script.args))
+            if (startBlock != requestedStart) {
+                logger.i(TAG, "setScripts walletId=$walletId: light client runs from $startBlock, not the requested $requestedStart")
+            }
             // Atomic UPDATE preserves localSavedBlockNumber under concurrent writes
             // from the sync poll's setWalletSyncBlock. Falls through to upsert only
             // when no row exists yet (no race possible — nothing to overwrite).
