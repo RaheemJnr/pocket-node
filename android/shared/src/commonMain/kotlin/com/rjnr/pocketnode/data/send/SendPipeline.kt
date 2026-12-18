@@ -7,6 +7,9 @@ import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.LedgerReader
 import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.OutgoingOutput
+import com.rjnr.pocketnode.data.gateway.SingleFlight
+import com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException
+import com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
 import com.rjnr.pocketnode.data.gateway.computeFeeShannons
 import com.rjnr.pocketnode.data.gateway.computeOutgoingShannons
@@ -35,6 +38,8 @@ import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
@@ -44,7 +49,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * The wallet state one send is pinned to, captured before anything is built.
@@ -79,9 +86,11 @@ data class SpendableSummary(val shannons: Long, val hasPending: Boolean)
  * moved rather than rewritten. The ordering, the mutex boundaries, the row
  * states and the error strings are all load-bearing and all unchanged:
  *
- *  - [sendMutex] covers fetch, reservation-filter, build, sign and the
+ *  - [sendMutex] covers reservation-filter, build, sign and the
  *    pre-broadcast row inserts, so two concurrent sends (a transfer and a DAO
- *    deposit, say) can never select the same input cells (#115, #320);
+ *    deposit, say) can never select the same input cells (#115, #320). The
+ *    ledger walk that finds the live cells runs BEFORE the lock, shared per
+ *    wallet and script; the filter that removes reserved inputs runs under it;
  *  - the broadcast itself happens OUTSIDE the mutex, because serializing a
  *    long-running network call would serialize every send for no benefit;
  *  - [sendTransaction] is idempotent on the pre-inserted hash, which is what
@@ -124,6 +133,30 @@ class SendPipeline(
 
     private val sendMutex = Mutex()
 
+    /**
+     * Reads of the wallet's live cells (the full spent-outpoint and cell walk)
+     * run OUTSIDE [sendMutex], one shared walk per (wallet, network, lock
+     * script). The walk result does not encode any reservation, so it is safe
+     * to compute without the lock: [resolveSpendableCells] applies the
+     * reservation / held-input filter to it UNDER the lock, from a fresh read
+     * of the pending rows. A preview therefore never plans with an input
+     * another send holds, and the lock is held only for that in-memory step.
+     */
+    private data class CellReadKey(val walletId: String, val network: String, val script: Script, val holdGeneration: Long)
+
+    /** A walk result and the hold generation it was started under. */
+    private class Walk(val cells: List<Cell>, val holdGeneration: Long, val complete: Boolean)
+
+    /** Thrown under the lock when the held inputs changed after the walk started; the caller walks again. */
+    private class StaleWalkException : Exception("held inputs changed after the cell walk started")
+
+    // Scope of the shared walks. Never cancelled: the pipeline is a process-lifetime singleton (Android @Singleton, iOS AppContainer).
+    private val cellReadScope = CoroutineScope(SupervisorJob())
+    private val cellReads = SingleFlight<CellReadKey, CellsResponse>(cellReadScope)
+
+    /** Bound on how long Review and MAX wait for the shared walk. Tests shorten it. */
+    internal var spendableReadTimeoutMs: Long = SPENDABLE_READ_TIMEOUT_MS
+
     private val sessionMutex = Mutex()
     private val broadcastedThisSession = mutableSetOf<String>()
 
@@ -137,12 +170,36 @@ class SendPipeline(
      * Guarded by [sessionMutex]. In-memory: a restart inside the window falls
      * back to the node rejecting the dead input, as before.
      */
-    private class HeldInputs(val walletId: String, val network: String, val inputs: Set<OutPoint>, val notedAtTip: Long)
+    private class HeldInputs(
+        val walletId: String,
+        val network: String,
+        val inputs: Set<OutPoint>,
+        val notedAtTip: Long,
+        /** [holdGeneration] value this hold was noted at. Only a walk started at or after it may retire it. */
+        val notedGeneration: Long,
+    )
     private val heldInputs = mutableMapOf<String, HeldInputs>()
 
-    private suspend fun noteHeldInputs(txHash: String, walletId: String, network: String, reservedJson: String, tip: Long) {
+    /**
+     * Per (wallet, network), bumped on every change to that wallet's [heldInputs] (a hold noted, learned or retired). It changes only
+     * under [sendMutex] and is read under [sessionMutex]. A walk is stamped with the value it
+     * started under and is accepted under the lock only if the value is unchanged: a walk that
+     * started before a hold change is never used (the caller walks again), so an older snapshot
+     * that still lists a retired hold's inputs can never offer them.
+     */
+    private val holdGenerations = mutableMapOf<Pair<String, String>, Long>()
+
+    /** The hold generation of one wallet on one network, so a send in another wallet never invalidates this one's walks. Caller holds [sessionMutex]. */
+    private fun generationOf(walletId: String, network: String): Long = holdGenerations[walletId to network] ?: 0L
+
+    private fun bumpGeneration(walletId: String, network: String): Long =
+        (generationOf(walletId, network) + 1).also { holdGenerations[walletId to network] = it }
+
+    internal suspend fun noteHeldInputs(txHash: String, walletId: String, network: String, reservedJson: String, tip: Long) {
         val inputs = runCatching { json.decodeFromString<List<OutPoint>>(reservedJson).toSet() }.getOrNull() ?: return
-        sessionMutex.withLock { heldInputs[txHash] = HeldInputs(walletId, network, inputs, tip) }
+        sessionMutex.withLock {
+            heldInputs[txHash] = HeldInputs(walletId, network, inputs, tip, bumpGeneration(walletId, network))
+        }
     }
 
     // ========================================
@@ -173,8 +230,7 @@ class SendPipeline(
         recipients.forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+        return quote(fromAddress, senderNetwork, walletId, bounded = true) { cells ->
             transactionBuilder.planTransfer(recipients, cells)
         }
     }
@@ -196,8 +252,7 @@ class SendPipeline(
     suspend fun maxSendable(ctx: SendContext, fromAddress: String, recipientAddress: String? = null): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+        return quote(fromAddress, senderNetwork, walletId, bounded = true, requireComplete = true) { cells ->
             transactionBuilder.calculateMaxSendable(cells, recipientAddress)
         }
     }
@@ -214,8 +269,8 @@ class SendPipeline(
     suspend fun spendableSummary(ctx: SendContext, fromAddress: String): SpendableSummary {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+        // Unbounded: the Available refresh waits for the shared walk as long as it runs.
+        return quote(fromAddress, senderNetwork, walletId, bounded = false) { cells ->
             SpendableSummary(
                 shannons = cells.mapNotNull { it.capacity.removePrefix("0x").toLongOrNull(16) }.sum(),
                 hasPending = pendingBroadcasts.getActive(walletId, senderNetwork.name).isNotEmpty(),
@@ -236,8 +291,7 @@ class SendPipeline(
     suspend fun maxAmountKeepingChange(ctx: SendContext, fromAddress: String, recipientAddress: String): Long {
         val senderNetwork = ctx.network
         val walletId = ctx.walletId
-        return sendMutex.withLock {
-            val cells = resolveSpendableCells(fromAddress, senderNetwork, walletId, senderNetwork.name)
+        return quote(fromAddress, senderNetwork, walletId, bounded = true, requireComplete = true) { cells ->
             transactionBuilder.maxAmountKeepingChange(cells, recipientAddress)
         }
     }
@@ -275,10 +329,10 @@ class SendPipeline(
 
     /** Exact preview for sequential batches, using normal assembly and every sender-owned output. */
     @Throws(Throwable::class)
-    suspend fun previewBatches(ctx: SendContext, fromAddress: String, batches: List<List<RecipientOutput>>): List<Long> =
-        sendMutex.withLock {
-            batches.flatten().forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
-            var cells = resolveSpendableCells(fromAddress, ctx.network, ctx.walletId, ctx.network.name)
+    suspend fun previewBatches(ctx: SendContext, fromAddress: String, batches: List<List<RecipientOutput>>): List<Long> {
+        batches.flatten().forEach { DestinationPolicy.requireRecipient(it, ctx.network) }
+        return quote(fromAddress, ctx.network, ctx.walletId, bounded = true) { resolved ->
+            var cells = resolved
             val sender = requireNotNull(AddressUtils.parseAddress(fromAddress))
             batches.map { recipients ->
                 val prepared = transactionBuilder.prepareMultiTransfer(fromAddress, recipients, cells, ctx.network)
@@ -293,6 +347,7 @@ class SendPipeline(
                 fee
             }
         }
+    }
 
     /** Reviewed Android/iOS path. Source and draft validity are rechecked after all suspending reads. */
     @Throws(Throwable::class)
@@ -748,7 +803,8 @@ class SendPipeline(
 
     /**
      * Single mutex-guarded prepare-and-send shared by plain transfers and DAO
-     * operations (#115, #320). Runs cell-fetch, reservation filter, build,
+     * operations (#115, #320). Reads the live cells first (a shared walk outside
+     * the lock), then runs the reservation filter, build,
      * sign, and pre-broadcast persistence all inside [sendMutex] — closing the
      * read-filter-insert race that would otherwise let two concurrent sends
      * (e.g. a transfer and a DAO deposit) pick the same input cells and produce
@@ -788,9 +844,20 @@ class SendPipeline(
         val tipNumber = currentTipNumberOrZero()
         publishTip(tipNumber)
 
+        // Submit-path decision: walk the ledger OUTSIDE the lock (joining a walk
+        // already in flight, never paying twice), then re-validate UNDER the lock.
+        // The walk carries no reservation, and resolveSpendableCells re-reads the
+        // pending rows and held inputs under the lock, so an input reserved by
+        // another send between this walk and the lock is filtered out before
+        // selection. The walk is also stamped with the held-input generation it
+        // started under, and is refused under the lock if a hold changed since
+        // (a hold noted or retired): onFreshWalk then walks again. So the walk
+        // used here never predates the holds it is filtered with. A walk can
+        // still miss a newly confirmed cell, which at worst fails the fee
+        // equality check and asks the user to review again.
         var owned: PendingBroadcastRecord? = null
-        val signedTx = try { sendMutex.withLock {
-            val filtered = resolveSpendableCells(fromAddress, senderNetwork, walletId, network)
+        val signedTx = onFreshWalk({ readLiveCells(fromAddress, senderNetwork, walletId) }) { live -> try { sendMutex.withLock {
+            val filtered = resolveSpendableCells(live, fromAddress, senderNetwork, walletId, network)
             currentCoroutineContext().ensureActive()
 
             val signed = build(filtered, senderNetwork)
@@ -908,7 +975,7 @@ class SendPipeline(
                 withContext(kotlinx.coroutines.NonCancellable) { inFlight.release(record.txHash) }
             }
             throw failure
-        }
+        } }
 
         // sendTransaction owns the broadcast + post-broadcast CAS.
         // Its insert path is idempotent: it sees the row we just inserted
@@ -928,9 +995,10 @@ class SendPipeline(
      * Extracted from [buildReserveAndSend] so [previewTransfer] plans against
      * exactly the same set the build will select from — a preview against a
      * different cell set would quote a fee the send does not pay (#490).
-     * Callers hold [sendMutex].
+     * Callers hold [sendMutex]; [liveCells] was read outside it by [readLiveCells].
      */
     private suspend fun resolveSpendableCells(
+        walk: Walk,
         fromAddress: String,
         senderNetwork: NetworkType,
         walletId: String,
@@ -940,13 +1008,15 @@ class SendPipeline(
         // snapshot rather than reading the active wallet live. It already
         // requires observed-empty untyped cells at that source lock.
         val senderScript = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
-        val cellsResult = getCells(fromAddress).getOrThrow()
+        // Holds change only under sendMutex, which the caller holds, so this check cannot race.
+        if (sessionMutex.withLock { generationOf(walletId, network) } != walk.holdGeneration) throw StaleWalkException()
+        val liveCells = walk.cells
         val pending = pendingBroadcasts.getActive(walletId, network)
         val activeReserved: Set<OutPoint> = pending
             .flatMap { json.decodeFromString<List<OutPoint>>(it.reservedInputs) }
             .toSet()
-        val reserved: Set<OutPoint> = activeReserved + confirmedHeldInputs(pending, cellsResult.items, walletId, network)
-        val liveFiltered = cellsResult.items.filter { it.outPoint !in reserved }
+        val reserved: Set<OutPoint> = activeReserved + confirmedHeldInputs(pending, liveCells, walk.holdGeneration, walletId, network)
+        val liveFiltered = liveCells.filter { it.outPoint !in reserved }
 
         // Synthesize predicted change-output cells from in-flight broadcasts.
         // Without this, rapid sequential sends exhaust live cells before the
@@ -1001,7 +1071,7 @@ class SendPipeline(
             .distinctBy { "${it.outPoint.txHash}:${it.outPoint.index}" }
         logger.d(
             TAG,
-            "resolveSpendableCells: ${cellsResult.items.size} live, ${reserved.size} reserved, " +
+            "resolveSpendableCells: ${liveCells.size} live, ${reserved.size} reserved, " +
                 "${pendingChange.size} synthetic-change, ${filtered.size} available"
         )
         return filtered
@@ -1015,6 +1085,7 @@ class SendPipeline(
     private suspend fun confirmedHeldInputs(
         active: List<PendingBroadcastRecord>,
         liveCells: List<Cell>,
+        walkGeneration: Long,
         walletId: String,
         network: String,
     ): Set<OutPoint> {
@@ -1023,7 +1094,9 @@ class SendPipeline(
         return sessionMutex.withLock {
             for (row in active) {
                 val inputs = runCatching { json.decodeFromString<List<OutPoint>>(row.reservedInputs).toSet() }.getOrNull() ?: continue
-                if (row.txHash !in heldInputs) heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock)
+                if (row.txHash !in heldInputs) {
+                    heldInputs[row.txHash] = HeldInputs(walletId, network, inputs, row.submittedAtTipBlock, bumpGeneration(walletId, network))
+                }
             }
             // Read the tip only when something is held, so an ordinary send is unchanged.
             var tip: Long? = null
@@ -1035,8 +1108,13 @@ class SendPipeline(
                 val now = tip ?: currentTipNumberOrZero().also { tip = it }
                 val expired = now > 0L && now - entry.notedAtTip > HELD_MAX_BLOCKS
                 // A failed attempt releases its inputs at once; a vanished row confirmed.
-                if (expired || entry.inputs.none { it in live } || pendingBroadcasts.getFailedRow(hash) != null) {
+                // A hold is retired on the evidence of a walk only if that walk started after the hold was noted.
+                val walkIsNewer = walkGeneration >= entry.notedGeneration
+                if (expired || (walkIsNewer && entry.inputs.none { it in live }) || pendingBroadcasts.getFailedRow(hash) != null) {
                     iterator.remove()
+                    // Publish at once, before the next suspension (tip or failed-row lookup): if this quote is
+                    // cancelled or a lookup throws, older walks must already be refused.
+                    bumpGeneration(walletId, network)
                 } else {
                     held += entry.inputs
                 }
@@ -1065,6 +1143,65 @@ class SendPipeline(
                     "Nothing was sent, please review and confirm again."
             )
         }
+    }
+
+    /**
+     * The wallet's live cells, one shared walk per (wallet, network, script).
+     * Concurrent callers join the walk in flight; a caller giving up (timeout,
+     * cancellation) does not cancel it for the others. A lost page mid-walk
+     * throws [PartialLedgerReadException] to every waiter.
+     */
+    private suspend fun readLiveCells(fromAddress: String, network: NetworkType, walletId: String): Walk {
+        val script = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
+        // Walks are shared only between callers that saw the same hold generation.
+        val generation = sessionMutex.withLock { generationOf(walletId, network.name) }
+        // The walk runs on the pipeline's query dispatcher, or the first caller's when none was given.
+        val within = queryContext[ContinuationInterceptor]
+            ?: currentCoroutineContext()[ContinuationInterceptor]
+            ?: EmptyCoroutineContext
+        val read = cellReads.runWithin(CellReadKey(walletId, network.name, script, generation), within) {
+            getCells(fromAddress).getOrThrow()
+        }
+        return Walk(read.items, generation, read.complete)
+    }
+
+    /**
+     * Runs [body] over a walk that is current with the held inputs; if a hold changed after the
+     * walk started, walks again (a few times, then a transient "try again").
+     */
+    private suspend fun <T> onFreshWalk(read: suspend () -> Walk, body: suspend (Walk) -> T): T {
+        repeat(STALE_WALK_RETRIES) {
+            try {
+                return body(read())
+            } catch (_: StaleWalkException) {
+                // fall through to a new walk
+            }
+        }
+        throw SpendableReadTimeoutException()
+    }
+
+    /** A read-only quote: walk outside the lock, then filter reservations and run [use] under it. */
+    private suspend fun <T : Any> quote(
+        fromAddress: String,
+        network: NetworkType,
+        walletId: String,
+        bounded: Boolean,
+        /** MAX-style quotes mean "all eligible inputs": refuse when the walk stopped at its page cap. */
+        requireComplete: Boolean = false,
+        use: suspend (List<Cell>) -> T,
+    ): T {
+        val run: suspend () -> T = {
+            onFreshWalk({ readLiveCells(fromAddress, network, walletId) }) { walk ->
+                sendMutex.withLock {
+                    val cells = resolveSpendableCells(walk, fromAddress, network, walletId, network.name)
+                    if (requireComplete && !walk.complete) throw WalletTooLargeForMaxException()
+                    use(cells)
+                }
+            }
+        }
+        // One deadline for the whole quote (walks, stale retries, lock wait), not per walk. The shared walk is not
+        // cancelled: it belongs to the pipeline scope and other waiters keep it.
+        return if (bounded) withTimeoutOrNull(spendableReadTimeoutMs) { run() } ?: throw SpendableReadTimeoutException() else run()
     }
 
     /** Live spendable cells for an explicit sender address, as the repository read them. */
@@ -1103,6 +1240,12 @@ class SendPipeline(
 
         /** A held input is dropped after this many blocks whatever the index says (> SCOPED_FILTER_LAG). */
         internal const val HELD_MAX_BLOCKS = 200L
+
+        /** How long Review and MAX wait for the shared cell walk before answering "try again". */
+        internal const val SPENDABLE_READ_TIMEOUT_MS = 25_000L
+
+        /** How many times a read walks again after a held input changed under it. */
+        private const val STALE_WALK_RETRIES = 3
 
         // Matches SEND_ERROR_PREFIX in the Rust bridge (query.rs): a rejected
         // broadcast answers "__SEND_ERROR__:<reason>" instead of null.

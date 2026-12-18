@@ -91,7 +91,9 @@ data class BalanceResponse(
 @Serializable
 data class CellsResponse(
     val items: List<Cell>,
-    @SerialName("next_cursor") val nextCursor: String?
+    @SerialName("next_cursor") val nextCursor: String?,
+    /** False when the walk stopped at its page cap: [items] are live cells but not all of them. */
+    val complete: Boolean = true,
 )
 
 @Serializable

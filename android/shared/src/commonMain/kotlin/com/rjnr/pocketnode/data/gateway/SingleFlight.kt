@@ -8,6 +8,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Shares one in-flight load per key. A caller arriving while a load for the same
@@ -22,9 +24,12 @@ class SingleFlight<K : Any, V>(private val scope: CoroutineScope) {
     private val lock = Mutex()
     private val inFlight = HashMap<K, Deferred<V>>()
 
-    suspend fun run(key: K, load: suspend () -> V): V {
+    suspend fun run(key: K, load: suspend () -> V): V = runWithin(key, EmptyCoroutineContext, load)
+
+    /** [run] with [within] added to the load's context (a dispatcher); the load still belongs to [scope], never to a caller. */
+    suspend fun runWithin(key: K, within: CoroutineContext, load: suspend () -> V): V {
         val job = lock.withLock {
-            inFlight[key] ?: scope.async(start = CoroutineStart.ATOMIC) {
+            inFlight[key] ?: scope.async(within, start = CoroutineStart.ATOMIC) {
                 try {
                     load()
                 } finally {

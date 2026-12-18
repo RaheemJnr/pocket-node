@@ -379,22 +379,26 @@ class LedgerReader(
         var cellCursor: String? = cursor
         var lastCursorOut: String? = null
         var cellPages = 0
+        var cellWalkComplete = false
         while (cellPages < MAX_CELL_PAGES) {
             val pageJson = queryCells(
                 json.encodeToString(searchKey), "desc", limit, cellCursor
             ) ?: if (cellPages == 0) {
                 throw Exception(readPathNullMessage("get cells", lightClientReadyForRead()))
-            } else break
+            } else throw PartialLedgerReadException("cells")
             val page = json.decodeFromString<JniPagination<JniCell>>(pageJson)
             allCells.addAll(page.objects)
             lastCursorOut = page.lastCursor
             cellPages++
             if (page.objects.isEmpty() || page.objects.size < limit ||
                 page.lastCursor.isNullOrEmpty()
-            ) break
+            ) { cellWalkComplete = true; break }
             cellCursor = page.lastCursor
         }
-        if (cellPages >= MAX_CELL_PAGES) {
+        if (!cellWalkComplete) {
+            // Only live cells are in the partial set (spent ones are filtered with the complete spent set),
+            // so planning over it can understate funds but never spends a spent cell. A wallet with more
+            // cells than the cap must still be able to send.
             logger.w(TAG, "getCells: hit $MAX_CELL_PAGES-page cap (${allCells.size} cells) — set may be incomplete")
         }
 
@@ -409,7 +413,7 @@ class LedgerReader(
 
         logger.d(TAG, "✅ getCells: ${liveCells.size} live cells (filtered from ${allCells.size} total)")
 
-        CellsResponse(liveCells, lastCursorOut)
+        CellsResponse(liveCells, lastCursorOut, complete = cellWalkComplete)
     }
 
     /**
@@ -432,11 +436,18 @@ class LedgerReader(
             pageLimit = 100,
             maxPages = MAX_TX_PAGES,
             onPage = { spent += spentOutpointsOf(it) },
+            failOnLostPage = true,
         ) { cursor ->
-            withContext(queryContext) {
+            val page = withContext(queryContext) {
                 lightClient.getTransactions(searchKeyJson, "desc", 100, cursor)
                     ?.let { json.decodeFromString<JniPagination<JniTxWithCell>>(it) }
             }
+            // A null FIRST page is an empty spent set that would mark every cell unspent. Say why (cold start
+            // reads "still starting up"); a page lost later throws the typed partial error in the walk.
+            if (page == null && cursor == null) {
+                throw Exception(readPathNullMessage("get transactions", lightClientReadyForRead()))
+            }
+            page
         }
         if (walk.hitCap) {
             logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete")

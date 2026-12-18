@@ -28,3 +28,33 @@ fun readPathNullMessage(operation: String, lightClientReady: Boolean): String =
     } else {
         "Failed to $operation - light client returned no data (transient); please try again"
     }
+
+/**
+ * A cursor walk lost a page (a busy or restarting bridge), or hit its page cap
+ * before the end. The pages already read are a partial set, and planning a send or quoting a
+ * balance over a partial set gives a false "insufficient balance" or a wrong
+ * fee, so the walk throws instead of returning what it has. Nothing is marked
+ * Failed because of it. The text starts with "Failed to get cells" so both
+ * send-error mappers show the existing "could not fetch your available funds"
+ * copy.
+ */
+class PartialLedgerReadException(what: String) :
+    Exception("Failed to get cells - the $what read was cut short (transient); please try again")
+
+/**
+ * The wallet holds more cells than one walk reads, so a "maximum" computed from them would be a partial figure
+ * with no warning. Ordinary sends still work on the partial live set; only MAX-style quotes refuse. Both
+ * send-error mappers match this text and show it as is.
+ */
+class WalletTooLargeForMaxException :
+    Exception("This wallet has too many coins to calculate the maximum. Enter an amount instead.")
+
+/**
+ * A user-facing read (Review, MAX) waited longer than its bound for the shared
+ * spendable-cells walk. The walk keeps running for other waiters; this caller
+ * gets the transient copy and nothing is marked Failed. The text contains
+ * "sync" so both send-error mappers show the existing "wallet is still
+ * syncing, please wait" copy.
+ */
+class SpendableReadTimeoutException :
+    Exception("Still syncing: your spendable cells were not read in time (transient); please try again")

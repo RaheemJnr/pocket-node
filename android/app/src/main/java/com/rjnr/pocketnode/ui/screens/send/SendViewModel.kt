@@ -658,17 +658,18 @@ class SendViewModel @Inject constructor(
         val address = repository.getCurrentAddress()
         val recipient = _uiState.value.recipientAddress
         maxJob = viewModelScope.launch {
-            // MAX uses the same proven-empty cells and source lock as the send.
-            // A displayed/cached balance cannot replace a failed cell-data read.
-            val result = repository.getCells().mapCatching { response ->
-                val source = requireNotNull(address?.let { AddressUtils.parseAddress(it) }) { "Wallet not initialized" }
-                transactionBuilder.calculateMaxSendable(response.items.filter { it.isPlainCapacity(source) }, recipient)
+            // MAX goes through the send pipeline: the same proven-empty cells, source lock and
+            // reservations as the send, one shared bounded walk. A displayed/cached balance
+            // cannot replace a failed cell-data read.
+            val result = runCatching {
+                repository.maxSendable(requireNotNull(address) { "Wallet not initialized" }, recipient)
             }
             coroutineContext.ensureActive()
             if (generation != request || walletPreferencesActiveId() != walletId ||
                 repository.currentNetwork != network || repository.getCurrentAddress() != address) return@launch
             val maxShannons = result.getOrElse { error ->
-                _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(error.message ?: "Could not resolve spendable cells")) }
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(mapSendErrorMessage(error.message ?: "Could not resolve spendable cells"))) }
                 return@launch
             }
             // BigDecimal, not Double: shannon precision is lost above ~90M CKB.
@@ -1407,6 +1408,8 @@ class SendViewModel @Inject constructor(
 internal fun mapSendErrorMessage(raw: String?): String {
     val message = raw ?: "Unknown error"
     return when {
+        message.contains("too many coins to calculate the maximum", ignoreCase = true) ->
+            "This wallet has too many coins to calculate the maximum. Enter an amount instead."
         // Cell/UTXO fetch
         message.contains("Failed to get cells", ignoreCase = true) ->
             "Could not fetch your available funds. Please ensure your wallet is synced and try again."

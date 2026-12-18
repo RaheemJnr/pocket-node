@@ -232,7 +232,9 @@ class GapLimitGateway(
         var cursor: String? = null
         var pages = 0
         while (pages < MAX_CELL_PAGES) {
-            val pageJson = LightClientNative.nativeGetCells(searchKeyJson, "desc", 100, cursor) ?: break
+            // A lost page is a partial set: the sweep must not plan over it (callers are inside runCatching).
+            val pageJson = LightClientNative.nativeGetCells(searchKeyJson, "desc", 100, cursor)
+                ?: throw PartialLedgerReadException("cells")
             val page = json.decodeFromString<JniPagination<JniCell>>(pageJson)
             page.objects.forEach { cell ->
                 val key = "${cell.outPoint.txHash}:${cell.outPoint.index}"
