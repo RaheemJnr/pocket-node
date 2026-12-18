@@ -260,17 +260,18 @@ class LedgerReaderTest {
     }
 
     @Test
-    fun `getCells stops at the page cap rather than walking a runaway cursor`() = runTest {
+    fun `getCells stops at the page cap and throws rather than returning a truncated set`() = runTest {
         // One scripted page that never shortens and never empties its cursor:
         // exactly the shape a runaway would take.
         val api = FakeLightClientApi()
             .enqueue("getTransactions", LightClientFixtures.GET_TRANSACTIONS_PAGE)
             .enqueue("getCells", LightClientFixtures.GET_CELLS_PAGE)
 
-        val resp = readerOver(api).getCells(script, limit = 2).getOrThrow()
+        // The walk stops at the cap, and a spend read refuses the truncated set instead of returning it.
+        val failure = readerOver(api).getCells(script, limit = 2).exceptionOrNull()
 
         assertEquals(50, api.callsTo("getCells").size)
-        assertEquals(100, resp.items.size)
+        assertTrue(failure is PartialLedgerReadException, "$failure")
     }
 
     @Test
