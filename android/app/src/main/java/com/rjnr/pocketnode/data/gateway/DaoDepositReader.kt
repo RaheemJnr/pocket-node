@@ -63,6 +63,7 @@ class DaoDepositReader @Inject constructor(
     private val daoHeaderResolver: DaoHeaderResolver,
     private val logger: Logger,
     private val recovery: DaoRecoveryCoordinator,
+    private val ledgerReader: LedgerReader,
 ) {
 
     /**
@@ -114,24 +115,30 @@ class DaoDepositReader @Inject constructor(
         }
         logger.d(TAG, "📋 getDaoDeposits: ${daoCells.size} DAO cells out of ${allCellObjects.size} total")
 
-        // Paginate transactions to find spent outpoints (same runaway guard).
+        // Paginate transactions to find spent outpoints (same runaway guard), but only
+        // while the light client's spent-cell repair for this script is pending or unknown.
         val spentOutpoints = mutableSetOf<String>()
-        var txCursor: String? = null
-        var txPages = 0
-        do {
-            val txJson = LightClientNative.nativeGetTransactions(searchKeyJson, "desc", 100, txCursor)
-                ?: break
-            val txPag = json.decodeFromString<JniPagination<JniTxWithCell>>(txJson)
-            txPag.objects.forEach { txWithCell ->
-                txWithCell.transaction.inputs.forEach { input ->
-                    spentOutpoints.add("${input.previousOutput.txHash}:${input.previousOutput.index}")
+        if (ledgerReader.needsSpentWalk(searchKey)) {
+            var txCursor: String? = null
+            var txPages = 0
+            do {
+                val txJson = LightClientNative.nativeGetTransactions(searchKeyJson, "desc", 100, txCursor)
+                if (txJson == null) {
+                    logger.w(TAG, "list: a spent-set page was unavailable, spent set may be incomplete")
+                    break
                 }
+                val txPag = json.decodeFromString<JniPagination<JniTxWithCell>>(txJson)
+                txPag.objects.forEach { txWithCell ->
+                    txWithCell.transaction.inputs.forEach { input ->
+                        spentOutpoints.add("${input.previousOutput.txHash}:${input.previousOutput.index}")
+                    }
+                }
+                txCursor = txPag.lastCursor?.takeUnless { it == txCursor }
+                txPages++
+            } while (txCursor != null && txPages < MAX_PAGES)
+            if (txPages >= MAX_PAGES) {
+                logger.w(TAG, "list: hit $MAX_PAGES-page cap walking DAO spent-set — result may be incomplete")
             }
-            txCursor = txPag.lastCursor?.takeUnless { it == txCursor }
-            txPages++
-        } while (txCursor != null && txPages < MAX_PAGES)
-        if (txPages >= MAX_PAGES) {
-            logger.w(TAG, "list: hit $MAX_PAGES-page cap walking DAO spent-set — result may be incomplete")
         }
 
         val liveDaoCells = daoCells.filter { cell ->

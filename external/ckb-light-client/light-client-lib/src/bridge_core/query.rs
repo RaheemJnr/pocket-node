@@ -11,7 +11,7 @@ use crate::service::{
     ScriptType, SearchKey, SetScriptsCommand, Status, TransactionWithStatus, Tx, TxStatus,
     TxWithCell,
 };
-use crate::storage::{self, extract_raw_data, Direction, IteratorMode, Key, KeyPrefix};
+use crate::storage::{self, extract_raw_data, Direction, IteratorMode, Key, KeyPrefix, Storage};
 use crate::verify::verify_tx;
 use ckb_jsonrpc_types::{BlockView, HeaderView, JsonBytes, Transaction};
 use ckb_network::extract_peer_id;
@@ -435,6 +435,11 @@ pub fn get_scripts() -> Result<String, BridgeError> {
         .ok()
         .flatten()
         .is_some();
+        let pending = crate::storage::consumed_repair::repair_pending(
+            storage,
+            s.script.as_slice(),
+            &s.script_type,
+        );
         let status = ScriptStatus {
             script: s.script.into(),
             script_type: match s.script_type {
@@ -445,10 +450,17 @@ pub fn get_scripts() -> Result<String, BridgeError> {
         };
         let mut value =
             serde_json::to_value(&status).map_err(|e| BridgeError::Internal(e.to_string()))?;
-        if unseeded {
-            if let Some(object) = value.as_object_mut() {
+        // `repair_pending` tells the app whether the one-off spent-cell repair
+        // is still unfinished for this script. While true the app keeps its own
+        // spent-outpoint filter; once false `get_cells` is trusted on its own.
+        if let Some(object) = value.as_object_mut() {
+            if unseeded {
                 object.insert("history_unseeded".to_owned(), serde_json::Value::Bool(true));
             }
+            object.insert(
+                "repair_pending".to_owned(),
+                serde_json::Value::Bool(pending),
+            );
         }
         out.push(value);
     }
@@ -476,15 +488,19 @@ fn search_prefix(search_key: &SearchKey, lock_prefix: KeyPrefix, type_prefix: Ke
     prefix
 }
 
-/// Starting key and skip count for a paginated scan.
-fn from_key_for(prefix: &[u8], direction: Direction, cursor_str: &str) -> (Vec<u8>, usize) {
+/// Starting key for a paginated scan, and whether it is exclusive.
+///
+/// A cursor resumes strictly after (or before, in reverse) the last row of the
+/// previous page, so a cursor row deleted between pages never makes the walk
+/// skip the next live row.
+fn from_key_for(prefix: &[u8], direction: Direction, cursor_str: &str) -> (Vec<u8>, bool) {
     if cursor_str.is_empty() {
         if matches!(direction, Direction::Forward) {
-            (prefix.to_vec(), 0)
+            (prefix.to_vec(), false)
         } else {
             let mut key = prefix.to_vec();
             key.extend(vec![0xff; 100]); // Max key for reverse iteration
-            (key, 0)
+            (key, false)
         }
     } else {
         // Cursor round-trip fix: `last_cursor` is emitted as a JsonBytes, which
@@ -493,8 +509,54 @@ fn from_key_for(prefix: &[u8], direction: Direction, cursor_str: &str) -> (Vec<u
         // to `prefix`, so every page-2 fetch returned empty and reads capped at
         // 100 items. Wrap it as the JSON string JsonBytes deserializes from.
         match serde_json::from_str::<JsonBytes>(&format!("\"{}\"", cursor_str)) {
-            Ok(cursor) => (cursor.as_bytes().to_vec(), 1),
-            Err(_) => (prefix.to_vec(), 0),
+            Ok(cursor) => (cursor.as_bytes().to_vec(), true),
+            Err(_) => (prefix.to_vec(), false),
+        }
+    }
+}
+
+/// Whether a page step keeps reading or stops (the page is full).
+enum Step {
+    Continue,
+    Stop,
+}
+
+/// Walk rows under `prefix` from `from_key`, reading SQL-limited chunks of
+/// `max(limit, 1)` rows so each page costs O(page) rows and holds the SQLite
+/// connection only per chunk. `visit` sees rows in order, exactly as the old
+/// full-scan loop did, and returns `Step::Stop` once the page is full. Rows it
+/// skips do not count toward the page, so another chunk is read to fill it.
+fn scan_page<F>(
+    storage: &Storage,
+    prefix: &[u8],
+    direction: Direction,
+    from_key: Vec<u8>,
+    exclusive: bool,
+    limit: usize,
+    mut visit: F,
+) -> Result<(), BridgeError>
+where
+    F: FnMut(Vec<u8>, Vec<u8>) -> Result<Step, BridgeError>,
+{
+    let chunk = limit.max(1);
+    let mut start = from_key;
+    let mut exclusive = exclusive;
+    loop {
+        let (rows, more) = storage.iterator_page(&start, direction, exclusive, chunk, |(key, _)| {
+            key.starts_with(prefix)
+        });
+        let next = rows.last().map(|(key, _)| key.clone());
+        for (key, value) in rows {
+            if let Step::Stop = visit(key, value)? {
+                return Ok(());
+            }
+        }
+        match (more, next) {
+            (true, Some(key)) => {
+                start = key;
+                exclusive = true;
+            }
+            _ => return Ok(()),
         }
     }
 }
@@ -601,12 +663,7 @@ pub fn get_cells(
     })?;
 
     // Determine from_key based on cursor
-    let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
-
-    let mode = IteratorMode::From(&from_key, direction);
-    let items = swc
-        .storage()
-        .iterator_collect(mode, |(key, _)| key.starts_with(&prefix));
+    let (from_key, exclusive) = from_key_for(&prefix, direction, cursor_str);
 
     // A row that cannot be decoded is skipped, exactly as before; only a
     // structurally corrupt key or stored value (which used to panic here)
@@ -615,30 +672,30 @@ pub fn get_cells(
     let mut last_key = Vec::new();
     let mut cells: Vec<Cell> = Vec::new();
 
-    for (key, value) in items.into_iter().skip(skip) {
+    scan_page(swc.storage(), &prefix, direction, from_key, exclusive, limit, |key, value| {
         if cells.len() >= limit {
-            break;
+            return Ok(Step::Stop);
         }
 
         let (block_number, tx_index, output_index) =
             decode_cell_key(&key).ok_or_else(|| corrupt_key("get_cells", key.len()))?;
 
         let Ok(tx_hash) = packed::Byte32::from_slice(&value) else {
-            continue;
+            return Ok(Step::Continue);
         };
 
         // Get the transaction to extract output details
         let Ok(Some(tx_data)) = swc.storage().get(Key::TxHash(&tx_hash).into_vec()) else {
-            continue;
+            return Ok(Step::Continue);
         };
         let tx_body = stored_tx_body(&tx_data)
             .ok_or_else(|| corrupt_tx_value("get_cells", tx_data.len()))?;
         let Ok(tx) = packed::Transaction::from_slice(tx_body) else {
-            continue;
+            return Ok(Step::Continue);
         };
 
         let Some(output) = tx.raw().outputs().get(output_index as usize) else {
-            continue;
+            return Ok(Step::Continue);
         };
         let output_data = tx.raw().outputs_data().get(output_index as usize);
 
@@ -654,7 +711,8 @@ pub fn get_cells(
             block_number: block_number.into(),
             tx_index: tx_index.into(),
         });
-    }
+        Ok(Step::Continue)
+    })?;
 
     let result = Pagination {
         objects: cells,
@@ -685,21 +743,17 @@ pub fn get_transactions(
     let prefix = search_prefix(&search_key, KeyPrefix::TxLockScript, KeyPrefix::TxTypeScript);
 
     // Determine from_key
-    let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
+    let (from_key, exclusive) = from_key_for(&prefix, direction, cursor_str);
 
-    let mode = IteratorMode::From(&from_key, direction);
-    let items = swc
-        .storage()
-        .iterator_collect(mode, |(key, _)| key.starts_with(&prefix));
     // As in `get_cells`: an undecodable row is skipped, a structurally corrupt
     // key or stored value fails the query instead of panicking.
     let limit = limit.max(0) as usize;
     let mut last_key = Vec::new();
     let mut txs: Vec<Tx> = Vec::new();
 
-    for (key, value) in items.into_iter().skip(skip) {
+    scan_page(swc.storage(), &prefix, direction, from_key, exclusive, limit, |key, value| {
         if txs.len() >= limit {
-            break;
+            return Ok(Step::Stop);
         }
 
         let (block_number, tx_index, io_index, io_type_flag) =
@@ -711,15 +765,15 @@ pub fn get_transactions(
         };
 
         let Ok(tx_hash) = packed::Byte32::from_slice(&value) else {
-            continue;
+            return Ok(Step::Continue);
         };
         let Ok(Some(tx_data)) = swc.storage().get(Key::TxHash(&tx_hash).into_vec()) else {
-            continue;
+            return Ok(Step::Continue);
         };
         let tx_body = stored_tx_body(&tx_data)
             .ok_or_else(|| corrupt_tx_value("get_transactions", tx_data.len()))?;
         let Ok(tx) = packed::Transaction::from_slice(tx_body) else {
-            continue;
+            return Ok(Step::Continue);
         };
 
         // Wrapped in a closure so the `?`-on-Option skip paths below (including
@@ -824,7 +878,7 @@ pub fn get_transactions(
             })
         })();
         let Some(io_capacity) = io_capacity else {
-            continue;
+            return Ok(Step::Continue);
         };
 
         last_key = key.to_vec();
@@ -836,7 +890,8 @@ pub fn get_transactions(
             io_type,
             io_capacity: io_capacity.into(),
         }));
-    }
+        Ok(Step::Continue)
+    })?;
 
     let result = Pagination {
         objects: txs,
@@ -1221,5 +1276,222 @@ mod tests {
             peers.matched_blocks().blocking_read().is_empty(),
             "matched blocks must be cleared on the happy path"
         );
+    }
+    /// The previous paging: read every remaining row, then skip one for a cursor.
+    fn old_walk(
+        storage: &Storage,
+        prefix: &[u8],
+        direction: Direction,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        let (from, skip) = match cursor {
+            Some(cursor) => (cursor.to_vec(), 1),
+            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), 0),
+            None => ([prefix, &[0xffu8; 100][..]].concat(), 0),
+        };
+        storage
+            .iterator_collect(IteratorMode::From(&from, direction), |(k, _)| {
+                k.starts_with(prefix)
+            })
+            .into_iter()
+            .skip(skip)
+            .take(limit)
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// The new paging through `scan_page` with a visitor that keeps every row.
+    fn new_walk(
+        storage: &Storage,
+        prefix: &[u8],
+        direction: Direction,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Vec<Vec<u8>> {
+        let (from, exclusive) = match cursor {
+            Some(cursor) => (cursor.to_vec(), true),
+            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), false),
+            None => ([prefix, &[0xffu8; 100][..]].concat(), false),
+        };
+        let mut keys = Vec::new();
+        scan_page(storage, prefix, direction, from, exclusive, limit, |key, _| {
+            if keys.len() >= limit {
+                return Ok(Step::Stop);
+            }
+            keys.push(key);
+            Ok(Step::Continue)
+        })
+        .unwrap();
+        keys
+    }
+
+    fn big_store(dir: &tempfile::TempDir) -> Storage {
+        let storage = Storage::new(dir.path().join("paging.db"));
+        let mut batch = storage::StorageBackend::batch(&storage);
+        for i in 0u32..10_000 {
+            let mut key = vec![0x20, 0xAA];
+            key.extend_from_slice(&i.to_be_bytes());
+            storage::BatchWriter::put(&mut batch, &key, &[1u8]);
+        }
+        // Neighbours that must never appear in the walk.
+        storage::BatchWriter::put(&mut batch, &[0x20, 0xA9, 0xff], &[1u8]);
+        storage::BatchWriter::put(&mut batch, &[0x20, 0xAB, 0x00], &[1u8]);
+        storage::BatchWriter::commit(batch).unwrap();
+        storage
+    }
+
+    #[test]
+    fn paged_walk_matches_the_full_scan_on_a_large_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        for direction in [Direction::Forward, Direction::Reverse] {
+            for limit in [37usize, 100, 4096] {
+                let mut old_cursor: Option<Vec<u8>> = None;
+                let mut new_cursor: Option<Vec<u8>> = None;
+                let mut total = 0;
+                loop {
+                    let old = old_walk(&storage, &prefix, direction, old_cursor.as_deref(), limit);
+                    let new = new_walk(&storage, &prefix, direction, new_cursor.as_deref(), limit);
+                    assert_eq!(old, new, "page differs ({direction:?}, limit {limit})");
+                    total += new.len();
+                    if new.is_empty() {
+                        break;
+                    }
+                    old_cursor = old.last().cloned();
+                    new_cursor = new.last().cloned();
+                }
+                assert_eq!(total, 10_000);
+            }
+        }
+    }
+
+    #[test]
+    fn paged_walk_matches_with_rows_deleted_between_pages() {
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = big_store(&dir);
+            let prefix = [0x20u8, 0xAA];
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut seen = Vec::new();
+            let mut page = 0;
+            loop {
+                let rows = new_walk(&storage, &prefix, direction, cursor.as_deref(), 100);
+                if rows.is_empty() {
+                    break;
+                }
+                seen.extend(rows.iter().cloned());
+                let last = rows.last().unwrap().clone();
+                // Delete the cursor row itself (the F4 case) on some pages and
+                // a few rows ahead of it on others.
+                let mut batch = storage::StorageBackend::batch(&storage);
+                storage::BatchWriter::delete(&mut batch, &last);
+                if page % 2 == 1 {
+                    let n = u32::from_be_bytes(last[2..6].try_into().unwrap());
+                    let ahead = match direction {
+                        Direction::Forward => n + 3,
+                        Direction::Reverse => n.saturating_sub(3),
+                    };
+                    let mut key = vec![0x20, 0xAA];
+                    key.extend_from_slice(&ahead.to_be_bytes());
+                    storage::BatchWriter::delete(&mut batch, &key);
+                }
+                storage::BatchWriter::commit(batch).unwrap();
+                cursor = Some(last);
+                page += 1;
+            }
+            // Every row that was never deleted must have been seen exactly once.
+            let mut expected: Vec<Vec<u8>> = (0u32..10_000)
+                .map(|i| [&[0x20u8, 0xAA][..], &i.to_be_bytes()].concat())
+                .collect();
+            if matches!(direction, Direction::Reverse) {
+                expected.reverse();
+            }
+            let seen_set: std::collections::HashSet<_> = seen.iter().cloned().collect();
+            assert_eq!(seen_set.len(), seen.len(), "a row was returned twice");
+            let remaining: Vec<Vec<u8>> = storage
+                .iterator_collect(IteratorMode::From(&prefix, Direction::Forward), |(k, _)| {
+                    k.starts_with(&prefix)
+                })
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            for key in &remaining {
+                // Rows deleted ahead of the cursor were never visited; every
+                // surviving row must have been.
+                assert!(seen_set.contains(key), "live row skipped: {key:?}");
+            }
+            let _ = expected;
+        }
+    }
+
+    #[test]
+    fn deleted_cursor_row_does_not_skip_the_next_live_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        let first = new_walk(&storage, &prefix, Direction::Forward, None, 3);
+        let cursor = first.last().unwrap().clone();
+        let mut batch = storage::StorageBackend::batch(&storage);
+        storage::BatchWriter::delete(&mut batch, &cursor);
+        storage::BatchWriter::commit(batch).unwrap();
+        let next = new_walk(&storage, &prefix, Direction::Forward, Some(&cursor), 1);
+        assert_eq!(next[0], [&prefix[..], &3u32.to_be_bytes()].concat());
+    }
+
+    #[test]
+    fn skipped_rows_do_not_shrink_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        let mut kept = Vec::new();
+        // Skip every row whose index is not a multiple of 5: pages still fill.
+        scan_page(&storage, &prefix, Direction::Forward, prefix.to_vec(), false, 10, |key, _| {
+            if kept.len() >= 10 {
+                return Ok(Step::Stop);
+            }
+            let n = u32::from_be_bytes(key[2..6].try_into().unwrap());
+            if n % 5 == 0 {
+                kept.push(n);
+            }
+            Ok(Step::Continue)
+        })
+        .unwrap();
+        assert_eq!(kept, (0..10).map(|i| i * 5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn paged_walk_reads_o_page_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = big_store(&dir);
+        let prefix = [0x20u8, 0xAA];
+        let mut seen = 0usize;
+        let (rows, more) = storage.iterator_page(&prefix, Direction::Forward, false, 100, |_| {
+            seen += 1;
+            true
+        });
+        assert_eq!((rows.len(), more, seen), (100, true, 100));
+    }
+
+    #[test]
+    fn repair_pending_is_true_until_the_script_marker_exists() {
+        use crate::storage::consumed_repair::repair_pending;
+        use crate::storage::StorageBackend;
+        let (storage, _dir) = crate::tests::utils::new_storage("repair_pending");
+        let script = ckb_types::packed::Script::new_builder()
+            .args(vec![7u8].pack())
+            .build();
+        let raw = script.as_slice();
+        assert!(repair_pending(&storage, raw, &storage::ScriptType::Lock));
+        let key = [
+            Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec(),
+            [raw, &[0u8]].concat(),
+        ]
+        .concat();
+        StorageBackend::put(&storage, key, vec![1]).unwrap();
+        assert!(!repair_pending(&storage, raw, &storage::ScriptType::Lock));
+        // The marker is per script type.
+        assert!(repair_pending(&storage, raw, &storage::ScriptType::Type));
     }
 }

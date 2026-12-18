@@ -222,7 +222,7 @@ class GapLimitGateway(
      */
     private suspend fun liveUntypedCellsFor(ctx: GapLimitContext, searchKey: JniSearchKey): List<JniCell> {
         val searchKeyJson = json.encodeToString(searchKey)
-        val spent = ledgerReader.fetchAllSpentOutpoints(searchKeyJson).toMutableSet()
+        val spent = ledgerReader.spentOutpointsForRead(searchKey).toMutableSet()
         runCatching {
             pendingBroadcastDao.getActive(ctx.walletId(), ctx.network().name)
                 .flatMap { json.decodeFromString<List<OutPoint>>(it.reservedInputs) }

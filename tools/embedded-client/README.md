@@ -33,9 +33,10 @@ Deferred backend work from the native integration review:
   Supporting WASM requires ordered, atomic batch operations and browser tests;
   the mobile SQLite backend applies batch operations in call order.
 * SQLite pagination uses strict comparisons for exclusive cursors, including
-  deleted cursors, but still collects matching rows before applying the result
-  limit. Bounded scans need a separate design for snapshots and concurrent writes
-  while preserving callbacks that reenter storage.
+  deleted cursors. The bridge's `get_cells` and `get_transactions` read each page
+  in SQL-limited chunks, so a page costs O(page) rows. Other full-range scans
+  still collect every matching row; bounding them needs a separate design for
+  snapshots and concurrent writes while preserving callbacks that reenter storage.
 
 ## Verify and maintain
 

@@ -73,6 +73,58 @@ impl Storage {
         results
     }
 
+    /// One bounded page of rows from `start` in `direction`, reading at most
+    /// `row_limit` rows (SQL `LIMIT`) so a page costs O(page), not O(remaining).
+    /// `exclusive` makes `start` itself excluded (strict `>` / `<`), which is how
+    /// a cursor resumes: it stays correct if the cursor row was deleted since the
+    /// previous page. Rows stop at the first one `predicate` rejects. The second
+    /// value is true when more rows may follow (the page was full of accepted rows).
+    pub fn iterator_page<F>(
+        &self,
+        start: &[u8],
+        direction: Direction,
+        exclusive: bool,
+        row_limit: usize,
+        mut predicate: F,
+    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool)
+    where
+        F: FnMut(&(Vec<u8>, Vec<u8>)) -> bool,
+    {
+        let comparison = match (direction, exclusive) {
+            (Direction::Forward, false) => ">=",
+            (Direction::Forward, true) => ">",
+            (Direction::Reverse, false) => "<=",
+            (Direction::Reverse, true) => "<",
+        };
+        let order = match direction {
+            Direction::Forward => "ASC",
+            Direction::Reverse => "DESC",
+        };
+        let sql = format!(
+            "SELECT key, value FROM kv WHERE key {} ?1 ORDER BY key {} LIMIT ?2",
+            comparison, order
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(&sql).expect("prepare iterator page");
+        let iter = stmt
+            .query_map(rusqlite::params![start, row_limit as i64], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .expect("query map");
+        let mut results = Vec::new();
+        let mut rejected = false;
+        for item in iter {
+            if let Ok(kv) = item {
+                if !predicate(&kv) {
+                    rejected = true;
+                    break;
+                }
+                results.push(kv);
+            }
+        }
+        let more = !rejected && results.len() >= row_limit;
+        (results, more)
+    }
 
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
         let db_path = path.as_ref();

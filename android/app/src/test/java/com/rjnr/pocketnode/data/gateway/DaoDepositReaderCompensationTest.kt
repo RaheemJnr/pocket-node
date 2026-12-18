@@ -97,7 +97,7 @@ class DaoDepositReaderCompensationTest {
 
         val noRecovery = mockk<DaoRecoveryCoordinator>(relaxed = true)
         coEvery { noRecovery.project(any(), any(), any()) } answers { thirdArg() }
-        reader = DaoDepositReader(json, resolver, NoopLogger, noRecovery)
+        reader = DaoDepositReader(json, resolver, NoopLogger, noRecovery, ledgerNeedingSpentWalk())
     }
 
     @After

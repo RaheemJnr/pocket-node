@@ -39,7 +39,7 @@ class GapLimitPlainCapacityTest {
             SubAccountCandidateEntity("synthetic", "m/44'/309'/0'/0/1", 0, candidate.args,
                 SubAccountCandidateEntity.STATE_FOUND, 0))
         val ledger = mockk<LedgerReader>()
-        coEvery { ledger.fetchAllSpentOutpoints(any()) } returns mutableSetOf()
+        coEvery { ledger.spentOutpointsForRead(any()) } returns mutableSetOf()
         val pending = mockk<PendingBroadcastDao>()
         coEvery { pending.getActive(any(), any()) } returns emptyList()
         val realBuilder = TransactionBuilder(NetworkValidator())

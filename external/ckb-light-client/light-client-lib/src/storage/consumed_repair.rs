@@ -81,6 +81,25 @@ impl Budget {
     }
 }
 
+/// Whether the script's repair is not finished yet. True when the done marker
+/// is absent or cannot be read: the app keeps its own spent filter then.
+pub(crate) fn repair_pending<S: LightClientStorage>(
+    storage: &S,
+    script: &[u8],
+    script_type: &ScriptType,
+) -> bool {
+    let suffix = [
+        script,
+        match script_type {
+            ScriptType::Lock => &[0],
+            ScriptType::Type => &[1],
+        },
+    ]
+    .concat();
+    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
+    !matches!(storage.get(done_key), Ok(Some(_)))
+}
+
 pub(crate) trait ConsumedRepair: LightClientStorage {
     fn repair_consumed_cells(&self) -> Result<ConsumedRepairStats> {
         self.repair_consumed_cells_bounded(LAUNCH_BUDGET, CHUNK_ROWS)
