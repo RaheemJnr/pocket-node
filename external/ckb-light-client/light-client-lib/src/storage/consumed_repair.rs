@@ -100,6 +100,26 @@ pub(crate) fn repair_pending<S: LightClientStorage>(
     !matches!(storage.get(done_key), Ok(Some(_)))
 }
 
+/// Whether no row exists under `prefix`. The scan stops at the first row (the
+/// counter bounds it at the source, so a large history is never read);
+/// `visited` counts the keys the scan looked at.
+pub(crate) fn prefix_is_empty<S: LightClientStorage + ?Sized>(
+    storage: &S,
+    prefix: Vec<u8>,
+    visited: &Arc<AtomicUsize>,
+) -> Result<bool> {
+    let starts = prefix.clone();
+    let counter = Arc::clone(visited);
+    let rows = storage.try_collect_iterator(
+        IteratorStart::From(prefix),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&starts) && counter.fetch_add(1, Ordering::Relaxed) < 1),
+        Box::new(|_, _| Some(Vec::new())),
+        1,
+    )?;
+    Ok(rows.is_empty())
+}
+
 /// Stages the done marker for a script registered with no stored rows at all.
 ///
 /// The repair only targets rows the legacy all-scripts lane wrote. That lane is
@@ -140,15 +160,7 @@ pub(crate) fn stage_done_for_fresh_script<S: LightClientStorage + ?Sized>(
     }
     for kind in [cell_prefix, history_prefix] {
         let prefix = [vec![kind as u8], raw.clone()].concat();
-        let starts = prefix.clone();
-        let rows = storage.try_collect_iterator(
-            IteratorStart::From(prefix),
-            IteratorDirection::Forward,
-            Box::new(move |key| key.starts_with(&starts)),
-            Box::new(|_, _| Some(Vec::new())),
-            1,
-        );
-        if !matches!(rows, Ok(ref rows) if rows.is_empty()) {
+        if !matches!(prefix_is_empty(storage, prefix, &Arc::new(AtomicUsize::new(0))), Ok(true)) {
             return;
         }
     }

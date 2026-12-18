@@ -707,3 +707,28 @@ fn existing_marker_is_kept_when_rows_exist() {
     storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
     assert!(repair_done(&storage, &wallet));
 }
+
+/// The probe stops at the first row: a large history is never read.
+#[test]
+fn registration_probe_reads_at_most_one_row_of_a_large_history() {
+    let (storage, _dir) = new_storage("probe-bounded");
+    let wallet = lock(1);
+    let mut batch = StorageBackend::batch(&storage);
+    for i in 0..10_000u64 {
+        BatchWriter::put(
+            &mut batch,
+            &Key::TxLockScript(&wallet, i, 0, 0, crate::storage::CellType::Output).into_vec(),
+            &[0u8; 32],
+        );
+    }
+    BatchWriter::commit(batch).unwrap();
+    let prefix = [
+        vec![crate::storage::KeyPrefix::TxLockScript as u8],
+        crate::storage::extract_raw_data(&wallet),
+    ]
+    .concat();
+    let visited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let empty = crate::storage::consumed_repair::prefix_is_empty(&storage, prefix, &visited).unwrap();
+    assert!(!empty);
+    assert!(visited.load(std::sync::atomic::Ordering::Relaxed) <= 2);
+}

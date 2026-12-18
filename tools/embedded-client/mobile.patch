@@ -13720,10 +13720,10 @@ index 0000000000000000000000000000000000000000..868bb95cba36a03fcd804a625d0cb8e9
 +}
 diff --git a/light-client-lib/src/bridge_core/spent_cells_tests.rs b/light-client-lib/src/bridge_core/spent_cells_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fcdfae608e3dc68c1cc0ba1cc25813f6e6a98173
+index 0000000000000000000000000000000000000000..bcb66141dbcaaa8daa111a6b37717af8d9630ef0
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/spent_cells_tests.rs
-@@ -0,0 +1,709 @@
+@@ -0,0 +1,734 @@
 +//! Regression tests: the light client never serves a cell that is already spent.
 +//! A and B: a historical replay for another script resurrecting a spent cell.
 +//! C: a registration start above the scanned point opening an unscanned gap.
@@ -14432,6 +14432,31 @@ index 0000000000000000000000000000000000000000..fcdfae608e3dc68c1cc0ba1cc25813f6
 +    storage.filter_block(block(10, Some(pay(&[(&wallet, 100)]))).data());
 +    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
 +    assert!(repair_done(&storage, &wallet));
++}
++
++/// The probe stops at the first row: a large history is never read.
++#[test]
++fn registration_probe_reads_at_most_one_row_of_a_large_history() {
++    let (storage, _dir) = new_storage("probe-bounded");
++    let wallet = lock(1);
++    let mut batch = StorageBackend::batch(&storage);
++    for i in 0..10_000u64 {
++        BatchWriter::put(
++            &mut batch,
++            &Key::TxLockScript(&wallet, i, 0, 0, crate::storage::CellType::Output).into_vec(),
++            &[0u8; 32],
++        );
++    }
++    BatchWriter::commit(batch).unwrap();
++    let prefix = [
++        vec![crate::storage::KeyPrefix::TxLockScript as u8],
++        crate::storage::extract_raw_data(&wallet),
++    ]
++    .concat();
++    let visited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let empty = crate::storage::consumed_repair::prefix_is_empty(&storage, prefix, &visited).unwrap();
++    assert!(!empty);
++    assert!(visited.load(std::sync::atomic::Ordering::Relaxed) <= 2);
 +}
 diff --git a/light-client-lib/src/bridge_core/store_version.rs b/light-client-lib/src/bridge_core/store_version.rs
 new file mode 100644
@@ -22101,10 +22126,10 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c8
  }
 diff --git a/light-client-lib/src/storage/consumed_repair.rs b/light-client-lib/src/storage/consumed_repair.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0d68f0ab4b4587271316ead6ad732c5273d15dc1
+index 0000000000000000000000000000000000000000..169d2ece679f5f169821ce0153b66745b9a5e0c5
 --- /dev/null
 +++ b/light-client-lib/src/storage/consumed_repair.rs
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,373 @@
 +//! One-off repair of live-cell rows whose spend is already stored.
 +//!
 +//! Stores written by the legacy all-scripts lane (<= 1.8.7.1) could re-insert a
@@ -22207,6 +22232,26 @@ index 0000000000000000000000000000000000000000..0d68f0ab4b4587271316ead6ad732c52
 +    !matches!(storage.get(done_key), Ok(Some(_)))
 +}
 +
++/// Whether no row exists under `prefix`. The scan stops at the first row (the
++/// counter bounds it at the source, so a large history is never read);
++/// `visited` counts the keys the scan looked at.
++pub(crate) fn prefix_is_empty<S: LightClientStorage + ?Sized>(
++    storage: &S,
++    prefix: Vec<u8>,
++    visited: &Arc<AtomicUsize>,
++) -> Result<bool> {
++    let starts = prefix.clone();
++    let counter = Arc::clone(visited);
++    let rows = storage.try_collect_iterator(
++        IteratorStart::From(prefix),
++        IteratorDirection::Forward,
++        Box::new(move |key| key.starts_with(&starts) && counter.fetch_add(1, Ordering::Relaxed) < 1),
++        Box::new(|_, _| Some(Vec::new())),
++        1,
++    )?;
++    Ok(rows.is_empty())
++}
++
 +/// Stages the done marker for a script registered with no stored rows at all.
 +///
 +/// The repair only targets rows the legacy all-scripts lane wrote. That lane is
@@ -22247,15 +22292,7 @@ index 0000000000000000000000000000000000000000..0d68f0ab4b4587271316ead6ad732c52
 +    }
 +    for kind in [cell_prefix, history_prefix] {
 +        let prefix = [vec![kind as u8], raw.clone()].concat();
-+        let starts = prefix.clone();
-+        let rows = storage.try_collect_iterator(
-+            IteratorStart::From(prefix),
-+            IteratorDirection::Forward,
-+            Box::new(move |key| key.starts_with(&starts)),
-+            Box::new(|_, _| Some(Vec::new())),
-+            1,
-+        );
-+        if !matches!(rows, Ok(ref rows) if rows.is_empty()) {
++        if !matches!(prefix_is_empty(storage, prefix, &Arc::new(AtomicUsize::new(0))), Ok(true)) {
 +            return;
 +        }
 +    }
