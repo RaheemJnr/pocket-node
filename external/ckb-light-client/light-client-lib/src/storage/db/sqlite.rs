@@ -251,6 +251,10 @@ impl StorageBackend for Storage {
         Storage::batch(self)
     }
 
+    fn clear_lock_poison(&self) {
+        self.conn.clear_poison();
+    }
+
     fn try_collect_iterator(
         &self,
         start: IteratorStart,

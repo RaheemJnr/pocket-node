@@ -596,3 +596,21 @@ fn repair_read_failure_is_isolated_to_its_script() {
     );
     assert!(marker("CONSUMED_REPAIR_SCRIPT_V1", &b), "B is done");
 }
+
+/// A panic under the connection lock poisons it. Clearing the poison after a
+/// caught panic keeps storage usable, so init can continue.
+#[test]
+fn clearing_lock_poison_after_a_caught_panic_keeps_storage_usable() {
+    let (storage, _dir) = new_storage("spent-poison");
+    let wallet = lock(1);
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = storage.conn.lock().unwrap();
+        panic!("simulated failure under the storage lock");
+    }));
+    assert!(caught.is_err());
+    assert!(storage.conn.is_poisoned());
+    StorageBackend::clear_lock_poison(&storage);
+    assert!(!storage.conn.is_poisoned());
+    assert_eq!(storage.get_filter_scripts().len(), 1);
+}

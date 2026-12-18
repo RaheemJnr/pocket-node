@@ -88,6 +88,10 @@ pub trait StorageBackend: Send + Sync {
         limit: usize,
     ) -> Vec<KVPair>;
 
+    /// Clears a poisoned connection lock after a caught panic, so storage stays
+    /// usable. No-op for backends without a lock that can poison.
+    fn clear_lock_poison(&self) {}
+
     /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
     /// failure instead of panicking or returning a short result, and never
     /// panics while holding the backend's connection lock (so a failure cannot

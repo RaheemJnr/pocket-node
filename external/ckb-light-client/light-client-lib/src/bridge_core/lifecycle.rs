@@ -219,7 +219,12 @@ pub fn init(
                 stats.scripts, stats.history_txs, stats.cells_removed, stats.complete
             ),
             Ok(Err(error)) => warn!("Consumed-cell repair deferred: {}", error),
-            Err(_) => warn!("Consumed-cell repair deferred: it panicked"),
+            Err(_) => {
+                // A panic under the connection lock would poison it and fail the
+                // next storage read; clear it so init continues.
+                crate::storage::StorageBackend::clear_lock_poison(&storage);
+                warn!("Consumed-cell repair deferred: it panicked; storage lock poison cleared");
+            }
         }
     }
 

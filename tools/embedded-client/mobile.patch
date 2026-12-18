@@ -10743,10 +10743,10 @@ index 0000000000000000000000000000000000000000..4bec7834d4831103d82d9ad9dc7cfa63
 +}
 diff --git a/light-client-lib/src/bridge_core/lifecycle.rs b/light-client-lib/src/bridge_core/lifecycle.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..12cbee6b9e3de71e137a7de91012ffcd4ac9a55d
+index 0000000000000000000000000000000000000000..938eaa2ff7460c27cb73229306713e058f41d2dd
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/lifecycle.rs
-@@ -0,0 +1,996 @@
+@@ -0,0 +1,1001 @@
 +//! Lifecycle management for the platform bridges
 +//!
 +//! Implements init/start/stop/status functions that mirror light-client-bin/src/subcmds.rs.
@@ -10968,7 +10968,12 @@ index 0000000000000000000000000000000000000000..12cbee6b9e3de71e137a7de91012ffcd
 +                stats.scripts, stats.history_txs, stats.cells_removed, stats.complete
 +            ),
 +            Ok(Err(error)) => warn!("Consumed-cell repair deferred: {}", error),
-+            Err(_) => warn!("Consumed-cell repair deferred: it panicked"),
++            Err(_) => {
++                // A panic under the connection lock would poison it and fail the
++                // next storage read; clear it so init continues.
++                crate::storage::StorageBackend::clear_lock_poison(&storage);
++                warn!("Consumed-cell repair deferred: it panicked; storage lock poison cleared");
++            }
 +        }
 +    }
 +
@@ -13191,10 +13196,10 @@ index 0000000000000000000000000000000000000000..868bb95cba36a03fcd804a625d0cb8e9
 +}
 diff --git a/light-client-lib/src/bridge_core/spent_cells_tests.rs b/light-client-lib/src/bridge_core/spent_cells_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c569350e99904d7322b36868ff38012424edfd7
+index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f195864423cce
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/spent_cells_tests.rs
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,616 @@
 +//! Regression tests: the light client never serves a cell that is already spent.
 +//! A and B: a historical replay for another script resurrecting a spent cell.
 +//! C: a registration start above the scanned point opening an unscanned gap.
@@ -13792,6 +13797,24 @@ index 0000000000000000000000000000000000000000..1c569350e99904d7322b36868ff38012
 +        "A keeps its resume key"
 +    );
 +    assert!(marker("CONSUMED_REPAIR_SCRIPT_V1", &b), "B is done");
++}
++
++/// A panic under the connection lock poisons it. Clearing the poison after a
++/// caught panic keeps storage usable, so init can continue.
++#[test]
++fn clearing_lock_poison_after_a_caught_panic_keeps_storage_usable() {
++    let (storage, _dir) = new_storage("spent-poison");
++    let wallet = lock(1);
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let _guard = storage.conn.lock().unwrap();
++        panic!("simulated failure under the storage lock");
++    }));
++    assert!(caught.is_err());
++    assert!(storage.conn.is_poisoned());
++    StorageBackend::clear_lock_poison(&storage);
++    assert!(!storage.conn.is_poisoned());
++    assert_eq!(storage.get_filter_scripts().len(), 1);
 +}
 diff --git a/light-client-lib/src/bridge_core/store_version.rs b/light-client-lib/src/bridge_core/store_version.rs
 new file mode 100644
@@ -21417,7 +21440,7 @@ index 4f9fbd4e8af82bd00b76a38413f0aaecfa72d0ff..4695df0ea70c71d8a79c8e42b909e998
  pub enum CellType {
      Input,
 diff --git a/light-client-lib/src/storage/backend.rs b/light-client-lib/src/storage/backend.rs
-index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..dc19bb99f83d5c73de3478b038946ea8b200fc26 100644
+index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c88d63f34d 100644
 --- a/light-client-lib/src/storage/backend.rs
 +++ b/light-client-lib/src/storage/backend.rs
 @@ -22,6 +22,13 @@ pub trait BatchWriter {
@@ -21434,10 +21457,14 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..dc19bb99f83d5c73de3478b038946ea8
      /// Add a delete operation to the batch
      fn delete(&mut self, key: &[u8]);
  
-@@ -80,4 +87,20 @@ pub trait StorageBackend: Send + Sync {
+@@ -80,4 +87,24 @@ pub trait StorageBackend: Send + Sync {
          filter_map_fn: FilterMapFn,
          limit: usize,
      ) -> Vec<KVPair>;
++
++    /// Clears a poisoned connection lock after a caught panic, so storage stays
++    /// usable. No-op for backends without a lock that can poison.
++    fn clear_lock_poison(&self) {}
 +
 +    /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
 +    /// failure instead of panicking or returning a short result, and never
@@ -21775,7 +21802,7 @@ index 38c18a5dd9258f9140dd9018db640dc2d4b88a56..8b477fffae8c905a0db8f10005e542af
  mod browser;
  #[cfg(target_arch = "wasm32")]
 diff --git a/light-client-lib/src/storage/db/sqlite.rs b/light-client-lib/src/storage/db/sqlite.rs
-index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..9008c932bfd6b13b680fcb0054d85ea70ccf92e6 100644
+index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e302c46bee 100644
 --- a/light-client-lib/src/storage/db/sqlite.rs
 +++ b/light-client-lib/src/storage/db/sqlite.rs
 @@ -16,7 +16,7 @@ use ckb_types::{
@@ -21973,10 +22000,14 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..9008c932bfd6b13b680fcb0054d85ea7
              .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
          Ok(())
      }
-@@ -186,6 +251,63 @@ impl StorageBackend for Storage {
+@@ -186,6 +251,67 @@ impl StorageBackend for Storage {
          Storage::batch(self)
      }
  
++    fn clear_lock_poison(&self) {
++        self.conn.clear_poison();
++    }
++
 +    fn try_collect_iterator(
 +        &self,
 +        start: IteratorStart,
@@ -22037,7 +22068,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..9008c932bfd6b13b680fcb0054d85ea7
      fn collect_iterator(
          &self,
          start: IteratorStart,
-@@ -201,13 +323,15 @@ impl StorageBackend for Storage {
+@@ -201,13 +327,15 @@ impl StorageBackend for Storage {
          let rows: Vec<(Vec<u8>, Vec<u8>)> = {
              let conn = self.conn.lock().unwrap();
  
@@ -22057,7 +22088,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..9008c932bfd6b13b680fcb0054d85ea7
                  comparison, order_clause
              );
  
-@@ -222,10 +346,8 @@ impl StorageBackend for Storage {
+@@ -222,10 +350,8 @@ impl StorageBackend for Storage {
  
              // Collect rows that pass the take_while condition.
              // We need to eagerly collect because the lock must be released before filter_map_fn runs.
@@ -22068,7 +22099,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..9008c932bfd6b13b680fcb0054d85ea7
                  .take_while(|(key, _)| take_while_fn(key))
                  .collect()
          };
-@@ -295,3 +417,107 @@ impl CellProvider for Storage {
+@@ -295,3 +421,107 @@ impl CellProvider for Storage {
          CellStatus::Unknown
      }
  }
