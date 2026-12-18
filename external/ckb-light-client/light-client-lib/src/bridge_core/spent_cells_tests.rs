@@ -5,8 +5,8 @@ use super::*;
 use crate::storage::consumed_repair::ConsumedRepair;
 use crate::storage::scan::{ScanIdentity, ScanStorage};
 use crate::storage::{
-    HeaderWithExtension, Key, LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand,
-    StorageBackend,
+    BatchWriter, HeaderWithExtension, Key, LightClientStorage, ScriptStatus, ScriptType,
+    SetScriptsCommand, StorageBackend,
 };
 use crate::tests::utils::new_storage;
 use ckb_types::{
@@ -241,22 +241,6 @@ fn dormant_script_cannot_be_reregistered_above_its_coverage() {
     assert_eq!(cursor_of(&storage, &wallet), 10);
 }
 
-/// Skipping old history is an explicit wipe: the script's rows go, and the new
-/// start is then honoured.
-#[test]
-fn explicit_wipe_allows_a_later_start() {
-    let (storage, _dir) = new_storage("spent-wipe");
-    let wallet = lock(1);
-    scoped_wallet_with_cell(&storage, &wallet);
-    storage.wipe_script_rows(&status(&wallet, 10));
-    assert!(!has(
-        &storage,
-        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
-    ));
-    storage.update_filter_scripts(vec![status(&wallet, 50)], SetScriptsCommand::All);
-    assert_eq!(cursor_of(&storage, &wallet), 50);
-}
-
 /// Damaged store as written by <= 1.8.7.1: the wallet's cell row is back
 /// although its spend (change to the wallet) is in the wallet's history.
 fn damaged_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script, Script) {
@@ -296,16 +280,12 @@ fn repair_removes_consumed_cells_once_and_keeps_live_ones() {
     assert!(has(&storage, change.clone()) && has(&storage, live.clone()));
     assert_eq!(has(&storage, other_cell), before_other);
 
-    // The marker skips later runs; the per-script walk itself is idempotent too.
+    // The per-script marker skips later runs.
     let second = storage.repair_consumed_cells().unwrap();
     assert_eq!(
         (second.cells_removed, second.scripts, second.complete),
         (0, 0, true)
     );
-    let rerun = storage
-        .repair_script_consumed_cells(&status(&wallet, 1), b"scratch-marker")
-        .unwrap();
-    assert_eq!(rerun.1, 0);
     assert!(has(&storage, change) && has(&storage, live));
 }
 
@@ -335,16 +315,111 @@ fn repair_never_touches_pending_send_inputs() {
     assert!(has(&storage, cell), "the pending send's input stays live");
 }
 
-/// A script registered after the repair is not walked again.
+/// A script registered after the first run is repaired on the launch it first
+/// appears, and only once.
 #[test]
-fn repair_runs_once_per_store() {
-    let (storage, _dir, wallet, _other) = damaged_store("repair-once");
+fn wallet_registered_later_is_repaired_once() {
+    let (storage, _dir, wallet, other) = damaged_store("repair-later");
+    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
+    storage.update_block_number(30);
+    storage.update_min_filtered_block_number(30);
+    // The wallet is not registered at the first launch.
+    storage.update_filter_scripts(vec![status(&other, 30)], SetScriptsCommand::All);
     let first = storage.repair_consumed_cells().unwrap();
-    assert_eq!(first.scripts, 1);
-    storage.update_filter_scripts(vec![status(&lock(9), 1)], SetScriptsCommand::Partial);
-    assert_eq!(storage.repair_consumed_cells().unwrap().scripts, 0);
-    assert!(!has(
+    assert_eq!((first.scripts, first.complete), (1, true));
+    assert!(
+        has(&storage, stale.clone()),
+        "dormant wallet not walked yet"
+    );
+    // Switched back later: the next launch repairs it.
+    storage.update_filter_scripts(vec![status(&wallet, 30)], SetScriptsCommand::Partial);
+    let second = storage.repair_consumed_cells().unwrap();
+    assert_eq!((second.scripts, second.cells_removed), (1, 1));
+    assert!(!has(&storage, stale));
+    let third = storage.repair_consumed_cells().unwrap();
+    assert_eq!(
+        (third.scripts, third.cells_removed, third.complete),
+        (0, 0, true)
+    );
+}
+
+/// A corrupt history transaction must never panic or block init: it is skipped.
+#[test]
+fn repair_skips_a_corrupt_history_transaction() {
+    let (storage, _dir) = new_storage("repair-corrupt");
+    let wallet = lock(1);
+    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
+    let t10 = pay(&[(&wallet, 100)]);
+    storage.filter_block(block(10, Some(t10.clone())).data());
+    let live = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
+    let mut batch = storage.batch();
+    batch.put(&Key::TxHash(&t10.hash()).into_vec(), &[0u8; 14]);
+    batch.commit().unwrap();
+    let stats = storage.repair_consumed_cells().unwrap();
+    assert_eq!((stats.cells_removed, stats.complete), (0, true));
+    assert!(has(&storage, live));
+}
+
+/// Out of budget mid-script: progress is kept, the next launch resumes, and the
+/// result matches an unbounded run.
+#[test]
+fn repair_resumes_after_running_out_of_budget() {
+    let (storage, _dir, wallet, _other) = damaged_store("repair-resume");
+    let stale = Key::CellLockScript(&wallet, 10, 0, 0).into_vec();
+    let mut runs = 0;
+    loop {
+        // One history row per chunk and no time: one chunk per launch.
+        let stats = storage
+            .repair_consumed_cells_bounded(std::time::Duration::ZERO, 1)
+            .unwrap();
+        runs += 1;
+        if stats.complete {
+            break;
+        }
+        assert!(runs < 50, "must finish");
+    }
+    assert!(runs > 1, "work was split across launches");
+    assert!(!has(&storage, stale));
+    assert!(has(
         &storage,
-        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
+        Key::CellLockScript(&wallet, 20, 0, 0).into_vec()
     ));
+    assert!(has(
+        &storage,
+        Key::CellLockScript(&wallet, 30, 0, 0).into_vec()
+    ));
+}
+
+/// A longer script that shares this script's raw prefix does not count as
+/// "keeps cell rows": the script has none.
+#[test]
+fn cell_rows_check_is_exact_not_a_prefix() {
+    let (storage, _dir) = new_storage("spent-exact");
+    let wallet = lock(1);
+    let longer = Script::new_builder().args(vec![1u8, 2u8].pack()).build();
+    storage.init_genesis_block(BlockBuilder::default().build().data());
+    storage.update_filter_scripts(
+        vec![status(&wallet, 1), status(&longer, 1)],
+        SetScriptsCommand::All,
+    );
+    storage.filter_block(block(10, Some(pay(&[(&longer, 100)]))).data());
+    assert!(has(
+        &storage,
+        Key::CellLockScript(&longer, 10, 0, 0).into_vec()
+    ));
+    assert!(!storage.script_has_cell_rows(&wallet, &ScriptType::Lock));
+    assert!(storage.script_has_cell_rows(&longer, &ScriptType::Lock));
+}
+
+/// A reorg lowers a dormant script's coverage, so re-registering it rewinds
+/// over the fork instead of resuming above it.
+#[test]
+fn reorg_lowers_dormant_coverage() {
+    let (storage, _dir) = new_storage("spent-dormant-reorg");
+    let wallet = lock(1);
+    scoped_wallet_with_cell(&storage, &wallet);
+    storage.update_filter_scripts(vec![status(&wallet, 10)], SetScriptsCommand::Delete);
+    storage.rollback_to_block(8);
+    storage.update_filter_scripts(vec![status(&wallet, 30)], SetScriptsCommand::Partial);
+    assert_eq!(cursor_of(&storage, &wallet), 7);
 }

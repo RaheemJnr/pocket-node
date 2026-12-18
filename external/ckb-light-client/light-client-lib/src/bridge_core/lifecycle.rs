@@ -207,15 +207,19 @@ pub fn init(
         .map_err(|error| BridgeError::Storage(error.to_string()))?;
 
     // Drop live-cell rows whose spend is already stored (see consumed_repair).
-    // A failure keeps the store as is and retries on the next launch.
+    // It must never block init: an error or a panic is logged and the repair
+    // retries on the next launch.
     {
         use crate::storage::consumed_repair::ConsumedRepair;
-        match storage.repair_consumed_cells() {
-            Ok(stats) => info!(
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            storage.repair_consumed_cells()
+        })) {
+            Ok(Ok(stats)) => info!(
                 "Consumed-cell repair: scripts={} history_txs={} cells_removed={} complete={}",
                 stats.scripts, stats.history_txs, stats.cells_removed, stats.complete
             ),
-            Err(error) => warn!("Consumed-cell repair deferred: {}", error),
+            Ok(Err(error)) => warn!("Consumed-cell repair deferred: {}", error),
+            Err(_) => warn!("Consumed-cell repair deferred: it panicked"),
         }
     }
 

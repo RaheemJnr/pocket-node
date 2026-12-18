@@ -113,8 +113,8 @@ pub trait LightClientStorage: StorageBackend {
         // A start above what a script has really scanned would open an unscanned
         // gap over the cells it already keeps: a spend inside the gap is never
         // seen and the cell is served as live. Clamp it to the scanned point.
-        // Skipping old history must wipe the script's rows explicitly instead
-        // (`wipe_script_rows`); it can never be a silent side effect of a start.
+        // A balance the user had is never hidden to honour a later start, so
+        // the start never moves above what the script has scanned.
         if !matches!(command, SetScriptsCommand::Delete) {
             for status in scripts.iter_mut() {
                 let Some(point) = self.script_scanned_point(&status.script, &status.script_type)
@@ -451,7 +451,8 @@ pub trait LightClientStorage: StorageBackend {
         Some(cursor)
     }
 
-    /// Whether the script still has any kept live-cell row.
+    /// Whether the script still has any kept live-cell row. Exact match on the
+    /// full script: a longer script sharing the raw prefix does not count.
     fn script_has_cell_rows(&self, script: &Script, kind: &ScriptType) -> bool {
         let prefix = [
             vec![match kind {
@@ -461,12 +462,15 @@ pub trait LightClientStorage: StorageBackend {
             super::extract_raw_data(script),
         ]
         .concat();
+        // height(8) + tx index(4) + output index(4)
+        let row_len = prefix.len() + 16;
+        let starts = prefix.clone();
         !self
             .collect_iterator(
-                IteratorStart::From(prefix.clone()),
+                IteratorStart::From(prefix),
                 IteratorDirection::Forward,
-                Box::new(move |key| key.starts_with(&prefix)),
-                Box::new(|key, _| Some(key.to_vec())),
+                Box::new(move |key| key.starts_with(&starts)),
+                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
                 1,
             )
             .is_empty()
@@ -493,25 +497,6 @@ pub trait LightClientStorage: StorageBackend {
         if self.script_has_cell_rows(&script, &kind) {
             batch.put(&dormant_coverage_key(suffix), &point.to_be_bytes());
         }
-    }
-
-    /// Explicitly forget everything indexed for a script: its cells and history
-    /// roll back to nothing. This is the only way to skip old history on purpose
-    /// (the user accepts that cells created before the new start are not shown).
-    /// Register the script at its new start afterwards.
-    fn wipe_script_rows(&self, status: &ScriptStatus) {
-        let mut batch = self.batch();
-        self.rollback_script_to_block(status, 0, &mut batch);
-        let suffix = [
-            status.script.as_slice(),
-            match status.script_type {
-                ScriptType::Lock => &[0],
-                ScriptType::Type => &[1],
-            },
-        ]
-        .concat();
-        batch.delete(&dormant_coverage_key(&suffix));
-        batch.commit().expect("wipe commit should be ok");
     }
 
     /// A segment is created atomically with a current-code registration. Legacy
@@ -1585,6 +1570,29 @@ pub trait LightClientStorage: StorageBackend {
                     let value = to_number.to_be_bytes().to_vec();
                     batch.put(&key, &value);
                 }
+            }
+        }
+
+        // A dormant script's coverage cannot claim blocks the fork removed: lower
+        // its record so a later registration rewinds over the fork.
+        let dormant_prefix = Key::Meta("HISTORY_DORMANT_V1").into_vec();
+        let starts = dormant_prefix.clone();
+        let lowered = to_number.saturating_sub(1);
+        for kv in self.collect_iterator(
+            IteratorStart::From(dormant_prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(|_key, value| Some(value.to_vec())),
+            usize::MAX,
+        ) {
+            let recorded = kv
+                .value
+                .as_slice()
+                .try_into()
+                .map(u64::from_be_bytes)
+                .unwrap_or(u64::MAX);
+            if recorded > lowered {
+                batch.put(&kv.key, &lowered.to_be_bytes());
             }
         }
 
