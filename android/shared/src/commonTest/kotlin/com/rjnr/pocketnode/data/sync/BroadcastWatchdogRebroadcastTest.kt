@@ -432,4 +432,46 @@ class BroadcastWatchdogRebroadcastTest {
         release.complete(Unit)
         testScheduler.advanceUntilIdle()
     }
+
+    @Test
+    fun stopCancelsRunningLookups() = runTest {
+        val rb = FakeRebroadcaster()
+        var cancelled = false
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(), probe = {
+            try { awaitCancellation() } finally { cancelled = true }
+        })
+        val pass = async { e.check() }
+        testScheduler.runCurrent()
+        e.wd.stop()
+        testScheduler.runCurrent()
+        assertTrue(cancelled, "the lookup kept running after stop")
+        pass.await()
+    }
+
+    @Test
+    fun aLookupThatFinishesAfterStopNeitherWritesNorResends() = runTest {
+        val rb = FakeRebroadcaster()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(), probe = {
+            // Not cancellable, like a blocking native call.
+            withContext(NonCancellable) { release.await() }
+            InputConflict("0xother", 100L)
+        })
+        val pass = async { e.check() }
+        testScheduler.runCurrent()
+        e.wd.stop()
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        pass.await()
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xaa").state, "a proof was written after stop")
+        assertTrue(rb.sent.isEmpty(), "resent after stop")
+    }
+
+    @Test
+    fun aFailedLookupCoroutineDoesNotThrowOutOfCheckAll() = runTest {
+        val rb = FakeRebroadcaster()
+        val e = env(testScheduler, rb, { TxFetchResult.NotFound }, row(), probe = { throw Error("boom") })
+        e.check() // must not throw
+        assertEquals("BROADCAST", e.store.byHash.getValue("0xaa").state)
+    }
 }

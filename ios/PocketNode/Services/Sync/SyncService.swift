@@ -576,9 +576,12 @@ final class SyncService: SyncStatusProviding {
         cachedBalanceObservation?.cancel()
         activation?.cancel()
         balanceRead?.cancel()
-        activity.close()
-        service.close()
-        database.close()
+        // The broadcast observer may be mid-query: wait for it to finish before the database goes away.
+        Task { [activity, service, database] in
+            try? await activity.closeAndJoin()
+            service.close()
+            database.close()
+        }
     }
 
     // MARK: - Activation
