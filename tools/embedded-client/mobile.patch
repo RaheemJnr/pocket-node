@@ -598,7 +598,7 @@ index d9d7f0a2c4c030fbdd25931fa77b04ccbace5871..00000000000000000000000000000000
 -- Steps: Format check, Clippy, Native tests, Wasm tests, Code coverage
 -- All warnings treated as errors with `RUSTFLAGS: -D warnings`
 diff --git a/Cargo.lock b/Cargo.lock
-index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16adee44c263 100644
+index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..c80513afcedaceb89baf109f0084331c8041de4e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2,15 +2,6 @@
@@ -2413,19 +2413,24 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
  ]
  
  [[package]]
-@@ -3534,12 +3358,6 @@ version = "0.2.16"
- source = "registry+https://github.com/rust-lang/crates.io-index"
- checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+@@ -3530,15 +3354,9 @@ dependencies = [
  
+ [[package]]
+ name = "pin-project-lite"
+-version = "0.2.16"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3b3cff922bd51709b605d9ead9aa71031d81447142d828eb4a6eba76fe619f9b"
+-
 -[[package]]
 -name = "pin-utils"
 -version = "0.1.0"
--source = "registry+https://github.com/rust-lang/crates.io-index"
++version = "0.2.19"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "8b870d8c151b6f2fb93e84a13146138f05d02ed11c7e7c54f8826aaaf7c9f184"
--
++checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+ 
  [[package]]
  name = "pkg-config"
- version = "0.3.31"
 @@ -3570,10 +3388,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "280dc24453071f1b63954171985a0b0d30058d287960968b9b2aca264c8d4ee6"
  
@@ -2657,7 +2662,7 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
   "secp256k1-sys",
  ]
  
-@@ -4037,9 +3863,13 @@ dependencies = [
+@@ -4037,11 +3863,15 @@ dependencies = [
  
  [[package]]
  name = "semver"
@@ -2665,23 +2670,27 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
 +version = "1.0.28"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "3cb6eb87a131f756572d7fb904f6e7b68633f09cca868c5df1c4b8d1a694bbba"
+-
+-[[package]]
 +checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 +dependencies = [
 + "serde",
 + "serde_core",
 +]
- 
- [[package]]
++
++[[package]]
  name = "send_wrapper"
+ version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
 @@ -4055,9 +3885,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
  
  [[package]]
  name = "serde"
 -version = "1.0.228"
-+version = "1.0.229"
++version = "1.0.230"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
-+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
++checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
  dependencies = [
   "serde_core",
   "serde_derive",
@@ -2690,10 +2699,10 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
  [[package]]
  name = "serde_core"
 -version = "1.0.228"
-+version = "1.0.229"
++version = "1.0.230"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
-+checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
++checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
  dependencies = [
   "serde_derive",
  ]
@@ -2701,10 +2710,10 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
  [[package]]
  name = "serde_derive"
 -version = "1.0.228"
-+version = "1.0.229"
++version = "1.0.230"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
-+checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
++checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
  dependencies = [
   "proc-macro2",
   "quote",
@@ -2718,10 +2727,10 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
  [[package]]
  name = "serde_json"
 -version = "1.0.135"
-+version = "1.0.151"
++version = "1.0.157"
  source = "registry+https://github.com/rust-lang/crates.io-index"
 -checksum = "2b0d7ba2887406110130a978386c4e1befb98c674b4fba677954e4db976630d9"
-+checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
  dependencies = [
   "itoa",
   "memchr",
@@ -2842,8 +2851,7 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
  name = "syn"
 -version = "2.0.96"
 +version = "2.0.119"
- source = "registry+https://github.com/rust-lang/crates.io-index"
--checksum = "d5d0adab1ae378d7f53bdebc67a39f1f151407ef230f0ce2883572f5d8985c80"
++source = "registry+https://github.com/rust-lang/crates.io-index"
 +checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
 +dependencies = [
 + "proc-macro2",
@@ -2854,7 +2862,8 @@ index 2fcddca8971bf079cc31b8488366b1cea51aa2d5..bdea02e6f351c6268b3e6cb7a29d16ad
 +[[package]]
 +name = "syn"
 +version = "3.0.5"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d5d0adab1ae378d7f53bdebc67a39f1f151407ef230f0ce2883572f5d8985c80"
 +checksum = "12df2e0110f65b775f769bb17ef989067a1d931b2eb822bd4346631eeada89f9"
  dependencies = [
   "proc-macro2",
