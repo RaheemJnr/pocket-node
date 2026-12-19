@@ -20,6 +20,7 @@ import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.wallet.WalletDerivation
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -372,6 +373,53 @@ class SyncCoordinator(
          * got there first (#539).
          */
         val skipIfActiveRegistered: Boolean = false,
+        /**
+         * Which wallets from the registry take part in this registration.
+         * Applied right after the registry read, before the BALANCED filter
+         * and the cap. A wallet named by [syncModeOverride] is always kept.
+         * Android keeps the default (every wallet); iOS passes "has a stored
+         * sync mode", because a wallet with none is still waiting for the
+         * user to choose and must not register on a defaulted mode.
+         */
+        val includeWallet: (walletId: String) -> Boolean = { true },
+        /**
+         * Runs the moment a CMD_SET_SCRIPTS_ALL from
+         * [registerAllWalletScripts] landed, right after
+         * [onScriptsRegistered], under the registration lock and before the
+         * bookkeeping writes. [walletIds] holds the wallets whose own script
+         * was in the landed set (candidates excluded); [startBlocks] the
+         * block each of them was registered from. Lets a caller tell whether
+         * a given wallet made it into the set, and use the exact start the
+         * set carried rather than read a row back. Must not suspend or throw.
+         */
+        val onLandedSet: (walletIds: Set<String>, startBlocks: Map<String, Long>) -> Unit = { _, _ -> },
+        /**
+         * Runs right after [onLandedSet], once the light client was read back,
+         * with the block each own wallet's script really runs from: the
+         * requested start unless the light client clamped it to an unfinished
+         * earlier scan ([effectiveRegisteredStart]). Runs before the
+         * bookkeeping that can throw. Must not suspend or throw.
+         */
+        val onEffectiveStarts: (startBlocks: Map<String, Long>) -> Unit = { },
+        /**
+         * Runs under the registration lock, in [NonCancellable], once a set
+         * from [registerAllWalletScripts] landed: after the bookkeeping
+         * writes, and even when one of them threw. Never runs for a set that
+         * did not land. A caller that has to replace a row the bookkeeping
+         * wrote (a fresh mode choice resets the saved progress) does it here,
+         * before any poll or other registration can see the row in between.
+         */
+        val afterLandedLocked: suspend () -> Unit = {},
+        /**
+         * Record [registeredActiveWalletId] only when the active wallet's own
+         * script is in the set that landed (an empty id or a candidate
+         * placeholder never counts). False keeps the behaviour Android has
+         * always had: a landed ALL set records the active wallet it was
+         * computed for, whether or not that wallet's script made it in. iOS
+         * sets true, because its filter can leave the active wallet out and
+         * the "is the active wallet registered" check must then not skip it.
+         */
+        val requireActiveInLandedSet: Boolean = false,
     )
 
     /**
@@ -439,10 +487,12 @@ class SyncCoordinator(
             network: NetworkType,
             forActiveWallet: String? = null,
             onLanded: () -> Unit = {},
+            requireActiveInLandedSet: Boolean = false,
             onReported: (Map<String, Long>?) -> Unit = {},
         ): Boolean = setScriptsAndRecordLocked(
             statuses, walletIds, cmd, network, allowRewind = false,
-            onLanded = onLanded, forActiveWallet = forActiveWallet, onReported = onReported,
+            onLanded = onLanded, forActiveWallet = forActiveWallet,
+            requireActiveInLandedSet = requireActiveInLandedSet, onReported = onReported,
         )
     }
 
@@ -470,6 +520,48 @@ class SyncCoordinator(
         } finally {
             registrationMutex.unlock()
         }
+    }
+
+    /**
+     * Drop every registration: the light client is handed an empty
+     * CMD_SET_SCRIPTS_ALL set, and this object forgets which scripts it
+     * registered for whom ([getWalletIdForScript]), the BALANCED eligible
+     * set and [registeredActiveWalletId]. For the iOS erase (Forgot PIN),
+     * whose wallets are gone; Android never calls it.
+     *
+     * Best effort and under the registration lock, so it never interleaves
+     * with a registration. The set is only sent when [nodeReady] says the
+     * node can take it; the bookkeeping is cleared either way, so the next
+     * registration is a full one. Never throws for a refused set.
+     *
+     * [shouldSend] is asked again inside the lock, right before anything is
+     * sent or cleared: false (a registration landed while this waited, say)
+     * sends nothing, clears nothing and answers false. The default always
+     * sends.
+     *
+     * @return whether the empty set landed on the light client.
+     */
+    @Throws(Throwable::class)
+    suspend fun unregisterAll(
+        nodeReady: () -> Boolean,
+        shouldSend: () -> Boolean = { true },
+    ): Boolean = registrationMutex.withLock {
+        if (!shouldSend()) return@withLock false
+        var landed = false
+        if (nodeReady()) {
+            landed = try {
+                setScripts("[]", CMD_SET_SCRIPTS_ALL)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.w(TAG, "unregisterAll: the empty set did not land: ${e.message}")
+                false
+            }
+        }
+        scriptArgsToWalletId = emptyMap()
+        lastBalancedEligibleSet = emptySet()
+        registeredActiveWalletId = null
+        landed
     }
 
     @Volatile
@@ -523,6 +615,7 @@ class SyncCoordinator(
         allowRewind: Boolean,
         onLanded: () -> Unit = {},
         forActiveWallet: String? = null,
+        requireActiveInLandedSet: Boolean = false,
         onReported: (Map<String, Long>?) -> Unit = {},
     ): Boolean {
         require(statuses.size == walletIds.size) {
@@ -611,7 +704,19 @@ class SyncCoordinator(
         }
         onReported(reported)
         if (cmd == CMD_SET_SCRIPTS_ALL) {
-            registeredActiveWalletId = forActiveWallet
+            // By default (Android) the active wallet the set was computed
+            // for, as it has always been, even when its own script is not in
+            // the set (an undecodable address in registerAllWalletScripts).
+            // With [SyncContext.requireActiveInLandedSet] (iOS) only when its
+            // script is: a set that landed without it (filtered out, an
+            // undecodable address, an empty registry) must not let the "is
+            // the active wallet registered" checks skip it for good. The
+            // empty id candidates register under never counts.
+            registeredActiveWalletId = if (requireActiveInLandedSet) {
+                forActiveWallet?.takeIf { it.isNotEmpty() && it in walletIds }
+            } else {
+                forActiveWallet
+            }
         }
 
         // Native and Room are distinct commits. Until this succeeds the durable job
@@ -894,7 +999,7 @@ class SyncCoordinator(
      * is never overwritten by this snapshot (#539).
      */
     suspend fun maybeReregisterBalanced(ctx: SyncContext) {
-        val allWallets = walletRegistry.allWallets().sortedByDescending { it.lastActiveAt }
+        val allWallets = includedWallets(ctx)
         val filtered = applyBalancedFilter(allWallets, ctx.liveActiveWalletId(), ctx.network)
         val newSet = filtered.map { it.walletId }.toSet()
 
@@ -911,6 +1016,17 @@ class SyncCoordinator(
             logger.d(TAG, "BALANCED re-registration skipped: ${e.message}")
         }
     }
+
+    /**
+     * The registry's wallets this registration considers, most recently
+     * active first: those [SyncContext.includeWallet] keeps, plus any wallet
+     * [SyncContext.syncModeOverride] names. Runs before the BALANCED filter
+     * and the cap.
+     */
+    private suspend fun includedWallets(ctx: SyncContext): List<WalletRecord> =
+        walletRegistry.allWallets()
+            .filter { ctx.includeWallet(it.walletId) || ctx.syncModeOverride(it.walletId) != null }
+            .sortedByDescending { it.lastActiveAt }
 
     /**
      * Register lock scripts for ALL wallets with the light client
@@ -1011,7 +1127,7 @@ class SyncCoordinator(
             return
         }
 
-        val allWallets = walletRegistry.allWallets().sortedByDescending { it.lastActiveAt }
+        val allWallets = includedWallets(ctx)
         val strategy = syncPreferences.getSyncStrategy()
 
         // Step 1: BALANCED filter runs BEFORE the cap (Q2=A in design).
@@ -1122,6 +1238,12 @@ class SyncCoordinator(
 
         val scriptStatuses = pairs.map { it.second }
         val walletIds = pairs.map { it.first }
+        // The wallets whose own script is in this set, and the block each
+        // registers from, for [SyncContext.onLandedSet].
+        val ownStartBlocks = perWallet.mapNotNull { (_, own, _) ->
+            own.second.blockNumber.removePrefix("0x").toLongOrNull(16)?.let { own.first to it }
+        }.toMap()
+        val ownWalletIds = perWallet.map { it.first }.filter { it.isNotEmpty() }.toSet()
         logger.d(TAG, "Setting ${scriptStatuses.size} wallet scripts on the light client")
         var landed = false
         try {
@@ -1132,11 +1254,22 @@ class SyncCoordinator(
             val ok = setScriptsLocked(
                 scriptStatuses, walletIds, CMD_SET_SCRIPTS_ALL, ctx.network,
                 forActiveWallet = activeWalletId,
+                requireActiveInLandedSet = ctx.requireActiveInLandedSet,
                 // At the moment the set lands, before any bookkeeping write
                 // that may throw or be cancelled (#539).
                 onLanded = {
                     landed = true
                     ctx.onScriptsRegistered()
+                    ctx.onLandedSet(ownWalletIds, ownStartBlocks)
+                },
+                onReported = { reported ->
+                    ctx.onEffectiveStarts(
+                        perWallet.mapNotNull { (_, own, _) ->
+                            ownStartBlocks[own.first]?.let { requested ->
+                                own.first to effectiveRegisteredStart(requested, reported?.get(own.second.script.args))
+                            }
+                        }.toMap()
+                    )
                 },
             )
             if (!ok) throw Exception("Failed to set scripts for all wallets")
@@ -1144,6 +1277,9 @@ class SyncCoordinator(
             // Still under the lock: no other registration or poll write can
             // see what beforeSetScripts wrote before it is undone (#539).
             if (!landed) withContext(NonCancellable) { ctx.onSetScriptsNotLanded() }
+            // And what a landed set's caller must replace is replaced before
+            // anything else can read it, even when the bookkeeping threw.
+            if (landed) withContext(NonCancellable) { ctx.afterLandedLocked() }
         }
         // Only a set that actually landed defines the eligible set the next
         // maybeReregisterBalanced compares against.

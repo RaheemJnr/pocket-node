@@ -123,6 +123,18 @@ interface TransactionRoomDao {
     suspend fun getByHash(hash: String, network: String): TransactionRow?
 
     /**
+     * The hash-only status read, for [TransactionStore.getStatus], whose
+     * signature carries no network. See [TransactionRow] for why that is one
+     * row in practice on this database.
+     */
+    @Query("SELECT status FROM transactions WHERE txHash = :hash LIMIT 1")
+    suspend fun getStatusOnAnyNetwork(hash: String): String?
+
+    /** The whole hash-only row, for [TransactionStore.cachedInclusion]. Same scope as [getStatusOnAnyNetwork]. */
+    @Query("SELECT * FROM transactions WHERE txHash = :hash LIMIT 1")
+    suspend fun getByHashOnAnyNetwork(hash: String): TransactionRow?
+
+    /**
      * One page of the unfiltered list.
      *
      * The sort starts as Android's, PENDING first then `timestamp` descending,

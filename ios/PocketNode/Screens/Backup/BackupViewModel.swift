@@ -5,9 +5,7 @@ import Foundation
 /// cross-boundary call implicitly asynchronous, so the non-`async` actor
 /// method satisfies this `async` requirement without a wrapper. Tests
 /// substitute a stub that never touches the Keychain or Secure Enclave.
-protocol WalletKeyReading: Sendable {
-    func load(reason: String) async throws -> WalletKeyBundle
-}
+protocol WalletKeyReading: WalletKeyLoading {}
 
 extension WalletKeyStore: WalletKeyReading {}
 
@@ -38,6 +36,19 @@ final class BackupViewModel {
     }
 
     private(set) var step: Step = .gate
+
+    /// Why the ``Step/noPhrase`` step has nothing to back up.
+    enum NoPhraseReason: Equatable {
+        /// Imported from a private key.
+        case rawKey
+        /// An account derived from `parentName`'s recovery phrase, which is
+        /// the one to keep.
+        case account(parentId: String, parentName: String)
+        /// An account whose parent wallet is no longer listed.
+        case orphanAccount
+    }
+
+    private(set) var noPhraseReason: NoPhraseReason = .rawKey
     private(set) var words: [String] = []
     private(set) var quiz: [BackupQuiz.Prompt] = []
     private(set) var selections: [Int: String] = [:]
@@ -45,6 +56,14 @@ final class BackupViewModel {
     private(set) var errorMessage: String?
 
     private let walletKeyStore: any WalletKeyReading
+    /// The wallet whose phrase this reveals. Nil when its record has no id
+    /// that names a key slot: the reveal then fails the way a key read does.
+    private let walletID: WalletKeyID?
+    /// The record of the wallet whose phrase this reveals, pinned when the
+    /// screen was built: the backup flag is written to this record, never to
+    /// whichever wallet is active when the quiz ends. Nil when there was no
+    /// readable record (onboarding over keys with no metadata).
+    private let recordId: String?
     private let walletStore: any WalletRecordStoring
     private let auth: any AuthGating
     private let isOnboarding: Bool
@@ -71,6 +90,8 @@ final class BackupViewModel {
     ///     system RNG in production.
     init(
         walletKeyStore: any WalletKeyReading,
+        walletID: WalletKeyID?,
+        recordId: String? = nil,
         walletStore: any WalletRecordStoring,
         auth: any AuthGating,
         isOnboarding: Bool,
@@ -80,6 +101,10 @@ final class BackupViewModel {
     ) {
         self.onKeysUnusable = onKeysUnusable
         self.walletKeyStore = walletKeyStore
+        self.walletID = walletID
+        // A key slot is named by its record's id verbatim (`WalletKeyID`), so
+        // with no record id given the slot's id names the same record.
+        self.recordId = recordId ?? walletID?.rawValue
         self.walletStore = walletStore
         self.auth = auth
         self.isOnboarding = isOnboarding
@@ -112,16 +137,60 @@ final class BackupViewModel {
         errorMessage = nil
         defer { isRevealing = false }
 
-        let generation = currentGeneration
-
-        if !isOnboardingExempt {
-            let granted = await auth.requireAuth(reason: Self.revealReason)
-            guard granted, generation == currentGeneration else { return }
+        // A wallet with no recovery phrase of its own (a raw key, or a
+        // sub-account that derives from its parent's phrase) has nothing to
+        // reveal: say so without a prompt.
+        if let recordId, let record = walletStore.record(id: recordId), !record.hasOwnPhrase {
+            if let parentId = record.parentWalletId {
+                if let parent = walletStore.record(id: parentId) {
+                    noPhraseReason = .account(parentId: parent.id, parentName: parent.name)
+                } else {
+                    noPhraseReason = .orphanAccount
+                }
+            } else {
+                noPhraseReason = .rawKey
+            }
+            step = .noPhrase
+            return
         }
 
+        let generation = currentGeneration
+
+        var authContext: EvaluatedAuthContext?
+        if !isOnboardingExempt {
+            let grant = await auth.requireKeyAuthGrant(reason: Self.revealReason, keyID: walletID)
+            switch grant {
+            case let .granted(evaluated):
+                authContext = evaluated
+            case .declined:
+                return
+            case .interrupted:
+                // Not the user's refusal: say so, unless the app locked or
+                // backgrounded meanwhile and nobody is watching this screen.
+                if generation == currentGeneration { errorMessage = AuthCopy.interrupted }
+                return
+            case .failed:
+                if generation == currentGeneration { errorMessage = AuthCopy.verificationFailed }
+                return
+            }
+            guard generation == currentGeneration else {
+                grant.discard()
+                return
+            }
+        }
+        defer { authContext?.invalidate() }
+
         do {
-            let bundle = try await walletKeyStore.load(reason: Self.revealReason)
+            guard let walletID else { throw WalletKeyStoreError.notFound }
+            let bundle = try await walletKeyStore.load(for: walletID, reason: Self.revealReason, authContext: authContext)
             guard generation == currentGeneration else { return }
+            // The read awaited: a wallet removed meanwhile is not one whose
+            // words may be shown. Onboarding keeps its exemption (a record
+            // that cannot be read there does not stop the flow).
+            guard isOnboarding || recordStillListed else {
+                step = .gate
+                return
+            }
             guard let mnemonic = bundle.mnemonic, !mnemonic.isEmpty else {
                 step = .noPhrase
                 return
@@ -139,6 +208,17 @@ final class BackupViewModel {
             // A failure that lands after a background or lock is as stale as
             // a success: say nothing about a reveal nobody is watching.
             guard generation == currentGeneration else { return }
+            if let keyError = error as? WalletKeyStoreError, keyError == .authenticationCancelled {
+                // The user tapped Cancel on the Secure Enclave's own sheet
+                // (the PIN path): their own no, so quiet.
+                return
+            }
+            if let keyError = error as? WalletKeyStoreError, keyError == .authenticationInterrupted {
+                // The unwrap prompt was cancelled by the system or app, after
+                // our own gate passed: not a refusal, so not silent.
+                errorMessage = AuthCopy.interrupted
+                return
+            }
             errorMessage = Self.unreadableKeyMaterialMessage
         }
     }
@@ -174,7 +254,7 @@ final class BackupViewModel {
         guard allCorrect else {
             quiz = BackupQuiz.generate(words: words, rng: &rng)
             selections = [:]
-            errorMessage = "Some words are incorrect. Try again."
+            errorMessage = String(localized: "backup.quiz_wrong", defaultValue: "Some words are incorrect. Try again.", comment: "Verify quiz: at least one answer is wrong")
             return
         }
         markBackedUpAndComplete()
@@ -195,7 +275,7 @@ final class BackupViewModel {
     /// change. The flag is skipped and logged instead; the only cost is that
     /// the backup reminder may show again later.
     private func markBackedUpAndComplete() {
-        guard let record = walletStore.load() else {
+        guard let recordId, walletStore.record(id: recordId) != nil else {
             if isOnboarding {
                 NSLog("W/BackupViewModel: no readable wallet record, backup verified but not recorded")
                 wipeWords()
@@ -206,13 +286,19 @@ final class BackupViewModel {
             return
         }
         do {
-            try walletStore.save(record.withMnemonicBackedUp(true))
+            try walletStore.update(id: recordId) { $0.with(mnemonicBackedUp: true) }
         } catch {
             errorMessage = Self.saveFailedMessage
             return
         }
         wipeWords()
         step = .success
+    }
+
+    /// Whether the pinned record is still listed.
+    private var recordStillListed: Bool {
+        guard let recordId else { return false }
+        return walletStore.record(id: recordId) != nil
     }
 
     /// Called when the scene goes to the background. Wipes the phrase and
@@ -254,31 +340,15 @@ final class BackupViewModel {
         errorMessage = nil
     }
 
-    static let revealReason = "Reveal recovery phrase"
+    static var revealReason: String { String(localized: "backup.reveal", defaultValue: "Reveal recovery phrase", comment: "Backup screen button that shows the phrase after Face ID or the PIN") }
 
-    static let unreadableKeyMaterialMessage =
-        "Could not read this wallet's keys. Restore from your recovery phrase if this persists."
+    static var unreadableKeyMaterialMessage: String {
+        String(localized: "backup.keys_unreadable", defaultValue: "Could not read this wallet's keys. Restore from your recovery phrase if this persists.", comment: "Backup reveal failed: the keys could not be read")
+    }
 
-    static let saveFailedMessage = "Could not save your backup status. Try again."
+    static var saveFailedMessage: String { String(localized: "backup.save_failed", defaultValue: "Could not save your backup status. Try again.", comment: "Backup verified but the flag could not be saved") }
 
-    static let screenshotTakenMessage =
-        "A screenshot was taken. For your safety the phrase was hidden; reveal it again to continue."
-}
-
-private extension WalletRecord {
-    /// A copy of this record with `mnemonicBackedUp` replaced. `WalletRecord`
-    /// has no other mutable fields callers need here, so a full-field copy is
-    /// the plainest way to change one.
-    func withMnemonicBackedUp(_ backedUp: Bool) -> WalletRecord {
-        WalletRecord(
-            id: id,
-            name: name,
-            type: type,
-            derivationPath: derivationPath,
-            mainnetAddress: mainnetAddress,
-            testnetAddress: testnetAddress,
-            mnemonicBackedUp: backedUp,
-            createdAt: createdAt
-        )
+    static var screenshotTakenMessage: String {
+        String(localized: "backup.screenshot_hidden", defaultValue: "A screenshot was taken. For your safety the phrase was hidden; reveal it again to continue.", comment: "Backup screen after a screenshot hid the phrase")
     }
 }

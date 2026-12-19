@@ -142,6 +142,65 @@ class TransactionBuilderDaoTest {
         }
     }
 
+    // --- planDaoDeposit: the prompt-free dry run ---
+
+    @Test
+    fun `planDaoDeposit refuses dust change, like the build`() {
+        // One spendable 500 CKB cell (the other is reserved by an in-flight
+        // send, say), 450 CKB deposit: about 50 CKB of change, below 61.
+        val cells = listOf(makeCell(500_00000000L))
+        val planError = runCatching { builder.planDaoDeposit(450_00000000L, cells) }.exceptionOrNull()
+        val buildError = runCatching {
+            builder.buildDaoDeposit(450_00000000L, cells, testScript, testPrivateKey, NetworkType.TESTNET)
+        }.exceptionOrNull()
+        assertTrue(planError is IllegalStateException)
+        assertTrue(planError!!.message!!.startsWith("Dust change refused"))
+        assertEquals(planError.message, buildError?.message)
+    }
+
+    /**
+     * The refusal text carries the change in machine format; the classifier reads it back as
+     * exact shannons so the screen can show it in the user's locale.
+     */
+    @Test
+    fun `planDaoDeposit dust refusal classifies with the exact change`() {
+        val cells = listOf(makeCell(500_00000000L))
+        val error = runCatching { builder.planDaoDeposit(450_00000000L, cells) }.exceptionOrNull()!!
+        val fee = builder.estimateTransferFee(1, 2)
+        val classified = com.rjnr.pocketnode.data.send.classifySendError(error.message)
+        assertEquals(com.rjnr.pocketnode.data.send.SendErrorKey.DUST_CHANGE, classified.key)
+        assertEquals(500_00000000L - 450_00000000L - fee, classified.amountShannons)
+        assertEquals(null, classified.shownDetail)
+    }
+
+    @Test
+    fun `planDaoDeposit takes a second cell to escape the dust zone, matching the build`() {
+        // Two 500 CKB cells, 450 CKB: smallest-first selection keeps going past
+        // the first cell because 50 CKB change would be dust.
+        val cells = listOf(makeCell(500_00000000L, 0), makeCell(500_00000000L, 1))
+        val plan = builder.planDaoDeposit(450_00000000L, cells)
+        val tx = builder.buildDaoDeposit(450_00000000L, cells, testScript, testPrivateKey, NetworkType.TESTNET)
+        assertEquals(2, plan.selectedCells.size)
+        assertEquals(plan.selectedCells.size, tx.cellInputs.size)
+        assertTrue(plan.changeShannons >= TransactionBuilder.MIN_CELL_CAPACITY)
+        assertEquals("0x${plan.changeShannons.toString(16)}", tx.cellOutputs[1].capacity)
+    }
+
+    @Test
+    fun `planDaoDeposit refuses an amount the cells cannot cover`() {
+        val error = runCatching {
+            builder.planDaoDeposit(600_00000000L, listOf(makeCell(500_00000000L)))
+        }.exceptionOrNull()
+        assertTrue(error!!.message!!.startsWith("Insufficient balance"))
+        // The figures are bare shannon integers in the refusal; the classifier reads
+        // them back so each platform can show them through its own locale formatter.
+        // Note "need" is the amount plus the selection reservation (DEFAULT_FEE), not
+        // the fee the deposit would pay.
+        val classified = com.rjnr.pocketnode.data.send.classifySendError(error.message)
+        assertEquals(500_00000000L, classified.haveShannons)
+        assertEquals(600_00000000L + TransactionBuilder.DEFAULT_FEE, classified.needShannons)
+    }
+
     @Test
     fun `buildDaoDeposit uses mainnet cell deps for MAINNET`() {
         val tx = builder.buildDaoDeposit(
@@ -243,6 +302,12 @@ class TransactionBuilderDaoTest {
                 "expected 'Insufficient' in '${e.message}'",
                 e.message?.contains("Insufficient") == true
             )
+            // Classified as a fee shortfall, not "this transaction needs": the
+            // figures are the fee and what the plain cells hold (none here).
+            val classified = com.rjnr.pocketnode.data.send.classifySendError(e.message)
+            assertEquals(com.rjnr.pocketnode.data.send.SendErrorKey.FEE_SHORTFALL, classified.key)
+            assertEquals(0L, classified.haveShannons)
+            assertTrue(classified.needShannons!! >= TransactionBuilder.MIN_FEE)
         }
     }
 

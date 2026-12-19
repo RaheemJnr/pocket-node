@@ -164,6 +164,96 @@ class TransactionWalkTest {
         assertEquals(2, spent.size)
     }
 
+    // --- walkUntil: newest-first down to a watermark, never splitting a block ---
+
+    private fun atBlock(txHash: String, block: Long, ioIndex: Int = 0) = JniTxWithCell(
+        transaction = view(txHash),
+        blockNumber = "0x${block.toString(16)}", txIndex = "0x0", ioIndex = "0x${ioIndex.toString(16)}",
+        ioType = "output", ioCapacity = "0x1",
+    )
+
+    private fun blockNumberOf(item: JniTxWithCell) = item.blockNumber.removePrefix("0x").toLong(16)
+
+    /** Pages of [pageSize] over [rows] (already newest first), cursor = next offset, like the node. */
+    private fun pager(
+        rows: List<JniTxWithCell>,
+        pageSize: Int,
+        calls: MutableList<String?> = mutableListOf(),
+    ): suspend (String?) -> JniPagination<JniTxWithCell>? = { cursor ->
+        calls += cursor
+        val from = cursor?.toInt() ?: 0
+        val items = rows.drop(from).take(pageSize)
+        JniPagination(items, (from + items.size).toString())
+    }
+
+    private fun blocksOf(items: List<JniTxWithCell>) = items.map { blockNumberOf(it) }
+
+    @Test
+    fun walkUntilStopsAtWatermarkWithoutSplittingBlocks() = runTest {
+        // Page size 3. Block 8 straddles the first page boundary and block 7 sits at the watermark.
+        val rows = listOf(
+            atBlock("0xa", 9), atBlock("0xb", 9, 1), atBlock("0xc", 8),
+            atBlock("0xd", 8, 1), atBlock("0xe", 7), atBlock("0xf", 7, 1),
+            atBlock("0x10", 6), atBlock("0x11", 5), atBlock("0x12", 5, 1),
+        )
+        val calls = mutableListOf<String?>()
+        val result = walkUntil(3, 10, 7, ::blockNumberOf, pager(rows, 3, calls))
+
+        assertEquals(listOf(9L, 9L, 8L, 8L), blocksOf(result.items), "both rows of block 8 are kept, nothing at or below 7")
+        assertEquals(2, result.pagesWalked)
+        assertEquals(listOf(null, "3"), calls, "the walk stops at the page holding the watermark")
+        assertTrue(result.complete)
+        assertFalse(result.hitCap)
+    }
+
+    @Test
+    fun walkUntilWithNothingAboveTheWatermarkReadsOnePage() = runTest {
+        val rows = listOf(atBlock("0xa", 7), atBlock("0xb", 6))
+        val result = walkUntil(3, 10, 7, ::blockNumberOf, pager(rows, 3))
+        assertTrue(result.items.isEmpty())
+        assertEquals(1, result.pagesWalked)
+        assertTrue(result.complete)
+    }
+
+    @Test
+    fun walkUntilCapDropsTheLastBlockAndIsIncomplete() = runTest {
+        // The cap lands inside block 8: its remaining rows may be on the next page, so it is dropped whole.
+        val rows = listOf(atBlock("0xa", 9), atBlock("0xb", 9, 1), atBlock("0xc", 8), atBlock("0xd", 8, 1), atBlock("0xe", 1))
+        val result = walkUntil(3, 1, 0, ::blockNumberOf, pager(rows, 3))
+        assertEquals(listOf(9L, 9L), blocksOf(result.items))
+        assertTrue(result.hitCap)
+        assertFalse(result.complete)
+    }
+
+    @Test
+    fun walkUntilFailedPageIsIncomplete() = runTest {
+        val rows = listOf(atBlock("0xa", 9), atBlock("0xb", 9, 1), atBlock("0xc", 8))
+        var call = 0
+        val inner = pager(rows, 3)
+        val result = walkUntil(3, 10, 0, ::blockNumberOf) { c -> if (call++ == 0) inner(c) else null }
+        assertFalse(result.complete)
+        assertFalse(result.hitCap)
+        assertEquals(listOf(9L, 9L), blocksOf(result.items), "the block the failure cut off is dropped")
+    }
+
+    @Test
+    fun walkUntilUnreadableBlockIsIncompleteNotTheWatermark() = runTest {
+        // A negative block stands for "could not be read": it must not read as at-or-below the watermark.
+        val rows = listOf(atBlock("0xa", 9), atBlock("0xb", 9, 1), atBlock("0xc", 8), atBlock("0xbad", 7))
+        val result = walkUntil(10, 10, 5, { if (it.transaction.hash == "0xbad") -1L else blockNumberOf(it) }, pager(rows, 10))
+        assertFalse(result.complete)
+        assertFalse(result.hitCap)
+        assertEquals(listOf(9L, 9L), blocksOf(result.items), "the block before the unreadable row is dropped whole")
+    }
+
+    @Test
+    fun walkUntilShortPageWithoutReachingTheWatermarkIsComplete() = runTest {
+        val rows = listOf(atBlock("0xa", 9), atBlock("0xb", 8))
+        val result = walkUntil(3, 10, 1, ::blockNumberOf, pager(rows, 3))
+        assertEquals(listOf(9L, 8L), blocksOf(result.items))
+        assertTrue(result.complete)
+    }
+
     // --- shared, slimmed transactions (Home out-of-memory) ---
 
     private val lock = Script(Script.SECP256K1_CODE_HASH, "type", "0x" + "ab".repeat(20))

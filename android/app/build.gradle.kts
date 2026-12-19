@@ -86,12 +86,19 @@ android {
     sourceSets.getByName("androidTest").java.srcDir("src/upgradeTestShared/java")
 
     testOptions {
+        // Robolectric needs the merged app resources so code under test can resolve R.string.
+        unitTests.isIncludeAndroidResources = true
         unitTests.all { test ->
             // Recycle Robolectric workers before accumulated sandbox state exhausts the
             // default heap during real-cost Argon2 tests. Each worker keeps its own default
             // heap, so run a few workers side by side (half the cores) instead of one.
             test.forkEvery = 25L
-            test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+            // Merged app resources raise each Robolectric sandbox's footprint; the default
+            // test heap ran out in a full run (WalletImportOperationsTest).
+            test.maxHeapSize = "2g"
+            // Capped at 2: each fork carries the 2g heap above, and a full local run also has the shared
+            // test pool, the Gradle daemon and the Kotlin daemon on the same machine.
+            test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
             // MockK uses ByteBuddy. On JDK 21+ self-attach is restricted (JEP 451)
             // and once one MockK test runs in a fork the second one fails with
             // "Could not initialize class io.mockk.impl.JvmMockKGateway".
@@ -193,6 +200,11 @@ android {
     }
 
     buildTypes {
+        // Pseudo-locales (en-XA accented, ar-XB mirrored) let a debug build show
+        // untranslated strings and truncating layouts before real locales exist.
+        debug {
+            isPseudoLocalesEnabled = true
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -220,6 +232,30 @@ android {
             buildConfigField("boolean", "BG_FGS_ENABLED", "false")
             signingConfig = if (unsignedRelease) null else signingConfigs.getByName("release")
         }
+    }
+
+    // Per-app language (Android 13+ system settings) lists exactly the locales
+    // the app translates: generateLocaleConfig reads res/values-* plus
+    // res/resources.properties (unqualifiedResLocale=en-US), and localeFilters
+    // drops library translations into other languages, which would otherwise
+    // show a partly translated app.
+    androidResources {
+        generateLocaleConfig = true
+        localeFilters += listOf("en", "es", "ru", "b+zh+Hans")
+    }
+
+    // Localisation lint. HardcodedText and SetTextI18n catch literals that
+    // bypass resources (Compose literals are covered by NoHardcodedUiStringsTest);
+    // StringFormatCount and MissingQuantity catch a translation with the wrong
+    // arguments or plural forms. MissingTranslation is listed but does not fire
+    // in this setup (a deleted Russian string passes lint), so the guard against
+    // a locale with gaps is TranslatedResourcesTest, not lint.
+    lint {
+        error += setOf("HardcodedText", "SetTextI18n", "MissingTranslation", "StringFormatCount", "MissingQuantity")
+        // Pre-existing errors live in the baseline; anything new fails the build.
+        // Regenerate with: ./gradlew :app:lintDebug -PlintIgnoreWarnings -x cargoBuild (errors only).
+        baseline = file("lint-baseline.xml")
+        if (providers.gradleProperty("lintIgnoreWarnings").isPresent) ignoreWarnings = true
     }
 
     // Name release APKs like "PocketNode-v1.5.0.apk" so the file a user downloads

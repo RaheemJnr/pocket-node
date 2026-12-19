@@ -129,6 +129,7 @@ protocol QrScanning: AnyObject, Sendable {
 /// - `previewLayer`: a `let` set once in `init` and never reassigned.
 final class AVFoundationQrScanner: NSObject, QrScanning, @unchecked Sendable {
     private let session = AVCaptureSession()
+    // i18n-allow: a dispatch queue label
     private let sessionQueue = DispatchQueue(label: "com.rjnr.pocketnode.qrscanner.session")
     private var continuation: AsyncStream<String>.Continuation?
     private var metadataOutput: AVCaptureMetadataOutput?
@@ -241,7 +242,7 @@ final class AVFoundationQrScanner: NSObject, QrScanning, @unchecked Sendable {
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            configurationError = "Camera could not be configured"
+            configurationError = ScannerCopy.cameraNotConfigured
             return false
         }
 
@@ -251,7 +252,7 @@ final class AVFoundationQrScanner: NSObject, QrScanning, @unchecked Sendable {
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else {
             session.commitConfiguration()
-            configurationError = "Camera could not be configured"
+            configurationError = ScannerCopy.cameraNotConfigured
             return false
         }
         session.addOutput(output)

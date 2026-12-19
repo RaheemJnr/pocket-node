@@ -82,6 +82,9 @@ final class RestoreHintExportViewModel {
     /// Drives the save sheet: up exactly while a file is waiting.
     var isPresentingSaver: Bool { pendingDocument != nil }
 
+    /// The wallet the sealed file waiting for the save sheet was made for.
+    var sealedFileWalletId: String? { pendingWalletId }
+
     private let walletKeyStore: any WalletKeyReading
     private let walletStore: any WalletRecordStoring
     private let auth: any AuthGating
@@ -132,13 +135,24 @@ final class RestoreHintExportViewModel {
             message = RestoreHintCopy.exportFailed
             return
         }
+        // A sub-account has no phrase of its own, so there is nothing of its
+        // own to seal. It points at the wallet whose phrase it comes from,
+        // instead of failing with "Try again".
+        if let parentId = record.parentWalletId {
+            message = RestoreHintCopy.exportSubAccount(parent: walletStore.record(id: parentId)?.name)
+            return
+        }
+        guard record.hasOwnPhrase || record.type == WalletCreator.typeRawKey else {
+            message = RestoreHintCopy.exportFailed
+            return
+        }
         let network = sources.restoreHintNetwork
         guard let tip = await sources.restoreHintTip(), tip.height > 0 else {
             message = RestoreHintCopy.exportNoTip
             return
         }
         let inputs = ExportInputs(
-            kind: record.type == WalletCreator.typeRawKey ? RestoreHintKind.shared.RAW_KEY : RestoreHintKind.shared.MNEMONIC,
+            kind: record.hasOwnPhrase ? RestoreHintKind.shared.MNEMONIC : RestoreHintKind.shared.RAW_KEY,
             network: network,
             lightStart: await sources.restoreHintLightStart(walletId: record.id),
             mode: preferences.getSyncModeOrNull(network: network, walletId: record.id),
@@ -149,21 +163,48 @@ final class RestoreHintExportViewModel {
             nowMs: now()
         )
 
-        let granted = await auth.requireAuth(reason: RestoreHintCopy.authReason)
-        guard granted, generation == currentGeneration else { return }
+        let grant = await auth.requireKeyAuthGrant(reason: RestoreHintCopy.authReason, keyID: record.keyID)
+        var authContext: EvaluatedAuthContext?
+        switch grant {
+        case let .granted(evaluated):
+            authContext = evaluated
+        case .declined:
+            return
+        case .interrupted:
+            if generation == currentGeneration { message = AuthCopy.interrupted }
+            return
+        case .failed:
+            if generation == currentGeneration { message = AuthCopy.verificationFailed }
+            return
+        }
+        defer { authContext?.invalidate() }
+        guard generation == currentGeneration else { return }
 
         let bundle: WalletKeyBundle
         do {
-            bundle = try await walletKeyStore.load(reason: RestoreHintCopy.authReason)
+            guard let walletID = record.keyID else { throw WalletKeyStoreError.notFound }
+            bundle = try await walletKeyStore.load(for: walletID, reason: RestoreHintCopy.authReason, authContext: authContext)
         } catch {
             if let keyError = error as? WalletKeyStoreError, keyError.provesKeysUnusable {
                 onKeysUnusable()
             }
             guard generation == currentGeneration else { return }
+            if let keyError = error as? WalletKeyStoreError, keyError == .authenticationCancelled {
+                // The user's own Cancel on the Secure Enclave sheet: quiet.
+                return
+            }
+            if let keyError = error as? WalletKeyStoreError, keyError == .authenticationInterrupted {
+                message = AuthCopy.interrupted
+                return
+            }
             message = RestoreHintCopy.exportFailed
             return
         }
         guard generation == currentGeneration else { return }
+        // The read awaited: the wallet must still be listed and still be the
+        // active one, or nothing is sealed (and nothing is said: the screen
+        // the export started from is gone).
+        guard walletStore.record(id: record.id) != nil, walletStore.load()?.id == record.id else { return }
 
         guard let material = Self.material(for: record, bundle: bundle) else {
             message = RestoreHintCopy.exportFailed
@@ -175,6 +216,8 @@ final class RestoreHintExportViewModel {
         let sealed = await Self.seal(inputs, material: material)
         // A lock that landed while the file was sealed: the user is behind the
         // lock screen now, and an export they cannot see is not one to offer.
+        // A wallet removed while the file was sealed gets no offer.
+        guard walletStore.record(id: record.id) != nil else { return }
         guard generation == currentGeneration else { return }
         guard let sealed else {
             message = RestoreHintCopy.exportFailed
@@ -280,7 +323,7 @@ final class RestoreHintExportViewModel {
         if record.type == WalletCreator.typeRawKey {
             return WalletCreator.decodePrivateKey(bundle.privateKeyHex).map { .privateKey(RestoreHintKeyBytes($0)) }
         }
-        guard let mnemonic = bundle.mnemonic else { return nil }
+        guard record.hasOwnPhrase, let mnemonic = bundle.mnemonic else { return nil }
         let words = WalletCreator.splitPhrase(mnemonic)
         return words.isEmpty ? nil : .mnemonic(words)
     }

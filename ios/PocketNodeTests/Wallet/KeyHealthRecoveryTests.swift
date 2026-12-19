@@ -73,7 +73,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
     }
 
     private func creator(_ keyStore: WalletKeyStore? = nil) -> WalletCreator {
-        WalletCreator(keyStore: keyStore ?? self.keyStore(), walletStore: walletStore)
+        WalletCreator(keyStore: keyStore ?? self.keyStore(), walletStore: walletStore, newWalletID: { TestWallet.id })
     }
 
     private func makeGate(
@@ -110,11 +110,11 @@ final class KeyHealthRecoveryTests: XCTestCase {
     /// The Secure Enclave key is gone and the envelope is still there.
     private func invalidateKeys() throws {
         try wrapper.deleteKey()
-        XCTAssertTrue(try keyKeychain.contains(account: WalletKeyAccount.envelope), "the envelope stays")
+        XCTAssertTrue(try keyKeychain.contains(account: WalletKeyAccount.envelope(for: TestWallet.id)), "the envelope stays")
     }
 
     private var envelope: Data? {
-        try? keyKeychain.get(account: WalletKeyAccount.envelope)
+        try? keyKeychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id))
     }
 
     private var walletFile: URL { directory.appendingPathComponent("wallet.json") }
@@ -123,27 +123,27 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
     func testKeyHealthReadsEachState() async throws {
         let store = keyStore()
-        var health = await store.keyHealth
+        var health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .absent)
 
         try await phraseWallet()
-        health = await store.keyHealth
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
 
         try invalidateKeys()
-        health = await store.keyHealth
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated, "envelope present, wrapping key confirmed gone")
 
         let unreadable = UnreadableKeyValueStore(service: keyService)
-        health = await keyStore(keychain: unreadable).keyHealth
+        health = await keyStore(keychain: unreadable).keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .unknown, "a Keychain that refuses the read is never absent or invalidated")
     }
 
     func testAnEnvelopeThatDoesNotParseIsInvalidatedEvenWithItsKey() async throws {
         try await phraseWallet()
-        try keyKeychain.set(Data([0x02, 0x00]), account: WalletKeyAccount.envelope)
+        try keyKeychain.set(Data([0x02, 0x00]), account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
 
         XCTAssertTrue(wrapper.hasKey)
         XCTAssertEqual(health, .invalidated)
@@ -154,7 +154,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let stub = StubKeyWrapper(tag: tag)
         stub.overridePresence(.unknown)
 
-        let health = await keyStore(wrapper: stub).keyHealth
+        let health = await keyStore(wrapper: stub).keyHealth(for: TestWallet.id)
 
         XCTAssertEqual(health, .unknown)
     }
@@ -267,9 +267,9 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
         let newEnvelope = try XCTUnwrap(envelope)
         XCTAssertNotEqual(newEnvelope, oldEnvelope, "the old envelope was replaced")
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
         XCTAssertEqual(walletStore.load()?.id, record.id, "the same wallet")
         let pin = await pinPresence()
@@ -294,7 +294,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let restored = try await creator().restorePrivateKey(hex: WalletCreatorTests.testPrivateKeyHex, replacing: record)
 
         XCTAssertEqual(restored.record.id, record.id)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -344,7 +344,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         XCTAssertFalse(rebuilt.mnemonicBackedUp, "the backup prompt shows again")
         XCTAssertEqual(walletStore.load(), rebuilt)
 
-        let home = HomeViewModel(walletStore: walletStore, preferences: preferences)
+        let home = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS)
         preferences.setSelectedNetwork(network: .mainnet)
         home.refresh()
         XCTAssertEqual(home.address, WalletCreatorTests.testMainnetAddress, "the shell shows the derived address")
@@ -425,9 +425,9 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.step, .done)
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.mnemonic, Self.otherPhrase.joined(separator: " "))
         let record = try XCTUnwrap(walletStore.load())
         XCTAssertEqual(record.name, "Fresh")
@@ -481,7 +481,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
             XCTAssertEqual(error, .walletAlreadyExists)
         }
         do {
-            try await keyStore(wrapper: stub).replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+            try await keyStore(wrapper: stub).replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
             XCTFail("unknown is not replaceable")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .notReplaceable)
@@ -516,7 +516,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try walletStore.delete()
         var bytes = try XCTUnwrap(envelope)
         bytes[bytes.count - 1] ^= 0xFF
-        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope)
+        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope(for: TestWallet.id))
         let store = keyStore()
         let walletCreator = creator(store)
         let gate = LaunchGate(
@@ -543,9 +543,9 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
         XCTAssertNil(model.errorMessage, "the import must not dead-end")
         XCTAssertEqual(model.step, .pinSetup)
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await store.load(reason: "test")
+        let bundle = try await store.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.mnemonic, Self.otherPhrase.joined(separator: " "))
     }
 
@@ -558,13 +558,13 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try wrapper.deleteKey()
         _ = try wrapper.wrap(Data(repeating: 1, count: 32))
 
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated)
         let route = await makeGate().restoreRoute()
         XCTAssertEqual(route, .restore(.keysInvalidated(record)))
         let restored = try await creator().restoreMnemonic(words: WalletCreatorTests.testPhrase, replacing: record)
         XCTAssertEqual(restored.record.id, record.id)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -605,9 +605,9 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try downgradeEnvelopeToVersion1()
 
         let store = keyStore()
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await store.load(reason: "test")
+        let bundle = try await store.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -633,7 +633,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         XCTAssertEqual(before, LaunchGate.RestoreRoute.none, "nothing a prompt-free check can see")
 
         do {
-            _ = try await store.load(reason: "test")
+            _ = try await store.load(for: TestWallet.id, reason: "test")
             XCTFail("another key cannot unwrap this envelope")
         } catch let error as WalletKeyStoreError {
             XCTAssertTrue(error.provesKeysUnusable)
@@ -644,7 +644,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let after = await gate.restoreRoute()
         XCTAssertEqual(after, .restore(.keysSuspended(record)))
         try await creator(store).restoreMnemonic(words: WalletCreatorTests.testPhrase, replacing: record)
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable, "a successful replacement clears the evidence")
     }
 
@@ -661,7 +661,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
         try wrapper.deleteKey()
         _ = try wrapper.wrap(Data(repeating: 4, count: 32))
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated)
     }
 
@@ -670,7 +670,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
     private func downgradeEnvelopeToVersion1() throws {
         let decoded = try WalletKeyEnvelope.decode(try XCTUnwrap(envelope))
         let legacy = WalletKeyEnvelope.encode(wrappedDataKey: decoded.wrappedDataKey, ciphertext: decoded.ciphertext)
-        try keyKeychain.set(legacy, account: WalletKeyAccount.envelope)
+        try keyKeychain.set(legacy, account: WalletKeyAccount.envelope(for: TestWallet.id))
         XCTAssertEqual(try XCTUnwrap(envelope).first, WalletKeyEnvelope.version)
     }
 
@@ -682,26 +682,26 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let store = keyStore(wrapper: stub)
 
         stub.fail(with: .authenticationCancelled)
-        _ = try? await store.load(reason: "test")
-        var health = await store.keyHealth
+        _ = try? await store.load(for: TestWallet.id, reason: "test")
+        var health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable, "a dismissed prompt says nothing about the keys")
         stub.fail(with: .authenticationFailed)
-        _ = try? await store.load(reason: "test")
-        health = await store.keyHealth
+        _ = try? await store.load(for: TestWallet.id, reason: "test")
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
 
         stub.fail(with: .operationFailed("unwrap refused"))
-        _ = try? await store.load(reason: "test")
-        health = await store.keyHealth
+        _ = try? await store.load(for: TestWallet.id, reason: "test")
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable, "an unclassified failure is not proof")
 
         // A ciphertext that does not authenticate after a good unwrap is.
         stub.fail(with: nil)
         var bytes = try XCTUnwrap(envelope)
         bytes[bytes.count - 1] ^= 0xFF
-        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope)
-        _ = try? await store.load(reason: "test")
-        health = await store.keyHealth
+        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope(for: TestWallet.id))
+        _ = try? await store.load(for: TestWallet.id, reason: "test")
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated)
     }
 
@@ -711,11 +711,11 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try await phraseWallet()
         var bytes = try XCTUnwrap(envelope)
         bytes[bytes.count - 1] ^= 0xFF
-        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope)
+        try keyKeychain.set(bytes, account: WalletKeyAccount.envelope(for: TestWallet.id))
         let before = try WalletKeyEnvelope.decode(bytes)
 
         do {
-            _ = try await keyStore().load(reason: "test")
+            _ = try await keyStore().load(for: TestWallet.id, reason: "test")
             XCTFail("the ciphertext does not authenticate")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .corrupt)
@@ -725,7 +725,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         XCTAssertEqual(after.keyLabel, WalletKeyEnvelope.retiredLabel(.structural), "a ciphertext that fails after a good unwrap is structural")
         XCTAssertEqual(after.wrappedDataKey, before.wrappedDataKey, "the original data is kept")
         XCTAssertEqual(after.ciphertext, before.ciphertext)
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated, "read from storage on the next launch")
     }
 
@@ -734,14 +734,14 @@ final class KeyHealthRecoveryTests: XCTestCase {
     func testARetiredEnvelopeThatDecryptsIsBoundBack() async throws {
         try await phraseWallet()
         let retired = try XCTUnwrap(WalletKeyEnvelope.retired(try XCTUnwrap(envelope)))
-        try keyKeychain.set(retired, account: WalletKeyAccount.envelope)
-        var health = await keyStore().keyHealth
+        try keyKeychain.set(retired, account: WalletKeyAccount.envelope(for: TestWallet.id))
+        var health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .suspended, "retired for no recorded reason, key present: the safe side")
 
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
 
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
-        health = await keyStore().keyHealth
+        health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
     }
 
@@ -769,12 +769,12 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try downgradeEnvelopeToVersion1()
         guard case .label(let label) = wrapper.keyLabel else { return XCTFail("no label") }
 
-        _ = try await keyStore().load(reason: "test")
+        _ = try await keyStore().load(for: TestWallet.id, reason: "test")
 
         let upgraded = try XCTUnwrap(envelope)
         XCTAssertEqual(upgraded.first, WalletKeyEnvelope.versionWithKeyLabel)
         XCTAssertEqual(try WalletKeyEnvelope.decode(upgraded).keyLabel, label)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -784,7 +784,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let stub = StubKeyWrapper(tag: tag)
         stub.overridePresence(.unknown)
 
-        _ = try await keyStore(wrapper: stub).load(reason: "test")
+        _ = try await keyStore(wrapper: stub).load(for: TestWallet.id, reason: "test")
 
         XCTAssertEqual(try XCTUnwrap(envelope).first, WalletKeyEnvelope.version)
     }
@@ -800,7 +800,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         guard case .label(let current) = wrapper.keyLabel else { return XCTFail("no key") }
         XCTAssertNotEqual(current, orphan)
         XCTAssertEqual(try WalletKeyEnvelope.decode(try XCTUnwrap(envelope)).keyLabel, current)
-        let bundle = try await keyStore().load(reason: "test")
+        let bundle = try await keyStore().load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -846,6 +846,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let reader = StubWalletKeyReader(result: .failure(WalletKeyStoreError.keyInvalidated))
         let model = BackupViewModel(
             walletKeyStore: reader,
+            walletID: TestWallet.id,
             walletStore: walletStore,
             auth: StubAuthGate(),
             isOnboarding: false,
@@ -889,14 +890,14 @@ final class KeyHealthRecoveryTests: XCTestCase {
                 } catch {}
 
                 let freshLaunch = keyStore()
-                let health = await freshLaunch.keyHealth
+                let health = await freshLaunch.keyHealth(for: TestWallet.id)
                 XCTAssertEqual(health, .invalidated, "killed after \(step), legacy \(legacy)")
                 XCTAssertNotNil(envelope, "an envelope is always there")
                 let route = await makeGate().restoreRoute()
                 XCTAssertEqual(route, .restore(.keysInvalidated(record)), "killed after \(step), legacy \(legacy)")
 
                 try await creator(freshLaunch).restoreMnemonic(words: WalletCreatorTests.testPhrase, replacing: record)
-                let bundle = try await freshLaunch.load(reason: "test")
+                let bundle = try await freshLaunch.load(for: TestWallet.id, reason: "test")
                 XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
             }
         }
@@ -916,12 +917,12 @@ final class KeyHealthRecoveryTests: XCTestCase {
         }
 
         do {
-            try await store.replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+            try await store.replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
             XCTFail("the write was refused")
         } catch {}
 
         XCTAssertTrue(wrapper.hasKey, "the fresh key could not be removed")
-        let health = await keyStore().keyHealth
+        let health = await keyStore().keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated)
     }
 
@@ -983,7 +984,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let store = keyStore(keychain: failing)
 
         do {
-            try await store.replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+            try await store.replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
             XCTFail("the write was refused")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .keychain(errSecIO))
@@ -991,14 +992,14 @@ final class KeyHealthRecoveryTests: XCTestCase {
 
         XCTAssertEqual(envelope, before, "the old envelope is still there")
         XCTAssertFalse(wrapper.hasKey, "the fresh key was removed again")
-        var health = await store.keyHealth
+        var health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated, "and the state still reads as needing a restore")
 
         failing.failWrites(false)
-        try await store.replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
-        health = await store.keyHealth
+        try await store.replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+        health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await store.load(reason: "test")
+        let bundle = try await store.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -1008,12 +1009,12 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let before = try XCTUnwrap(envelope)
         let stub = StubKeyWrapper(tag: tag)
         let store = keyStore(wrapper: stub)
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .invalidated)
         stub.fail(with: .keyCreationFailed(errSecIO))
 
         do {
-            try await store.replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+            try await store.replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
             XCTFail("the wrap was refused")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .keychain(errSecIO))
@@ -1026,20 +1027,20 @@ final class KeyHealthRecoveryTests: XCTestCase {
         XCTAssertEqual(now.wrappedDataKey, old.wrappedDataKey)
         XCTAssertEqual(now.ciphertext, old.ciphertext)
         XCTAssertEqual(now.keyLabel, WalletKeyEnvelope.retiredLabel(.structural), "the key was absent: structural")
-        let after = await store.keyHealth
+        let after = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(after, .invalidated)
     }
 
     func testACorruptEnvelopeIsReplacedUnderAFreshKey() async throws {
         try await phraseWallet()
-        try keyKeychain.set(Data([0x02, 0x00]), account: WalletKeyAccount.envelope)
+        try keyKeychain.set(Data([0x02, 0x00]), account: WalletKeyAccount.envelope(for: TestWallet.id))
         let store = keyStore()
 
-        try await store.replaceUnusableKeys(with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
+        try await store.replaceUnusableKeys(for: TestWallet.id, with: WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex))
 
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
-        let bundle = try await store.load(reason: "test")
+        let bundle = try await store.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
     }
 
@@ -1047,7 +1048,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         let store = keyStore()
         let bundle = WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex)
         do {
-            try await store.replaceUnusableKeys(with: bundle)
+            try await store.replaceUnusableKeys(for: TestWallet.id, with: bundle)
             XCTFail("absent is not replaceable")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .notReplaceable)
@@ -1056,7 +1057,7 @@ final class KeyHealthRecoveryTests: XCTestCase {
         try await phraseWallet()
         let before = envelope
         do {
-            try await store.replaceUnusableKeys(with: bundle)
+            try await store.replaceUnusableKeys(for: TestWallet.id, with: bundle)
             XCTFail("usable is not replaceable")
         } catch let error as WalletKeyStoreError {
             XCTAssertEqual(error, .notReplaceable)

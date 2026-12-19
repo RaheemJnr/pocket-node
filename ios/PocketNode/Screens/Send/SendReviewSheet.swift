@@ -10,6 +10,10 @@ import PocketNodeCore
 /// quoted an estimate and then paid something else is the bug this closes.
 struct SendReviewSheet: View {
     let review: SendReview
+
+    /// The device's number symbols; every figure on the sheet uses them.
+    let locale: AmountLocale
+
     let theme: Theme
 
     /// "I understand" on the sweep warning. A binding, because Confirm being
@@ -22,20 +26,21 @@ struct SendReviewSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Review transaction")
+                Text(SendCopy.reviewTitle)
                     .font(.title3.weight(.bold))
-                Text("Check the details. This cannot be undone once confirmed.")
+                Text(SendCopy.reviewSubtitle)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Recipient")
+                    Text(SendCopy.reviewRecipient)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Text(review.recipient)
                         .font(.subheadline.weight(.medium))
                         .fontDesign(.monospaced)
+                        .machineText()
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
@@ -54,8 +59,8 @@ struct SendReviewSheet: View {
                 }
 
                 row(
-                    label: "Amount",
-                    value: "\(formatCkbAmount(shannons: review.amountShannons, groupSeparator: ",", decimalSeparator: ".")) CKB",
+                    label: SendCopy.reviewAmount,
+                    value: Self.amountText(review.amountShannons, locale: locale),
                     identifier: "review.amount"
                 )
                 .padding(.top, 12)
@@ -64,8 +69,8 @@ struct SendReviewSheet: View {
                     // The same shared formatter the transaction detail sheet
                     // uses, so the two are character-identical for one send
                     // and a user can cross-check them (#497).
-                    label: "Network fee",
-                    value: "\(formatCkbTrimmed(shannons: review.feeShannons)) CKB",
+                    label: SendCopy.reviewFee,
+                    value: Self.feeText(review.feeShannons, locale: locale),
                     identifier: "review.fee"
                 )
                 .padding(.top, 12)
@@ -73,8 +78,8 @@ struct SendReviewSheet: View {
                 Divider().padding(.vertical, 16)
 
                 row(
-                    label: "Total",
-                    value: "\(formatCkbAmount(shannons: review.totalShannons, groupSeparator: ",", decimalSeparator: ".")) CKB",
+                    label: SendCopy.reviewTotal,
+                    value: Self.amountText(review.totalShannons, locale: locale),
                     emphasised: true,
                     identifier: "review.total"
                 )
@@ -85,13 +90,13 @@ struct SendReviewSheet: View {
                 }
 
                 HStack(spacing: 12) {
-                    Button("Cancel", action: onCancel)
+                    Button(CommonCopy.cancel, action: onCancel)
                         .buttonStyle(.bordered)
                         .controlSize(.large)
                         .frame(maxWidth: .infinity)
                         .accessibilityIdentifier("review.cancel")
 
-                    Button("Confirm", action: onConfirm)
+                    Button(SendCopy.confirm, action: onConfirm)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .frame(maxWidth: .infinity)
@@ -114,14 +119,14 @@ struct SendReviewSheet: View {
     /// acknowledged.
     private func sweepWarningCard(_ sweep: SweepNotice) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(sweep.message)
+            Text(sweep.message(locale))
                 .font(.subheadline)
                 .accessibilityIdentifier("review.sweepWarning")
 
             // One tap target over the box and its label, so VoiceOver sees one
             // control rather than two.
             Toggle(isOn: $acknowledged) {
-                Text("I understand")
+                Text(SendCopy.understand)
                     .font(.subheadline.weight(.medium))
             }
             .toggleStyle(CheckboxToggleStyle())
@@ -130,6 +135,18 @@ struct SendReviewSheet: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.errorRed.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// The Amount and Total rows: grouped, two to eight decimals, in `locale`.
+    static func amountText(_ shannons: Int64, locale: AmountLocale) -> String {
+        "\(formatCkbAmount(shannons: shannons, locale: locale)) CKB"
+    }
+
+    /// The Network fee row. The transaction detail sheet's fee row goes through
+    /// the same shared `formatCkbTrimmed` (via `formattedFee(locale:)`), so the
+    /// two read character for character the same for one send (#497).
+    static func feeText(_ shannons: Int64, locale: AmountLocale) -> String {
+        "\(formatCkbTrimmed(shannons: shannons, locale: locale)) CKB"
     }
 
     private func row(
@@ -147,6 +164,7 @@ struct SendReviewSheet: View {
             Text(value)
                 .font(emphasised ? .headline : .subheadline.weight(.medium))
                 .fontDesign(monospaced ? .monospaced : .default)
+                .machineText(monospaced)
                 .multilineTextAlignment(.trailing)
                 .accessibilityIdentifier(identifier)
         }

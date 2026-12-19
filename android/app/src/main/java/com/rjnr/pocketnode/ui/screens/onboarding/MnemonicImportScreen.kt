@@ -12,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.ui.util.resolve
 import com.rjnr.pocketnode.ui.util.uaTestTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -59,7 +61,7 @@ data class MnemonicImportUiState(
     /** #431: an Apply from the sync sheet is in flight; see onSyncModeSelected. */
     val isApplyingSyncChoice: Boolean = false,
     /** #431: why the last Apply failed, shown inside the sheet. */
-    val syncChoiceError: String? = null,
+    val syncChoiceError: UiMessage? = null,
     val tipBlockNumber: Long = 0L,
     val error: String? = null,
     /** #559: a restore hint verified against the just-imported secret, awaiting confirmation. */
@@ -129,7 +131,7 @@ class MnemonicImportViewModel @Inject constructor(
         importOperation = viewModelScope.launch {
             _uiState.update { it.copy(isImporting = true, error = null) }
             try {
-                when (val result = importOperations.import(activity, privateKey, "Imported Wallet", restoreHintFileText, repository.currentNetwork,
+                when (val result = importOperations.import(activity, privateKey, activity.getString(R.string.mnemonic_import_imported_wallet), restoreHintFileText, repository.currentNetwork,
                     onCommitted = { wallet, _ ->
                         importedWalletId = wallet.walletId
                         _uiState.update { it.copy(isImporting = false, showSyncModeDialog = true) }
@@ -185,7 +187,7 @@ class MnemonicImportViewModel @Inject constructor(
                 // (dismiss keeps the RECENT default from import).
                 logger.e(TAG, "Post-import sync mode change failed", failure)
                 _uiState.update {
-                    it.copy(isApplyingSyncChoice = false, syncChoiceError = "Sync mode change failed: ${failure.message}")
+                    it.copy(isApplyingSyncChoice = false, syncChoiceError = UiMessage.Resource(R.string.mnemonic_import_sync_mode_change_failed, listOf(failure.message.orEmpty())))
                 }
             }
         }
@@ -200,7 +202,7 @@ class MnemonicImportViewModel @Inject constructor(
                 clearRestoreHint()
                 _uiState.update { it.copy(showSyncModeDialog = false, syncChoiceError = null, importSuccess = true) }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { _uiState.update { it.copy(syncChoiceError = "Could not register this wallet. Retry syncing.") } }
+            catch (_: Exception) { _uiState.update { it.copy(syncChoiceError = UiMessage.Resource(R.string.mnemonic_import_could_not_register_this_wallet)) } }
             finally { _uiState.update { it.copy(isApplyingSyncChoice = false) } }
         }
     }
@@ -336,7 +338,7 @@ fun MnemonicImportScreen(
             showHelpIcons = false,
             tipBlockNumber = uiState.tipBlockNumber,
             isApplying = uiState.isApplyingSyncChoice,
-            errorText = uiState.syncChoiceError
+            errorText = uiState.syncChoiceError?.resolve()
                 ?: uiState.restoreHintError?.let { stringResource(it.messageRes()) },
         )
     }
@@ -348,7 +350,7 @@ fun MnemonicImportScreen(
                 title = { Text(stringResource(R.string.mnemonic_import_title)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
-                        Icon(Lucide.ChevronLeft, "Back")
+                        Icon(Lucide.ChevronLeft, stringResource(R.string.common_back_cd))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -366,7 +368,7 @@ fun MnemonicImportScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                "Enter your 12-word recovery phrase to restore your wallet.",
+                stringResource(R.string.mnemonic_import_enter_your_12word_recovery_phrase),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -392,7 +394,7 @@ fun MnemonicImportScreen(
             // users restoring a seed didn't know which password the
             // "Secure wallet" prompt wanted (knmo, Nervos Talk, 2026-06).
             Text(
-                text = "Your independent wallet passphrase protects this wallet. Device authentication is optional.",
+                text = stringResource(R.string.mnemonic_import_your_independent_wallet_passphrase_protects),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.align(Alignment.CenterHorizontally)

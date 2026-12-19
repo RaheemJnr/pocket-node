@@ -225,7 +225,7 @@ private fun CameraPreviewWithScanner(
                 ) {
                     Icon(
                         imageVector = if (flashEnabled) Lucide.Zap else Lucide.ZapOff,
-                        contentDescription = if (flashEnabled) "Turn off flash" else "Turn on flash",
+                        contentDescription = if (flashEnabled) stringResource(R.string.qr_scanner_turn_off_flash) else stringResource(R.string.qr_scanner_turn_on_flash),
                         tint = Color.White
                     )
                 }
@@ -306,7 +306,7 @@ private fun ScannerOverlay() {
             )
 
             Text(
-                text = "Point camera at a CKB address QR code",
+                text = stringResource(R.string.qr_scanner_point_camera_at_a_ckb),
                 color = Color.White,
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center
@@ -327,15 +327,14 @@ private fun PermissionRationale(
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "Camera Permission Required",
+            text = stringResource(R.string.qr_scanner_camera_permission_required),
             style = MaterialTheme.typography.headlineSmall
         )
 
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "To scan QR codes, this app needs access to your camera. " +
-                   "Your camera will only be used for scanning addresses.",
+            text = stringResource(R.string.qr_scanner_to_scan_qr_codes_this),
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center
         )
@@ -360,15 +359,14 @@ private fun PermissionDenied(
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = "Camera Permission Denied",
+            text = stringResource(R.string.qr_scanner_camera_permission_denied),
             style = MaterialTheme.typography.headlineSmall
         )
 
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "Camera permission is required to scan QR codes. " +
-                   "Please enable it in your device settings.",
+            text = stringResource(R.string.qr_scanner_camera_permission_is_required_to),
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center
         )

@@ -167,6 +167,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
             nodeLifecycle = nodeLifecycle,
             syncEngine = syncEngine,
             startupReconciler = mockk(relaxed = true),
+            eventPassRunner = mockk(relaxed = true),
             logger = NoopLogger,
             recoveryLifetime = lifetime,
             upgradeRescan = mockk(relaxed = true),

@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.rjnr.pocketnode.core.log.Logger
 import com.rjnr.pocketnode.core.prefs.AppStatePreferences
 import com.rjnr.pocketnode.core.prefs.NetworkPreferences
+import com.rjnr.pocketnode.core.prefs.NetworkServicesPreferences
+import com.rjnr.pocketnode.core.prefs.NotificationPreferences
 import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
 import com.rjnr.pocketnode.core.prefs.ThemeMode
@@ -28,7 +30,8 @@ import javax.inject.Singleton
  *
  * Consumers should inject the narrowest interface they use
  * ([SyncPreferences], [UiPreferences], [NetworkPreferences],
- * [AppStatePreferences]); Hilt binds all four to this singleton in
+ * [AppStatePreferences], [NotificationPreferences], [NetworkServicesPreferences]); Hilt binds
+ * all six to this singleton in
  * `di/SharedModule.kt`. Injecting the concrete class is reserved for the few
  * callers that span three domains or need the Android-only reactive
  * properties / legacy migration API below.
@@ -40,7 +43,8 @@ import javax.inject.Singleton
 class WalletPreferences @Inject constructor(
     @ApplicationContext context: Context,
     private val logger: Logger,
-) : SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences {
+) : SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences, NotificationPreferences,
+    NetworkServicesPreferences {
     private val prefs: SharedPreferences = context.getSharedPreferences(
         PREFS_NAME,
         Context.MODE_PRIVATE
@@ -385,6 +389,36 @@ class WalletPreferences @Inject constructor(
         prefs.edit().putBoolean(KEY_BG_SYNC_PILL_DISMISSED, true).apply()
     }
 
+    // --- Wallet event notifications (global, default OFF for everyone) ---
+
+    override fun isEventNotificationsEnabled(): Boolean = prefs.getBoolean(KEY_EVENT_NOTIFICATIONS, false)
+
+    override fun setEventNotificationsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_EVENT_NOTIFICATIONS, enabled).commit()
+    }
+
+    override fun hasAskedEventNotifications(): Boolean = prefs.getBoolean(KEY_EVENT_NOTIFICATIONS_ASKED, false)
+
+    override fun markEventNotificationsAsked() {
+        prefs.edit().putBoolean(KEY_EVENT_NOTIFICATIONS_ASKED, true).apply()
+    }
+
+    /** Installation reset: wallet notifications off again, and the asked and card flags forgotten. */
+    fun resetEventNotifications() {
+        prefs.edit()
+            .remove(KEY_EVENT_NOTIFICATIONS)
+            .remove(KEY_EVENT_NOTIFICATIONS_ASKED)
+            .remove(KEY_EVENT_NOTIFICATIONS_CARD_DISMISSED)
+            .commit()
+    }
+
+    override fun isEventNotificationsCardDismissed(): Boolean =
+        prefs.getBoolean(KEY_EVENT_NOTIFICATIONS_CARD_DISMISSED, false)
+
+    override fun dismissEventNotificationsCard() {
+        prefs.edit().putBoolean(KEY_EVENT_NOTIFICATIONS_CARD_DISMISSED, true).apply()
+    }
+
     // --- #382 gap-limit signature banner ---
     // Set when transaction history shows an outgoing tx whose change went to
     // no script we track (seed also used in Neuron/standard BIP44 wallets).
@@ -429,10 +463,10 @@ class WalletPreferences @Inject constructor(
     // --- Network services (#531) ---
     // User-controlled switches for the two outbound HTTP calls the app makes
     // on its own, with no user tap: fiat price lookups and update-availability
-    // checks. Both default on. Deliberately not on any of the shared
-    // core.prefs interfaces (SyncPreferences/UiPreferences/NetworkPreferences/
-    // AppStatePreferences): iOS parity for this Settings section is future
-    // work, tracked on the issue, not part of this change.
+    // checks. Both default on. The price switch is the shared
+    // NetworkServicesPreferences contract (iOS stores the same key in
+    // UserDefaults); the update switch stays Android-only, iOS updates through
+    // the App Store.
 
     private val _priceServiceEnabled = MutableStateFlow(
         prefs.getBoolean(KEY_NETWORK_SERVICE_PRICE_ENABLED, true)
@@ -444,9 +478,9 @@ class WalletPreferences @Inject constructor(
      */
     val priceServiceEnabledFlow: StateFlow<Boolean> = _priceServiceEnabled.asStateFlow()
 
-    fun isPriceServiceEnabled(): Boolean = _priceServiceEnabled.value
+    override fun isPriceServiceEnabled(): Boolean = _priceServiceEnabled.value
 
-    fun setPriceServiceEnabled(enabled: Boolean) {
+    override fun setPriceServiceEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_NETWORK_SERVICE_PRICE_ENABLED, enabled).apply()
         _priceServiceEnabled.value = enabled
     }
@@ -573,6 +607,9 @@ class WalletPreferences @Inject constructor(
         private const val KEY_BACKGROUND_SYNC = "background_sync_enabled"
         private const val KEY_LAST_SYNCED_AT = "last_synced_at_ms"
         private const val KEY_BG_SYNC_PILL_DISMISSED = "bg_sync_pill_dismissed"
+        private const val KEY_EVENT_NOTIFICATIONS = "event_notifications_enabled"
+        private const val KEY_EVENT_NOTIFICATIONS_ASKED = "event_notifications_asked"
+        private const val KEY_EVENT_NOTIFICATIONS_CARD_DISMISSED = "event_notifications_card_dismissed"
         private const val KEY_GAP_LIMIT_SIGNAL = "gap_limit_signal"
         private const val KEY_GAP_LIMIT_BANNER_DISMISSED = "gap_limit_banner_dismissed"
         private const val KEY_LAST_VACUUM_AT = "last_vacuum_at"

@@ -43,7 +43,7 @@ import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Search
 import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Users
-import com.rjnr.pocketnode.data.database.entity.ContactEntity
+import com.rjnr.pocketnode.data.storage.ContactRow
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,7 +107,7 @@ fun ContactsScreen(
                 else -> {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                         items(uiState.contacts, key = { it.id }) { contact ->
-                            ContactRow(
+                            ContactListRow(
                                 contact = contact,
                                 onClick = { onNavigateToDetail(contact.id) },
                                 onSend = { onSendToContact(contact.address) },
@@ -121,8 +121,8 @@ fun ContactsScreen(
 }
 
 @Composable
-private fun ContactRow(
-    contact: ContactEntity,
+private fun ContactListRow(
+    contact: ContactRow,
     onClick: () -> Unit,
     onSend: () -> Unit,
 ) {

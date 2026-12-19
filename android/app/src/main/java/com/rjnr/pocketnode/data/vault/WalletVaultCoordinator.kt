@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.vault
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.data.wallet.stableWalletIdentity
 import com.rjnr.pocketnode.data.crypto.KeyMaterial
@@ -78,7 +79,7 @@ class WalletVaultCoordinator(
 
     /** Recovery-only first attempt: classification must not silently imply consent to another route. */
     suspend fun readForRecovery(activity: FragmentActivity, walletId: String): VaultAccessResult =
-        readAuthenticated(activity, walletId, "Preserve recovery phrase", "Authenticate the existing wallet before external recovery", VaultReadPreference.DEFAULT, false)
+        readAuthenticated(activity, walletId, activity.getString(R.string.recovered_key_restorer_preserve_recovery_phrase), activity.getString(R.string.wallet_vault_coordinator_authenticate_the_existing_wallet_before), VaultReadPreference.DEFAULT, false)
 
     internal suspend fun persistCreation(activity: FragmentActivity,
         creation: com.rjnr.pocketnode.data.wallet.WalletRepository.Creation, material: KeyMaterial): VaultAccessResult =
@@ -146,9 +147,9 @@ class WalletVaultCoordinator(
         if (mode == Enrollment.INTERNAL_CLEANUP && (old == null || !hasProfile)) throw VaultFailure()
         val reset = if (mode == Enrollment.RECOVERY && hasProfile) {
             val snapshot = store.snapshot()
-            when (prompt.choose(activity, "Reset wallet passphrase?",
-                "Use the current wallet passphrase, or explicitly set a new one for this verified recovery. Other wallets keep their old protection and will require their old passphrase or separate recovery. Retained legacy copies still require authentication before cleanup.",
-                "Reset passphrase", "Use current passphrase")) {
+            when (prompt.choose(activity, activity.getString(R.string.wallet_vault_coordinator_reset_wallet_passphrase),
+                activity.getString(R.string.wallet_vault_coordinator_use_the_current_wallet_passphrase),
+                activity.getString(R.string.wallet_vault_coordinator_reset_passphrase), activity.getString(R.string.wallet_vault_coordinator_use_current_passphrase))) {
                 true -> snapshot
                 false -> null
                 null -> return@access VaultAccessResult.Cancelled
@@ -191,8 +192,8 @@ class WalletVaultCoordinator(
                         else -> null
                     })) return@access VaultAccessResult.CleanupRequired
             var backupEnvelope = committed
-            if (device.unavailableReason() == null && prompt.choose(activity, "Use device authentication?",
-                    "Your wallet passphrase remains required for recovery. Device authentication is optional.", "Enable", "Passphrase only") == true) {
+            if (device.unavailableReason() == null && prompt.choose(activity, activity.getString(R.string.wallet_vault_coordinator_use_device_authentication),
+                    activity.getString(R.string.wallet_vault_coordinator_your_wallet_passphrase_remains_required), activity.getString(R.string.wallet_vault_coordinator_enable), activity.getString(R.string.wallet_vault_coordinator_passphrase_only)) == true) {
                 var ownedKey: ByteArray? = null
                 try {
                     withContext(Dispatchers.IO) { ownedKey = crypto.unwrapDataKey(committed, id, phrase) }
@@ -257,9 +258,9 @@ class WalletVaultCoordinator(
         val snapshot = store.snapshot()
         if (snapshot.profile == null) throw VaultFailure()
         val wallets = snapshot.envelopes.associate { it.walletId to (db.walletDao().getById(it.walletId) ?: throw VaultFailure()) }
-        if (prompt.choose(activity, "Reset forgotten wallet passphrase",
-                "Each wallet requires fresh device authentication. Inaccessible wallets keep their old protection and need their previous passphrase or recovery phrase/private key.",
-                "Continue", "Cancel") != true) return@maintenance VaultMaintenanceResult.Cancelled
+        if (prompt.choose(activity, activity.getString(R.string.wallet_vault_coordinator_reset_forgotten_wallet_passphrase),
+                activity.getString(R.string.wallet_vault_coordinator_each_wallet_requires_fresh_device),
+                activity.getString(R.string.wallet_vault_coordinator_continue), activity.getString(R.string.wallet_vault_coordinator_cancel)) != true) return@maintenance VaultMaintenanceResult.Cancelled
         val next = credential(activity, true) ?: return@maintenance VaultMaintenanceResult.Cancelled
         try {
             checkPhrase(next)
@@ -268,7 +269,7 @@ class WalletVaultCoordinator(
                 if (envelope.deviceWrap == null) continue
                 when (val result = authenticateDevice(session, promptMode, discard = { value: DeviceVaultResult<ByteArray> ->
                     if (value is DeviceVaultResult.Success) value.value.fill(0)
-                }) { mode -> device.unwrap(activity, envelope, "Authenticate wallet", "Reset this wallet's passphrase", mode) }) {
+                }) { mode -> device.unwrap(activity, envelope, activity.getString(R.string.wallet_vault_coordinator_authenticate_wallet), activity.getString(R.string.wallet_vault_coordinator_reset_this_wallets_passphrase), mode) }) {
                     is DeviceVaultResult.Success -> {
                         val material = decryptDevice(envelope, result.value)
                         if (!validate(material, wallets.getValue(envelope.walletId))) throw VaultFailure()
@@ -282,7 +283,7 @@ class WalletVaultCoordinator(
             store.replaceAfterAuthenticatedReset(snapshot, replacements, next, wallets)
             val completed = replacements.map { it.walletId }.toSet()
             val unrecovered = store.snapshot().unrecoveredWalletIds
-            prompt.notify(activity, "Passphrase reset", "Updated ${completed.size} wallet(s). ${unrecovered.size} wallet(s) still require recovery.")
+            prompt.notify(activity, activity.getString(R.string.wallet_vault_coordinator_passphrase_reset), activity.resources.getQuantityString(R.plurals.wallet_vault_coordinator_wallets_updated, completed.size, completed.size) + " " + activity.resources.getQuantityString(R.plurals.wallet_vault_coordinator_wallets_need_recovery, unrecovered.size, unrecovered.size))
             VaultMaintenanceResult.Completed(completed, unrecovered)
         } finally { next.fill('\u0000') }
     }
@@ -338,9 +339,9 @@ class WalletVaultCoordinator(
     }
 
     private suspend fun credential(activity: FragmentActivity, setup: Boolean) = prompt.request(activity,
-        if (setup) "Set wallet passphrase" else "Wallet passphrase",
-        if (setup) "Create an independent wallet passphrase of at least 16 characters. Spaces are welcome. This is separate from your app PIN, Android PIN and recovery phrase."
-        else "Enter your wallet passphrase to continue. This is separate from your app PIN and Android PIN.", setup)
+        if (setup) activity.getString(R.string.wallet_passphrase_dialog_set_wallet_passphrase) else activity.getString(R.string.wallet_protection_settings_wallet_passphrase),
+        if (setup) activity.getString(R.string.wallet_vault_coordinator_create_an_independent_wallet_passphrase)
+        else activity.getString(R.string.wallet_vault_coordinator_enter_your_wallet_passphrase_to), setup)
     private fun checkPhrase(phrase: CharArray) { if (!WalletPassphrasePolicy.validate(phrase)) throw VaultFailure() }
     private suspend fun validateExisting(id: String, material: KeyMaterial) {
         val wallet = db.walletDao().getById(id) ?: throw VaultFailure()
@@ -388,15 +389,15 @@ class WalletVaultCoordinator(
     private suspend fun access(activity: FragmentActivity, block: suspend (VaultOperationSession) -> VaultAccessResult): VaultAccessResult = try {
         VaultOperationSession.run(activity, block)
     } catch (e: CancellationException) { throw e }
-      catch (error: VaultAccessFailure) { VaultAccessResult.Unavailable("Wallet access requires another deliberate recovery route", error.kind) }
-      catch (_: WalletEnvelopeFormatException) { VaultAccessResult.Unavailable("Wallet envelope is malformed or unsupported", VaultFailureKind.MALFORMED_OR_UNSUPPORTED) }
-      catch (_: WalletEnvelopeAuthenticationException) { VaultAccessResult.Unavailable("Passphrase or encrypted wrap authentication failed", VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY) }
-      catch (_: VaultFailure) { VaultAccessResult.Unavailable("Wallet identity verification failed", VaultFailureKind.VERIFICATION_FAILED) }
-      catch (_: Exception) { VaultAccessResult.Unavailable("Wallet authentication or verification failed") }
+      catch (error: VaultAccessFailure) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_access_requires_another_deliberate), error.kind) }
+      catch (_: WalletEnvelopeFormatException) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_envelope_is_malformed_or), VaultFailureKind.MALFORMED_OR_UNSUPPORTED) }
+      catch (_: WalletEnvelopeAuthenticationException) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication), VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY) }
+      catch (_: VaultFailure) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_identity_verification_failed), VaultFailureKind.VERIFICATION_FAILED) }
+      catch (_: Exception) { VaultAccessResult.Unavailable(activity.getString(R.string.recovered_key_restorer_wallet_authentication_or_verification_failed)) }
     private suspend fun maintenance(activity: FragmentActivity, block: suspend (VaultOperationSession) -> VaultMaintenanceResult): VaultMaintenanceResult = try {
         VaultOperationSession.run(activity, block)
     } catch (e: CancellationException) { throw e }
-      catch (_: Exception) { VaultMaintenanceResult.Unavailable("Wallet passphrase operation could not be completed") }
+      catch (_: Exception) { VaultMaintenanceResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_passphrase_operation_could_not)) }
     private class VaultAccessFailure(val kind: VaultFailureKind) : Exception("Wallet access unavailable")
     private class VaultFailure : Exception("Wallet verification failed")
 }

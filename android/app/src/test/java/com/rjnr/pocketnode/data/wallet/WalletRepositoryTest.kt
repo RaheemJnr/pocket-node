@@ -21,6 +21,7 @@ import com.rjnr.pocketnode.data.crypto.WalletKeyBundle
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -76,11 +77,12 @@ class WalletRepositoryTest {
         db.close()
     }
 
-    private fun newRepo(dao: WalletDao = walletDao, km: KeyManager = keyManager, keys: com.rjnr.pocketnode.data.database.dao.KeyMaterialDao = db.keyMaterialDao(), mnemonics: MnemonicManager = mnemonicManager, housekeepingPrefs: WalletPreferences = walletPreferences) = WalletRepository(
+    private fun newRepo(dao: WalletDao = walletDao, km: KeyManager = keyManager, keys: com.rjnr.pocketnode.data.database.dao.KeyMaterialDao = db.keyMaterialDao(), mnemonics: MnemonicManager = mnemonicManager, housekeepingPrefs: WalletPreferences = walletPreferences, eventCleanup: com.rjnr.pocketnode.data.events.WalletEventCleanup = com.rjnr.pocketnode.data.events.WalletEventCleanup.None) = WalletRepository(
         dao, km, walletPreferences, walletPreferences, mnemonics, db,
         db.transactionDao(), db.balanceCacheDao(), db.daoCellDao(),
         db.pendingDaoWithdrawDao(), db.pendingDaoUnlockDao(), keys,
-        db.subAccountCandidateDao(), SubAccountDiscovery(mnemonics, km), housekeepingPrefs, NoopLogger, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
+        db.subAccountCandidateDao(), SubAccountDiscovery(mnemonics, km), housekeepingPrefs, NoopLogger, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(),
+        eventCleanup = eventCleanup,
     )
 
     @Test
@@ -1068,6 +1070,162 @@ class WalletRepositoryTest {
         mnemonicBackedUp = true,
     )
 
+    private suspend fun seedEventRows(id: String) {
+        for (network in listOf("MAINNET", "TESTNET")) {
+            db.eventDao().upsertWatch(id, network, "0xargs-$id", 1L)
+            db.eventDao().commitScan(
+                id, network,
+                listOf(com.rjnr.pocketnode.data.database.entity.EventClaimEntity("rx:$network:$id:0xtx", id, network, "rx", 5L, 1L)),
+                5L, 2L,
+            )
+        }
+    }
+
+    @Test
+    fun `a stale seed after deleteWallet cannot bring the wallet back`() = runTest {
+        val keep = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Keep",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        val gone = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Gone",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        repo.switchActiveWallet(keep.walletId)
+        val store = com.rjnr.pocketnode.data.storage.RoomChainEventStore(db.eventDao())
+        val detector = com.rjnr.pocketnode.data.events.ChainEventDetector(
+            store, io.mockk.mockk(), io.mockk.mockk(), io.mockk.mockk(),
+            kotlinx.serialization.json.Json, NoopLogger, com.rjnr.pocketnode.core.time.SystemClock,
+        )
+        val seed = listOf(
+            com.rjnr.pocketnode.data.events.WatchedWallet(keep.walletId, "0x" + "11".repeat(20)),
+            com.rjnr.pocketnode.data.events.WatchedWallet(gone.walletId, "0x" + "22".repeat(20)),
+        )
+        detector.watch(seed, NetworkType.TESTNET)
+        val cleanup = com.rjnr.pocketnode.data.events.DefaultWalletEventCleanup(detector, io.mockk.mockk(relaxed = true))
+
+        newRepo(eventCleanup = cleanup).deleteWallet(gone.walletId)
+        // A pass that read its wallet list before the removal seeds that stale list.
+        detector.watch(seed, NetworkType.TESTNET)
+
+        assertEquals(listOf(keep.walletId), store.activeWatches("TESTNET").map { it.walletId })
+    }
+
+    @Test
+    fun `factoryReset turns wallet notifications off and clears the shown ones`() = runTest {
+        walletPreferences.setEventNotificationsEnabled(true)
+        walletPreferences.markEventNotificationsAsked()
+        walletPreferences.dismissEventNotificationsCard()
+        var cancelledAll = 0
+        val cleanup = object : com.rjnr.pocketnode.data.events.WalletEventCleanup {
+            override suspend fun retire(walletId: String) = Unit
+            override fun cancelNotifications(walletId: String) = Unit
+            override fun cancelAllNotifications() { cancelledAll++ }
+        }
+
+        newRepo(eventCleanup = cleanup).factoryReset()
+
+        assertFalse(walletPreferences.isEventNotificationsEnabled())
+        assertFalse(walletPreferences.hasAskedEventNotifications())
+        assertFalse(walletPreferences.isEventNotificationsCardDismissed())
+        assertEquals(1, cancelledAll)
+    }
+
+    @Test
+    fun deleteRetiresWatchAndCancelsNotifications() = runTest {
+        val keep = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Keep",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        val gone = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Gone",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        repo.switchActiveWallet(keep.walletId)
+        val log = mutableListOf<String>()
+        val cleanup = object : com.rjnr.pocketnode.data.events.WalletEventCleanup {
+            override suspend fun retire(walletId: String) {
+                // Still inside the removal transaction, with the wallet's row not yet deleted.
+                log += "retire:$walletId:rowPresent=${walletDao.getById(walletId) != null}" +
+                    ":inTransaction=${db.openHelper.writableDatabase.inTransaction()}"
+            }
+
+            override fun cancelAllNotifications() = Unit
+
+            override fun cancelNotifications(walletId: String) {
+                log += "cancel:$walletId:rowPresent=${runBlocking { walletDao.getById(walletId) != null }}"
+            }
+        }
+
+        newRepo(eventCleanup = cleanup).deleteWallet(gone.walletId)
+
+        assertEquals(
+            listOf(
+                "retire:${gone.walletId}:rowPresent=true:inTransaction=true",
+                "cancel:${gone.walletId}:rowPresent=false",
+            ),
+            log,
+        )
+    }
+
+    @Test
+    fun `deleteWallet that fails before committing neither cancels notifications nor keeps the retire`() = runTest {
+        val keep = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Keep",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        val cancelled = mutableListOf<String>()
+        val cleanup = object : com.rjnr.pocketnode.data.events.WalletEventCleanup {
+            override suspend fun retire(walletId: String) = Unit
+            override fun cancelNotifications(walletId: String) { cancelled += walletId }
+            override fun cancelAllNotifications() = Unit
+        }
+
+        // The active wallet cannot be deleted: the guard throws before any cleanup.
+        val failure = runCatching { newRepo(eventCleanup = cleanup).deleteWallet(keep.walletId) }.exceptionOrNull()
+
+        assertTrue(failure is IllegalStateException)
+        assertTrue(cancelled.isEmpty())
+    }
+
+    @Test
+    fun `deleteWallet retires that wallet's event watch rows and clears its claims on both networks only`() = runTest {
+        val keep = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Keep",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        val gone = repo.importFromMnemonic(
+            words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE),
+            name = "Gone",
+            persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
+        ).getOrThrow()
+        seedEventRows(keep.walletId)
+        seedEventRows(gone.walletId)
+        repo.switchActiveWallet(keep.walletId)
+
+        val detector = com.rjnr.pocketnode.data.events.ChainEventDetector(
+            com.rjnr.pocketnode.data.storage.RoomChainEventStore(db.eventDao()), io.mockk.mockk(), io.mockk.mockk(), io.mockk.mockk(),
+            kotlinx.serialization.json.Json, NoopLogger, com.rjnr.pocketnode.core.time.SystemClock,
+        )
+        val cleanup = com.rjnr.pocketnode.data.events.DefaultWalletEventCleanup(detector, io.mockk.mockk(relaxed = true))
+
+        newRepo(eventCleanup = cleanup).deleteWallet(gone.walletId)
+
+        for (network in listOf("MAINNET", "TESTNET")) {
+            // The watch row stays as a retired tombstone; the claims go.
+            assertEquals(true, db.eventDao().getWatch(gone.walletId, network)?.retired)
+            assertTrue(db.eventDao().getClaims(gone.walletId, network).isEmpty())
+            assertNotNull(db.eventDao().getWatch(keep.walletId, network))
+            assertEquals(1, db.eventDao().getClaims(keep.walletId, network).size)
+        }
+    }
+
     @Test
     fun `LocalWalletReset removes every wallet's rows and keys, then the PIN`() = runTest {
         val first = repo.importFromMnemonic(
@@ -1085,6 +1243,7 @@ class WalletRepositoryTest {
                 com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(id, "TESTNET", 1L, 1L, 0L)
             )
             db.pendingBroadcastDao().insert(failedBroadcast("0x" + "c$i".repeat(32), id))
+            seedEventRows(id)
         }
         assertTrue(db.subAccountCandidateDao().getForParent(first.walletId).isNotEmpty())
         assertEquals(2, db.keyMaterialDao().count())
@@ -1101,6 +1260,10 @@ class WalletRepositoryTest {
             assertNull(db.syncProgressDao().get(id, "TESTNET"))
             assertTrue(db.subAccountCandidateDao().getForParent(id).isEmpty())
             assertNull(db.pendingBroadcastDao().getFailedRow("0x" + "c$i".repeat(32)))
+            for (network in listOf("MAINNET", "TESTNET")) {
+                assertNull(db.eventDao().getWatch(id, network))
+                assertTrue(db.eventDao().getClaims(id, network).isEmpty())
+            }
         }
         io.mockk.coVerify { cacheManager.clearAll() }
         io.mockk.coVerify { daoSyncManager.clearAll() }

@@ -22,6 +22,14 @@ enum M3UITest {
     static let mainnetAddress =
         "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqgedakp7g0hm0cdlq298xuyqpvl4ja0cfqhp5jft"
 
+    /// Answers the notifications step that follows PIN setup with "Not now", so a
+    /// flow that is about something else reaches Home without the system prompt.
+    @MainActor
+    static func skipNotificationsStep(in app: XCUIApplication) {
+        let notNow = app.buttons["onboarding.notifications.notNow"]
+        if notNow.waitForExistence(timeout: 10) { notNow.tap() }
+    }
+
     /// Launches the app on testnet with the seeded wallet and no PIN.
     ///
     /// `POCKETNODE_RESET_STATE` wipes the Keychain envelope, the PIN items, the
@@ -35,9 +43,16 @@ enum M3UITest {
     /// - Parameter route: a `POCKETNODE_START_ROUTE` value for a test that does
     ///   not care how the screen was reached. Left nil by the tests whose point
     ///   is that Home reaches it.
+    /// - Parameter extraEnvironment: more launch environment, for a suite that
+    ///   needs one flag the rest do not (the address book's contacts reset).
+    /// - Parameter arguments: launch arguments, for a suite that runs the app
+    ///   in another locale (`-AppleLocale`, `-AppleLanguages`).
     @MainActor
-    static func launch(route: String? = nil) -> XCUIApplication {
+    static func launch(
+        route: String? = nil, extraEnvironment: [String: String] = [:], arguments: [String] = []
+    ) -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchArguments += arguments
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_SKIP_ONBOARDING"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
@@ -46,6 +61,7 @@ enum M3UITest {
         if let route {
             app.launchEnvironment["POCKETNODE_START_ROUTE"] = route
         }
+        for (key, value) in extraEnvironment { app.launchEnvironment[key] = value }
         app.launch()
         return app
     }
@@ -53,8 +69,8 @@ enum M3UITest {
     /// Launches and taps through to the Send screen from Home, which is also
     /// the assertion that Home reaches it.
     @MainActor
-    static func launchToSend(_ test: XCTestCase) -> XCUIApplication {
-        let app = launch()
+    static func launchToSend(_ test: XCTestCase, arguments: [String] = []) -> XCUIApplication {
+        let app = launch(arguments: arguments)
         let send = app.buttons["home.send"]
         XCTAssertTrue(send.waitForExistence(timeout: 30), "Home never came up")
         send.tap()

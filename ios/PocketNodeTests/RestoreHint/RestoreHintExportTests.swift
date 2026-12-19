@@ -211,6 +211,36 @@ final class RestoreHintExportTests: XCTestCase {
         XCTAssertFalse(model.isPresentingSaver)
     }
 
+    /// I7: the wallet switched, or was removed, while the key was read: no
+    /// file is sealed and nothing is said.
+    func testASwitchDuringTheKeyReadSealsNothing() async {
+        let store = StubWalletRecordStore()
+        let auth = StubAuthGate()
+        let other = WalletRecord(
+            id: "w2", name: "Other", type: WalletCreator.typeMnemonic, derivationPath: "m/44'/309'/0'/0/0",
+            mainnetAddress: "ckb1-other", testnetAddress: "ckt1-other", mnemonicBackedUp: true, createdAt: 0
+        )
+        auth.whilePrompting = { store.recordToLoad = other }
+        let model = makeModel(auth: auth, store: store)
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertNil(model.message)
+    }
+
+    func testARecordRemovedDuringTheKeyReadSealsNothing() async {
+        let store = StubWalletRecordStore()
+        let auth = StubAuthGate()
+        auth.whilePrompting = { store.recordToLoad = nil }
+        let model = makeModel(auth: auth, store: store)
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertNil(model.message)
+    }
+
     func testTheSavedLineIsTransient() async throws {
         let model = makeModel(savedMessageLifetime: .milliseconds(50))
         await model.export()
@@ -245,6 +275,8 @@ final class RestoreHintExportTests: XCTestCase {
         await model.export()
 
         XCTAssertEqual(auth.requestCount, 1)
+        XCTAssertEqual(auth.keyRequestCount, 1, "the export unwraps the key right after, so it takes the one-prompt key path")
+        XCTAssertEqual(auth.lastKeyID, WalletKeyID("w1"), "the gate is told which wallet's key the export unwraps")
         XCTAssertEqual(auth.lastReason, "Export restore hint")
         let document = try XCTUnwrap(model.pendingDocument)
         XCTAssertTrue(model.isPresentingSaver)
@@ -317,6 +349,63 @@ final class RestoreHintExportTests: XCTestCase {
 
         XCTAssertNil(model.pendingDocument)
         XCTAssertEqual(model.message, "Could not export the restore hint. Try again.")
+    }
+
+    func testAnInterruptedKeyReadIsAMessageNotSilence() async {
+        let model = makeModel(keyReader: StubWalletKeyReader(result: .failure(WalletKeyStoreError.authenticationInterrupted)))
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertEqual(model.message, AuthCopy.interrupted)
+    }
+
+    func testAnInterruptedGateIsAMessageNotSilence() async {
+        let auth = StubAuthGate()
+        auth.grantOverride = .interrupted
+        let keyReader = StubWalletKeyReader()
+        let model = makeModel(keyReader: keyReader, auth: auth)
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertEqual(keyReader.loadCount, 0)
+        XCTAssertEqual(model.message, AuthCopy.interrupted)
+    }
+
+    /// A system prompt that was shown and then failed is not "interrupted".
+    func testAFailedPromptSaysItCouldNotVerifyNotInterrupted() async {
+        let auth = StubAuthGate()
+        auth.grantOverride = .failed
+        let keyReader = StubWalletKeyReader()
+        let model = makeModel(keyReader: keyReader, auth: auth)
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertEqual(keyReader.loadCount, 0)
+        XCTAssertEqual(model.message, AuthCopy.verificationFailed)
+        XCTAssertNotEqual(model.message, AuthCopy.interrupted)
+    }
+
+    func testTheUsersCancelOfTheKeySheetStaysQuiet() async {
+        let model = makeModel(keyReader: StubWalletKeyReader(result: .failure(WalletKeyStoreError.authenticationCancelled)))
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertNil(model.message)
+    }
+
+    func testTheUsersCancelOfTheGateStaysQuiet() async {
+        let auth = StubAuthGate()
+        auth.grantOverride = .declined
+        let model = makeModel(auth: auth)
+
+        await model.export()
+
+        XCTAssertNil(model.pendingDocument)
+        XCTAssertNil(model.message)
     }
 
     func testNoTipYetSaysSoBeforeAskingForAuthentication() async {

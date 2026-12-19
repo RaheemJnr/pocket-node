@@ -59,7 +59,7 @@ final class WiringScreenshotTests: XCTestCase {
 
     func testHomeWithTheBackupBannerRenders() throws {
         try saveWallet(backedUp: false)
-        let model = HomeViewModel(walletStore: walletStore, preferences: preferences)
+        let model = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS)
         XCTAssertTrue(model.needsBackup)
 
         let view = NavigationStack {
@@ -72,7 +72,7 @@ final class WiringScreenshotTests: XCTestCase {
 
     func testHomeWithoutTheBannerRenders() throws {
         try saveWallet(backedUp: true)
-        let model = HomeViewModel(walletStore: walletStore, preferences: preferences)
+        let model = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS)
         XCTAssertFalse(model.needsBackup)
 
         let view = NavigationStack {

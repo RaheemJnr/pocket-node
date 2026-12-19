@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -80,6 +82,7 @@ fun BackgroundSyncOptInScreen(
     viewModel: BackgroundSyncOptInViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
+    val notificationNeededMessage = stringResource(R.string.settings_background_sync_needs_notification_permission)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -105,7 +108,7 @@ fun BackgroundSyncOptInScreen(
             // continue with the foreground-only option.
             scope.launch {
                 snackbarHostState.showSnackbar(
-                    "Background sync needs notification permission to keep running"
+                    notificationNeededMessage
                 )
             }
         }
@@ -128,17 +131,13 @@ fun BackgroundSyncOptInScreen(
             )
             Spacer(Modifier.height(24.dp))
             Text(
-                text = "Keep your wallet up to date?",
+                text = stringResource(R.string.background_sync_opt_in_keep_your_wallet_up_to),
                 style = MaterialTheme.typography.headlineSmall,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(16.dp))
             Text(
-                text = "Pocket Node can keep syncing while the app is closed, so your " +
-                    "balance and history are fresher when you come back. This shows a " +
-                    "small ongoing notification.\n\n" +
-                    "Android limits background work, so syncing may still pause until " +
-                    "you next open the app. You can change this anytime in Settings → Sync.",
+                text = stringResource(R.string.background_sync_opt_in_pocket_node_can_keep_syncing),
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -160,7 +159,7 @@ fun BackgroundSyncOptInScreen(
                     .fillMaxWidth()
                     .uaTestTag("bg-sync-optin-keep"),
             ) {
-                Text("Keep syncing in background")
+                Text(stringResource(R.string.background_sync_opt_in_keep_syncing_in_background))
             }
             Spacer(Modifier.height(12.dp))
             OutlinedButton(
@@ -172,7 +171,7 @@ fun BackgroundSyncOptInScreen(
                     .fillMaxWidth()
                     .uaTestTag("bg-sync-optin-skip"),
             ) {
-                Text("Only when app is open")
+                Text(stringResource(R.string.background_sync_opt_in_only_when_app_is_open))
             }
         }
     }

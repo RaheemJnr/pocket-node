@@ -40,6 +40,10 @@ struct DirectionStyle {
 /// handful that need attention.
 struct ActivityRow: View {
     let item: ActivityItem
+
+    /// The device's number symbols for the amount.
+    let locale: AmountLocale
+
     let theme: Theme
 
     /// Re-derived on the screen's ticker so "Pending · 2 min" ages in place.
@@ -83,7 +87,7 @@ struct ActivityRow: View {
                         }
 
                         if item.isBulk {
-                            Text("Bulk")
+                            Text(ActivityCopy.bulkBadge)
                                 .font(.caption2)
                                 .foregroundStyle(theme.primary)
                                 .padding(.horizontal, 6)
@@ -99,6 +103,7 @@ struct ActivityRow: View {
                     // from the detail sheet before the transaction is on chain.
                     Text(record.shortTxHash())
                         .font(.caption.monospaced())
+                        .machineText()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -108,7 +113,7 @@ struct ActivityRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text(record.formattedAmount())
+                    Text(record.formattedAmount(locale: locale))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(style.color)
 

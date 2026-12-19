@@ -1,11 +1,16 @@
 package com.rjnr.pocketnode.ui.screens.dao
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.data.auth.AuthManager
 import com.rjnr.pocketnode.data.auth.AuthMethod
 import com.rjnr.pocketnode.data.auth.PinManager
+import com.rjnr.pocketnode.core.log.Logger
+import com.rjnr.pocketnode.core.log.NoopLogger
+import com.rjnr.pocketnode.data.gateway.DaoReadIncompleteException
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.wallet.WalletKeyReader
@@ -37,6 +42,7 @@ class DaoViewModel @Inject constructor(
     private val walletKeyReader: WalletKeyReader,
     private val walletRepository: WalletRepository,
     private val recoveryScheduler: com.rjnr.pocketnode.data.gateway.DaoRecoveryScheduler,
+    private val logger: Logger = NoopLogger,
 ) : ViewModel() {
 
     private val _recoveryPositions = MutableStateFlow<List<DaoDeposit>>(emptyList())
@@ -62,6 +68,16 @@ class DaoViewModel @Inject constructor(
 
     private var pendingDepositAmount: Long = 0L
     private var refreshSequence = 0L
+
+    /** The wallet whose list is on screen (a read for it succeeded); null when none is. */
+    private var loadedWalletId: String? = null
+
+    /**
+     * The wallet the "waiting for the light client" message was already shown
+     * for. The message is said once per wallet while nothing has loaded, not on
+     * every poll; the next successful read clears it.
+     */
+    private var waitingShownForWalletId: String? = null
 
     init {
         // #638: a saved balance (cold start, backgrounding) must turn live before
@@ -108,7 +124,10 @@ class DaoViewModel @Inject constructor(
         // Refresh DAO deposits when active wallet changes
         viewModelScope.launch {
             repository.walletInfo.collect { info ->
-                if (info != null) refreshDaoData()
+                if (info != null) {
+                    clearListIfOtherWallet(walletRepository.activeWalletIdSnapshot())
+                    refreshDaoData()
+                }
             }
         }
     }
@@ -136,10 +155,7 @@ class DaoViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             isDeepRescanning = false,
-                            error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(
-                                "Deep rescan started from block $target. " +
-                                    "This can take a while — leave the app open or enable background sync."
-                            )
+                            error = UiMessage.Resource(R.string.dao_deep_rescan_started_from_block, listOf(target))
                         )
                     }
                 }
@@ -147,22 +163,48 @@ class DaoViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             isDeepRescanning = false,
-                            error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(
-                                e.message ?: "Deep rescan failed"
-                            )
+                            error = e.message?.let { UiMessage.Raw(it) } ?: UiMessage.Resource(R.string.dao_deep_rescan_failed)
                         )
                     }
                 }
         }
     }
 
+    /**
+     * The list on screen belongs to [loadedWalletId]. When the active wallet is
+     * another one, drop it so the screen never labels one wallet's positions as
+     * another's while the new wallet's read is pending or incomplete.
+     */
+    private fun clearListIfOtherWallet(walletId: String?) {
+        if (loadedWalletId == null || loadedWalletId == walletId) return
+        loadedWalletId = null
+        _uiState.update {
+            it.copy(
+                overview = DaoOverview(),
+                activeDeposits = emptyList(),
+                completedDeposits = emptyList(),
+                outsideWindowCount = 0,
+            )
+        }
+    }
+
     private suspend fun refreshDaoData() {
+        val walletId = walletRepository.activeWalletIdSnapshot()
         val sequence = ++refreshSequence
         val invalidation = recoveryScheduler.invalidation.value
         fun current() = sequence == refreshSequence && recoveryScheduler.invalidation.value == invalidation
         repository.getDaoDeposits()
             .onSuccess { deposits ->
                 if (!current()) return@onSuccess
+                // A read that started for another wallet finished after a
+                // switch: it describes that wallet, not this one. Drop it; the
+                // switch already started a read for the active wallet.
+                if (walletRepository.activeWalletIdSnapshot() != walletId) {
+                    logger.d(TAG, "DAO refresh dropped: wallet changed during the read")
+                    return@onSuccess
+                }
+                loadedWalletId = walletId
+                waitingShownForWalletId = null
                 _recoveryPositions.value = deposits
                 val active = deposits
                     .filter { it.status != DaoCellStatus.COMPLETED }
@@ -201,6 +243,26 @@ class DaoViewModel @Inject constructor(
             }
             .onFailure { e ->
                 if (!current()) return@onFailure
+                if (e is DaoReadIncompleteException) {
+                    // The light client could not answer a page (usually: the
+                    // node is not running yet). Not something the user can act
+                    // on: keep this wallet's list if one is on screen, and only
+                    // when there is none say what is happening, once per wallet.
+                    logger.w(TAG, "DAO refresh skipped: ${e.message}")
+                    clearListIfOtherWallet(walletId)
+                    val announce = loadedWalletId == null && waitingShownForWalletId != walletId
+                    if (announce) waitingShownForWalletId = walletId
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = if (announce) com.rjnr.pocketnode.ui.util.UiMessage.Resource(
+                                com.rjnr.pocketnode.R.string.dao_waiting_for_light_client
+                            ) else it.error,
+                        )
+                    }
+                    return@onFailure
+                }
+                clearListIfOtherWallet(walletId)
                 _uiState.update {
                     it.copy(error = e.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw), isLoading = false)
                 }
@@ -242,7 +304,7 @@ class DaoViewModel @Inject constructor(
             repository.depositToDao(amount)
                 .onFailure { e ->
                     _uiState.update {
-                        it.copy(error = e.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw), pendingAction = null)
+                        it.copy(error = com.rjnr.pocketnode.ui.util.daoFailureMessage(e.message, deposit = true), pendingAction = null)
                     }
                 }
         }
@@ -261,8 +323,8 @@ class DaoViewModel @Inject constructor(
             executeDaoOperationWithActivity(
                 activity = activity,
                 pendingAction = DaoAction.Depositing(amountShannons),
-                promptTitle = "Authenticate to deposit",
-                promptSubtitle = "Verify your identity to lock CKB in Nervos DAO",
+                promptTitle = activity.getString(R.string.dao_authenticate_to_deposit),
+                promptSubtitle = activity.getString(R.string.dao_verify_your_identity_to_lock),
             ) { privateKey ->
                 repository.depositToDao(amountShannons, privateKey)
             }
@@ -299,8 +361,8 @@ class DaoViewModel @Inject constructor(
             executeDaoOperationWithActivity(
                 activity = activity,
                 pendingAction = DaoAction.Withdrawing(deposit.outPoint),
-                promptTitle = "Authenticate to withdraw",
-                promptSubtitle = "Verify your identity to begin Nervos DAO withdrawal",
+                promptTitle = activity.getString(R.string.dao_authenticate_to_withdraw),
+                promptSubtitle = activity.getString(R.string.dao_verify_your_identity_to_begin),
             ) { privateKey ->
                 repository.withdrawFromDao(deposit.outPoint, privateKey)
             }
@@ -331,7 +393,7 @@ class DaoViewModel @Inject constructor(
     internal fun failAction(outPoint: OutPoint, message: String?) {
         _uiState.update {
             it.copy(
-                error = message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw),
+                error = com.rjnr.pocketnode.ui.util.daoFailureMessage(message, deposit = false),
                 pendingAction = if (daoActionTargets(it.pendingAction, outPoint)) null else it.pendingAction,
             )
         }
@@ -358,8 +420,8 @@ class DaoViewModel @Inject constructor(
             executeDaoOperationWithActivity(
                 activity = activity,
                 pendingAction = DaoAction.Unlocking(deposit.outPoint),
-                promptTitle = "Authenticate to unlock",
-                promptSubtitle = "Verify your identity to claim your CKB and DAO compensation",
+                promptTitle = activity.getString(R.string.dao_authenticate_to_unlock),
+                promptSubtitle = activity.getString(R.string.dao_verify_your_identity_to_claim),
             ) { privateKey ->
                 repository.unlockDao(deposit.outPoint, privateKey, selected = deposit)
             }
@@ -414,7 +476,7 @@ class DaoViewModel @Inject constructor(
             is WalletKeyReader.Result.Success ->
                 try { operation(read.privateKey).onFailure { e ->
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    _uiState.update { it.copy(error = e.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw), pendingAction = clearedIfCurrent(pendingAction)) }
+                    _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.daoFailureMessage(e.message, deposit = pendingAction is DaoAction.Depositing), pendingAction = clearedIfCurrent(pendingAction)) }
                 } } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     _uiState.update { it.copy(pendingAction = clearedIfCurrent(pendingAction)) }
                     throw cancelled
@@ -527,4 +589,7 @@ fun daoRecoveryTargets(checking: OutPoint?, outPoint: OutPoint): Boolean = check
 fun daoActionEnabled(deposit: DaoDeposit, pendingAction: DaoAction?, checking: OutPoint? = null): Boolean =
     !daoRecoveryTargets(checking, deposit.outPoint) && !daoActionTargets(pendingAction, deposit.outPoint) &&
         deposit.status != DaoCellStatus.WITHDRAWING &&
-        deposit.status != DaoCellStatus.UNLOCKING
+        deposit.status != DaoCellStatus.UNLOCKING &&
+        !deposit.awaitingIndex
+
+private const val TAG = "DaoViewModel"

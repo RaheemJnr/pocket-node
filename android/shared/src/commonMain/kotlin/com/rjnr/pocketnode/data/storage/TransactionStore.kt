@@ -122,4 +122,47 @@ interface TransactionStore {
      * answers null, which only costs a retried self row its label.
      */
     suspend fun cachedDirectionAndFee(txHash: String, network: String): Pair<String, Long?>? = null
+
+    /**
+     * The cached row's status for [txHash] ("PENDING", "CONFIRMED", "FAILED"),
+     * or null when there is no row. Not scoped by network or wallet, exactly
+     * like the Android `TransactionDao.getByTxHash` it stands in for: the DAO
+     * pending-marker overlays look a transaction up by hash alone. Propagates
+     * a store failure; every caller wraps it.
+     */
+    suspend fun getStatus(txHash: String): String?
+
+    /**
+     * The cached row for [txHash] as DAO marker resolution needs it: status
+     * plus the block association, or null when there is no row. Hash-only
+     * like [getStatus] and like the Android `TransactionDao.getByTxHash` it
+     * stands in for; the row's own network is part of the answer, and
+     * [CachedInclusion.hasVerifiedBlockAssociation] checks it. Includes
+     * UNVERIFIED rows: the caller must see a quarantined row as such.
+     * Propagates a store failure; every caller wraps it.
+     */
+    suspend fun cachedInclusion(txHash: String): CachedInclusion?
 }
+
+/** One cached transaction row's status and block association; see [TransactionStore.cachedInclusion]. */
+data class CachedInclusion(
+    val status: String,
+    val confirmations: Int,
+    val blockHash: String,
+    val blockNumber: String,
+    val network: String,
+) {
+    /**
+     * A CONFIRMED status is evidence of inclusion only with a block it was
+     * included in. Epoch cleanup clears these fields, so only evidence
+     * indexed after the verification handoff qualifies.
+     */
+    fun hasVerifiedBlockAssociation(network: String): Boolean =
+        this.network == network && status == "CONFIRMED" && confirmations > 0 &&
+            blockHash.isNotBlank() && blockHash != "0x" &&
+            (blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) > 0L
+}
+
+/** [CachedInclusion.hasVerifiedBlockAssociation], false when there is no row. */
+fun CachedInclusion?.hasVerifiedBlockAssociation(network: String): Boolean =
+    this?.hasVerifiedBlockAssociation(network) == true

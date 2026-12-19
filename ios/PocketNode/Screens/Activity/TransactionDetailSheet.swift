@@ -27,6 +27,10 @@ private struct DetailRow: View {
 struct TransactionDetailSheet: View {
     let item: ActivityItem
     let network: NetworkType
+
+    /// The device's number symbols for the amount and the fee.
+    let locale: AmountLocale
+
     let theme: Theme
 
     /// Re-derived on the screen's ticker, so a sheet left open ages its badge.
@@ -60,12 +64,12 @@ struct TransactionDetailSheet: View {
                     .padding(.top, 20)
 
                 Divider().padding(.vertical, 12)
-                DetailRow(label: "Block Number", value: blockNumberValue(record: record))
+                DetailRow(label: ActivityCopy.blockNumber, value: blockNumberValue(record: record))
 
                 if !record.blockHash.isEmpty && record.blockHash != "0x0" {
                     Divider().padding(.vertical, 12)
                     DetailRow(
-                        label: "Block Hash",
+                        label: ActivityCopy.blockHash,
                         value: ActivityFormat.truncateHash(record.blockHash)
                     )
                 }
@@ -80,8 +84,10 @@ struct TransactionDetailSheet: View {
                 if record.paysNetworkFee() {
                     Divider().padding(.vertical, 12)
                     DetailRow(
-                        label: "Network fee",
-                        value: record.formattedFee() ?? ActivityCopy.feePending
+                        label: ActivityCopy.networkFee,
+                        // `formattedFee(locale:)` is the shared `formatCkbTrimmed`,
+                        // the function the send review sheet's fee row calls (#497).
+                        value: record.formattedFee(locale: locale) ?? ActivityCopy.feePending
                     )
                 }
 
@@ -99,7 +105,7 @@ struct TransactionDetailSheet: View {
 
     private var header: some View {
         HStack {
-            Text("Transaction Details")
+            Text(ActivityCopy.detailTitle)
                 .font(.title2.weight(.bold))
             Spacer(minLength: 0)
             TransactionStatusChip(state: item.displayState, elapsed: elapsed, theme: theme)
@@ -112,7 +118,7 @@ struct TransactionDetailSheet: View {
             Text(ActivityCopy.amountCaption(record))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(record.formattedAmount())
+            Text(record.formattedAmount(locale: locale))
                 .font(.title.weight(.bold))
                 .foregroundStyle(style.color)
         }
@@ -128,11 +134,12 @@ struct TransactionDetailSheet: View {
     private func hashRow(record: TransactionRecord) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("TX Hash")
+                Text(ActivityCopy.txHash)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(record.shortTxHash())
                     .font(.caption.monospaced())
+                    .machineText()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -144,7 +151,7 @@ struct TransactionDetailSheet: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Copy transaction hash")
+            .accessibilityLabel(ActivityCopy.copyHash)
             .accessibilityIdentifier("activity.detail.copyHash")
 
             if let url = ActivityFormat.explorerURL(txHash: record.txHash, network: network) {
@@ -152,7 +159,7 @@ struct TransactionDetailSheet: View {
                     Image(systemName: "arrow.up.forward.square")
                         .foregroundStyle(theme.primary)
                 }
-                .accessibilityLabel("Open in the block explorer")
+                .accessibilityLabel(ActivityCopy.openExplorer)
                 .accessibilityIdentifier("activity.detail.explorer")
             }
         }
@@ -196,7 +203,7 @@ struct TransactionDetailSheet: View {
     /// Before a transaction is in a block there is no block timestamp, so the
     /// row shows how long it has been in flight instead.
     private var timeLabel: String {
-        item.isInFlight ? ActivityCopy.submitted : "Time"
+        item.isInFlight ? ActivityCopy.submitted : ActivityCopy.timeRow
     }
 
     private func timeValue(record: TransactionRecord) -> String {

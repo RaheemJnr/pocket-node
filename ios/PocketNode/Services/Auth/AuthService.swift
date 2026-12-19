@@ -8,6 +8,20 @@ enum AuthServiceError: Error, Equatable {
     case pinAlreadySet
 }
 
+/// How the first step of Change PIN, checking the current PIN, ended.
+enum PinChangeCheck: Equatable {
+    /// The current PIN matched.
+    case matched
+    /// It did not. The attempt was counted.
+    case wrong
+    /// A lockout is running or the PIN is permanently locked. Nothing was checked.
+    case lockedOut
+    /// The store could not record the attempt, so nothing was checked.
+    case storeUnavailable
+    /// The app locked (or was not unlocked) since the flow began.
+    case aborted
+}
+
 /// A request for the user to prove who they are before something sensitive
 /// happens, raised by ``AuthService/requireAuth(reason:)``. The root view
 /// presents it as a sheet; answering it resumes the caller.
@@ -76,19 +90,54 @@ final class AuthService {
     /// Set when a biometric attempt failed for a reason worth telling the user
     /// about. Cleared on the next attempt and on a successful unlock.
     private(set) var biometricMessage: String?
+    /// Why the last biometric switch change did not happen, when the prompt was
+    /// interrupted rather than refused. Cleared by the next attempt.
+    private(set) var biometricSwitchMessage: String?
 
     /// Set when the PIN store refused to record an attempt, so nothing was
     /// checked. Distinct from a wrong PIN: the user did nothing wrong and has
     /// lost no attempt. Cleared on the next try.
     private(set) var storeMessage: String?
 
+    /// A line for the lock screen to show on its own, set when something the
+    /// user was doing left the PIN in a state worth explaining (a PIN change
+    /// that could not be confirmed). Cleared by ``markUnlocked()``.
+    private(set) var lockNotice: String?
+
     let pin: PinService
     let biometrics: any BiometricAuthenticating
+
+    /// Whether the key of the wallet an action targets will raise iOS's own
+    /// Face ID / passcode prompt when it is used (a Secure Enclave key; false for a software key such
+    /// as the simulator's). Asked by ``requireKeyAuthGrant(reason:)``: only
+    /// then is the app PIN skipped, so there is never an action with no
+    /// prompt at all. Set by `AppContainer`, which can reach the key store;
+    /// the default says no, which keeps the PIN.
+    @ObservationIgnored var keyRaisesOwnPrompt: @MainActor (WalletKeyID?) async -> Bool = { _ in false }
 
     private let preferences: UserDefaultsPreferences
     /// Set while ``unlockWithBiometrics()`` is running, so the lock screen's
     /// automatic prompt and a tap on its button cannot both raise one.
     private var isPromptingBiometrics = false
+
+    /// True while a biometric prompt this service raised is on screen. The
+    /// privacy shield stands down for it: the Face ID sheet makes the scene
+    /// inactive, and covering the app over its own prompt is what made a send
+    /// look abandoned.
+    ///
+    /// A count, not a flag: two prompts can overlap (the unlock prompt and a
+    /// step-up, or two step-ups), and the first to finish must not bring the
+    /// shield back over the second. Also counts the Secure Enclave's own
+    /// prompts (``SystemPromptScope``), which a PIN-only wallet's key use
+    /// raises.
+    var isEvaluatingBiometrics: Bool { biometricPromptDepth + systemPromptDepth > 0 }
+    private(set) var biometricPromptDepth = 0
+    private(set) var systemPromptDepth = 0
+
+    /// Marks a prompt as up. Pair with ``endOwnPrompt()``.
+    func beginOwnPrompt() { biometricPromptDepth += 1 }
+    func endOwnPrompt() { biometricPromptDepth = max(0, biometricPromptDepth - 1) }
+    func setSystemPromptDepth(_ depth: Int) { systemPromptDepth = depth }
     private var challengeContinuation: CheckedContinuation<Bool, Never>?
 
     /// Whether the user has opted into unlocking with Face ID or Touch ID.
@@ -146,6 +195,13 @@ final class AuthService {
         // cannot be read yet (a prewarm launch before the first device unlock)
         // does not open the wallet.
         self.state = pin.pinPresence == .absent ? .noPin : .locked
+        // The Secure Enclave's own prompts report here. The hop to the main
+        // actor is queued from the unwrap's thread before the sheet can show.
+        SystemPromptScope.shared.observe { [weak self] depth in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.setSystemPromptDepth(depth) }
+            }
+        }
     }
 
     // MARK: - Lock gate
@@ -180,6 +236,7 @@ final class AuthService {
         state = .locked
         biometricMessage = nil
         storeMessage = nil
+        lockNotice = nil
         // An outstanding step-up request cannot survive the lock. Its sheet is
         // torn down with the rest of the UI, so leaving the continuation
         // suspended would hang whatever asked (a recovery phrase reveal, later
@@ -194,6 +251,7 @@ final class AuthService {
         state = .unlocked
         biometricMessage = nil
         storeMessage = nil
+        lockNotice = nil
     }
 
     /// The background rule. Only `.background` locks.
@@ -227,7 +285,10 @@ final class AuthService {
         await pin.refresh()
         guard canUseBiometrics, state == .locked else { return false }
         biometricMessage = nil
-        switch await biometrics.authenticate(reason: Self.unlockReason) {
+        beginOwnPrompt()
+        let unlockOutcome = await biometrics.authenticate(reason: Self.unlockReason)
+        endOwnPrompt()
+        switch unlockOutcome {
         case .success:
             // The prompt can stay up for a while, and the PIN can reach the
             // permanent lock elsewhere in that time. A face does not open a
@@ -310,6 +371,105 @@ final class AuthService {
         state = .unlocked
     }
 
+    // MARK: - Change PIN
+
+    /// Step one of Change PIN: checks the current PIN. A wrong one is a failed
+    /// attempt like any other and honours the lockout schedule.
+    ///
+    /// `generation` is ``lockGeneration`` as the flow read it when it began.
+    /// If the app has locked since, the answer is ``PinChangeCheck/aborted``
+    /// and nothing is checked, so a flow left open behind a lock cannot keep
+    /// guessing.
+    func checkCurrentPin(_ entered: String, generation: Int) async -> PinChangeCheck {
+        guard state == .unlocked, isCurrent(generation) else { return .aborted }
+        storeMessage = nil
+        await pin.refresh()
+        guard pin.hasLoadedState else {
+            storeMessage = Self.storeUnavailableMessage
+            return .storeUnavailable
+        }
+        if pin.isPermanentlyLocked || pin.isLockedOut { return .lockedOut }
+        let matched: Bool
+        do {
+            matched = try await pin.verify(entered)
+        } catch {
+            storeMessage = Self.storeUnavailableMessage
+            return .storeUnavailable
+        }
+        guard isCurrent(generation) else { return .aborted }
+        return matched ? .matched : .wrong
+    }
+
+    /// Changes the PIN. The session stays unlocked and Face ID stays as it
+    /// was: the user has just proved the old PIN, and a change is not a
+    /// removal.
+    ///
+    /// The current PIN is checked again here, not trusted from
+    /// ``checkCurrentPin(_:generation:)``, and the app locking while it was
+    /// being checked abandons the change before anything is written
+    /// (``PinChangeOutcome/aborted``). `generation` is as for the check.
+    ///
+    /// An ``PinChangeOutcome/uncertain`` ending locks the app and leaves
+    /// ``lockNotice`` saying that either PIN may be needed: the Keychain
+    /// refused a write and could not be read back, so no screen should keep
+    /// acting as though it knows which PIN is stored.
+    func changePin(current: String, new: String, generation: Int) async -> PinChangeOutcome {
+        guard state == .unlocked, isCurrent(generation) else { return .aborted }
+        storeMessage = nil
+        let outcome = await pin.changePin(current: current, new: new) { [self] in
+            state == .unlocked && isCurrent(generation)
+        }
+        switch outcome {
+        case .storeUnavailable:
+            storeMessage = Self.storeUnavailableMessage
+        case .uncertain:
+            lock()
+            // Always `.locked`, never `.noPin`: a change does not delete the
+            // hash, and `.noPin` would send an unlocked-phone holder to
+            // onboarding's PIN step. The lock screen fails closed and Forgot
+            // PIN still works.
+            state = .locked
+            lockNotice = AuthCopy.pinChangeUncertain
+        case .changed:
+            // The hash was written after the app locked (the KDF outlived the
+            // session): the user meets the lock screen not knowing it landed.
+            if !isCurrent(generation) || state != .unlocked {
+                lockNotice = AuthCopy.pinChangedWhileLocked
+            }
+        case .wrongCurrent, .lockedOut, .aborted, .notChanged, .invalidFormat:
+            break
+        }
+        return outcome
+    }
+
+    // MARK: - Biometric switch
+
+    /// Turns the biometric unlock on or off, after the user proves who they
+    /// are with their PIN or, when it is already on, their face.
+    ///
+    /// Returns whether the setting now has the requested value. A refusal (a
+    /// wrong PIN, a cancel, the app locking meanwhile) leaves it as it was.
+    /// Android asks for the PIN in both directions too, so a borrowed unlocked
+    /// phone cannot quietly add its holder's face or drop the second factor.
+    @discardableResult
+    func setBiometricsEnabled(_ enabled: Bool) async -> Bool {
+        guard enabled != isBiometricEnabled else { return true }
+        let sensor = biometricAvailability.displayName
+        let reason = enabled ? Self.turnOnBiometricsReason(sensor) : Self.turnOffBiometricsReason(sensor)
+        let generation = lockGeneration
+        biometricSwitchMessage = nil
+        let grant = await requireAuthGrant(reason: reason)
+        grant.discard()
+        if case .interrupted = grant {
+            // A prompt the system or app cancelled is not the user's no.
+            biometricSwitchMessage = AuthCopy.interrupted
+            return false
+        }
+        guard grant.isGranted, isCurrent(generation) else { return false }
+        isBiometricEnabled = enabled
+        return true
+    }
+
     /// Removes the PIN and the biometric opt-in with it: unlocking with a face
     /// and no second factor to fall back to is not a state worth having.
     ///
@@ -339,18 +499,39 @@ final class AuthService {
     /// intent. With no PIN configured there is nothing to check and it returns
     /// true.
     func requireAuth(reason: String) async -> Bool {
+        let grant = await requireAuthGrant(reason: reason)
+        grant.discard()
+        return grant.isGranted
+    }
+
+    /// ``requireAuth(reason:)`` telling a refusal from an interruption, and
+    /// handing back the evaluated biometric context so the key unwrap that
+    /// follows does not prompt a second time.
+    ///
+    /// ``AuthGrant/declined`` is the user's own no. A prompt the system or app
+    /// cancelled, a lock that landed while it was up, and a second caller
+    /// refused are ``AuthGrant/interrupted``: the caller must say so, not go
+    /// quiet.
+    func requireAuthGrant(reason: String) async -> AuthGrant {
+        let log = SendAuthLog.logger
         // Only a confirmed absence waves the request through. An unreadable
         // store is not "no PIN is configured", and granting a recovery phrase
         // reveal because the Keychain happened to be unreadable would be the
         // same hole as opening the wallet on it. `.unknown` falls through to
         // the PIN challenge, which fails closed on its own via the probes in
         // `PinService.verify`.
-        guard pin.pinPresence != .absent else { return true }
+        guard pin.pinPresence != .absent else {
+            log.debug("requireAuth: no PIN, granted")
+            return .granted(nil)
+        }
 
         let generation = lockGeneration
         if canUseBiometrics {
-            switch await biometrics.authenticate(reason: reason) {
-            case .success:
+            beginOwnPrompt()
+            let outcome = await biometrics.authenticateKeepingContext(reason: reason)
+            endOwnPrompt()
+            switch outcome {
+            case .success(let evaluated):
                 // As for the unlock: the permanent lock can be reached while
                 // the prompt is up, and a face does not get past it. A read
                 // that does not come back clean proves nothing either way, so
@@ -359,12 +540,28 @@ final class AuthService {
                 // A face that answers after the app locked grants nothing,
                 // and no PIN sheet is raised behind the lock screen either.
                 await pin.refresh()
-                guard isCurrent(generation) else { return false }
-                if pin.hasLoadedState {
-                    return !pin.isPermanentlyLocked
+                guard isCurrent(generation) else {
+                    evaluated?.invalidate()
+                    log.debug("requireAuth: lock generation moved after a match, interrupted")
+                    return .interrupted
                 }
+                if pin.hasLoadedState {
+                    if pin.isPermanentlyLocked {
+                        evaluated?.invalidate()
+                        log.debug("requireAuth: permanently locked, declined")
+                        return .declined
+                    }
+                    log.debug("requireAuth: biometric granted")
+                    return .granted(evaluated)
+                }
+                evaluated?.invalidate()
+                log.debug("requireAuth: PIN state did not load, falling to the PIN challenge")
             case .failure(.cancelled):
-                return false
+                log.debug("requireAuth: user cancelled the biometric prompt")
+                return .declined
+            case .failure(.interrupted):
+                log.debug("requireAuth: biometric prompt interrupted by the system or app")
+                return .interrupted
             case .failure:
                 break
             }
@@ -372,10 +569,137 @@ final class AuthService {
 
         // Only one challenge can be outstanding; a second caller is refused
         // rather than silently stealing the first one's continuation.
-        guard challengeContinuation == nil else { return false }
-        return await withCheckedContinuation { continuation in
+        guard challengeContinuation == nil else {
+            log.debug("requireAuth: a challenge is already outstanding, interrupted")
+            return .interrupted
+        }
+        let granted = await withCheckedContinuation { continuation in
             challengeContinuation = continuation
             challenge = AuthChallenge(reason: reason)
+        }
+        if granted {
+            log.debug("requireAuth: PIN granted")
+            return .granted(nil)
+        }
+        // A lock tears the sheet down and answers it false: that is the app
+        // locking, not the user declining.
+        guard isCurrent(generation) else {
+            log.debug("requireAuth: PIN challenge ended by a lock, interrupted")
+            return .interrupted
+        }
+        log.debug("requireAuth: PIN challenge dismissed, declined")
+        return .declined
+    }
+
+    /// ``requireAuthGrant(reason:)`` for an action that unwraps the wallet key
+    /// straight after: one prompt per action, never two.
+    ///
+    /// - In-app Face ID on: unchanged. The one Face ID evaluation is reused
+    ///   for the unwrap.
+    /// - In-app Face ID off and the key raises iOS's own prompt: the app PIN
+    ///   is skipped. One `.deviceOwnerAuthentication` evaluation (Face ID with
+    ///   the device passcode fallback, the key's own two branches) is handed
+    ///   to the unwrap, so iOS asks once. The key's access control is not
+    ///   touched, and nothing here is PIN-only.
+    /// - Anything else (a software key, no PIN, an unreadable PIN state):
+    ///   today's path, so the action is never left with zero prompts.
+    ///
+    /// Accepted consequences of this path: with the switch off, the device
+    /// passcode or an enrolled face alone authorises the action; with the
+    /// switch on but biometrics locked out or unavailable, the passcode alone
+    /// does; and a temporary PIN lockout does not block it (only the permanent
+    /// lock does), as on the Face ID path.
+    ///
+    /// The permanent PIN lockout and the lock generation still win: the app's
+    /// lock state is not bypassed by the system prompt.
+    func requireKeyAuthGrant(reason: String, keyID: WalletKeyID?) async -> AuthGrant {
+        // Read before any await: a lock landing during the key lookup below
+        // must be seen.
+        let generation = lockGeneration
+        let log = SendAuthLog.logger
+        // A session that is already locked grants nothing: a send or DAO task
+        // that reached this step after the lock must not raise a prompt behind
+        // the lock screen.
+        guard state != .locked else {
+            log.debug("requireKeyAuth: session is locked, interrupted")
+            return .interrupted
+        }
+        if canUseBiometrics {
+            log.debug("requireKeyAuth: biometric reuse path")
+            return await requireAuthGrant(reason: reason)
+        }
+        guard pin.pinPresence != .absent else {
+            return await requireAuthGrant(reason: reason)
+        }
+        guard await keyRaisesOwnPrompt(keyID) else {
+            log.debug("requireKeyAuth: key raises no prompt of its own, PIN fallback path")
+            return await requireAuthGrant(reason: reason)
+        }
+        guard isCurrent(generation) else {
+            log.debug("requireKeyAuth: lock generation moved during the key lookup, interrupted")
+            return .interrupted
+        }
+        // The permanent lock is read before any prompt: the system prompt does
+        // not get to open a wallet the app has locked for good. A state that
+        // did not load proves nothing, so it takes the PIN path, which fails
+        // closed on its own.
+        await pin.refresh()
+        guard isCurrent(generation) else {
+            log.debug("requireKeyAuth: lock generation moved before the prompt, interrupted")
+            return .interrupted
+        }
+        guard pin.hasLoadedState else {
+            log.debug("requireKeyAuth: PIN state did not load, PIN fallback path")
+            return await requireAuthGrant(reason: reason)
+        }
+        guard !pin.isPermanentlyLocked else {
+            log.debug("requireKeyAuth: permanently locked, declined")
+            return .declined
+        }
+
+        log.debug("requireKeyAuth: one-prompt system path")
+        beginOwnPrompt()
+        let outcome = await biometrics.authenticateForKeyKeepingContext(reason: reason)
+        endOwnPrompt()
+        switch outcome {
+        case .success(let evaluated):
+            await pin.refresh()
+            guard isCurrent(generation) else {
+                evaluated?.invalidate()
+                log.debug("requireKeyAuth: lock generation moved after the prompt, interrupted")
+                return .interrupted
+            }
+            if pin.hasLoadedState, pin.isPermanentlyLocked {
+                evaluated?.invalidate()
+                log.debug("requireKeyAuth: permanently locked after the prompt, declined")
+                return .declined
+            }
+            return .granted(evaluated)
+        case .failure(.cancelled):
+            log.debug("requireKeyAuth: user cancelled the system prompt")
+            return .declined
+        case .failure(.interrupted):
+            log.debug("requireKeyAuth: system prompt interrupted")
+            return .interrupted
+        case .failure(.unavailable), .failure(.notEnrolled):
+            // The evaluation could not run and no prompt was shown (no
+            // passcode, nothing to evaluate). Ask for the app PIN rather than
+            // leave no check.
+            log.debug("requireKeyAuth: system evaluation unavailable, PIN fallback path")
+            return await requireAuthGrant(reason: reason)
+        case .failure(.failed):
+            // The prompt was shown and did not recognise the user. It is never
+            // chained into the app PIN and a further prompt: the action ends
+            // with the message.
+            log.debug("requireKeyAuth: system prompt did not recognise the user, failed")
+            return .failed
+        case .failure:
+            // Locked out, a fallback request, a system error or an "other"
+            // code (LAError.notInteractive shows no UI at all): nothing was
+            // rejected, so it is not worded as a failed check. Never chained
+            // into the app PIN either.
+            log.debug("requireKeyAuth: system prompt ended without a verdict, interrupted")
+            return .interrupted
         }
     }
 
@@ -415,24 +739,48 @@ final class AuthService {
 
     // MARK: - Copy
 
-    static let unlockReason = "Unlock your Pocket Node wallet"
+    static var unlockReason: String { String(localized: "auth.unlock_reason", defaultValue: "Unlock your Pocket Node wallet", comment: "Face ID prompt reason when unlocking the app") }
 
-    static let storeUnavailableMessage = "Could not record this attempt. Try again."
+    static var storeUnavailableMessage: String { String(localized: "auth.store_unavailable", defaultValue: "Could not record this attempt. Try again.", comment: "PIN entry: the attempt counter could not be saved, so the PIN was not checked") }
+
+    static func turnOnBiometricsReason(_ sensor: String) -> String {
+        String(localized: "settings.biometric_turn_on_reason", defaultValue: "Confirm it is you to turn on \(sensor)", comment: "PIN prompt reason when turning on biometric unlock. The argument is Face ID, Touch ID or Biometrics")
+    }
+
+    static func turnOffBiometricsReason(_ sensor: String) -> String {
+        String(localized: "settings.biometric_turn_off_reason", defaultValue: "Confirm it is you to turn off \(sensor)", comment: "PIN prompt reason when turning off biometric unlock. The argument is Face ID, Touch ID or Biometrics")
+    }
 
     private static func message(for error: BiometricError) -> String? {
         switch error {
         case .cancelled, .fallbackRequested:
             return nil
+        case .interrupted:
+            return AuthCopy.interrupted
         case .lockedOut:
-            return "Biometrics are locked. Enter your PIN to unlock."
+            return String(localized: "auth.biometric.locked_out", defaultValue: "Biometrics are locked. Enter your PIN to unlock.", comment: "Face ID failed: too many tries")
         case .notEnrolled:
-            return "No face or fingerprint is enrolled on this device. Enter your PIN."
+            return String(localized: "auth.biometric.not_enrolled", defaultValue: "No face or fingerprint is enrolled on this device. Enter your PIN.", comment: "Face ID failed: nothing enrolled")
         case .failed:
-            return "Not recognised. Try again or enter your PIN."
+            return String(localized: "auth.biometric.failed", defaultValue: "Not recognised. Try again or enter your PIN.", comment: "Face ID did not recognise the user")
         case .unavailable, .other:
-            return "Biometrics are unavailable. Enter your PIN."
+            return String(localized: "auth.biometric.unavailable", defaultValue: "Biometrics are unavailable. Enter your PIN.", comment: "Face ID is not available")
         case .systemError:
-            return "Biometrics could not run. Enter your PIN."
+            return String(localized: "auth.biometric.system_error", defaultValue: "Biometrics could not run. Enter your PIN.", comment: "Face ID failed with a system error")
+        }
+    }
+}
+
+extension AuthService {
+    /// The probe `AppContainer` installs: asks the real key store whether the
+    /// key of `id` raises iOS's own prompt. No id, or a key the store cannot
+    /// resolve, says no, which keeps the app PIN.
+    static func keyPromptProbe(
+        keyStore: WalletKeyStore
+    ) -> @MainActor (WalletKeyID?) async -> Bool {
+        { id in
+            guard let id else { return false }
+            return await keyStore.keyRaisesOwnPrompt(for: id)
         }
     }
 }

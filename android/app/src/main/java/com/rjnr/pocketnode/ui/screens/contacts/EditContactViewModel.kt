@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.contacts.ContactRepository
+import com.rjnr.pocketnode.data.contacts.updateResult
 import com.rjnr.pocketnode.ui.util.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,10 +68,10 @@ class EditContactViewModel @Inject constructor(
         val state = _uiState.value
         _uiState.update { it.copy(isSaving = true, error = null) }
         viewModelScope.launch {
-            contactRepository.update(
+            contactRepository.updateResult(
                 id = contactId,
                 name = state.name,
-                notes = state.notes.ifBlank { null },
+                notes = state.notes,
                 tags = null,
             )
                 .onSuccess { _uiState.update { it.copy(isSaving = false, saved = true) } }

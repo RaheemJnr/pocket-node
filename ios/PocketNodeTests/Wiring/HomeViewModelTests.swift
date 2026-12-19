@@ -54,7 +54,7 @@ final class HomeViewModelTests: XCTestCase {
     }
 
     private func makeModel() -> HomeViewModel {
-        HomeViewModel(walletStore: walletStore, preferences: preferences)
+        HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS)
     }
 
     // MARK: - Address

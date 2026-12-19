@@ -92,6 +92,12 @@ class FakeTransactionRoomDao : TransactionRoomDao {
     override suspend fun getByHash(hash: String, network: String): TransactionRow? =
         rows.firstOrNull { it.txHash == hash && it.network == network }
 
+    override suspend fun getStatusOnAnyNetwork(hash: String): String? =
+        rows.firstOrNull { it.txHash == hash }?.status
+
+    override suspend fun getByHashOnAnyNetwork(hash: String): TransactionRow? =
+        rows.firstOrNull { it.txHash == hash }
+
     override suspend fun pageAll(
         walletId: String,
         network: String,

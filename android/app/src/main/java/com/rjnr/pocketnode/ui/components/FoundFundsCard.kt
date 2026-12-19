@@ -21,7 +21,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
-import java.util.Locale
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 
 /**
  * #382 Tier 2: the gap-limit scan found live funds on receiving/change-chain
@@ -64,7 +64,7 @@ fun FoundFundsCard(
                 Text(
                     text = stringResource(
                         R.string.found_funds_title,
-                        formatCkbBalanceNeverUp(foundShannons),
+                        formatCkbBalanceNeverUp(foundShannons, LocalAmountLocale.current),
                     ),
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onTertiaryContainer,

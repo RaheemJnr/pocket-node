@@ -28,7 +28,7 @@ class VerificationCacheGate @Inject constructor(
     // Required (no default), like the lifetime: a manual construction must
     // pass the real preferences.
     private val syncPreferences: SyncPreferences,
-) {
+) : ChainCacheGate {
     private val upgradeFlags = UpgradeRescanFlags(context)
     private val applied = context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE)
     internal var writeGeneration: suspend (String, String) -> Boolean = { network, generation ->
@@ -36,13 +36,13 @@ class VerificationCacheGate @Inject constructor(
     }
     private val _readyNetworks = MutableStateFlow<Set<String>>(emptySet())
     val readyNetworks: StateFlow<Set<String>> = _readyNetworks
-    fun isReady(network: String): Boolean = network in _readyNetworks.value
+    override fun isReady(network: String): Boolean = network in _readyNetworks.value
 
     private var revision = 0L
     private var lifecycle = 0L
     private var generations = emptyMap<String, String>()
 
-    @Synchronized fun lifecycleRevision(): Long = lifecycle
+    @Synchronized override fun lifecycleRevision(): Long = lifecycle
     @Synchronized fun generation(network: String): String? = generations[network]
     // Lock order is gate state, then Room transaction. Never acquire state from
     // inside an existing Room transaction. Native/read work holds neither lock.
@@ -53,7 +53,7 @@ class VerificationCacheGate @Inject constructor(
     private val dirtyGenerations = mutableSetOf<Pair<String, String>>()
 
     @Synchronized
-    fun currentRevision(): Long = revision
+    override fun currentRevision(): Long = revision
 
     suspend fun close() = state.withLock {
         recoveryLifetime.invalidate()
@@ -67,19 +67,19 @@ class VerificationCacheGate @Inject constructor(
     }
 
     @Synchronized
-    fun requireReadyRevision(network: String): Long {
+    override fun requireReadyRevision(network: String): Long {
         check(isReady(network)) { "Chain cache verification is not ready" }
         return revision
     }
 
     @Synchronized
-    fun requireCurrent(network: String, ticket: Long) {
+    override fun requireCurrent(network: String, ticket: Long) {
         check(revision == ticket && isReady(network)) { "Chain cache verification changed" }
     }
 
     /** Apply a read/stage operation only while its authorization is current.
      * close() cannot pass this boundary until SQL commits or rolls back. */
-    suspend fun commitIfCurrent(network: String, ticket: Long, mutations: suspend () -> Unit) = state.withLock {
+    override suspend fun commitIfCurrent(network: String, ticket: Long, mutations: suspend () -> Unit) = state.withLock {
         currentCoroutineContext().ensureActive()
         requireCurrent(network, ticket)
         database.withTransaction { mutations() }

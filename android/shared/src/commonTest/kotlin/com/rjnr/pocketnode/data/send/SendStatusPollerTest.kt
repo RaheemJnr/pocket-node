@@ -76,6 +76,7 @@ class SendStatusPollerTest {
         val state = poller.state.value
         assertEquals(SendState.PENDING, state.state)
         assertEquals(SendStatusPoller.SUBMITTED, state.statusMessage)
+        assertEquals(SendStatusKey.SUBMITTED, state.statusKey)
         assertEquals(txHash, state.txHash)
         assertEquals(0, state.confirmations)
 
@@ -92,6 +93,7 @@ class SendStatusPollerTest {
 
         assertEquals(SendState.PENDING, poller.state.value.state)
         assertEquals(SendStatusPoller.PENDING, poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.PENDING, poller.state.value.statusKey)
 
         poller.stop()
     }
@@ -106,6 +108,7 @@ class SendStatusPollerTest {
 
         assertEquals(SendState.PROPOSED, poller.state.value.state)
         assertEquals(SendStatusPoller.PROPOSED, poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.PROPOSED, poller.state.value.statusKey)
 
         poller.stop()
     }
@@ -128,6 +131,7 @@ class SendStatusPollerTest {
         assertEquals(SendState.CONFIRMED, poller.state.value.state)
         assertEquals(1, poller.state.value.confirmations)
         assertEquals("1 confirmation (waiting for 2 more)...", poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.CONFIRMING, poller.state.value.statusKey)
 
         poller.stop()
     }
@@ -165,6 +169,7 @@ class SendStatusPollerTest {
         assertEquals(SendState.CONFIRMED, poller.state.value.state)
         assertEquals(3, poller.state.value.confirmations)
         assertEquals("Fully confirmed with 3 confirmations", poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.FULLY_CONFIRMED, poller.state.value.statusKey)
         assertEquals(1, balanceChecks)
 
         // Finished: no further reads however long we wait.
@@ -188,6 +193,7 @@ class SendStatusPollerTest {
 
         assertEquals(SendState.PENDING, poller.state.value.state)
         assertEquals(SendStatusPoller.AWAITING_NETWORK, poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.AWAITING_NETWORK, poller.state.value.statusKey)
 
         poller.stop()
     }
@@ -282,6 +288,7 @@ class SendStatusPollerTest {
         // form waiting on a poll that had already stopped.
         assertEquals(SendState.TIMED_OUT, poller.state.value.state)
         assertEquals(SendStatusPoller.TIMED_OUT, poller.state.value.statusMessage)
+        assertEquals(SendStatusKey.TIMED_OUT, poller.state.value.statusKey)
         assertEquals(txHash, poller.state.value.txHash)
         assertEquals(0, balanceChecks)
         assertEquals(SendStatusPoller.MAX_POLLING_ATTEMPTS, api.callsTo("getTransaction").size)

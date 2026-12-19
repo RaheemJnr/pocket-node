@@ -5,7 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.contacts.ContactRepository
-import com.rjnr.pocketnode.data.database.entity.ContactEntity
+import com.rjnr.pocketnode.data.contacts.deleteResult
+import com.rjnr.pocketnode.data.storage.ContactRow
 import com.rjnr.pocketnode.ui.util.UiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,7 +26,7 @@ class ContactDetailViewModel @Inject constructor(
         ?: error("ContactDetailScreen requires an 'id' nav arg")
 
     data class UiState(
-        val contact: ContactEntity? = null,
+        val contact: ContactRow? = null,
         val isLoading: Boolean = true,
         val showDeleteConfirm: Boolean = false,
         val deleted: Boolean = false,
@@ -49,7 +50,7 @@ class ContactDetailViewModel @Inject constructor(
 
     fun confirmDelete() {
         viewModelScope.launch {
-            contactRepository.delete(contactId)
+            contactRepository.deleteResult(contactId)
                 .onSuccess { _uiState.update { it.copy(showDeleteConfirm = false, deleted = true) } }
                 .onFailure { e ->
                     _uiState.update {

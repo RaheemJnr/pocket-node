@@ -15,7 +15,7 @@ import PocketNodeCore
 /// Nothing secret lives here. Wallet key material stays in
 /// `Services/Keys/WalletKeyStore`, backed by the Keychain and the Secure
 /// Enclave.
-final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences {
+final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences, NotificationPreferences {
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -33,7 +33,7 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
     func getSelectedNetwork() -> NetworkType {
         guard let raw = defaults.string(forKey: Keys.selectedNetwork),
               let network = Self.networkType(named: raw) else {
-            return .mainnet
+            return BetaDefaults.defaultNetwork
         }
         return network
     }
@@ -42,6 +42,7 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
     /// process-restart-equivalent state change right after this returns.
     func setSelectedNetwork(network: NetworkType) {
         defaults.set(network.name, forKey: Keys.selectedNetwork)
+        defaults.set(network.name, forKey: Keys.backgroundNetworkMarker)
         defaults.synchronize()
     }
 
@@ -227,6 +228,11 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
 
     // MARK: - Active wallet (M3 multi-wallet)
     // Android key: "active_wallet_id".
+    //
+    // Unused on iOS: `wallet.json`'s `activeWalletId` is the truth (see
+    // `WalletStore`), written in the same atomic write as the list. These
+    // exist only because `AppStatePreferences` declares them; nothing in the
+    // app may call them (a source-guard test checks).
 
     func getActiveWalletId() -> String? {
         defaults.string(forKey: Keys.activeWalletId)
@@ -289,6 +295,62 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         set { defaults.set(newValue, forKey: Keys.authBeforeSend) }
     }
 
+    // MARK: - Erasing the wallets' settings
+
+    /// The per-wallet setting names, each stored as `<walletId>_<network>_<name>`.
+    private static let perWalletSettings = [
+        Keys.syncMode, Keys.customBlockHeight, Keys.initialSyncCompleted, Keys.zeroCellRescanDone,
+        Keys.gapLimitSignal, Keys.gapLimitBannerDismissed,
+    ]
+
+    /// Removes every per-wallet setting of every wallet on both networks, by
+    /// key shape rather than by id: its sync mode, custom height,
+    /// initial-sync flag, rescan flag and the gap-limit flags. For Forgot
+    /// PIN, which may run again after the list that named the ids is gone.
+    /// Network-wide (`<network>_<name>`) and app-wide settings are kept.
+    func clearAllWalletSettings() {
+        let suffixes = [NetworkType.mainnet, NetworkType.testnet].flatMap { network in
+            Self.perWalletSettings.map { "_\(network.name.lowercased())_\($0)" }
+        }
+        for key in defaults.dictionaryRepresentation().keys {
+            guard let suffix = suffixes.first(where: { key.hasSuffix($0) }),
+                  key.count > suffix.count
+            else { continue }
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Removes one wallet's per-wallet settings on both networks, by the
+    /// EXACT keys (`<walletId>_<network>_<name>` for each name in the list),
+    /// never by prefix: one id can be a prefix of another, and a prefix match
+    /// would clear a different wallet's settings. A blank id clears nothing.
+    func clearWalletSettings(walletId: String) {
+        guard !walletId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        for network in [NetworkType.mainnet, NetworkType.testnet] {
+            for name in Self.perWalletSettings {
+                defaults.removeObject(forKey: walletKey(walletId, network: network, key: name))
+            }
+        }
+    }
+
+    // MARK: - Light-client scripts to clear
+
+    /// Whether the light client on `network` may still hold erased wallets'
+    /// scripts, so the next time its node is ready the registered set must
+    /// be replaced (a wallet's registration) or emptied. Set by Forgot PIN
+    /// for both networks; not wallet data, so the erase never clears it.
+    func isScriptClearPending(network: NetworkType) -> Bool {
+        defaults.bool(forKey: Self.scriptClearKey(network))
+    }
+
+    func setScriptClearPending(_ pending: Bool, network: NetworkType) {
+        defaults.set(pending, forKey: Self.scriptClearKey(network))
+    }
+
+    private static func scriptClearKey(_ network: NetworkType) -> String {
+        "\(network.name.lowercased())_\(Keys.scriptClearPending)"
+    }
+
     // MARK: - Per-network / per-wallet key helpers
 
     private func key(_ base: String, network: NetworkType?, walletId: String?) -> String {
@@ -331,7 +393,67 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
     // `WalletPreferences.kt`. No migration constants here: iOS has no legacy
     // un-namespaced prefs to migrate from.
 
+    // MARK: - Wallet event notifications (global, default off)
+    // Android keys: "event_notifications_enabled", "event_notifications_asked",
+    // "event_notifications_card_dismissed"
+
+    func isEventNotificationsEnabled() -> Bool {
+        defaults.bool(forKey: Keys.eventNotificationsEnabled)
+    }
+
+    func setEventNotificationsEnabled(enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.eventNotificationsEnabled)
+    }
+
+    func hasAskedEventNotifications() -> Bool {
+        defaults.bool(forKey: Keys.eventNotificationsAsked)
+    }
+
+    func markEventNotificationsAsked() {
+        defaults.set(true, forKey: Keys.eventNotificationsAsked)
+    }
+
+    func isEventNotificationsCardDismissed() -> Bool {
+        defaults.bool(forKey: Keys.eventNotificationsCardDismissed)
+    }
+
+    func dismissEventNotificationsCard() {
+        defaults.set(true, forKey: Keys.eventNotificationsCardDismissed)
+    }
+
+    // MARK: - Background network marker (iOS only)
+
+    /// The network recorded the last time one was selected, or when the user
+    /// opted in to wallet notifications. nil when nothing was recorded or the
+    /// defaults cannot be read. The background handlers compare it with the
+    /// network their node is on, because ``getSelectedNetwork()`` answers
+    /// the default network when it cannot read the defaults.
+    var backgroundNetworkMarker: NetworkType? {
+        guard let raw = defaults.string(forKey: Keys.backgroundNetworkMarker) else { return nil }
+        return Self.networkType(named: raw)
+    }
+
+    /// Puts wallet notifications back to "never asked": the opt-in, the asked flag, the Home
+    /// card's dismissal and the network marker. Forgot PIN calls it (Android's factory reset does
+    /// the same), so the next wallet on this iPhone is not enrolled without a new consent.
+    func resetEventNotifications() {
+        defaults.removeObject(forKey: Keys.eventNotificationsEnabled)
+        defaults.removeObject(forKey: Keys.eventNotificationsAsked)
+        defaults.removeObject(forKey: Keys.eventNotificationsCardDismissed)
+        defaults.removeObject(forKey: Keys.backgroundNetworkMarker)
+    }
+
+    /// Records the currently selected network as the one background runs may
+    /// use. Called when the user opts in.
+    func recordBackgroundNetwork() {
+        defaults.set(getSelectedNetwork().name, forKey: Keys.backgroundNetworkMarker)
+    }
+
     private enum Keys {
+        static let backgroundNetworkMarker = "bg_network_marker"
+        static let eventNotificationsEnabled = "event_notifications_enabled"
+        static let eventNotificationsAsked = "event_notifications_asked"
+        static let eventNotificationsCardDismissed = "event_notifications_card_dismissed"
         static let selectedNetwork = "selected_network"
         static let lastSeenVersionCode = "last_seen_version_code"
         static let syncMode = "sync_mode"
@@ -350,10 +472,20 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         static let gapLimitBannerDismissed = "gap_limit_banner_dismissed"
         static let lastVacuumAt = "last_vacuum_at"
         static let syncCoachmarkSeen = "sync_coachmark_seen"
+        /// iOS only: the erase's pending light-client script clear.
+        static let scriptClearPending = "script_clear_pending"
         // Android's `AuthManager` keys, kept verbatim.
         static let biometricEnabled = "biometric_enabled"
         static let authBeforeSend = "auth_before_send"
     }
+}
+
+/// The network a fresh install starts on, used when no choice has been saved.
+/// Community beta builds start on testnet so testers cannot lose real CKB. The
+/// planned in-app network switch revisits this default; a saved choice
+/// always wins over it.
+enum BetaDefaults {
+    static let defaultNetwork: NetworkType = .testnet
 }
 
 /// Only reads one UserDefaults key. UserDefaults synchronizes concurrent reads/writes;
@@ -361,5 +493,9 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
 struct NetworkSelectionReader: @unchecked Sendable {
     fileprivate let defaults: UserDefaults
     fileprivate let key: String
-    func read() -> String { defaults.string(forKey: key) ?? "MAINNET" }
+    func read() -> String { defaults.string(forKey: key) ?? BetaDefaults.defaultNetwork.name }
+}
+
+extension UserDefaultsPreferences: EventNotificationSettings {
+    var eventNotificationsEnabled: Bool { isEventNotificationsEnabled() }
 }

@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /** Reviewer r2: with the light client not started (every query null, no tip), Review should say "starting up". */
@@ -48,7 +49,7 @@ class SendColdStartCopyTest {
         val error = runCatching { pipeline.previewTransfer(ctx, address, listOf(RecipientOutput(toAddress, 100_00000000L))) }
             .exceptionOrNull()
         val raw = error?.message ?: "none"
-        val copy = mapSendErrorMessage(raw)
-        assertTrue(copy.contains("starting up"), "raw=[$raw] copy=[$copy]")
+        val key = classifySendError(raw).key
+        assertEquals(SendErrorKey.NODE_NOT_READY, key, "raw=[$raw] key=[$key]")
     }
 }

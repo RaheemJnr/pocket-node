@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import com.rjnr.pocketnode.core.format.AmountLocale
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,8 @@ import org.junit.Test
  * correct helper results, formatting, and don't false-match regular directions.
  */
 class TransactionRecordDaoTest {
+
+    private val EN_US = requireNotNull(AmountLocale.of(".", ",", "0"))
 
     private fun record(
         direction: String,
@@ -90,59 +93,50 @@ class TransactionRecordDaoTest {
     fun `dao_deposit shows negative sign`() {
         // 1000 CKB = 100_000_000_000 shannons = 0x174876e800
         val tx = record("dao_deposit", balanceChange = "0x174876e800")
-        assertEquals("-1000.00 CKB", tx.formattedAmount())
+        assertEquals("-1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `dao_withdraw shows no sign`() {
         val tx = record("dao_withdraw", balanceChange = "0x174876e800")
-        assertEquals("1000.00 CKB", tx.formattedAmount())
+        assertEquals("1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `dao_unlock shows positive sign`() {
         val tx = record("dao_unlock", balanceChange = "0x174876e800")
-        assertEquals("+1000.00 CKB", tx.formattedAmount())
+        assertEquals("+1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `regular in shows positive sign`() {
         val tx = record("in", balanceChange = "0x174876e800")
-        assertEquals("+1000.00 CKB", tx.formattedAmount())
+        assertEquals("+1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `regular out shows negative sign`() {
         val tx = record("out", balanceChange = "0x174876e800")
-        assertEquals("-1000.00 CKB", tx.formattedAmount())
+        assertEquals("-1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `self shows no sign`() {
         val tx = record("self", balanceChange = "0x174876e800")
-        assertEquals("1000.00 CKB", tx.formattedAmount())
+        assertEquals("1,000.00 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `small DAO deposit uses more decimals`() {
         // 0.0005 CKB = 50_000 shannons = 0xc350
         val tx = record("dao_deposit", balanceChange = "0xc350")
-        assertEquals("-0.0005 CKB", tx.formattedAmount())
+        assertEquals("-0.0005 CKB", tx.formattedAmount(EN_US))
     }
 
     @Test
     fun `tiny DAO unlock uses 8 decimals`() {
         // 0.00001 CKB = 1000 shannons = 0x3e8
         val tx = record("dao_unlock", balanceChange = "0x3e8")
-        assertEquals("+0.00001000 CKB", tx.formattedAmount())
-    }
-
-    // --- balanceChangeAsCkb ---
-
-    @Test
-    fun `balanceChangeAsCkb converts 102 CKB correctly`() {
-        // 102 CKB = 10_200_000_000 shannons = 0x25ff7a600
-        val tx = record("dao_deposit", balanceChange = "0x25ff7a600")
-        assertEquals(102.0, tx.balanceChangeAsCkb(), 0.001)
+        assertEquals("+0.00001000 CKB", tx.formattedAmount(EN_US))
     }
 }

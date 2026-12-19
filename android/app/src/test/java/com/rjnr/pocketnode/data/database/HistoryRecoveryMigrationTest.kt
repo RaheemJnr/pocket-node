@@ -48,7 +48,7 @@ class HistoryRecoveryMigrationTest {
                 override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
             }).build())
         helper.writableDatabase; helper.close()
-        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21).build()
+        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22).build()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${"a".repeat(32)}"}}""" }
         try {
             var database = open()

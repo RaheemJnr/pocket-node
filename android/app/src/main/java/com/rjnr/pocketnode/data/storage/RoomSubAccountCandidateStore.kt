@@ -27,6 +27,27 @@ class RoomSubAccountCandidateStore @Inject constructor(
         dao.completeRecoveryState(parentId, derivationPath, state, network, generation, scriptJson, scriptArgs, tip)
 
     override suspend fun allScriptArgs(): List<String> = dao.getAllScriptArgs()
+
+    override suspend fun insertAll(candidates: List<SubAccountCandidateRecord>, createdAt: Long) =
+        dao.insertAll(
+            candidates.map {
+                SubAccountCandidateEntity(
+                    parentWalletId = it.parentWalletId,
+                    derivationPath = it.derivationPath,
+                    accountIndex = it.accountIndex,
+                    scriptArgs = it.scriptArgs,
+                    state = it.state,
+                    createdAt = createdAt,
+                    registeredFromBlock = it.registeredFromBlock,
+                )
+            }
+        )
+
+    override suspend fun getByState(state: String): List<SubAccountCandidateRecord> =
+        dao.getByState(state).map { it.toRecord() }
+
+    override suspend fun updateState(parentId: String, derivationPath: String, state: String) =
+        dao.updateState(parentId, derivationPath, state)
 }
 
 private fun SubAccountCandidateEntity.toRecord() = SubAccountCandidateRecord(

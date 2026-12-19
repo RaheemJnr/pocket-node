@@ -69,15 +69,15 @@ final class WalletKeyStoreDeviceTests: XCTestCase {
                 + "abandon abandon abandon abandon abandon about"
         )
 
-        try await store.store(bundle)
+        try await store.store(bundle, for: TestWallet.id)
         XCTAssertTrue(wrapper.isHardwareBacked, "the wrapping key is not in the Secure Enclave")
 
-        let report = await store.diagnostics()
+        let report = await store.diagnostics(for: TestWallet.id)
         print(report)
         XCTAssertTrue(report.contains("hardwareBacked: true"))
         XCTAssertTrue(report.contains("envelope present: true"))
 
-        let loaded = try await store.load(reason: "Unlock your Pocket Node wallet")
+        let loaded = try await store.load(for: TestWallet.id, reason: "Unlock your Pocket Node wallet")
         XCTAssertEqual(loaded, bundle)
     }
 
@@ -87,7 +87,7 @@ final class WalletKeyStoreDeviceTests: XCTestCase {
     /// label are the proof that none was needed. No sheet should appear
     /// while this runs.
     func testKeyPresenceAndLabelReadWithoutUI() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: String(repeating: "1", count: 64)))
+        try await store.store(WalletKeyBundle(privateKeyHex: String(repeating: "1", count: 64)), for: TestWallet.id)
         XCTAssertTrue(wrapper.isHardwareBacked)
 
         XCTAssertEqual(wrapper.keyPresence, .present)
@@ -95,10 +95,10 @@ final class WalletKeyStoreDeviceTests: XCTestCase {
             return XCTFail("the label must read without UI")
         }
         XCTAssertEqual(label.count, 20)
-        let stored = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        let stored = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         XCTAssertEqual(stored.first, WalletKeyEnvelope.versionWithKeyLabel, "a fresh store writes version 2")
         XCTAssertEqual(try WalletKeyEnvelope.decode(stored).keyLabel, label, "the envelope records this key's label")
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable)
     }
 

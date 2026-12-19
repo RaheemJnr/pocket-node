@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.R
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.crypto.hexToByteArray
@@ -16,6 +17,14 @@ import javax.inject.Singleton
 
 /** The only public secret read boundary. Legacy material is released only after verified migration. */
 @Singleton
+/** Keystore text reported (in English, by the platform) when the secure lock screen was removed. Never localised. */
+internal const val KEYSTORE_NO_SECURE_LOCK_SCREEN_MESSAGE = "Secure lock screen"
+
+/** True when [e] means the device key was invalidated, matched by type or by the platform's English text. */
+internal fun isKeyInvalidation(e: Throwable): Boolean =
+    e is KeyPermanentlyInvalidatedException ||
+        e is IllegalStateException && e.message?.contains(KEYSTORE_NO_SECURE_LOCK_SCREEN_MESSAGE, ignoreCase = true) == true
+
 class WalletKeyReader @Inject constructor(
     private val keyMaterialDao: KeyMaterialDao,
     private val legacy: KeyStoreMigrationHelper,
@@ -73,20 +82,20 @@ class WalletKeyReader @Inject constructor(
 
     suspend fun readKeyMaterial(activity: FragmentActivity, walletId: String, promptTitle: String, promptSubtitle: String): MaterialResult {
         val source = keyMaterialDao.getByWalletId(walletId)
-            ?: return unavailable(walletId, "Wallet keys are missing. Recover with an independent backup.")
+            ?: return unavailable(walletId, activity.getString(R.string.wallet_key_reader_wallet_keys_are_missing_recover))
         val access = when (source.kdfVersion) {
             3 -> coordinator.read(activity, walletId, promptTitle, promptSubtitle, unlockPreference.get())
             1, 2 -> {
                 val extracted = extractLegacy(activity, walletId, source, promptTitle, promptSubtitle)
                 if (extracted !is MaterialResult.Success) return extracted
                 try {
-                    if (keyMaterialDao.getByWalletId(walletId) != source) return MaterialResult.NotAvailable("Wallet changed. Try again.")
+                    if (keyMaterialDao.getByWalletId(walletId) != source) return MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_wallet_changed_try_again))
                     val hex = extracted.privateKey.joinToString("") { "%02x".format(it) }
                     coordinator.protectLegacy(activity, walletId, KeyMaterial(hex, extracted.mnemonic,
                         if (extracted.mnemonic == null) "raw_key" else extracted.walletType, source.mnemonicBackedUp), source.iv)
                 } finally { extracted.privateKey.fill(0) }
             }
-            else -> return MaterialResult.NotAvailable("Unsupported wallet key version.")
+            else -> return MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_unsupported_wallet_key_version))
         }
         return when (access) {
             is VaultAccessResult.Success -> {
@@ -97,8 +106,8 @@ class WalletKeyReader @Inject constructor(
                     backedUp, access.backupWitness)
             }
             VaultAccessResult.Cancelled -> MaterialResult.Cancelled
-            VaultAccessResult.CleanupRequired -> MaterialResult.NotAvailable("Wallet protection is saved, but this wallet remains blocked by retained legacy sources. Retry in wallet recovery if a source becomes readable. Unreadable or conflicting sources may prevent cleanup indefinitely. Keep all recovery phrases and backups; this screen cannot discard an unknown source.")
-            VaultAccessResult.NoVault -> unavailable(walletId, "Wallet vault is missing. Recover with an independent backup.")
+            VaultAccessResult.CleanupRequired -> MaterialResult.NotAvailable(activity.getString(R.string.recovery_wallet_protection_is_saved_but))
+            VaultAccessResult.NoVault -> unavailable(walletId, activity.getString(R.string.wallet_key_reader_wallet_vault_is_missing_recover))
             is VaultAccessResult.Unavailable -> MaterialResult.NotAvailable(access.reason, access.kind)
         }
     }
@@ -111,8 +120,8 @@ class WalletKeyReader @Inject constructor(
         // reads prefer a passphrase. Keep any chosen device mode and never alter the saved preference.
         val sourcePreference = unlockPreference.get().takeUnless { it == VaultReadPreference.PASSPHRASE }
             ?: VaultReadPreference.DEFAULT
-        return extractLegacy(activity, source.walletId, source, "Preserve existing recovery phrase",
-            "Authenticate the existing wallet source before recovering its old backup.", sourcePreference)
+        return extractLegacy(activity, source.walletId, source, activity.getString(R.string.recovered_key_restorer_preserve_existing_recovery_phrase),
+            activity.getString(R.string.wallet_key_reader_authenticate_the_existing_wallet_source), sourcePreference)
     }
 
     private suspend fun extractLegacy(activity: FragmentActivity, walletId: String,
@@ -123,11 +132,11 @@ class WalletKeyReader @Inject constructor(
             val result = VaultOperationSession.run(activity) { session ->
                 val data = if (source.kdfVersion == 1) {
                     if (pin.hasPin()) {
-                        val entered = prompt.requestLegacyPin(activity, "Authorize legacy wallet upgrade",
-                            "Enter your existing app PIN to authorize upgrading this legacy wallet. A separate strong wallet passphrase is required next.")
+                        val entered = prompt.requestLegacyPin(activity, activity.getString(R.string.wallet_key_reader_authorize_legacy_wallet_upgrade),
+                            activity.getString(R.string.wallet_key_reader_enter_your_existing_app_pin))
                             ?: return@run MaterialResult.Cancelled
                         try {
-                            if (!pin.verifyPinFromChars(entered)) return@run MaterialResult.NotAvailable("App PIN was not accepted. Try again later.")
+                            if (!pin.verifyPinFromChars(entered)) return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_app_pin_was_not_accepted))
                         } finally { entered.fill('\u0000') }
                     }
                     legacy.readDecryptedKey(walletId)
@@ -136,13 +145,13 @@ class WalletKeyReader @Inject constructor(
                     catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
                         val invalidated = generateSequence<Throwable>(e) { it.cause }.take(16).any {
-                            it is KeyPermanentlyInvalidatedException || it is IllegalStateException && it.message?.contains("Secure lock screen", true) == true
+                            isKeyInvalidation(it)
                         }
                         if (invalidated) { recovery.addUnverified(walletId); recovery.markIncomplete(); return@run MaterialResult.KeyInvalidated }
-                        return@run MaterialResult.NotAvailable("Device authentication is temporarily unavailable. Try again.")
+                        return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_device_authentication_is_temporarily_unavailable))
                     }
                     val mode = when (readPreference) {
-                        VaultReadPreference.PASSPHRASE -> return@run MaterialResult.NotAvailable("This legacy wallet needs its existing Android authentication or an independent recovery backup before passphrase protection can be set up.")
+                        VaultReadPreference.PASSPHRASE -> return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_this_legacy_wallet_needs_its))
                         VaultReadPreference.CREDENTIAL_ONLY -> VaultDevicePromptMode.CREDENTIAL_ONLY
                         VaultReadPreference.BIOMETRIC_ONLY -> VaultDevicePromptMode.BIOMETRIC_ONLY
                         VaultReadPreference.DEFAULT -> if (auth.isBiometricEnrolled()) VaultDevicePromptMode.BIOMETRIC_ONLY
@@ -157,11 +166,11 @@ class WalletKeyReader @Inject constructor(
                         AuthManager.CipherAuthResult.Cancelled -> return@run MaterialResult.Cancelled
                         is AuthManager.CipherAuthResult.Error -> return@run MaterialResult.AuthError(authenticated.errorCode, authenticated.errString)
                         is AuthManager.CipherAuthResult.Success -> {
-                            if (authenticated.cipher !== cipher) return@run MaterialResult.NotAvailable("Authentication did not authorize this wallet.")
+                            if (authenticated.cipher !== cipher) return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_authentication_did_not_authorize_this))
                             legacy.readCapturedV2Source(source, authenticated.cipher)
                         }
                     }
-                } ?: return@run unavailable(walletId, "Legacy keys are unreadable. Recover with an independent backup.")
+                } ?: return@run unavailable(walletId, activity.getString(R.string.wallet_key_reader_legacy_keys_are_unreadable_recover))
                 val key = data.privateKeyHex.hexToByteArray().also { ownedKey = it }
                 MaterialResult.Success(key, data.mnemonic, data.walletType, source.mnemonicBackedUp)
             }

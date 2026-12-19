@@ -155,6 +155,7 @@ class SendSweepWarningTest {
         contactRepository = contactRepository,
         errorJournal = errorJournal,
         uiPreferences = uiPreferences,
+        amountLocaleSource = com.rjnr.pocketnode.core.locale.AmountLocaleSource(androidx.test.core.app.ApplicationProvider.getApplicationContext(), NoopLogger),
         logger = NoopLogger,
         bulkQuarantineStore = com.rjnr.pocketnode.data.transaction.BulkSendQuarantineStore(androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()),
     )

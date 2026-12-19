@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.database.entity
 
+import com.rjnr.pocketnode.core.format.AmountLocale
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,8 @@ import org.junit.Test
  * and loaded back, isDaoRelated must be derived from the direction prefix.
  */
 class TransactionEntityDaoTest {
+
+    private val EN_US = requireNotNull(AmountLocale.of(".", ",", "0"))
 
     private fun makeEntity(direction: String) = TransactionEntity(
         txHash = "0xabc",
@@ -74,6 +77,6 @@ class TransactionEntityDaoTest {
         val record = entity.toTransactionRecord()
         assertTrue(record.isDaoDeposit())
         assertTrue(record.isDaoRelated)
-        assertEquals("-1000.00 CKB", record.formattedAmount())
+        assertEquals("-1,000.00 CKB", record.formattedAmount(EN_US))
     }
 }

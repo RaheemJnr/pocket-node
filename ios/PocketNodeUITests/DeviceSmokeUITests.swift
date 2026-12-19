@@ -274,6 +274,7 @@ final class DeviceSmokeUITests: XCTestCase {
         if skipBiometrics.waitForExistence(timeout: 10) {
             skipBiometrics.tap()
         }
+        M3UITest.skipNotificationsStep(in: app)
 
         XCTAssertTrue(app.staticTexts["home.address"].firstMatch.waitForExistence(timeout: 30),
                       "onboarding never reached Home")

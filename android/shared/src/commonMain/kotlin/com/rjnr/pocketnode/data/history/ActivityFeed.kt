@@ -4,6 +4,7 @@ import com.rjnr.pocketnode.core.prefs.UiPreferences
 import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.LedgerReader
+import com.rjnr.pocketnode.data.gateway.SingleFlight
 import com.rjnr.pocketnode.data.gateway.SyncCoordinator
 import com.rjnr.pocketnode.data.gateway.models.BalanceResponse
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
@@ -146,14 +147,27 @@ class ActivityFeed(
         walletId: String,
         network: NetworkType,
     ) {
-        ledger.getTransactions(
-            activeScript = activeScript,
-            activeWalletId = walletId,
-            network = network,
-            limit = HISTORY_PAGE_LIMIT,
-            cursor = null,
-        ).getOrThrow()
+        // One walk at a time per wallet and network: Home's pull, Activity's
+        // appear and its retry can all land together, and each walk holds the
+        // whole history in memory (out-of-memory, public #643). A caller that
+        // arrives meanwhile joins the running walk and gets its outcome.
+        refreshFlight.run(RefreshKey(walletId, activeScript, network)) {
+            runCatching {
+                ledger.getTransactions(
+                    activeScript = activeScript,
+                    activeWalletId = walletId,
+                    network = network,
+                    limit = HISTORY_PAGE_LIMIT,
+                    cursor = null,
+                ).getOrThrow()
+                Unit
+            }
+        }.getOrThrow()
     }
+
+    private data class RefreshKey(val walletId: String, val script: Script?, val network: NetworkType)
+
+    private val refreshFlight = SingleFlight<RefreshKey, Result<Unit>>(scope)
 
     /**
      * One page of the list, already joined against the broadcast rows.

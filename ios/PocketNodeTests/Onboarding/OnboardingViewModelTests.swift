@@ -27,7 +27,7 @@ final class OnboardingViewModelTests: XCTestCase {
             .appendingPathComponent("com.rjnr.pocketnode.tests.onboarding-\(UUID().uuidString)")
         walletStore = WalletStore(directory: directory)
         model = OnboardingViewModel(
-            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore)
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id })
         )
     }
 
@@ -301,7 +301,7 @@ final class OnboardingViewModelTests: XCTestCase {
 
     func testAResumedFlowCarriesOnFromTheStepItWasGiven() {
         let resumed = OnboardingViewModel(
-            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore),
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id }),
             resumingAt: .backup
         )
         XCTAssertEqual(resumed.step, .backup)
@@ -363,5 +363,124 @@ final class OnboardingViewModelTests: XCTestCase {
             OnboardingViewModel.message(for: WalletCreationError.keyStorageFailed(.authenticationCancelled)),
             "the user dismissed the prompt themselves and knows why nothing happened"
         )
+    }
+
+    // MARK: - Notifications step
+
+    func testPinSetupGoesToNotifications() {
+        let kit = OptInKit()
+        model.notificationOptIn = kit.optIn
+
+        model.finishPinSetup()
+
+        XCTAssertEqual(model.step, .notifications)
+        XCTAssertEqual(kit.system.requestCalls, 0, "nothing is asked of the system until the user taps")
+    }
+
+    func testNotificationsStepSelfSkipsWhenDecided() {
+        let kit = OptInKit()
+        kit.preferences.markEventNotificationsAsked()
+        model.notificationOptIn = kit.optIn
+        model.finishPinSetup()
+        XCTAssertEqual(model.step, .done, "asked anywhere already")
+
+        let enabledKit = OptInKit()
+        enabledKit.preferences.setEventNotificationsEnabled(enabled: true)
+        let other = OnboardingViewModel(
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id })
+        )
+        other.notificationOptIn = enabledKit.optIn
+        other.finishPinSetup()
+        XCTAssertEqual(other.step, .done, "already on")
+    }
+
+    func testDeniedStaysOff() async {
+        let kit = OptInKit()
+        kit.system.status = .notDetermined
+        kit.system.grantsOnRequest = false
+        model.notificationOptIn = kit.optIn
+        model.finishPinSetup()
+
+        await model.turnOnNotifications()
+
+        XCTAssertEqual(model.step, .notifications, "the denied copy shows on the same step")
+        XCTAssertTrue(model.notificationsDenied)
+        XCTAssertFalse(kit.preferences.isEventNotificationsEnabled())
+        XCTAssertEqual(kit.lifecycle.turnedOnCalls, 0)
+        XCTAssertTrue(kit.preferences.hasAskedEventNotifications())
+
+        model.continueAfterDeniedNotifications()
+        XCTAssertEqual(model.step, .done)
+        XCTAssertFalse(kit.preferences.isEventNotificationsEnabled())
+    }
+
+    func testAFailedRequestShowsNoDeniedCopyAndIsNotAsked() async {
+        let kit = OptInKit()
+        kit.system.status = .notDetermined
+        kit.system.requestFails = true
+        model.notificationOptIn = kit.optIn
+        model.finishPinSetup()
+
+        await model.turnOnNotifications()
+
+        XCTAssertEqual(model.step, .notifications)
+        XCTAssertFalse(model.notificationsDenied)
+        XCTAssertFalse(kit.preferences.hasAskedEventNotifications())
+    }
+
+    func testGrantedEnablesAndSchedules() async {
+        let kit = OptInKit()
+        kit.system.status = .notDetermined
+        kit.system.grantsOnRequest = true
+        model.notificationOptIn = kit.optIn
+        model.finishPinSetup()
+
+        await model.turnOnNotifications()
+
+        XCTAssertEqual(model.step, .done)
+        XCTAssertTrue(kit.preferences.isEventNotificationsEnabled())
+        XCTAssertEqual(kit.lifecycle.turnedOnCalls, 1)
+    }
+
+    func testResumeSkipsToDone() {
+        // A process killed on the notifications step is never resumed into it.
+        for record in [nil, Self.record(type: WalletCreator.typeMnemonic, backedUp: true), Self.record(type: WalletCreator.typeMnemonic, backedUp: false)] {
+            XCTAssertNotEqual(OnboardingViewModel.resumeStep(for: record), .notifications)
+            for presence in [PinPresence.absent, .present, .unknown] {
+                XCTAssertNotEqual(
+                    OnboardingViewModel.launchDestination(hasWallet: true, pinPresence: presence, record: record),
+                    .onboarding(.notifications)
+                )
+            }
+        }
+        // With the PIN stored, the wallet that was on the step opens.
+        XCTAssertEqual(
+            OnboardingViewModel.launchDestination(hasWallet: true, pinPresence: .present, record: nil),
+            .wallet
+        )
+    }
+
+    func testNotNowMarksAsked() {
+        let kit = OptInKit()
+        model.notificationOptIn = kit.optIn
+        model.finishPinSetup()
+
+        model.skipNotifications()
+
+        XCTAssertEqual(model.step, .done)
+        XCTAssertTrue(kit.preferences.hasAskedEventNotifications())
+        XCTAssertFalse(kit.preferences.isEventNotificationsEnabled())
+        XCTAssertEqual(kit.system.requestCalls, 0)
+    }
+
+    func testAddFlowNeverShowsTheNotificationsStep() {
+        let kit = OptInKit()
+        let adding = OnboardingViewModel(
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id }),
+            adding: { _ in }
+        )
+        adding.notificationOptIn = kit.optIn
+        adding.finishPinSetup()
+        XCTAssertEqual(adding.step, .done)
     }
 }

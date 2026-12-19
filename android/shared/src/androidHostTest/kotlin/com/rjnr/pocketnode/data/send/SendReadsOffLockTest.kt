@@ -334,7 +334,7 @@ class SendReadsOffLockTest {
             assertTrue(h.pipeline.previewTransfer(ctx(this), address, preview).selectedCells.isNotEmpty())
             // MAX-style quotes mean "all inputs", so they refuse rather than show a partial amount.
             val failure = assertFailsWith<WalletTooLargeForMaxException> { h.pipeline.maxSendable(ctx(this), address) }
-            assertTrue(mapSendErrorMessage(failure.message!!).contains("Enter an amount instead"))
+            assertEquals(SendErrorKey.WALLET_TOO_LARGE_FOR_MAX, classifySendError(failure.message!!).key)
             assertFailsWith<WalletTooLargeForMaxException> { h.pipeline.maxAmountKeepingChange(ctx(this), address, toAddress) }
         } finally { h.close() }
     }

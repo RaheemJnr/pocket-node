@@ -23,7 +23,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             let api = RecoveryLifecycleApi()
             var service = SyncService(lightClient: RecoveryLifecycleNode(), api: api, preferences: preferences, storageDirectory: directory)
             try await service.ensureVerifiedCache() // Empty handoff before a wallet is activated.
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             let accepted = await service.choose(mode: mode, customBlockHeight: mode == .custom ? 123 : nil)
             XCTAssertTrue(accepted)
@@ -35,7 +35,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             api.clearRequests()
             service = SyncService(lightClient: RecoveryLifecycleNode(), api: api,
                 preferences: UserDefaultsPreferences(defaults: UserDefaults(suiteName: suite)!), storageDirectory: directory)
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             for _ in 0..<200 where api.lastStart == nil { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(api.lastStart, start, "ordinary restart must retain the chosen range")
@@ -58,7 +58,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
         try await probe.seedProgress(walletId: wallet.id, block: 450_000)
         let service = fixture.service()
-        service.activate(wallet: wallet)
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         try await waitForRegistration(fixture.api)
         XCTAssertEqual(fixture.api.lastStart, 450_000, "resumes at its saved block")
@@ -68,6 +68,131 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         XCTAssertEqual(epoch, RecoveryLifecycleApi.generation)
         probe.close()
         await service.shutdown()
+    }
+
+    /// A handoff rebases every wallet to its own start, and a Full history wallet's own
+    /// start is genesis whether or not it is the active one: the inactive one must not be
+    /// rescanned from its saved block instead.
+    func testHandoffKeepsEveryFullHistoryWalletAtGenesisNotJustTheActiveOne() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let other = WalletRecord(id: "second-wallet", name: "Second", type: WalletCreator.typeMnemonic,
+            derivationPath: "m/44'/309'/0'/0/0", mainnetAddress: wallet.mainnetAddress,
+            testnetAddress: wallet.testnetAddress, mnemonicBackedUp: true, createdAt: 2)
+        // A wallet that is not Full history: its own start is where it began, never genesis
+        // and never the tip.
+        let recent = WalletRecord(id: "third-wallet", name: "Third", type: WalletCreator.typeMnemonic,
+            derivationPath: "m/44'/309'/0'/0/0", mainnetAddress: wallet.mainnetAddress,
+            testnetAddress: wallet.testnetAddress, mnemonicBackedUp: true, createdAt: 3)
+        for record in [wallet, other] {
+            fixture.preferences.setSyncMode(mode: .fullHistory, network: .testnet, walletId: record.id)
+        }
+        fixture.preferences.setSyncMode(mode: .recent, network: .testnet, walletId: recent.id)
+        let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
+        try await probe.seedProgress(walletId: wallet.id, block: 450_000)
+        try await probe.seedProgress(walletId: other.id, block: 450_000)
+        try await probe.seedProgress(walletId: recent.id, block: 300_000)
+        // No `verified-chain-generation` marker: the first read is a real handoff.
+        let service = fixture.service()
+        service.activate(list: WalletList(records: [wallet, other, recent], activeWalletId: wallet.id))
+        try await service.ensureVerifiedCache()
+        for record in [wallet, other] {
+            let row = try await probe.progress(walletId: record.id)
+            XCTAssertNotEqual(row?.localSavedBlockNumber, 450_000, "\(record.id) must not be rebased to its saved block")
+            XCTAssertLessThanOrEqual(row?.lightStartBlockNumber ?? 0, 1, "\(record.id) keeps its Full history start")
+        }
+        let own = try await probe.progress(walletId: recent.id)
+        XCTAssertEqual(own?.lightStartBlockNumber, 300_000, "a non-Full wallet keeps its own start")
+        XCTAssertEqual(own?.localSavedBlockNumber, 300_000, "and is rebased to it: not genesis, not the tip (500,000)")
+        probe.close()
+        await service.shutdown()
+    }
+
+    /// Closing the database under a running query is a native crash, so a
+    /// shutdown whose observers are not idle after the wait leaves it open.
+    func testShutdownLeavesTheDatabaseOpenWhenObserversAreStillRunning() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let service = fixture.service()
+        service.shutdownBound = .milliseconds(200)
+        service.observationsIdleWait = { _ in false }
+
+        await service.shutdown()
+
+        XCTAssertFalse(service.didCloseDatabase, "a query may still be running: the file stays open")
+    }
+
+    func testShutdownClosesTheDatabaseOnceObserversAreIdle() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let service = fixture.service()
+        service.shutdownBound = .milliseconds(200)
+        service.observationsIdleWait = { _ in true }
+
+        await service.shutdown()
+
+        XCTAssertTrue(service.didCloseDatabase)
+    }
+
+    /// The activity feed's join (its scope also runs history walks) is under the same bound:
+    /// one that ends in time lets the database close.
+    func testShutdownClosesTheDatabaseWhenTheActivityJoinFinishesInTime() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let service = fixture.service()
+        service.shutdownBound = .seconds(2)
+        service.observationsIdleWait = { _ in true }
+        service.activityCloseOverride = { try await Task.sleep(for: .milliseconds(50)) }
+
+        await service.shutdown()
+
+        XCTAssertTrue(service.didCloseDatabase)
+    }
+
+    /// A walk that does not end within the bound must not have the database closed under it,
+    /// and shutdown still returns.
+    func testShutdownLeavesTheDatabaseOpenWhenTheActivityJoinOutlastsTheBound() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let service = fixture.service()
+        service.shutdownBound = .milliseconds(200)
+        service.observationsIdleWait = { _ in true }
+        service.activityCloseOverride = { try await Task.sleep(for: .seconds(3)) }
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        await service.shutdown()
+
+        XCTAssertFalse(service.didCloseDatabase, "a walk may still be writing: the file stays open")
+        XCTAssertLessThan(start.duration(to: clock.now), .seconds(2), "shutdown returned at the bound, not at the join")
+    }
+
+    /// A join that throws is not a closed feed.
+    func testShutdownLeavesTheDatabaseOpenWhenTheActivityJoinThrows() async throws {
+        struct JoinFailed: Error {}
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        let service = fixture.service()
+        service.shutdownBound = .milliseconds(200)
+        service.observationsIdleWait = { _ in true }
+        service.activityCloseOverride = { throw JoinFailed() }
+
+        await service.shutdown()
+
+        XCTAssertFalse(service.didCloseDatabase)
+    }
+
+    /// The tasks are waited for together under one bound, not one bound each.
+    func testShutdownWaitsForAllTasksUnderOneBound() async {
+        let hung = (0..<7).map { _ in Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) } }
+        defer { hung.forEach { $0.cancel() } }
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        let ended = await SyncService.waitBounded(forAll: hung, timeout: .milliseconds(300))
+
+        XCTAssertFalse(ended)
+        XCTAssertLessThan(start.duration(to: clock.now), .milliseconds(1_200), "seven tasks must not wait seven bounds in turn")
     }
 
     func testCompletedRecoveryRetainsNormalResume() async throws {
@@ -82,7 +207,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         try await probe.seedCompleted(walletId: wallet.id)
         try fixture.writeGeneration()
         let service = fixture.service()
-        service.activate(wallet: wallet)
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         try await waitForRegistration(fixture.api)
         XCTAssertEqual(fixture.api.lastStart, 123)
@@ -99,7 +224,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             let fixture = try LifecycleFixture()
             defer { fixture.close() }
             var service = fixture.service()
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             let accepted = await service.choose(mode: .custom, customBlockHeight: 123)
             XCTAssertTrue(accepted)
@@ -114,7 +239,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             } else { try FileManager.default.removeItem(at: file) }
             fixture.api.clearRequests()
             service = fixture.service()
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             try await waitForRegistration(fixture.api)
             XCTAssertEqual(fixture.api.lastStart, 123)
@@ -127,7 +252,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             let fixture = try LifecycleFixture()
             defer { fixture.close() }
             var service = fixture.service()
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             let accepted = await service.choose(mode: .recent, customBlockHeight: nil)
             XCTAssertTrue(accepted)
@@ -140,7 +265,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             }
             fixture.api.clearRequests()
             service = fixture.service()
-            service.activate(wallet: wallet)
+            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
             try await service.ensureVerifiedCache()
             try await waitForRegistration(fixture.api)
             if newGeneration {
@@ -176,7 +301,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         defer { fixture.close() }
         try FileManager.default.createDirectory(at: fixture.directory.appendingPathComponent("fresh-sync-configuration-v1.json"), withIntermediateDirectories: false)
         let service = fixture.service()
-        service.activate(wallet: wallet)
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         let accepted = await service.choose(mode: .theNewWallet, customBlockHeight: nil)
         XCTAssertFalse(accepted)
         XCTAssertNil(fixture.preferences.getSyncModeOrNull(network: .testnet, walletId: wallet.id))
@@ -196,7 +321,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         try fixture.writeGeneration()
         probe.close()
         let service = fixture.service()
-        service.activate(wallet: wallet)
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         for _ in 0..<200 where service.recovery == nil { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNotNil(service.recovery)
@@ -205,7 +330,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         let broken = WalletRecord(id: "broken-wallet", name: "Broken", type: WalletCreator.typeMnemonic,
             derivationPath: "m/44'/309'/0'/0/0", mainnetAddress: "not-an-address",
             testnetAddress: "not-an-address", mnemonicBackedUp: true, createdAt: 2)
-        service.activate(wallet: broken)
+        service.activate(list: WalletList(records: [broken], activeWalletId: broken.id))
 
         XCTAssertNotNil(service.lastError)
         XCTAssertNotNil(service.recovery, "the active wallet's recovery state stays")
@@ -243,6 +368,9 @@ private final class RecoveryLifecycleDatabase: @unchecked Sendable {
     /// Records the store's epoch, as a completed handoff leaves it.
     func prepare() async throws {
         try await database.historyRecovery().recordEpoch(network: "TESTNET", generation: RecoveryLifecycleApi.generation)
+    }
+    func progress(walletId: String) async throws -> SyncProgressRow? {
+        try await database.syncProgress().get(walletId: walletId, network: "TESTNET")
     }
     func seedProgress(walletId: String, block: Int64) async throws {
         try await database.historyRecovery().seedProgress(walletId: walletId, network: "TESTNET", start: block, now: 1)

@@ -109,6 +109,17 @@ class ContactDaoTest {
     }
 
     @Test
+    fun `search orders used contacts by recency and never-used last`() = runTest {
+        dao.insert(contact(name = "Never", address = "ckt1_never", lastUsedAt = null))
+        dao.insert(contact(name = "Old", address = "ckt1_old", lastUsedAt = 100L))
+        dao.insert(contact(name = "New", address = "ckt1_new", lastUsedAt = 300L))
+        dao.insert(contact(name = "Mid", address = "ckt1_mid", lastUsedAt = 200L))
+
+        val hits = dao.search("wallet-1", "%ckt1%")
+        assertEquals(listOf("New", "Mid", "Old", "Never"), hits.map { it.name })
+    }
+
+    @Test
     fun `recentlyUsed sorts by useCount desc and excludes unused`() = runTest {
         dao.insert(contact(name = "Cold", address = "ckt1_cold", useCount = 0))
         dao.insert(contact(name = "Warm", address = "ckt1_warm", useCount = 2, lastUsedAt = 200L))

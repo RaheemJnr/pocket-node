@@ -58,7 +58,7 @@ class PublishedHistoryUpgradeTest {
             }).build())
         helper.writableDatabase; helper.close()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"$generation"}}""" }
-        val database = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21).build()
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22).build()
         try {
             val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
             gate.reconcile(client, NetworkType.MAINNET)
@@ -123,7 +123,7 @@ class PublishedHistoryUpgradeTest {
                 override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
             }).build())
         helper.writableDatabase; helper.close()
-        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21).build()
+        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22).build()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${"a".repeat(32)}"}}""" }
         try {
             var database = open()

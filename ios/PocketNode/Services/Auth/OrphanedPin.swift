@@ -34,10 +34,9 @@ enum OrphanedPin {
         preferences: UserDefaultsPreferences
     ) -> Bool {
         guard !walletMetadataExists else { return false }
-        // `try?` folds a refused lookup into nil, which is not an absence.
-        guard let hasEnvelope = try? keyKeychain.contains(account: WalletKeyAccount.envelope),
-              !hasEnvelope
-        else { return false }
+        // Any envelope counts (legacy, per-wallet, adopted or malformed), and
+        // a refused lookup is not an absence.
+        guard WalletKeyAccount.anyEnvelopePresence(in: keyKeychain) == .absent else { return false }
         guard KeychainPinStore.pinPresence(keychain: pinKeychain) == .present else { return false }
         do {
             try pinKeychain.deleteAll()

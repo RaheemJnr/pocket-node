@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.restorehint
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
 import com.rjnr.pocketnode.core.prefs.SyncPreferences
@@ -67,8 +68,8 @@ class RestoreHintExporter @Inject constructor(
         nowMs: Long = System.currentTimeMillis(),
     ): ExportResult = com.rjnr.pocketnode.data.vault.VaultOperationSession.run(activity) owned@ {
         val revision = verificationCacheGate.currentRevision()
-        if (!verificationCacheGate.isReady(network.name)) return@owned ExportResult.Failed("Chain cache verification is not ready")
-        val active = walletDao.getActive() ?: return@owned ExportResult.Failed("No active wallet")
+        if (!verificationCacheGate.isReady(network.name)) return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_chain_cache_verification_is_not))
+        val active = walletDao.getActive() ?: return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_no_active_wallet))
         val root = active.parentWalletId?.let { walletDao.getById(it) } ?: active
         val tip = readTip() ?: return@owned ExportResult.NoTip
 
@@ -76,27 +77,27 @@ class RestoreHintExporter @Inject constructor(
             walletKeyReader.readKeyMaterial(
                 activity = activity,
                 walletId = root.walletId,
-                promptTitle = PROMPT_TITLE,
-                promptSubtitle = PROMPT_SUBTITLE,
+                promptTitle = activity.getString(R.string.restore_hint_exporter_prompt_title),
+                promptSubtitle = activity.getString(R.string.restore_hint_exporter_prompt_subtitle),
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.e(TAG, "Restore hint key read failed", e)
-            return@owned ExportResult.Failed("key read threw ${e::class.simpleName}")
+            return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_key_read_threw, e::class.simpleName))
         }
         val secret = when (material) {
             is WalletKeyReader.MaterialResult.Success -> try {
                 if (walletDao.getActive() != active || walletDao.getById(root.walletId) != root) {
-                    return@owned ExportResult.Failed("Active wallet changed. Try again.")
+                    return@owned ExportResult.Failed(activity.getString(R.string.settings_active_wallet_changed_try_again))
                 }
-                secretFor(root, material) ?: return@owned ExportResult.Failed("recovery phrase unavailable")
+                secretFor(root, material) ?: return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_recovery_phrase_unavailable))
             } finally {
                 material.privateKey.fill(0)
             }
             is WalletKeyReader.MaterialResult.Cancelled -> return@owned ExportResult.Cancelled
             is WalletKeyReader.MaterialResult.KeyInvalidated -> return@owned ExportResult.KeyInvalidated
-            is WalletKeyReader.MaterialResult.AuthError -> return@owned ExportResult.Failed("auth error ${material.errorCode}")
+            is WalletKeyReader.MaterialResult.AuthError -> return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_auth_error, material.errorCode))
             is WalletKeyReader.MaterialResult.NotAvailable -> return@owned ExportResult.Failed(material.reason)
         }
 
@@ -108,7 +109,7 @@ class RestoreHintExporter @Inject constructor(
             throw e
         } catch (e: Exception) {
             logger.e(TAG, "Restore hint export failed", e)
-            ExportResult.Failed("build threw ${e::class.simpleName}")
+            ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_build_threw, e::class.simpleName))
         } finally {
             secret.wipe()
         }
@@ -237,7 +238,5 @@ class RestoreHintExporter @Inject constructor(
 
     companion object {
         private const val TAG = "RestoreHintExporter"
-        private const val PROMPT_TITLE = "Export restore hint"
-        private const val PROMPT_SUBTITLE = "Verify your identity to sign the restore hint with this wallet's key"
     }
 }

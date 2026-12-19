@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.components
 
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.Uri
@@ -124,10 +126,10 @@ fun ExplorerWebViewSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconButton(onClick = onDismiss) {
-                    Icon(Lucide.X, contentDescription = "Close")
+                    Icon(Lucide.X, contentDescription = stringResource(R.string.qr_scanner_close_cd))
                 }
                 Text(
-                    text = Uri.parse(url).host ?: "explorer",
+                    text = Uri.parse(url).host ?: stringResource(R.string.explorer_web_view_sheet_title_fallback),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
@@ -138,7 +140,7 @@ fun ExplorerWebViewSheet(
                     openInBrowser(context, url)
                     onDismiss()
                 }) {
-                    Icon(Lucide.ExternalLink, contentDescription = "Open in browser")
+                    Icon(Lucide.ExternalLink, contentDescription = stringResource(R.string.explorer_web_view_sheet_open_in_browser))
                 }
             }
 

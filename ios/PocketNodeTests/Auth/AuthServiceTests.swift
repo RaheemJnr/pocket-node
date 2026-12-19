@@ -989,6 +989,7 @@ final class AuthServiceTests: XCTestCase {
         )
         let backup = BackupViewModel(
             walletKeyStore: reader,
+            walletID: TestWallet.id,
             walletStore: StubWalletRecordStore(),
             auth: auth,
             isOnboarding: false,

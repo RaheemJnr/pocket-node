@@ -36,10 +36,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbAmount
 import com.rjnr.pocketnode.core.format.formatCkbTrimmed
-import java.math.BigDecimal
-import java.math.RoundingMode
-import java.util.Locale
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 
 /**
  * Last stop before a broadcast (#490).
@@ -105,7 +104,7 @@ fun SendReviewSheet(
                         Spacer(Modifier.height(8.dp))
                         ReviewRow(
                             label = stringResource(R.string.send_review_amount),
-                            value = stringResource(R.string.send_review_ckb, formatReviewCkb(recipient.amountShannons)),
+                            value = stringResource(R.string.send_review_ckb, formatCkbAmount(recipient.amountShannons, LocalAmountLocale.current)),
                         )
                     }
                 }
@@ -117,7 +116,7 @@ fun SendReviewSheet(
             Spacer(Modifier.height(12.dp))
             ReviewRow(
                 label = stringResource(R.string.send_review_amount),
-                value = stringResource(R.string.send_review_ckb, formatReviewCkb(review.amountShannons)),
+                value = stringResource(R.string.send_review_ckb, formatCkbAmount(review.amountShannons, LocalAmountLocale.current)),
             )
             Spacer(Modifier.height(12.dp))
             ReviewRow(
@@ -125,10 +124,10 @@ fun SendReviewSheet(
                 // Fees use the shared trimmed formatter so this string is
                 // character-identical to the "Network fee" the transaction
                 // detail sheet shows for the same send (#497). Amount and
-                // total keep formatReviewCkb's 2-decimal minimum.
+                // total keep formatCkbAmount's 2-decimal minimum.
                 value = stringResource(
                     R.string.send_review_ckb,
-                    formatCkbTrimmed(review.feeShannons),
+                    formatCkbTrimmed(review.feeShannons, LocalAmountLocale.current),
                 ),
             )
 
@@ -136,7 +135,7 @@ fun SendReviewSheet(
 
             ReviewRow(
                 label = stringResource(R.string.send_review_total),
-                value = stringResource(R.string.send_review_ckb, formatReviewCkb(review.totalShannons)),
+                value = stringResource(R.string.send_review_ckb, formatCkbAmount(review.totalShannons, LocalAmountLocale.current)),
                 emphasised = true,
             )
 
@@ -206,7 +205,7 @@ private fun SweepWarning(
                     } else {
                         R.string.send_review_sweep_warning_low
                     },
-                    formatReviewCkb(remainingShannons),
+                    formatCkbAmount(remainingShannons, LocalAmountLocale.current),
                 ),
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -257,7 +256,7 @@ private fun ReviewRecipient(address: String, name: String? = null, assessment: D
             )
         }
         if (assessment?.isCustom == true) {
-            Text(assessment.message, style = MaterialTheme.typography.bodySmall,
+            Text(stringResource(R.string.send_address_custom_lock), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error)
         }
     }
@@ -292,16 +291,4 @@ private fun ReviewRow(
             )
         }
     }
-}
-
-/**
- * Shannons as CKB with 2-8 decimals: enough to show a 0.00001 CKB fee without
- * padding a whole-number amount with six zeroes. Integer-exact via BigDecimal
- * — Double loses shannon precision above ~90M CKB (#321).
- */
-internal fun formatReviewCkb(shannons: Long): String {
-    val ckb = BigDecimal(shannons).divide(BigDecimal(100_000_000))
-    val trimmed = ckb.setScale(8, RoundingMode.DOWN).stripTrailingZeros()
-    val decimals = trimmed.scale().coerceIn(2, 8)
-    return String.format(Locale.US, "%,.${decimals}f", trimmed)
 }

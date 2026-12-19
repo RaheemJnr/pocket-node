@@ -40,12 +40,12 @@ data class SecuritySettingsUiState(
     val isBiometricEnabled: Boolean = false,
     val hasPin: Boolean = false,
     val canRemovePin: Boolean = false,
-    val biometricStatusText: String = "",
+    val biometricStatusText: UiMessage? = null,
     val isAuthBeforeSendEnabled: Boolean = false,
     val error: UiMessage? = null,
     val unlockPreference: VaultReadPreference = VaultReadPreference.DEFAULT,
     val vaultBusy: Boolean = false,
-    val vaultMessage: String? = null,
+    val vaultMessage: UiMessage? = null,
     val vaultWallets: List<WalletSecurityStatus> = emptyList(),
     /** Dashboard biometric preference confirmation; independent vault fallback is explained. */
     val biometricEnrollmentWarning: BiometricEnrollmentWarning? = null,
@@ -120,10 +120,10 @@ class SecuritySettingsViewModel @Inject constructor(
                 val result = action()
                 _uiState.update { it.copy(vaultMessage = result.message, vaultWallets = result.wallets.ifEmpty { it.vaultWallets }) }
             } catch (e: CancellationException) {
-                _uiState.update { it.copy(vaultMessage = "Cancelled. Saved protection is preserved.") }
+                _uiState.update { it.copy(vaultMessage = UiMessage.Resource(R.string.security_settings_cancelled_saved_protection_is_preserved)) }
                 throw e
             } catch (_: Exception) {
-                _uiState.update { it.copy(vaultMessage = "Operation did not complete. Saved protection is preserved.") }
+                _uiState.update { it.copy(vaultMessage = UiMessage.Resource(R.string.security_settings_operation_did_not_complete_saved)) }
             } finally { _uiState.update { it.copy(vaultBusy = false) } }
         }
     }
@@ -141,10 +141,10 @@ class SecuritySettingsViewModel @Inject constructor(
                     unlockPreference = unlockPreference.get(),
                     vaultWallets = statuses,
                     biometricStatusText = when (biometricStatus) {
-                        AuthManager.BiometricStatus.AVAILABLE -> "Fingerprint hardware available"
-                        AuthManager.BiometricStatus.NO_HARDWARE -> "No biometric hardware detected"
-                        AuthManager.BiometricStatus.NOT_ENROLLED -> "No fingerprints enrolled in device settings"
-                        AuthManager.BiometricStatus.UNAVAILABLE -> "Biometric authentication unavailable"
+                        AuthManager.BiometricStatus.AVAILABLE -> UiMessage.Resource(R.string.security_settings_fingerprint_hardware_available)
+                        AuthManager.BiometricStatus.NO_HARDWARE -> UiMessage.Resource(R.string.security_settings_no_biometric_hardware_detected)
+                        AuthManager.BiometricStatus.NOT_ENROLLED -> UiMessage.Resource(R.string.security_settings_no_fingerprints_enrolled_in_device)
+                        AuthManager.BiometricStatus.UNAVAILABLE -> UiMessage.Resource(R.string.security_settings_biometric_authentication_unavailable)
                     },
                     isAuthBeforeSendEnabled = authManager.isAuthBeforeSendEnabled(),
                     error = null

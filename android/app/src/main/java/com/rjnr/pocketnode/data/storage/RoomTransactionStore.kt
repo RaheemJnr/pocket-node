@@ -76,4 +76,15 @@ class RoomTransactionStore @Inject constructor(
     // across networks in practice, and deleteTransaction is unscoped too.
     override suspend fun cachedDirectionAndFee(txHash: String, network: String): Pair<String, Long?>? =
         dao.getByTxHash(txHash)?.let { it.direction to it.feeShannons }
+
+    // Unscoped like the query itself: the DAO overlays always read it this way.
+    override suspend fun getStatus(txHash: String): String? =
+        dao.getByTxHash(txHash)?.status
+
+    // Unscoped like getStatus: the DAO overlays read the row by hash and then
+    // check its network themselves.
+    override suspend fun cachedInclusion(txHash: String): CachedInclusion? =
+        dao.getByTxHash(txHash)?.let {
+            CachedInclusion(it.status, it.confirmations, it.blockHash, it.blockNumber, it.network)
+        }
 }

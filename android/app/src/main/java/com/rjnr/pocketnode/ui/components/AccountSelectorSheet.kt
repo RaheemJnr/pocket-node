@@ -41,6 +41,8 @@ import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Lucide
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.ui.util.addressFor
@@ -60,7 +62,7 @@ fun AccountSelectorSheet(
     onSelectAccount: (String) -> Unit,
     onManageWallets: () -> Unit,
     onDismiss: () -> Unit,
-    balances: Map<String, String> = emptyMap(),
+    balances: Map<String, Long> = emptyMap(),
     /** Network the app is pointed at — picks the hrp each row is encoded with (#489). */
     network: NetworkType = NetworkType.MAINNET
 ) {
@@ -122,7 +124,7 @@ private fun WalletGroupSection(
     group: WalletGroup,
     activeWalletId: String,
     onSelectAccount: (String) -> Unit,
-    balances: Map<String, String> = emptyMap(),
+    balances: Map<String, Long> = emptyMap(),
     network: NetworkType = NetworkType.MAINNET
 ) {
     val hasSubAccounts = group.subAccounts.isNotEmpty()
@@ -139,13 +141,13 @@ private fun WalletGroupSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 WalletAvatar(
-                    name = group.wallet.name,
+                    name = com.rjnr.pocketnode.ui.util.walletDisplayName(group.wallet.name),
                     colorIndex = group.wallet.colorIndex,
                     size = 24.dp
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = group.wallet.name,
+                    text = com.rjnr.pocketnode.ui.util.walletDisplayName(group.wallet.name),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f)
@@ -195,12 +197,13 @@ private fun WalletGroupSection(
 }
 
 @Composable
-private fun AccountRow(
+internal fun AccountRow(
     wallet: WalletEntity,
     isActive: Boolean,
     isSubAccount: Boolean = false,
     onClick: () -> Unit,
-    cachedBalance: String? = null,
+    /** Cached balance in shannons, shown in the device locale. */
+    cachedBalance: Long? = null,
     network: NetworkType = NetworkType.MAINNET
 ) {
     val startPadding = if (isSubAccount) 40.dp else 16.dp
@@ -230,14 +233,14 @@ private fun AccountRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             WalletAvatar(
-                name = wallet.name,
+                name = com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name),
                 colorIndex = wallet.colorIndex,
                 size = 36.dp
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = wallet.name,
+                    text = com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
@@ -255,7 +258,10 @@ private fun AccountRow(
             }
             if (cachedBalance != null) {
                 Text(
-                    text = cachedBalance,
+                    text = stringResource(
+                        R.string.common_ckb_amount,
+                        formatCkbBalanceNeverUp(cachedBalance, LocalAmountLocale.current),
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

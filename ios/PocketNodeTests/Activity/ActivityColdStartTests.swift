@@ -14,12 +14,12 @@ final class ActivityColdStartTests: XCTestCase {
         source.refreshError = ActivityTestError(message: "the node is not up")
         let wait = ControlledRetryWait()
         defer { wait.close() }
-        let model = ActivityViewModel(source: source, retryWait: wait.sleep)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS, retryWait: wait.sleep)
 
         model.onAppear()
         await waitFor { wait.isWaiting }
         XCTAssertEqual(source.refreshCount, 1)
-        XCTAssertEqual(model.error, "the node is not up")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
         XCTAssertEqual(wait.requestedDelay, Duration.seconds(3))
 
         // Install the successful response while precisely the first retry is held.
@@ -39,7 +39,7 @@ final class ActivityColdStartTests: XCTestCase {
         source.refreshError = ActivityTestError(message: "the node is not up")
         let wait = ControlledRetryWait()
         defer { wait.close() }
-        let model = ActivityViewModel(source: source, retryWait: wait.sleep)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS, retryWait: wait.sleep)
         model.onAppear()
         await waitFor { wait.isWaiting }
         XCTAssertEqual(source.refreshCount, 1)
@@ -59,7 +59,7 @@ final class ActivityColdStartTests: XCTestCase {
         source.rows[ActivityFilter.all] = [ActivityFixtures.item()]
         // A near-zero delay, so "no retry fired" is a real claim rather than
         // an assertion made before the production three seconds elapsed.
-        let model = ActivityViewModel(source: source, retryDelay: .milliseconds(5))
+        let model = ActivityViewModel(source: source, amountLocale: .enUS, retryDelay: .milliseconds(5))
 
         model.onAppear()
         await settle()
@@ -70,7 +70,7 @@ final class ActivityColdStartTests: XCTestCase {
         source.refreshError = ActivityTestError(message: "peers went away")
         model.refresh()
         await settle()
-        XCTAssertEqual(model.error, "peers went away")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
         XCTAssertEqual(model.rows.count, 1)
 
         // Many multiples of the retry delay. A retry that was going to fire
@@ -83,7 +83,7 @@ final class ActivityColdStartTests: XCTestCase {
     func testTheRetryStopsAtTheCeilingWhenTheNodeNeverComesUp() async {
         let source = FakeActivityPaging()
         source.refreshError = ActivityTestError(message: "no node")
-        let model = ActivityViewModel(source: source, retryDelay: .milliseconds(2))
+        let model = ActivityViewModel(source: source, amountLocale: .enUS, retryDelay: .milliseconds(2))
 
         model.onAppear()
         // One walk plus at most `maxAutoRetries` more, however long we wait.
@@ -95,13 +95,13 @@ final class ActivityColdStartTests: XCTestCase {
             ActivityViewModel.maxAutoRetries + 1,
             "it gives up so the Retry button means something"
         )
-        XCTAssertEqual(model.error, "no node")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
     }
 
     func testTheRetryGivesUpSoTheButtonMeansSomething() async {
         let source = FakeActivityPaging()
         source.refreshError = ActivityTestError(message: "no node")
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle()
@@ -113,7 +113,7 @@ final class ActivityColdStartTests: XCTestCase {
             ActivityViewModel.maxAutoRetries * ActivityViewModel.retryDelaySeconds,
             SyncService.nodeWaitSeconds
         )
-        XCTAssertEqual(model.error, "no node")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
     }
 
     private func settle() async {

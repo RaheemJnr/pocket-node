@@ -8,7 +8,7 @@ import com.rjnr.pocketnode.core.prefs.AppStatePreferences
 import com.rjnr.pocketnode.core.prefs.UiPreferences
 import com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao
 import com.rjnr.pocketnode.data.database.dao.TransactionDao
-import com.rjnr.pocketnode.data.export.TransactionExporter
+import com.rjnr.pocketnode.data.export.TransactionCsvExporter
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.ui.util.UiMessage
@@ -60,10 +60,10 @@ class ActivityViewModelExportTest {
     private val uiPreferences = mockk<UiPreferences>(relaxed = true)
     private val uri = Uri.parse("content://docs/document/export")
 
-    // Deterministic: TransactionExporter().exportToCsv(emptyList()) is just the
-    // header row. The real exporter runs unmocked, so this is the exact byte-
-    // for-byte CSV format the fix must keep (BOM + header, no trailing rows).
-    private val expectedCsv = TransactionExporter().exportToCsv(emptyList())
+    // Deterministic: exporting no rows is just the header row. The real
+    // exporter runs unmocked, so this is the exact byte-for-byte CSV format the
+    // fix must keep (BOM + header, no trailing rows).
+    private val expectedCsv = TransactionCsvExporter { "" }.exportToCsv(emptyList())
 
     /**
      * `ActivityViewModel.init` collects `repository.network` and calls

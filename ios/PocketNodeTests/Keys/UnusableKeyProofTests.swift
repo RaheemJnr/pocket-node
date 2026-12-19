@@ -38,13 +38,13 @@ final class UnusableKeyProofTests: XCTestCase {
         try? keyKeychain.deleteAll()
         try? wrapper.deleteKey()
         try? walletStore.delete()
-        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore)
+        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id })
             .importMnemonic(words: WalletCreatorTests.testPhrase, name: "Savings")
         let stub = StubKeyWrapper(tag: tag)
         let store = WalletKeyStore(keychain: keyKeychain, wrapper: stub)
         stub.fail(with: failure)
-        _ = try? await store.load(reason: "probe")
-        return await store.keyHealth
+        _ = try? await store.load(for: TestWallet.id, reason: "probe")
+        return await store.keyHealth(for: TestWallet.id)
     }
 
     /// errSecAuthFailed from the key lookup is an authentication failure,
@@ -70,36 +70,36 @@ final class UnusableKeyProofTests: XCTestCase {
 
     /// A transient failure followed by a decrypt that works reads usable.
     func testASuccessfulDecryptAfterATransientFailureReadsUsable() async throws {
-        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore)
+        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id })
             .importMnemonic(words: WalletCreatorTests.testPhrase, name: "Savings")
         let stub = StubKeyWrapper(tag: tag)
         let store = WalletKeyStore(keychain: keyKeychain, wrapper: stub)
         stub.fail(with: .operationFailed("transient"))
-        _ = try? await store.load(reason: "probe")
+        _ = try? await store.load(for: TestWallet.id, reason: "probe")
         stub.fail(with: nil)
-        let bundle = try await store.load(reason: "probe")
+        let bundle = try await store.load(for: TestWallet.id, reason: "probe")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex, "keys decrypt fine")
-        let health = await store.keyHealth
+        let health = await store.keyHealth(for: TestWallet.id)
         XCTAssertEqual(health, .usable, "a successful decrypt still reads invalidated")
     }
 
     /// With no metadata, a transient failure must never let any phrase
     /// replace a wallet whose keys still decrypt, nor delete its key.
     func testATransientFailureNeverLetsAnImportReplaceWorkingKeys() async throws {
-        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore)
+        _ = try await WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id })
             .importMnemonic(words: WalletCreatorTests.testPhrase, name: "Savings")
         try walletStore.delete()
         let stub = StubKeyWrapper(tag: tag)
         let store = WalletKeyStore(keychain: keyKeychain, wrapper: stub)
         let keyBefore = wrapper.keyLabel
         stub.fail(with: .keyCreationFailed(errSecAuthFailed))
-        _ = try? await store.load(reason: "probe")
+        _ = try? await store.load(for: TestWallet.id, reason: "probe")
         stub.fail(with: nil)
-        let creator = WalletCreator(keyStore: store, walletStore: walletStore)
+        let creator = WalletCreator(keyStore: store, walletStore: walletStore, newWalletID: { TestWallet.id })
         do {
             try await creator.replaceUnusableKeys(words: Self.otherPhrase, name: "Other")
         } catch {}
-        let bundle = try await store.load(reason: "probe")
+        let bundle = try await store.load(for: TestWallet.id, reason: "probe")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex, "working wallet was replaced by another phrase")
         XCTAssertEqual(wrapper.keyLabel, keyBefore, "the working Secure Enclave key was not deleted")
     }

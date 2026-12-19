@@ -13,7 +13,7 @@ package com.rjnr.pocketnode.data.gateway
  *     transient RPC hiccup worth a retry.
  *
  * Before this, both threw the same "native returned null" text, which
- * `mapSendErrorMessage` fell through to the reopen-the-app copy — actionable,
+ * `classifySendError` fell through to the reopen-the-app copy, which is actionable
  * but wrong when the node was merely still syncing. This produces a message
  * whose wording routes correctly:
  *  - not ready -> contains "light client not ready" -> "still starting up"
@@ -43,8 +43,8 @@ class PartialLedgerReadException(what: String) :
 
 /**
  * The wallet holds more cells than one walk reads, so a "maximum" computed from them would be a partial figure
- * with no warning. Ordinary sends still work on the partial live set; only MAX-style quotes refuse. Both
- * send-error mappers match this text and show it as is.
+ * with no warning. Ordinary sends still work on the partial live set; only MAX-style quotes refuse. The
+ * shared classifier maps this text to `SendErrorKey.WALLET_TOO_LARGE_FOR_MAX`, which each platform shows localized.
  */
 class WalletTooLargeForMaxException :
     Exception("This wallet has too many coins to calculate the maximum. Enter an amount instead.")

@@ -84,6 +84,7 @@ class GatewayRepository @Inject constructor(
     private val nodeLifecycle: NodeLifecycle,
     private val syncEngine: SyncEngine,
     private val startupReconciler: StartupReconciler,
+    private val eventPassRunner: com.rjnr.pocketnode.data.events.EventPassRunner,
     private val logger: Logger,
     // No default: a private instance would never see the app singleton's
     // invalidations (VerificationCacheGate, WalletRepository).
@@ -492,7 +493,30 @@ class GatewayRepository @Inject constructor(
         )
 
         startSyncPolling()
+        startEventTicks()
         startBackgroundSync()
+    }
+
+    private var eventTickJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * Wallet event passes ride the sync poll: each progress reading offers the runner a tick, and
+     * the runner throttles to one pass a minute and claims silently while the app is in front.
+     * Idempotent; does nothing while wallet notifications are off.
+     */
+    private fun startEventTicks() {
+        if (eventTickJob?.isActive == true) return
+        eventTickJob = scope.launch {
+            syncProgress.collect {
+                try {
+                    eventPassRunner.onSyncTick()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logger.w(TAG, "Event tick failed (${e::class.simpleName})")
+                }
+            }
+        }
     }
 
     /** @see NodeLifecycle.awaitNodeReady */

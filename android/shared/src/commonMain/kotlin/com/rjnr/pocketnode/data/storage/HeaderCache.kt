@@ -21,6 +21,17 @@ interface HeaderCache {
     suspend fun get(blockHash: String): JniHeaderView?
 
     /**
+     * [get], with the network the header was cached under, so a reader can
+     * refuse a header whose network's cache is not verified yet.
+     *
+     * Abstract on purpose: there is no safe default. A store that cannot say
+     * which network a header belongs to answers a null network, and the
+     * readers ([DaoSyncManager]) refuse a header with no network, so an
+     * unverified header is never accepted by omission.
+     */
+    suspend fun getWithNetwork(blockHash: String): Pair<JniHeaderView, String?>?
+
+    /**
      * The most recently cached header at block [number] (`0x` hex) on [network], or null.
      * Lets the history read notice a block that was replaced at the same height.
      * When several headers were stored for one height, the latest wins: headers enter the cache
@@ -32,4 +43,10 @@ interface HeaderCache {
 
     /** Insert or replace the cached header, scoped to [network]. */
     suspend fun put(header: JniHeaderView, network: String)
+
+    /** Drop every header cached for [network]. Used by the DAO cache cleanup. */
+    suspend fun deleteByNetwork(network: String)
+
+    /** Drop every cached header. Used by the DAO cache cleanup. */
+    suspend fun deleteAll()
 }

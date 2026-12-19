@@ -21,6 +21,10 @@ struct SendStatusSheet: View {
     /// Hide: put the sheet away and nothing else.
     let onHide: () -> Void
 
+    /// The offer to save the recipient, when there is one. Sits above Done and
+    /// is never required: the sheet reads the same without it.
+    var saveOffer: AnyView?
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -30,7 +34,7 @@ struct SendStatusSheet: View {
                     .multilineTextAlignment(.center)
                     .accessibilityIdentifier("sendStatus.title")
 
-                Text(status.message)
+                Text(status.displayMessage)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -47,13 +51,17 @@ struct SendStatusSheet: View {
                 }
 
                 if status.phase == .confirmed, status.confirmations > 0 {
-                    Text("\(status.confirmations) confirmation\(status.confirmations > 1 ? "s" : "")")
+                    Text(SendCopy.confirmations(Int(status.confirmations)))
                         .font(.footnote.weight(.medium))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(Theme.successGreen.opacity(0.15), in: Capsule())
                         .foregroundStyle(Theme.successGreen)
                         .accessibilityIdentifier("sendStatus.confirmations")
+                }
+
+                if let saveOffer {
+                    saveOffer
                 }
 
                 Button(
@@ -116,18 +124,19 @@ struct SendStatusSheet: View {
     private func hashCard(_ hash: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Transaction Hash")
+                Text(SendCopy.transactionHash)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
                 if let url = ActivityFormat.explorerURL(txHash: hash, network: network) {
-                    Link("View on Explorer", destination: url)
+                    Link(SendCopy.viewOnExplorer, destination: url)
                         .font(.caption)
                         .accessibilityIdentifier("sendStatus.explorer")
                 }
             }
             Text(hash)
                 .font(.caption.monospaced())
+                .machineText()
                 .textSelection(.enabled)
                 .accessibilityIdentifier("sendStatus.hash")
         }
@@ -141,13 +150,13 @@ struct SendStatusSheet: View {
     /// Android's `TransactionStatusDialog` titles, unchanged.
     static func title(for phase: SendPhase) -> String {
         switch phase {
-        case .confirmed: return "Transaction Confirmed!"
-        case .failed: return "Transaction Failed"
-        case .timedOut: return "Not Confirmed Yet"
-        case .sending: return "Sending..."
-        case .pending: return "Waiting for Confirmation"
-        case .proposed: return "Processing..."
-        case .idle: return "Transaction Submitted"
+        case .confirmed: return SendCopy.confirmedTitle
+        case .failed: return SendCopy.failedTitle
+        case .timedOut: return SendCopy.timedOutTitle
+        case .sending: return SendCopy.sending
+        case .pending: return SendCopy.pendingTitle
+        case .proposed: return SendCopy.proposedTitle
+        case .idle: return SendCopy.submittedTitle
         }
     }
 
@@ -157,9 +166,9 @@ struct SendStatusSheet: View {
     /// is the only one that can be tapped before there is an outcome.
     static func dismissLabel(for phase: SendPhase) -> String {
         switch phase {
-        case .confirmed: return "Done"
-        case .failed, .timedOut: return "Close"
-        default: return "Hide"
+        case .confirmed: return CommonCopy.done
+        case .failed, .timedOut: return CommonCopy.close
+        default: return SendCopy.hide
         }
     }
 
@@ -168,11 +177,13 @@ struct SendStatusSheet: View {
         let isDone: (SendPhase) -> Bool
     }
 
-    private static let steps: [Step] = [
-        Step(name: "Submitted", isDone: { $0 != .sending }),
-        Step(name: "Pending", isDone: { $0 == .pending || $0 == .proposed || $0 == .confirmed }),
-        Step(name: "Confirmed", isDone: { $0 == .confirmed }),
-    ]
+    private static var steps: [Step] {
+        [
+            Step(name: SendCopy.stepSubmitted, isDone: { $0 != .sending }),
+            Step(name: SendCopy.stepPending, isDone: { $0 == .pending || $0 == .proposed || $0 == .confirmed }),
+            Step(name: SendCopy.stepConfirmed, isDone: { $0 == .confirmed }),
+        ]
+    }
 }
 
 /// Type-erases the two button styles the dismiss button picks between.

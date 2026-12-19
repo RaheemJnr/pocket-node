@@ -23,8 +23,8 @@ final class ActivityFailureLayoutTests: XCTestCase {
         let dropped = ActivityFixtures.item(record: ActivityFixtures.record(status: "FAILED"),
             broadcast: ActivityFixtures.broadcast(state: "FAILED", nullCount: 3))
         let view = VStack(spacing: 16) {
-            ActivityRow(item: rejected, theme: .light, elapsed: nil)
-            ActivityRow(item: dropped, theme: .light, elapsed: nil)
+            ActivityRow(item: rejected, locale: AmountLocale.enUS, theme: .light, elapsed: nil)
+            ActivityRow(item: dropped, locale: AmountLocale.enUS, theme: .light, elapsed: nil)
         }
         .frame(width: 320)
         .environment(\.dynamicTypeSize, size)

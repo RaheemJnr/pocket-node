@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.security
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import com.rjnr.pocketnode.ui.screens.auth.ReauthLockEvents
@@ -25,12 +26,12 @@ class WalletBackupOperations @Inject constructor(
         data class Failed(val message: String) : Outcome
     }
     suspend fun show(activity: FragmentActivity, walletId: String, verify: Boolean): Outcome = com.rjnr.pocketnode.data.vault.VaultOperationSession.run(activity) owned@ {
-        val original = wallets.getById(walletId) ?: return@owned Outcome.Failed("Wallet unavailable")
+        val original = wallets.getById(walletId) ?: return@owned Outcome.Failed(activity.getString(R.string.mnemonic_backup_wallet_unavailable))
         val lock = ReauthLockEvents.locks.value
         fun foreground() = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && ReauthLockEvents.locks.value == lock
         if (!foreground()) return@owned Outcome.Cancelled
         return@owned try {
-            when (val material = reader.readKeyMaterial(activity, walletId, "View recovery material", "Authenticate this wallet")) {
+            when (val material = reader.readKeyMaterial(activity, walletId, activity.getString(R.string.wallet_settings_view_recovery_material), activity.getString(R.string.wallet_backup_operations_authenticate_this_wallet))) {
                 is WalletKeyReader.MaterialResult.Success -> {
                     val hasMnemonic = !material.mnemonic.isNullOrBlank()
                     val secret = try {
@@ -50,7 +51,7 @@ class WalletBackupOperations @Inject constructor(
                                     if (!foreground() || wallets.getById(walletId) != original) return@run Outcome.Cancelled
                                     val backedUp = verify && hasMnemonic && verified
                                     if (backedUp && (material.backupWitness == null || !wallets.markVerifiedMnemonicBackup(material.backupWitness)))
-                                        return@run Outcome.Failed("Wallet protection changed. Authenticate and verify your backup again.")
+                                        return@run Outcome.Failed(activity.getString(R.string.wallet_backup_operations_wallet_protection_changed_authenticate_and))
                                     Outcome.Shown(hasMnemonic, backedUp)
                                 }
                             } finally { lockObserver.cancel() }
@@ -58,9 +59,9 @@ class WalletBackupOperations @Inject constructor(
                     } finally { secret.fill('\u0000') }
                 }
                 WalletKeyReader.MaterialResult.Cancelled -> Outcome.Cancelled
-                else -> Outcome.Failed("Could not authenticate this wallet. Use wallet recovery if access remains unavailable.")
+                else -> Outcome.Failed(activity.getString(R.string.wallet_backup_operations_could_not_authenticate_this_wallet))
             }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { Outcome.Failed("Could not complete wallet backup. Please retry.") }
+        catch (_: Exception) { Outcome.Failed(activity.getString(R.string.wallet_backup_operations_could_not_complete_wallet_backup)) }
     }
 }

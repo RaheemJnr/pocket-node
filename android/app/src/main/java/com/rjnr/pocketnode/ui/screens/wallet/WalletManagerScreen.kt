@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -116,14 +117,13 @@ fun WalletManagerScreen(
                     ) {
                         Column(Modifier.padding(16.dp)) {
                             Text(
-                                text = if (count == 1) "Found 1 sub-account with history"
-                                else "Found $count sub-accounts with history",
+                                text = pluralStringResource(R.plurals.wallet_manager_found_subaccounts_with_history, count, count),
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "This seed phrase has sub-accounts with on-chain activity. Restore them to see their balances and history.",
+                                text = stringResource(R.string.wallet_manager_this_seed_phrase_has_subaccounts),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -136,7 +136,7 @@ fun WalletManagerScreen(
                                 },
                                 enabled = !uiState.isRestoring,
                             ) {
-                                Text(if (uiState.isRestoring) "Restoring..." else "Restore")
+                                Text(if (uiState.isRestoring) stringResource(R.string.wallet_manager_restoring) else stringResource(R.string.wallet_manager_restore))
                             }
                         }
                     }
@@ -170,7 +170,7 @@ private fun WalletGroupCard(
     onOpenSettings: () -> Unit
 ) {
     val totalAccounts = 1 + group.subAccounts.size
-    val accountLabel = if (totalAccounts == 1) "1 account" else "$totalAccounts accounts"
+    val accountLabel = pluralStringResource(R.plurals.wallet_manager_accounts, totalAccounts, totalAccounts)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -187,7 +187,7 @@ private fun WalletGroupCard(
         ) {
             // Parent wallet avatar
             WalletAvatar(
-                name = group.wallet.name,
+                name = com.rjnr.pocketnode.ui.util.walletDisplayName(group.wallet.name),
                 colorIndex = group.wallet.colorIndex,
                 size = 44.dp
             )
@@ -197,7 +197,7 @@ private fun WalletGroupCard(
             // Name + account count + sub-account dots
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = group.wallet.name,
+                    text = com.rjnr.pocketnode.ui.util.walletDisplayName(group.wallet.name),
                     style = MaterialTheme.typography.titleMedium
                 )
                 Spacer(Modifier.height(4.dp))
@@ -244,7 +244,7 @@ private fun SubAccountDots(group: WalletGroup) {
         visible.forEachIndexed { index, subAccount ->
             Box(modifier = Modifier.offset(x = (index * (dotSize - overlap).value).dp)) {
                 WalletAvatar(
-                    name = subAccount.name,
+                    name = com.rjnr.pocketnode.ui.util.walletDisplayName(subAccount.name),
                     colorIndex = subAccount.colorIndex,
                     size = dotSize
                 )

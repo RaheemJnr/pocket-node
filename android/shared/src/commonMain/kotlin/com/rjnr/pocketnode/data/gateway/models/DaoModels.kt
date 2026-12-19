@@ -78,7 +78,21 @@ data class DaoDeposit(
     // surfaces the new withdrawing cell before the spent-outpoint filter catches
     // up). Transient — never persisted to dao_cells.
     val recoveryReceiptId: String? = null, // Process-local selection stamp; never stored as authorization.
-    val consumedDepositOutPoints: List<OutPoint> = emptyList()
+    val consumedDepositOutPoints: List<OutPoint> = emptyList(),
+    // A cached deposit the live read cannot see YET: the scan was incomplete,
+    // the sync head is unknown, or the head has not reached the cell's block
+    // (a deep rescan rewound it). Listed from this device's records and not
+    // actionable until the light client indexes it again. Transient, never
+    // persisted to dao_cells.
+    val awaitingIndex: Boolean = false,
+    // The position was handed back after an earlier withdraw or unlock
+    // transaction left the pool and was never confirmed, so the screen shows
+    // its normal action plus a line saying it can be tried again. Held in
+    // memory for the process, never persisted to dao_cells.
+    val earlierTxNotConfirmed: Boolean = false,
+    // Listed from this device's saved records before the network has verified
+    // them, for display only: no action may ever be offered on it.
+    val savedUnverified: Boolean = false,
 )
 
 // -- Aggregate overview --

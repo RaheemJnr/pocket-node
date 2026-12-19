@@ -1,9 +1,12 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import com.rjnr.pocketnode.core.format.AmountLocale
 import org.junit.Assert.*
 import org.junit.Test
 
 class TransactionRecordTest {
+
+    private val EN_US = requireNotNull(AmountLocale.of(".", ",", "0"))
 
     private fun makeRecord(
         balanceChange: String = "0x2540be400",
@@ -21,40 +24,26 @@ class TransactionRecordTest {
         confirmations = confirmations
     )
 
-    // --- balanceChangeAsCkb ---
-
-    @Test
-    fun `balanceChangeAsCkb converts 100 CKB correctly`() {
-        val record = makeRecord(balanceChange = "0x2540be400")
-        assertEquals(100.0, record.balanceChangeAsCkb(), 0.001)
-    }
-
-    @Test
-    fun `balanceChangeAsCkb handles zero`() {
-        val record = makeRecord(balanceChange = "0x0")
-        assertEquals(0.0, record.balanceChangeAsCkb(), 0.001)
-    }
-
     // --- formattedAmount ---
 
     @Test
     fun `formattedAmount shows plus for incoming`() {
         val record = makeRecord(direction = "in", balanceChange = "0x2540be400")
-        assertTrue(record.formattedAmount().startsWith("+"))
-        assertTrue(record.formattedAmount().endsWith("CKB"))
+        assertTrue(record.formattedAmount(EN_US).startsWith("+"))
+        assertTrue(record.formattedAmount(EN_US).endsWith("CKB"))
     }
 
     @Test
     fun `formattedAmount shows minus for outgoing`() {
         val record = makeRecord(direction = "out")
-        assertTrue(record.formattedAmount().startsWith("-"))
+        assertTrue(record.formattedAmount(EN_US).startsWith("-"))
     }
 
     @Test
     fun `formattedAmount no sign for self`() {
         val record = makeRecord(direction = "self")
-        assertFalse(record.formattedAmount().startsWith("+"))
-        assertFalse(record.formattedAmount().startsWith("-"))
+        assertFalse(record.formattedAmount(EN_US).startsWith("+"))
+        assertFalse(record.formattedAmount(EN_US).startsWith("-"))
     }
 
     // --- compactConfirmations ---

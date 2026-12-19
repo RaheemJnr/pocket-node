@@ -47,7 +47,11 @@ struct OnboardingView: View {
             backupStep
         case .pinSetup:
             PinSetupView(auth: auth) { model.finishPinSetup() }
-                .navigationTitle("Secure your wallet")
+                .navigationTitle(OnboardingCopy.secureTitle)
+                .navigationBarTitleDisplayMode(.inline)
+        case .notifications:
+            NotificationsStepView(model: model)
+                .navigationTitle(OnboardingCopy.notificationsTitle)
                 .navigationBarTitleDisplayMode(.inline)
         case .done:
             // One frame at most: `onChange` above hands over to the wallet.
@@ -72,7 +76,7 @@ struct OnboardingView: View {
                 Color.clear
             }
         }
-        .navigationTitle("Recovery phrase")
+        .navigationTitle(OnboardingCopy.backupTitle)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             guard backup == nil else { return }
@@ -84,7 +88,7 @@ struct OnboardingView: View {
     private var toolbar: some ToolbarContent {
         if (model.step == .create || model.step == .importWallet) && !model.isRestoring {
             ToolbarItem(placement: .topBarLeading) {
-                Button("Back") { model.backToWelcome() }
+                Button(OnboardingCopy.back) { model.backToWelcome() }
                     .disabled(model.isBusy)
                     .accessibilityIdentifier("onboarding.back")
             }
@@ -96,7 +100,7 @@ struct OnboardingView: View {
         // is the way out.
         if model.step == .importWallet && model.isUnsupportedRestore && auth.state == .unlocked {
             ToolbarItem(placement: .topBarLeading) {
-                Button("Lock") { auth.lock() }
+                Button(OnboardingCopy.lock) { auth.lock() }
                     .accessibilityIdentifier("onboarding.lock")
             }
         }
@@ -116,12 +120,12 @@ private struct WelcomeView: View {
                 .font(.system(size: 64))
                 .foregroundStyle(Color.accentColor)
 
-            Text("Welcome to Pocket Node")
+            Text(OnboardingCopy.welcomeTitle)
                 .font(.largeTitle.weight(.bold))
                 .multilineTextAlignment(.center)
                 .padding(.top, 24)
 
-            Text("Secure, private, and localized CKB management.")
+            Text(OnboardingCopy.welcomeSubtitle)
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -130,16 +134,16 @@ private struct WelcomeView: View {
             Spacer(minLength: 32)
 
             OnboardingOption(
-                title: "Create new wallet",
-                description: "Generate a new wallet with a 12 or 24 word recovery phrase.",
+                title: OnboardingCopy.createNewTitle,
+                description: OnboardingCopy.createNewBody,
                 symbol: "plus",
                 identifier: "onboarding.create",
                 action: model.beginCreate
             )
 
             OnboardingOption(
-                title: "Import existing wallet",
-                description: "Restore with your recovery phrase or a private key.",
+                title: OnboardingCopy.importExistingTitle,
+                description: OnboardingCopy.importExistingBody,
                 symbol: "key.horizontal",
                 identifier: "onboarding.import",
                 action: model.beginImport
@@ -148,7 +152,7 @@ private struct WelcomeView: View {
 
             Spacer(minLength: 24)
 
-            Text("Your keys, your crypto. Data stays on your device.")
+            Text(OnboardingCopy.welcomeFooter)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
@@ -202,5 +206,64 @@ struct OnboardingErrorBanner: View {
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("onboarding.error")
+    }
+}
+
+/// The wallet notifications question, after the PIN. The system permission
+/// prompt appears only from "Turn on notifications".
+private struct NotificationsStepView: View {
+    let model: OnboardingViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Spacer(minLength: 16)
+
+            Image(systemName: "bell.badge")
+                .font(.system(size: 48))
+                .foregroundStyle(Color.accentColor)
+                .frame(maxWidth: .infinity)
+
+            Text(NotificationsCopy.stepTitle)
+                .font(.title.weight(.bold))
+                .accessibilityIdentifier("onboarding.notifications.title")
+
+            if model.notificationsDenied {
+                Text(NotificationsCopy.denied)
+                    .font(.body)
+                    .accessibilityIdentifier("onboarding.notifications.denied")
+            } else {
+                Text(NotificationsCopy.stepBody)
+                    .font(.body)
+                Text(NotificationsCopy.stepBody2)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 16)
+
+            if model.notificationsDenied {
+                Button(NotificationsCopy.openSettings) { model.openNotificationSettings() }
+                    .buttonStyle(.borderedProminent)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("onboarding.notifications.openSettings")
+                Button(NotificationsCopy.continueTitle) { model.continueAfterDeniedNotifications() }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("onboarding.notifications.continue")
+            } else {
+                Button(NotificationsCopy.turnOn) {
+                    Task { await model.turnOnNotifications() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isBusy)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("onboarding.notifications.turnOn")
+                Button(NotificationsCopy.notNow) { model.skipNotifications() }
+                    .disabled(model.isBusy)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("onboarding.notifications.notNow")
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 24)
     }
 }

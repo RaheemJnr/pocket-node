@@ -35,6 +35,12 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import com.rjnr.pocketnode.data.storage.RoomDaoCellStore
+import com.rjnr.pocketnode.data.storage.RoomHeaderCache
+import com.rjnr.pocketnode.data.storage.RoomPendingBroadcastStore
+import com.rjnr.pocketnode.data.storage.RoomPendingDaoUnlockStore
+import com.rjnr.pocketnode.data.storage.RoomPendingDaoWithdrawStore
+import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -97,31 +103,71 @@ class DaoGatewayUnlockTest {
         verificationGate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         runBlocking { verificationGate.reconcile(epochClient("a"), network) }
         daoSyncManager = DaoSyncManager(
-            db.headerCacheDao(),
-            db.daoCellDao(),
-            db.pendingDaoWithdrawDao(),
-            db.pendingDaoUnlockDao(),
-            NoopLogger, verificationCacheGate = verificationGate)
+            RoomDaoCellStore(db.daoCellDao()),
+            RoomHeaderCache(db.headerCacheDao()),
+            RoomPendingDaoUnlockStore(db.pendingDaoUnlockDao()),
+            RoomPendingDaoWithdrawStore(db.pendingDaoWithdrawDao()),
+            NoopLogger,
+            verificationCacheGate = verificationGate,
+        )
         depositReader = mockk()
+        // The gateway reads through scan(); every test here stubs list(), so a
+        // complete scan is the list each test scripted.
+        coEvery { depositReader.scan(any(), any(), any(), any()) } coAnswers {
+            DaoScan(depositReader.list(arg(0), arg(1), arg(2), arg(3)), complete = true)
+        }
         coEvery { depositReader.revalidateCachedWithdrawing(any(), any(), any()) } answers { firstArg() }
         // A real LightClientReadOnly over a faked bridge: mocking its
         // Result-returning members directly trips mockk's value-class boxing.
         val json = Json { ignoreUnknownKeys = true }
-        val api = mockk<LightClientApi>(relaxed = true)
+        api = mockk<LightClientApi>(relaxed = true)
         every { api.getTipHeader() } returns json.encodeToString(tipHeader())
-        lightClient = LightClientReadOnly(api, json, NoopLogger)
-        gateway = DaoGateway(
-            appDatabase = db,
-            daoSyncManager = daoSyncManager,
-            daoDepositReader = depositReader,
-            daoHeaderResolver = mockk(relaxed = true),
-            lightClient = lightClient,
-            transactionBuilder = mockk<TransactionBuilder>(relaxed = true),
-            sendPipeline = mockk<SendPipeline>(relaxed = true),
-            logger = NoopLogger,
-            verificationCacheGate = verificationGate,
-            recovery = DaoRecoveryCoordinator(db, verificationGate, epochClient("a"), Json { encodeDefaults = true }, DaoRecoveryLifetime().apply { onStarted() }),
-        )
+        stubDaoCalculations(api)
+        lightClient = LightClientReadOnly(api, json, NoopLogger, kotlinx.coroutines.Dispatchers.IO)
+        gateway = gatewayOver(transactionStore())
+    }
+
+    private lateinit var api: LightClientApi
+
+    /** The production gateway shape over this test's database, with [transactions] as its cache. */
+    private fun gatewayOver(transactions: RoomTransactionStore) = DaoGateway(
+        pendingDaoWithdraws = RoomPendingDaoWithdrawStore(db.pendingDaoWithdrawDao()),
+        pendingDaoUnlocks = RoomPendingDaoUnlockStore(db.pendingDaoUnlockDao()),
+        transactionStore = transactions,
+        daoSyncManager = daoSyncManager,
+        daoDepositReader = depositReader,
+        daoHeaderResolver = mockk(relaxed = true),
+        lightClient = lightClient,
+        lightClientApi = api,
+        transactionBuilder = mockk<TransactionBuilder>(relaxed = true),
+        sendPipeline = mockk<SendPipeline>(relaxed = true),
+        logger = NoopLogger,
+        daoCells = RoomDaoCellStore(db.daoCellDao()),
+        headerCache = RoomHeaderCache(db.headerCacheDao()),
+        verificationCacheGate = verificationGate,
+        recovery = AndroidDaoRecoveryView(
+            DaoRecoveryCoordinator(db, verificationGate, epochClient("a"), Json { encodeDefaults = true }, DaoRecoveryLifetime().apply { onStarted() })
+        ),
+        pendingBroadcasts = RoomPendingBroadcastStore(db.pendingBroadcastDao()),
+    )
+
+    /** The Room-backed transaction store production wires, over this test's database. */
+    private fun transactionStore(dao: com.rjnr.pocketnode.data.database.dao.TransactionDao = db.transactionDao()) =
+        RoomTransactionStore(dao, CacheManager(dao, db.balanceCacheDao(), NoopLogger, verificationGate))
+
+    /**
+     * The two DAO calculations answer exactly as the shared shadow's natives
+     * do, so the unlock path builds against the same figures it did when it
+     * called [LightClientNative] directly.
+     */
+    private fun stubDaoCalculations(api: LightClientApi) {
+        val bridge = DaoUnlockShadowLightClientNative()
+        every { api.calculateMaxWithdraw(any(), any(), any(), any()) } answers {
+            bridge.nativeCalculateMaxWithdraw(arg(0), arg(1), arg(2), arg(3))
+        }
+        every { api.calculateUnlockEpoch(any(), any()) } answers {
+            bridge.nativeCalculateUnlockEpoch(arg(0), arg(1))
+        }
     }
 
     private fun epochClient(letter: String): LightClientApi = mockk {
@@ -174,10 +220,7 @@ class DaoGatewayUnlockTest {
             if (++reads == 2) { captured.complete(Unit); resume.await() }
             row
         }
-        val readsThrough = spyk(db)
-        every { readsThrough.transactionDao() } returns paused
-        val suspendedGateway = DaoGateway(readsThrough, daoSyncManager, depositReader,
-            mockk(relaxed = true), lightClient, mockk(relaxed = true), mockk(relaxed = true), NoopLogger, verificationGate, DaoRecoveryCoordinator(db, verificationGate, epochClient("a"), Json { encodeDefaults = true }, DaoRecoveryLifetime().apply { onStarted() }))
+        val suspendedGateway = gatewayOver(transactionStore(paused))
         val refresh = async { suspendedGateway.getDaoDeposits(ctx()) }
         captured.await()
         assertTrue("read/stage phase must not write headers", db.headerCacheDao().getByNetwork(network.name).isEmpty())
@@ -698,7 +741,7 @@ class DaoGatewayUnlockTest {
         markUnlockInFlight("PENDING")
         coEvery { depositReader.list(any(), any(), any(), any()) } returns emptyList()
         coEvery { depositReader.revalidateCachedWithdrawing(any(), any(), any()) } answers {
-            firstArg<com.rjnr.pocketnode.data.database.entity.DaoCellEntity>().copy(
+            firstArg<com.rjnr.pocketnode.data.storage.DaoCellRow>().copy(
                 status = "LOCKED", depositBlockHash = "", depositEpochHex = null,
                 depositTimestamp = 0L, compensation = 0L, unlockEpochHex = null)
         }
@@ -845,6 +888,7 @@ class DaoGatewayUnlockTest {
             active = otherWalletId
             "\"$unlockTxHash\""
         }
+        stubDaoCalculations(api)
         val pipeline = SendPipeline(
             lightClient = api,
             transactionBuilder = builder,
@@ -861,16 +905,22 @@ class DaoGatewayUnlockTest {
             logger = NoopLogger,
         )
         val switching = DaoGateway(
-            appDatabase = db,
+            pendingDaoWithdraws = RoomPendingDaoWithdrawStore(db.pendingDaoWithdrawDao()),
+            pendingDaoUnlocks = RoomPendingDaoUnlockStore(db.pendingDaoUnlockDao()),
+            transactionStore = transactionStore(),
             daoSyncManager = daoSyncManager,
             daoDepositReader = depositReader,
             daoHeaderResolver = headerResolver,
             lightClient = lightClient,
+            lightClientApi = api,
             transactionBuilder = builder,
             sendPipeline = pipeline,
             logger = NoopLogger,
+            daoCells = RoomDaoCellStore(db.daoCellDao()),
+            headerCache = RoomHeaderCache(db.headerCacheDao()),
             verificationCacheGate = verificationGate,
-            recovery = DaoRecoveryCoordinator(db, verificationGate, epochClient("a"), Json { encodeDefaults = true }, DaoRecoveryLifetime().apply { onStarted() }),
+            recovery = AndroidDaoRecoveryView(DaoRecoveryCoordinator(db, verificationGate, epochClient("a"), Json { encodeDefaults = true }, DaoRecoveryLifetime().apply { onStarted() })),
+            pendingBroadcasts = RoomPendingBroadcastStore(db.pendingBroadcastDao()),
         )
 
         val result = switching.unlockDao(ctx(walletIdOf = { active }), withdrawingOutPoint, privateKey = ByteArray(32))
@@ -977,7 +1027,11 @@ class DaoUnlockShadowLightClientNative {
         @Suppress("UNUSED_PARAMETER") cursor: String?,
     ): String? = cellsPage
 
-    /** The history page the bridge answers, and how many pages were asked (spent-walk tests). */
+    /**
+     * The history page the bridge answers, and how many pages were asked (spent-walk tests). By
+     * default a successful, empty spent-set page: the wallet spent nothing. Null would be the
+     * bridge failing to answer, which the DAO walk refuses.
+     */
     @Implementation
     fun nativeGetTransactions(
         @Suppress("UNUSED_PARAMETER") searchKeyJson: String,
@@ -986,7 +1040,7 @@ class DaoUnlockShadowLightClientNative {
         @Suppress("UNUSED_PARAMETER") cursor: String?,
     ): String? {
         transactionPageCalls++
-        return transactionsPage
+        return transactionsPage ?: """{"objects":[],"last_cursor":null}"""
     }
 
     @Implementation

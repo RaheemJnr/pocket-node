@@ -1,5 +1,8 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.resolve
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -24,16 +27,16 @@ fun PinChangeScreen(
     BackHandler { back() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        TextButton(onClick = back, enabled = !state.busy, modifier = Modifier.align(Alignment.Start)) { Text("Back") }
+        TextButton(onClick = back, enabled = !state.busy, modifier = Modifier.align(Alignment.Start)) { Text(stringResource(R.string.common_back_cd)) }
         Text(when (state.step) {
-            PinChangeStep.CURRENT -> "Enter current PIN"
-            PinChangeStep.NEW -> "Choose new PIN"
-            PinChangeStep.CONFIRM -> "Confirm new PIN"
+            PinChangeStep.CURRENT -> stringResource(R.string.pin_change_enter_current_pin)
+            PinChangeStep.NEW -> stringResource(R.string.pin_change_choose_new_pin)
+            PinChangeStep.CONFIRM -> stringResource(R.string.pin_change_confirm_new_pin)
         }, style = MaterialTheme.typography.headlineMedium)
-        Text("Older recovery copies still use their original backup PIN. Wallet passphrases stay the same.")
-        state.message?.let { Text(it) }
+        Text(stringResource(R.string.pin_change_older_recovery_copies_still_use))
+        state.message?.let { Text(it.resolve()) }
         if (state.needsUnlock) {
-            Button(onClick = onRequireUnlock) { Text("Lock and unlock") }
+            Button(onClick = onRequireUnlock) { Text(stringResource(R.string.pin_change_lock_and_unlock)) }
         } else {
             Text("●".repeat(state.digits.length), style = MaterialTheme.typography.headlineMedium)
             if (state.busy) CircularProgressIndicator()
@@ -45,7 +48,7 @@ fun PinChangeScreen(
                     }
                 }
             }
-            TextButton(onClick = viewModel::deleteDigit, enabled = !state.busy) { Text("Delete digit") }
+            TextButton(onClick = viewModel::deleteDigit, enabled = !state.busy) { Text(stringResource(R.string.pin_change_delete_digit)) }
         }
     }
 }

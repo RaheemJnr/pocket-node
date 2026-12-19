@@ -11,7 +11,7 @@ final class ActivityViewModelTests: XCTestCase {
         let source = FakeActivityPaging()
         source.recovery = RecoveryPresentation(isRevalidating: false,
             transactions: [RecoveryHint(identity: "archive", details: "Amount unknown · unverified")], daoHints: [])
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
         XCTAssertTrue(model.isEmpty)
         XCTAssertTrue(model.rows.isEmpty)
         XCTAssertEqual(model.recovery?.transactions.first?.identity, "archive")
@@ -27,7 +27,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testTheFirstLoadReadsPageZero() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(3)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -40,7 +40,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testAShortFirstPageMeansThereIsNoMore() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(3)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -55,7 +55,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testAFullPageIsFollowedByTheNextOne() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(ActivityViewModel.pageSize + 4)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -74,7 +74,7 @@ final class ActivityViewModelTests: XCTestCase {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(ActivityViewModel.pageSize + 4)
         source.rows[ActivityFilter.sent] = items(2, prefix: "0xsent")
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -97,7 +97,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testSelectingTheFilterAlreadyOnDoesNothing() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(3)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -109,10 +109,10 @@ final class ActivityViewModelTests: XCTestCase {
         XCTAssertEqual(source.requestedPages.count, pagesBefore)
     }
 
-    func testAFailedHistoryWalkSurfacesItsMessageAndKeepsTheRows() async {
+    func testAFailedHistoryWalkShowsFixedTextAndKeepsTheRows() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(2)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -122,7 +122,9 @@ final class ActivityViewModelTests: XCTestCase {
         model.refresh()
         await settle(model)
 
-        XCTAssertEqual(model.error, "the node is not up")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
+        XCTAssertEqual(model.error, "Could not refresh your transactions. Try again.")
+        XCTAssertFalse(model.error?.contains("the node is not up") ?? true, "the exception text is logged, never shown")
         XCTAssertEqual(model.rows.count, 2, "a failed walk leaves the cached rows on screen")
     }
 
@@ -130,11 +132,11 @@ final class ActivityViewModelTests: XCTestCase {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(1)
         source.refreshError = ActivityTestError(message: "no peers yet")
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
-        XCTAssertEqual(model.error, "no peers yet")
+        XCTAssertEqual(model.error, ActivityCopy.refreshFailed())
 
         source.refreshError = nil
         model.refresh()
@@ -147,7 +149,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testABroadcastChangeRereadsTheLoadedPages() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(2)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -172,7 +174,7 @@ final class ActivityViewModelTests: XCTestCase {
 
     func testTheNetworkComesFromTheSource() {
         let source = FakeActivityPaging(network: NetworkType.mainnet)
-        XCTAssertEqual(ActivityViewModel(source: source).network, NetworkType.mainnet)
+        XCTAssertEqual(ActivityViewModel(source: source, amountLocale: .enUS).network, NetworkType.mainnet)
     }
 
     /// Lets the view model's detached tasks run to completion.
@@ -188,7 +190,7 @@ final class ActivityViewModelTests: XCTestCase {
     func testABroadcastChangeDuringLoadMoreDoesNotStrandTheSpinner() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = items(ActivityViewModel.pageSize * 2 + 4)
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         await settle(model)
@@ -239,7 +241,7 @@ final class ActivityViewModelTests: XCTestCase {
         // `@MainActor` function type, which is Sendable, and older compilers
         // reject a Sendable closure that mutates a captured local.
         let asked = RetryRecorder()
-        let model = ActivityViewModel(source: source, onRetry: { hash in
+        let model = ActivityViewModel(source: source, amountLocale: .enUS, onRetry: { hash in
             asked.hashes.append(hash)
             return "The network rejected the transaction"
         })
@@ -256,7 +258,7 @@ final class ActivityViewModelTests: XCTestCase {
     }
 
     func testARetryWithNoReasonStillSaysItFailed() async {
-        let model = ActivityViewModel(source: FakeActivityPaging(), onRetry: { _ in "" })
+        let model = ActivityViewModel(source: FakeActivityPaging(), amountLocale: .enUS, onRetry: { _ in "" })
 
         model.retry(txHash: "0xfail")
         await settle(model)
@@ -265,7 +267,7 @@ final class ActivityViewModelTests: XCTestCase {
     }
 
     func testARetryThatWentOutRaisesNothing() async {
-        let model = ActivityViewModel(source: FakeActivityPaging(), onRetry: { _ in nil })
+        let model = ActivityViewModel(source: FakeActivityPaging(), amountLocale: .enUS, onRetry: { _ in nil })
 
         model.retry(txHash: "0xfail")
         await settle(model)
@@ -274,7 +276,7 @@ final class ActivityViewModelTests: XCTestCase {
     }
 
     func testNoRetryHandlerMeansNoRetry() async {
-        let model = ActivityViewModel(source: FakeActivityPaging())
+        let model = ActivityViewModel(source: FakeActivityPaging(), amountLocale: .enUS)
 
         XCTAssertFalse(model.canRetry)
         model.retry(txHash: "0xfail")

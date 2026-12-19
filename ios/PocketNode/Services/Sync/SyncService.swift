@@ -14,7 +14,11 @@ struct SyncStatus: Equatable {
     var syncedToBlock: Int64 = 0
     var tipBlockNumber: Int64 = 0
     var percentage: Double = 0
+    /// The shared core's English estimate, for logs. Home words it from
+    /// ``etaSeconds`` through ``HomeCopy/eta(_:)``.
     var etaDisplay: String = ""
+    /// Seconds left, nil while the rate is still being measured.
+    var etaSeconds: Int64?
     var justReachedTip: Bool = false
 
     init(
@@ -23,6 +27,7 @@ struct SyncStatus: Equatable {
         tipBlockNumber: Int64 = 0,
         percentage: Double = 0,
         etaDisplay: String = "",
+        etaSeconds: Int64? = nil,
         justReachedTip: Bool = false
     ) {
         self.isSyncing = isSyncing
@@ -30,6 +35,7 @@ struct SyncStatus: Equatable {
         self.tipBlockNumber = tipBlockNumber
         self.percentage = percentage
         self.etaDisplay = etaDisplay
+        self.etaSeconds = etaSeconds
         self.justReachedTip = justReachedTip
     }
 
@@ -40,6 +46,7 @@ struct SyncStatus: Equatable {
             tipBlockNumber: progress.tipBlockNumber,
             percentage: progress.percentage,
             etaDisplay: progress.etaDisplay,
+            etaSeconds: progress.etaSeconds?.int64Value,
             justReachedTip: progress.justReachedTip
         )
     }
@@ -53,7 +60,7 @@ struct SyncStatus: Equatable {
 /// `shannons` rather than a `Double` of CKB all the way to the text: 21 billion
 /// CKB is 2.1e18 shannons, far past where a `Double` stops representing a
 /// shannon exactly, and a balance that is off by a shannon is a balance a user
-/// cannot reconcile. The string comes from the shared `formatCkbBalance`.
+/// cannot reconcile. The string comes from the shared `formatCkbBalance`, floored to the hundredth first so it never reads higher than the wallet holds.
 ///
 /// `isCached` marks the value the balance cache answered with before the cell
 /// walk finished. It is a real balance, only possibly a few blocks old, so the
@@ -66,10 +73,10 @@ struct BalanceStatus: Equatable {
     /// tell "nothing yet" from "zero".
     var hasValue: Bool = false
 
-    /// `"12,345.60"`, formatted by the shared core. No `CKB` suffix: the view
-    /// decides how the unit is set.
-    var formatted: String {
-        formatCkbBalance(shannons: shannons, groupSeparator: ",", decimalSeparator: ".")
+    /// `"12,345.60"` in en_US, `"12.345,60"` in es_ES: formatted by the shared
+    /// core in `locale`. No `CKB` suffix: the view decides how the unit is set.
+    func formatted(_ locale: AmountLocale) -> String {
+        formatCkbBalanceNeverUp(shannons: shannons, locale: locale)
     }
 }
 
@@ -88,6 +95,9 @@ protocol SyncStatusProviding: AnyObject {
     var isRegistered: Bool { get }
     var lastError: String? { get }
 
+    /// The wallet this state belongs to, nil before the first activation.
+    var activeWalletId: String? { get }
+
     /// The wallet's spendable balance, cached-first.
     var balance: BalanceStatus { get }
 
@@ -100,6 +110,19 @@ protocol SyncStatusProviding: AnyObject {
     /// Re-read the balance. Home calls it on appear; the poll loop calls it
     /// after every reading that moved.
     func refreshBalance()
+
+    /// Re-read the balance and return once the read has finished. What
+    /// pull-to-refresh awaits, so its spinner lasts as long as the read does.
+    /// A read already running is joined, never started a second time.
+    func refreshBalanceAndWait() async
+}
+
+extension SyncStatusProviding {
+    /// A provider that does not track which wallet it holds state for.
+    var activeWalletId: String? { nil }
+
+    /// A provider whose read cannot be awaited returns as soon as it started.
+    func refreshBalanceAndWait() async { refreshBalance() }
 }
 
 extension SyncStatusProviding {
@@ -141,7 +164,16 @@ final class SyncService: SyncStatusProviding {
     private(set) var lastError: String?
     private(set) var balance = BalanceStatus()
 
+    /// A failed registration, in the user's words. The light client's own
+    /// text (English, technical) follows only as a detail in brackets.
+    static func syncFailure(_ error: Error) -> String {
+        let detail = (error as NSError).kotlinMessage ?? error.localizedDescription
+        return String(localized: "sync.error.register_failed", defaultValue: "Could not start syncing this wallet. Try again. (\(detail))", comment: "Home sync card error. The argument is the light client's technical reason, in English")
+    }
+
     private let lightClient: any SyncNodeLifecycle
+    /// Where the data directory is when a test supplies one: it holds the database, the
+    /// verified-chain marker and the reset notice. Nil (the app) means `AppDirectories`.
     private let storageDirectory: URL?
 
     /// The blocking bridge, shared with the send path for the same reason the
@@ -150,7 +182,10 @@ final class SyncService: SyncStatusProviding {
     let api: any LightClientApi
 
     private let preferences: UserDefaultsPreferences
-    private let network: NetworkType
+    let network: NetworkType
+    /// Where the per-network database folders live: nil for the app
+    /// (`AppDirectories`), a throwaway folder in tests.
+    private let databaseDirectory: URL?
     private let logger = Logger(subsystem: "com.rjnr.pocketnode", category: "SyncService")
 
     /// Held for its lifetime, not for its API: the Kotlin store reads through
@@ -162,11 +197,38 @@ final class SyncService: SyncStatusProviding {
     private var verificationScope: UInt64 = 0
     @ObservationIgnored private var verificationTask: Task<Bool, Never>?
 
+    /// The shared DAO code's view of ``verificationReady``: opened for this
+    /// network once the epoch handoff finished, closed on shutdown and on the
+    /// Forgot-PIN erase, so a DAO refresh read before either can neither show
+    /// nor write what it read.
+    let chainCacheGate: RoomKmpChainCacheGate
+
     /// All cached UI reads and registrations share this one awaited handoff.
+    /// Marks this network's cache verified without a node, for tests that
+    /// drive the balance path directly. Never called by the app: production
+    /// reaches the same state only through ``reconcileVerificationCache()``.
+    func markCacheVerifiedForTesting() async {
+        let accepted = await markGateVerified(
+            GateBox(gate: chainCacheGate), network: network.name, token: chainCacheGate.handoffToken())
+        verificationReady = accepted
+    }
+
     func ensureVerifiedCache() async throws {
         guard await waitForNode() else {
             throw NSError(domain: "PocketNode.Verification", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Chain cache verification is not ready."])
+                          userInfo: [NSLocalizedDescriptionKey: String(localized: "sync.error.verification_not_ready", defaultValue: "Chain cache verification is not ready.", comment: "Sync error: the light client's chain check has not run yet")])
+        }
+    }
+
+    /// Called when the handoff has just removed the cache rows: whatever is on
+    /// screen as the last known balance belongs to another chain, and a read
+    /// that started before the removal must not put it back.
+    func discardCachedBalances() {
+        cacheEpoch += 1
+        knownBalances.removeAll()
+        if balance.isCached {
+            balance = BalanceStatus()
+            balanceBox.set(BalanceReading())
         }
     }
 
@@ -178,6 +240,9 @@ final class SyncService: SyncStatusProviding {
         let wallet = activeWallet
         let task = Task { @MainActor [weak self] () -> Bool in
             guard let self else { return false }
+            // Read when the handoff starts: a close requested after this
+            // refuses the handoff instead of being undone by it.
+            let token = self.chainCacheGate.handoffToken()
             do {
                 let generation = try VerificationEpoch.shared.requireGeneration(
                     envelope: self.api.callRpc(method: "get_verification_epoch"))
@@ -187,7 +252,7 @@ final class SyncService: SyncStatusProviding {
                 // say so once. The file is the native RESET_NOTICE_SUFFIX marker.
                 let resetNotice = directory.appendingPathComponent("store.db.reset-notice")
                 if FileManager.default.fileExists(atPath: resetNotice.path) {
-                    self.storeResetNotice = "Light client data was reset because it could not be read. Your history is being rebuilt."
+                    self.storeResetNotice = String(localized: "sync.store_reset_notice", defaultValue: "Light client data was reset because it could not be read. Your history is being rebuilt.", comment: "Home notice: the light client's local data was unreadable and has been set aside, so history is rebuilding")
                     try? FileManager.default.removeItem(at: resetNotice)
                 }
                 let previous = try? String(contentsOf: marker, encoding: .utf8)
@@ -203,16 +268,20 @@ final class SyncService: SyncStatusProviding {
                     self.activity.revokeCachedBalances()
                     // A Full history wallet's own start is genesis (0); other
                     // wallets' own starts come from their history and progress.
-                    // Only the active wallet is known here: the iOS app has one
-                    // wallet today. TODO(ios/m4): with multi-wallet, pass 0 for
-                    // every Full history wallet the container knows.
+                    // Every wallet on the device is asked for its own mode, so a
+                    // Full history wallet that is not the active one keeps genesis
+                    // too instead of being rebased to a later start.
                     var modeStarts: [String: KotlinLong] = [:]
-                    if let wallet, self.preferences.getSyncModeOrNull(network: self.network, walletId: wallet.id) == .fullHistory {
-                        modeStarts[wallet.id] = KotlinLong(longLong: 0)
+                    var known = self.lastList?.records ?? []
+                    if let wallet, !known.contains(where: { $0.id == wallet.id }) { known.append(wallet) }
+                    for record in known
+                    where self.preferences.getSyncModeOrNull(network: self.network, walletId: record.id) == .fullHistory {
+                        modeStarts[record.id] = KotlinLong(longLong: 0)
                     }
                     try await VerificationCacheCleanup(dao: self.database.verificationCache())
                         .invalidate(network: self.network.name, generation: generation, modeStarts: modeStarts)
                     guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
+                    self.discardCachedBalances()
                     // A failed write leaves the gate closed. Repeating cleanup is safe.
                     try Data(generation.utf8).write(to: marker, options: .atomic)
                 } else if recoveryGeneration != generation {
@@ -232,10 +301,15 @@ final class SyncService: SyncStatusProviding {
                     // keeps its sync point, and a handoff rebased its progress above.
                 }
                 guard !Task.isCancelled && self.verificationScope == scope && !self.isShutdown else { return false }
+                let accepted = await markGateVerified(
+                    GateBox(gate: self.chainCacheGate), network: self.network.name, token: token)
+                // Refused: a close landed meanwhile. Nothing is ready, and the
+                // flag must say so, so the next read starts a fresh handoff.
+                guard accepted, !Task.isCancelled, self.verificationScope == scope, !self.isShutdown else { return false }
                 self.verificationReady = true
                 return true
             } catch {
-                self.lastError = "Chain cache verification could not finish. Try again."
+                self.lastError = String(localized: "sync.error.verification_failed", defaultValue: "Chain cache verification could not finish. Try again.", comment: "Sync error shown on Home")
                 return false
             }
         }
@@ -249,6 +323,9 @@ final class SyncService: SyncStatusProviding {
     /// The `sync_progress` store the coordinator writes. Kept so the restore
     /// hint export can read the wallet's light-client start (#559).
     private let progressStore: RoomKmpSyncProgressStore
+
+    /// The open network's discovery candidates (see ``recordCandidates(parentId:candidates:)``).
+    private let candidateStore: RoomKmpSubAccountCandidateStore
 
     /// The pieces of the shared stack the send path has to share rather than
     /// rebuild.
@@ -273,11 +350,78 @@ final class SyncService: SyncStatusProviding {
     /// would open a second connection and run a second rescue-rescan ledger.
     let activity: ActivityFeed
 
-    /// The wallet handed to ``activate(wallet:force:)``. Kept so a second call
-    /// for the same wallet is a no-op rather than a second registration, and so
-    /// ``retry()`` knows what to activate.
-    private var activeWalletId: String?
+    /// The balance cache, read directly (not through the activity feed, whose
+    /// prime call also publishes on a shared flow that a stale read could
+    /// leak through).
+    private let balanceCacheStore: RoomKmpBalanceCache
+
+    /// Bumped whenever the verification handoff discards the cache. A cache
+    /// read that started before the bump finished against a chain the handoff
+    /// has since thrown away, and is dropped.
+    @ObservationIgnored private(set) var cacheEpoch = 0
+
+    /// Each wallet's last known balance this launch, so a swap between two
+    /// wallets with a cache puts the new one up in the same turn. Keyed by
+    /// wallet id; emptied with the cache.
+    @ObservationIgnored private var knownBalances: [String: BalanceStatus] = [:]
+
+    /// Test seam: runs after a cache read returns and before it is applied.
+    @ObservationIgnored var cacheLoadHold: (@MainActor () async -> Void)?
+
+    /// The DAO tables, over this object's one database connection: the
+    /// header cache the ledger already uses, the cached `dao_cells` rows and
+    /// the two pending-marker tables. The network is fixed for the process
+    /// (a switch relaunches it), so one set per process is the right number.
+    let headerCache: RoomKmpHeaderCache
+    let daoCells: RoomKmpDaoCellStore
+    let pendingDaoWithdraws: RoomKmpPendingDaoWithdrawStore
+    let pendingDaoUnlocks: RoomKmpPendingDaoUnlockStore
+
+    /// The background event detector over this network's database: which
+    /// wallets are watched, how far each was scanned, which events were already
+    /// claimed. One per process, like the stores above; the pass runner and the
+    /// background handlers share it.
+    let eventDetector: KotlinEventDetector
+
+    /// The bounded catch-up the background handlers wait on. Reads only.
+    let readyCatchUp: ReadyNodeCatchUp
+
+    /// Cold-start reconciliation of pending transactions, and the launcher that
+    /// runs it from activation with the catch-up as its ready gate.
+    let startupReconciler: StartupReconciler
+    private let reconcileLauncher: StartupReconcileLauncher
+
+    /// Which wallet the sync layer is on, in a box a Kotlin thread may read:
+    /// the reconciler asks it from its own coroutine, never `self`.
+    @ObservationIgnored private let reconcileContext: ReconcileContextBox
+
+    /// Called when a poll reading moved the synced block, so the foreground
+    /// event pass can run (the runner throttles it to once a minute). Set by
+    /// the container. Nil in tests that do not care.
+    @ObservationIgnored var onEventTick: (@MainActor () -> Void)?
+
+    /// The watch-row seeding the last ``activate(list:force:)`` started. Read
+    /// by tests only: it is how they wait for the rows to land.
+    @ObservationIgnored private(set) var eventSeeding: Task<Void, Never>?
+
+    /// The active wallet of the list last handed to ``activate(list:force:)``.
+    /// A derived copy of `wallet.json`'s `activeWalletId`, never written back.
+    /// A change of it is what makes an activation a switch.
+    private(set) var activeWalletId: String?
+
+    /// The record behind ``activeWalletId``. The epoch handoff reads it to record a wallet that
+    /// has not chosen a sync mode yet (see `FreshSyncConfiguration`).
     private var activeWallet: WalletRecord?
+
+    /// How many activations have been started. Read by tests only: it is how
+    /// they tell "the list was pushed" from "the wallet was activated again".
+    @ObservationIgnored private(set) var activationCount = 0
+
+    /// The list last handed to ``activate(list:force:)``, so ``retry()`` knows
+    /// what to activate, and its fingerprint, so a repeat of the same list is
+    /// a no-op rather than a second registration.
+    private var lastList: WalletList?
+    private var lastFingerprint: String?
 
     // `@ObservationIgnored` because no view reads them, and because it is what
     // keeps them real stored properties: without it the `@Observable` macro
@@ -289,12 +433,27 @@ final class SyncService: SyncStatusProviding {
     @ObservationIgnored private nonisolated(unsafe) var observation: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var registrationObservation: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var activation: Task<Void, Never>?
+
+    /// The registration a changed wallet set asked for (see
+    /// ``activate(list:force:)``), and how many were asked for. Read by tests
+    /// only: it is how they tell "registered again" from "pushed the list".
+    @ObservationIgnored private nonisolated(unsafe) var membershipReregistration: Task<Void, Never>?
+    @ObservationIgnored private(set) var membershipReregisterRequests = 0
+
+    /// Whether a membership registration is waiting or running. Read by tests.
+    var hasMembershipReregistration: Bool { membershipReregistration != nil }
     @ObservationIgnored private nonisolated(unsafe) var cachedBalanceObservation: Task<Void, Never>?
 
     /// The one balance read in flight, if any. One at a time: the read walks
     /// every cell page and takes seconds on a wallet with history, and a
     /// second concurrent walk would duplicate that work for the same answer.
     @ObservationIgnored private nonisolated(unsafe) var balanceRead: Task<Void, Never>?
+
+    /// Which read ``balanceRead`` holds. A read clears the handle only while it
+    /// is still its own: a swap cancels the previous wallet's read and may
+    /// start the new wallet's before the cancelled one finishes, and that one
+    /// must not then clear the new handle and let a second walk start.
+    @ObservationIgnored private var balanceReadToken = 0
 
     /// Drives `pending_broadcasts` rows to a terminal state.
     ///
@@ -319,6 +478,9 @@ final class SyncService: SyncStatusProviding {
     /// which would be a real race anyway, so the flag is mirrored into this
     /// lock-guarded box on every progress tick.
     @ObservationIgnored let syncingFlag = SyncingFlag(false)
+    /// How many progress emissions the observation has applied. Lets a test
+    /// wait for the flow's replayed first value instead of sleeping.
+    @ObservationIgnored private(set) var progressEmissionCount = 0
 
     /// The last published balance, in the same kind of box and for the same
     /// reason: the send status poller asks whether it has moved, from a Kotlin
@@ -327,7 +489,7 @@ final class SyncService: SyncStatusProviding {
     @ObservationIgnored let balanceBox = BalanceBox(BalanceReading())
 
     /// The active wallet's address and lock script on the selected network,
-    /// resolved once in ``activate(wallet:force:)``. The balance read needs
+    /// resolved once in ``activate(list:force:)``. The balance read needs
     /// both, and `ActiveWallet` carries only the script args.
     @ObservationIgnored private var activeAddress: String?
     @ObservationIgnored private var activeScript: Script?
@@ -335,10 +497,14 @@ final class SyncService: SyncStatusProviding {
     /// - Parameter api: the shared `LightClientApi` seam, taken separately from
     ///   `lightClient` because that one publishes UI state on the main actor
     ///   while this one is the blocking bridge the Kotlin engine calls into.
+    /// - Parameter databaseDirectory: where the per-network database folders
+    ///   go. Nil (the app) means `AppDirectories`; tests pass a throwaway
+    ///   folder so nothing touches the simulator's real database.
     init(
         lightClient: any SyncNodeLifecycle,
         api: any LightClientApi,
         preferences: UserDefaultsPreferences,
+        databaseDirectory: URL? = nil,
         storageDirectory: URL? = nil
     ) {
         self.storageDirectory = storageDirectory
@@ -346,6 +512,7 @@ final class SyncService: SyncStatusProviding {
         self.api = api
         self.preferences = preferences
         self.network = preferences.getSelectedNetwork()
+        self.databaseDirectory = databaseDirectory
 
         let runtime = SharedRuntime.shared
         let io = IosRuntime.shared
@@ -356,13 +523,24 @@ final class SyncService: SyncStatusProviding {
         // `data/mainnet` and `data/testnet` stores the same way, and a shared
         // file would carry one network's checkpoints into the other.
         self.database = createIosPocketNodeCoreDatabase(
-            path: storageDirectory?.appendingPathComponent("pocket_node.db").path ?? Self.databasePath(network: network),
+            path: storageDirectory?.appendingPathComponent("pocket_node.db").path
+                ?? Self.databasePath(network: network, in: databaseDirectory),
             queryContext: runtime.defaultContext
         )
         self.historyRecovery = HistoryRecoveryReader(dao: database.historyRecovery())
+        self.chainCacheGate = RoomKmpChainCacheGate.companion.forDatabase(database: database)
         let progressStore = RoomKmpSyncProgressStore(dao: database.syncProgress())
         self.progressStore = progressStore
-        let registry = InMemoryWalletRegistry()
+        // The wallet list, pushed in from `wallet.json` on every activation.
+        // One instance for the coordinator, the ledger and the service, so all
+        // three see the same wallets.
+        let directory = SyncWalletDirectory()
+        // Sub-account discovery candidates, per network like the rest of this
+        // database: their found/empty state is an observation of one chain.
+        // Written at import (``recordCandidates(parentId:candidates:)``) and
+        // resolved by the reconciler below as the poll sees the scripts scan.
+        let candidates = RoomKmpSubAccountCandidateStore(dao: database.subAccountCandidates())
+        self.candidateStore = candidates
         // The three tables the activity read path added. `transactionStore` is what used to be
         // `EmptyTransactionStore`: the coordinator reads cached block numbers
         // from it to anchor a candidate scan, and now there are some.
@@ -377,11 +555,12 @@ final class SyncService: SyncStatusProviding {
             logger: log,
             clock: SystemClock.shared
         )
+        self.balanceCacheStore = balanceStore
 
         let coordinator = SyncCoordinator(
-            walletRegistry: registry,
+            walletRegistry: directory,
             syncProgressStore: progressStore,
-            subAccountCandidateStore: EmptySubAccountCandidateStore.shared,
+            subAccountCandidateStore: candidates,
             transactionStore: transactionStore,
             lightClient: api,
             syncPreferences: preferences,
@@ -407,24 +586,83 @@ final class SyncService: SyncStatusProviding {
             coordinator: coordinator,
             engine: engine,
             syncProgressStore: progressStore,
-            walletRegistry: registry,
+            directory: directory,
             syncPreferences: preferences,
             logger: log,
             clock: SystemClock.shared,
-            scopeContext: runtime.defaultContext
+            scopeContext: runtime.defaultContext,
+            // PENDING candidates become FOUND (the banner) or EMPTY as their
+            // scripts are scanned, at most once per 30 seconds.
+            reconciler: SubAccountReconciler(
+                candidates: candidates,
+                logger: log,
+                probe: LightClientActivityProbe(api: api, queryContext: runtime.defaultContext),
+                clock: SystemClock.shared
+            )
         )
 
-        // The read path. `InMemoryHeaderCache` rather than a fourth table: a
-        // block header never changes, so losing the map at launch costs one
-        // extra walk. `EmptySubAccountCandidateStore` for the same reason it
-        // is passed to the coordinator, this profile derives one address.
+        // The read path. Headers persist in the shared database's
+        // `header_cache` table, the one the DAO read side also uses, so a
+        // relaunch does not pay a `get_header` round trip per transaction
+        // again. The candidates are the coordinator's, so the gap-limit
+        // signature check knows the same scripts registration does.
+        let headerCache = RoomKmpHeaderCache(dao: database.headerCache(), clock: SystemClock.shared)
+        self.headerCache = headerCache
+        self.daoCells = RoomKmpDaoCellStore(dao: database.daoCells())
+        self.pendingDaoWithdraws = RoomKmpPendingDaoWithdrawStore(dao: database.pendingDaoWithdraws())
+        self.pendingDaoUnlocks = RoomKmpPendingDaoUnlockStore(dao: database.pendingDaoUnlocks())
+
+        // Background event detection and catch-up. Nothing here runs until the
+        // user turns wallet notifications on, apart from the reconciler below.
+        let chainEventStore = RoomKmpChainEventStore(dao: database.chainEvents())
+        self.eventDetector = KotlinEventDetector(
+            detector: ChainEventDetector(
+                store: chainEventStore,
+                lightClient: api,
+                daoCells: self.daoCells,
+                pendingUnlocks: self.pendingDaoUnlocks,
+                json: runtime.json,
+                logger: log,
+                clock: SystemClock.shared,
+                queryContext: runtime.defaultContext
+            ),
+            store: chainEventStore
+        )
+        let catchUp = CatchUp(
+            lightClient: api,
+            json: runtime.json,
+            logger: log,
+            clock: SystemClock.shared,
+            pollMs: 1_000,
+            queryContext: runtime.defaultContext
+        )
+        self.readyCatchUp = ReadyNodeCatchUp(catchUp: catchUp)
+        let reconciler = StartupReconciler(
+            pendingBroadcasts: broadcastStore,
+            transactions: transactionStore,
+            logger: log,
+            clock: SystemClock.shared
+        )
+        self.startupReconciler = reconciler
+        // The network the node is on, not a fresh read of the preference: they can differ (H7).
+        self.reconcileContext = ReconcileContextBox(network: network.name)
+        // The reconciler's ready gate polls slowly: it only has to know when the node has caught
+        // up, and a 1 s poll per activation would be a cost for no reason.
+        let gateCatchUp = CatchUp(
+            lightClient: api,
+            json: runtime.json,
+            logger: log,
+            clock: SystemClock.shared,
+            pollMs: 5_000,
+            queryContext: runtime.defaultContext
+        )
         let ledger = LedgerReader(
             lightClient: api,
             balanceCache: balanceStore,
             transactionStore: transactionStore,
-            headerCache: InMemoryHeaderCache(maxEntries: InMemoryHeaderCache.companion.MAX_ENTRIES),
-            walletRegistry: registry,
-            candidates: EmptySubAccountCandidateStore.shared,
+            headerCache: headerCache,
+            walletRegistry: directory,
+            candidates: candidates,
             syncPreferences: preferences,
             uiPreferences: preferences,
             json: runtime.json,
@@ -433,6 +671,14 @@ final class SyncService: SyncStatusProviding {
             historyRecovery: database.historyRecovery()
         )
         self.ledger = ledger
+        self.reconcileLauncher = StartupReconcileLauncher(
+            reconciler: reconciler,
+            transactions: transactionStore,
+            statusSource: LedgerStatusSource(ledger: ledger),
+            catchUp: gateCatchUp,
+            clock: SystemClock.shared,
+            scopeContext: runtime.defaultContext
+        )
         self.activity = ActivityFeed(
             ledger: ledger,
             transactions: transactionStore,
@@ -476,6 +722,9 @@ final class SyncService: SyncStatusProviding {
     /// activated, so a launch that sits behind the lock screen still finishes
     /// whatever the last session left in flight.
     func startWatchdog() {
+        // Also the cheap moment to finish an erase's script clear on a node
+        // that has come up since (a no-op unless one is pending).
+        Task { [weak self] in await self?.settleScriptClearIfPending() }
         guard !isWatchdogRunning else { return }
         isWatchdogRunning = true
         watchdog.start()
@@ -490,6 +739,7 @@ final class SyncService: SyncStatusProviding {
     }
 
     deinit {
+        membershipReregistration?.cancel()
         recoveryObservation?.cancel()
         observation?.cancel()
         registrationObservation?.cancel()
@@ -524,6 +774,7 @@ final class SyncService: SyncStatusProviding {
                 // The send path's `isSyncing` supplier reads this from a
                 // Kotlin thread; see `syncingFlag`.
                 self?.syncingFlag.set(next.isSyncing)
+                self?.progressEmissionCount += 1
                 // A poll tick that moved the chain is the cheapest trigger
                 // there is for a re-read: the balance can only have changed if
                 // a block the wallet is registered for was processed. A tick
@@ -532,6 +783,12 @@ final class SyncService: SyncStatusProviding {
                 if next.syncedToBlock != previous.syncedToBlock
                     || next.tipBlockNumber != previous.tipBlockNumber {
                     self?.refreshBalance()
+                }
+                // The same moved block is what the wallet event pass waits for.
+                // The runner throttles to once a minute and does nothing while
+                // wallet notifications are off.
+                if next.syncedToBlock != previous.syncedToBlock {
+                    self?.onEventTick?()
                 }
             }
         }
@@ -566,33 +823,104 @@ final class SyncService: SyncStatusProviding {
     /// M4 network switch, which has to close one network's database before
     /// opening the other's) has one call to make rather than three.
     ///
-    /// Returns once the database is closed, so a caller may reopen or delete its files. A second call is a no-op.
+    /// Idempotent: a second call returns at once, even while the first is still
+    /// waiting, so only the first call's return means the database is settled. That
+    /// call returns once the database is closed, or, when an observer (the activity
+    /// feed's scope included) would not end within the bound, left open on purpose
+    /// (see ``didCloseDatabase``).
     func shutdown() async {
         guard !isShutdown else { return }
         isShutdown = true
         verificationReady = false
         verificationTask?.cancel()
         verificationTask = nil
+        // Waits for a cache commit already inside its transaction, so the
+        // database below is never closed under one.
+        await closeChainCacheGate(GateBox(gate: chainCacheGate))
+        verificationReady = false
         stopWatchdog()
-        recoveryObservation?.cancel()
-        observation?.cancel()
-        registrationObservation?.cancel()
-        cachedBalanceObservation?.cancel()
-        activation?.cancel()
-        balanceRead?.cancel()
-        // The broadcast observer may be mid-query: wait for it to finish before the database goes away.
-        try? await activity.closeAndJoin()
+        let tasks = [recoveryObservation, observation, registrationObservation,
+                     cachedBalanceObservation, activation, membershipReregistration, balanceRead]
+        for task in tasks { task?.cancel() }
+        // The Kotlin owners of the other database observers (the activity feed's pending-broadcast
+        // flow, the reconcile launcher) are cancelled now, not after the waits, so they wind down
+        // while this waits. The activity feed's whole scope (the broadcast observer and any history
+        // walk) is joined under the same bound as the tasks: a query already running there must
+        // finish before the database goes away. The reconcile launcher's is not, see the log below.
+        reconcileLauncher.close()
+        let feedOutcome = FeedJoinOutcome()
+        let feedJoin = Task { @MainActor in
+            do {
+                if let override = self.activityCloseOverride {
+                    try await override()
+                } else {
+                    try await self.activity.closeAndJoin()
+                }
+                feedOutcome.joined = true
+            } catch {
+                self.logger.error("shutdown: the activity feed did not join: \(String(describing: error), privacy: .public)")
+            }
+        }
+        // Cancelling is not stopping: a task iterating a Kotlin flow can still be inside a Room
+        // query on the query context, and closing the database under a running query is a native
+        // crash (SIGSEGV in sqlite3VdbeExec). So wait for every task to end, together under one
+        // bound, then for the history-recovery collections themselves, within what is left of it.
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: shutdownBound)
+        let tasksEnded = await Self.waitBounded(forAll: tasks + [feedJoin], timeout: shutdownBound)
+        let remaining = clock.now.duration(to: deadline)
+        let remainingMs = max(1, Int64(remaining.components.seconds) * 1_000
+            + remaining.components.attoseconds / 1_000_000_000_000_000)
+        let idle: Bool
+        if let idleWait = observationsIdleWait {
+            idle = await idleWait(remainingMs)
+        } else {
+            nonisolated(unsafe) let reader = historyRecovery
+            idle = (try? await reader.awaitObservationsIdle(timeoutMs: remainingMs)).map { $0.boolValue } ?? false
+        }
         service.close()
+        // A query still running means closing the database could crash the process. Leaving the
+        // file open is the safe side: the process ends or the next launch reopens it.
+        guard tasksEnded, idle, feedOutcome.joined else {
+            logger.error("shutdown: observers still running after the wait (tasks ended: \(tasksEnded, privacy: .public), idle: \(idle, privacy: .public), activity joined: \(feedOutcome.joined, privacy: .public)); database left open")
+            return
+        }
         database.close()
+        didCloseDatabase = true
     }
+
+    /// How long ``shutdown()`` waits, in all, for its observers to end.
+    @ObservationIgnored var shutdownBound: Duration = .seconds(5)
+
+    /// Test seam: stands in for the history-recovery idle wait (takes the milliseconds left).
+    @ObservationIgnored var observationsIdleWait: (@Sendable (Int64) async -> Bool)?
+    /// Test seam: stands in for the activity feed's join.
+    @ObservationIgnored var activityCloseOverride: (@MainActor () async throws -> Void)?
+    /// True once ``shutdown()`` closed the database.
+    @ObservationIgnored private(set) var didCloseDatabase = false
 
     // MARK: - Activation
 
-    /// Point the sync layer at this device's wallet and get it running.
+    /// Point the sync layer at this device's wallet list and get the active
+    /// wallet running.
     ///
-    /// Idempotent per wallet: `RootView` calls it (through
+    /// Idempotent per list: `RootView` calls it (through
     /// `AppContainer.activateSync`) whenever it lands in or stays in the
-    /// wallet phase and `LaunchGate.maySync` allows it.
+    /// wallet phase and `LaunchGate.maySync` allows it, with whatever
+    /// `wallet.json` holds right then.
+    ///
+    /// - The same list again: nothing.
+    /// - The same active wallet, something else changed (a rename, another
+    ///   wallet's record): the new list goes to the sync engine and that is
+    ///   all. No re-registration, nothing cancelled.
+    /// - The same active wallet, but wallets added or removed: the list goes
+    ///   to the engine and, when the active wallet has a sync mode, the
+    ///   scripts are registered again once, so the node watches the new set.
+    /// - A different active wallet, or the first activation: the one swap
+    ///   path. The previous wallet's activation and balance read are
+    ///   cancelled and its balance cleared, the new wallet is set, and a new
+    ///   activation prepares its progress tracker, waits for the node,
+    ///   re-registers (when it has a sync mode) and starts the poll.
     ///
     /// The order is Android's. The wallet is set first so the poll loop knows
     /// whose numbers it is reporting. Registration waits for the node, because
@@ -600,30 +928,93 @@ final class SyncService: SyncStatusProviding {
     /// stored sync mode has registered before and resumes from what it already
     /// processed; one without is waiting for the user to choose, and only the
     /// poll starts.
-    /// - Parameter force: run even for the wallet already activated. Only
-    ///   ``retry()`` passes true; an ordinary appearance must not re-register.
-    func activate(wallet: WalletRecord, force: Bool = false) {
+    /// - Parameter force: run activation again even for the list already
+    ///   activated. Only ``retry()`` passes true; an ordinary appearance must
+    ///   not re-register.
+    func activate(list: WalletList, force: Bool = false) {
+        let wallet = list.active
         let address = network == .mainnet ? wallet.mainnetAddress : wallet.testnetAddress
         guard let script = AddressUtils.shared.parseAddress(address: address) else {
-            lastError = "This wallet's address could not be read."
+            lastError = String(localized: "sync.error.address_unreadable", defaultValue: "This wallet's address could not be read.", comment: "Sync error shown on Home")
             logger.error("activate: address does not decode to a lock script")
-            // Deliberately before `activeWalletId` is claimed, so the Retry on
-            // the sync card can run this again. Claiming it first would make
-            // the failure permanent for the launch. Also before the gate is
-            // closed below: the previous wallet stays active, so its verified
-            // gate and recovery state must stay as they were.
+            // Deliberately before anything is claimed, so the Retry on the
+            // sync card can run this again. Claiming it first would make the
+            // failure permanent for the launch.
             return
         }
-        if activeWalletId != wallet.id {
-            verificationScope &+= 1
-            verificationReady = false
-            verificationTask?.cancel()
-            verificationTask = nil
-            recoveryObservation?.cancel()
-            recovery = nil
+        let fingerprint = Self.fingerprint(of: list)
+        guard force || fingerprint != lastFingerprint else { return }
+
+        let wallets = list.records.map {
+            SharedWalletRecord(
+                walletId: $0.id,
+                mainnetAddress: $0.mainnetAddress,
+                testnetAddress: $0.testnetAddress,
+                lastActiveAt: $0.lastActiveAt
+            )
         }
-        guard force || activeWalletId != wallet.id else { return }
+        let active = ActiveWallet(address: address, scriptArgs: script.args)
+
+        // The shared engine takes the list first. One it refuses (a blank or
+        // duplicate id, which `WalletList` should already have kept out)
+        // changes nothing on either side: this object stays on its previous
+        // wallet and list, and claims neither the wallet nor the fingerprint,
+        // so the next good list is not mistaken for a repeat.
+        let pushed = service.setWallets(wallets: wallets, activeWallet: active, activeWalletId: wallet.id, network: network)
+        guard pushed != .refused else {
+            lastError = String(localized: "sync.error.list_unreadable", defaultValue: "This wallet list could not be read.", comment: "Sync error shown on Home")
+            logger.error("activate: the sync engine refused the wallet list")
+            return
+        }
+        lastFingerprint = fingerprint
+        let previousIds = Set(lastList?.records.map(\.id) ?? [])
+        lastList = list
+        seedEventWatches(list)
+
+        if !force, activeWalletId == wallet.id {
+            // The active wallet is unchanged: only the list moved. A wallet
+            // added or removed changes what the node must watch, though, so a
+            // changed set of ids registers the scripts again, once. A rename
+            // or another wallet's activity stamp does not.
+            if previousIds != Set(list.records.map(\.id)), mode != nil {
+                membershipReregisterRequests += 1
+                membershipReregistration?.cancel()
+                membershipReregistration = Task { [weak self] in
+                    guard let self else { return }
+                    let ready = await self.waitForNode()
+                    guard ready, !Task.isCancelled else { return }
+                    await self.reregister()
+                }
+            }
+            return
+        }
+        membershipReregistration?.cancel()
+        membershipReregistration = nil
+
+        // A retry, or a wallet swap, must not leave the previous attempt
+        // racing this one to set `lastError` and start the poll, nor a balance
+        // read for the previous wallet landing on this one.
+        let isSwap = activeWalletId != wallet.id
+        activation?.cancel()
+        if isSwap {
+            balanceRead?.cancel()
+            balanceRead = nil
+            // The new wallet's last known balance goes up in the same turn when
+            // it is already known, so a swap between two wallets with a cache
+            // never passes through the placeholder. The old wallet's figure is
+            // never kept: it is replaced by this wallet's or by nothing.
+            if let known = knownBalances[wallet.id] {
+                balance = known
+                balanceBox.set(BalanceReading(shannons: known.shannons, isCached: true))
+            } else {
+                balance = BalanceStatus()
+                balanceBox.set(BalanceReading())
+            }
+        }
+        lastError = nil
         activeWalletId = wallet.id
+        activeWallet = wallet
+        reconcileContext.set(walletId: wallet.id)
         recoveryObservation?.cancel()
         recovery = nil
         let walletId = wallet.id
@@ -635,80 +1026,166 @@ final class SyncService: SyncStatusProviding {
                 self.recovery = snapshot
             }
         }
-        activeWallet = wallet
         activeAddress = address
         activeScript = script
         // Points the feed's broadcast flow at this wallet. Safe before the node
         // is up: it is a database subscription, not a bridge call.
         activity.observeBroadcasts(walletId: wallet.id, network: network)
-        // Cached chain claims remain gated until the epoch handoff finishes.
+        // The last balance this wallet computed goes on screen now, before
+        // the node is up and before the epoch handoff: a cached reading is
+        // labelled as such, and waiting for the node left Home on the
+        // placeholder for as long as a slow network took to start it.
+        loadCachedBalance(walletId: wallet.id)
+        preloadCachedBalances(of: list)
 
-        service.setWallet(
-            wallet: ActiveWallet(address: address, scriptArgs: script.args),
-            walletId: wallet.id,
-            network: network,
-            mainnetAddress: wallet.mainnetAddress,
-            testnetAddress: wallet.testnetAddress
-        )
         mode = preferences.getSyncModeOrNull(network: network, walletId: wallet.id)
 
-        // A retry, or a wallet swap, must not leave the previous attempt
-        // racing this one to set `lastError` and start the poll.
-        activation?.cancel()
+        activationCount += 1
         activation = Task { [weak self] in
             guard let self else { return }
-            self.lastError = nil
+            do {
+                // The tracker measures from this wallet's start, not the
+                // previous one's.
+                try await self.service.prepareActiveWallet()
+            } catch {
+                self.logger.error("prepareActiveWallet failed: \(error.localizedDescription, privacy: .public)")
+            }
+            guard !Task.isCancelled else { return }
             let ready = await self.waitForNode()
             guard !Task.isCancelled else { return }
             guard ready else {
-                self.lastError = "The light client did not start."
+                self.lastError = String(localized: "sync.error.not_started", defaultValue: "The light client did not start.", comment: "Sync error shown on Home")
                 return
             }
-            self.loadCachedBalance(walletId: wallet.id)
             if self.mode != nil {
                 await self.reregister()
             }
+            guard !Task.isCancelled else { return }
+            await self.settleScriptClearIfPending()
+            guard !Task.isCancelled else { return }
             self.service.startPolling()
+            await self.launchStartupReconcile(walletId: wallet.id)
         }
+    }
+
+    /// Recovers pending transactions the last launch left in flight: read-only,
+    /// four bounded passes, the first as soon as the node has caught up. The
+    /// node is up by now (the activation waited for it), so the gate only has
+    /// to see the scripts reach the tip.
+    private func launchStartupReconcile(walletId: String) async {
+        do {
+            try await reconcileLauncher.launch(
+                walletId: walletId,
+                networkName: network.name,
+                context: reconcileContext
+            )
+        } catch is CancellationError {
+            return
+        } catch {
+            logger.error("startup reconcile did not start: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Makes sure every listed wallet has a watch row, and retires the rows of
+    /// wallets that are gone. Does nothing, not even a read, while wallet
+    /// notifications are off. Seeding never gives a row a baseline: that waits
+    /// for a fresh tip in the first detector pass.
+    private func seedEventWatches(_ list: WalletList) {
+        guard preferences.isEventNotificationsEnabled() else { return }
+        let detector = eventDetector
+        let network = network
+        eventSeeding = Task { @MainActor in
+            await WatchSeeding.apply(list: list, network: network, to: detector)
+        }
+    }
+
+    /// Retires `walletId`'s watch rows on both networks, so it never notifies
+    /// again. Called by a removal right after the record is gone and before
+    /// anything waits on the re-registration: a pass that runs in between would
+    /// otherwise still see the removed wallet. This network's database is open;
+    /// the other's is opened, written and closed (the `purgeWallet` pattern). A
+    /// database file that is not there has nothing to retire.
+    func retireEventWatch(_ walletId: String) async {
+        await eventDetector.retire(walletId: walletId)
+        let other: NetworkType = network == .mainnet ? .testnet : .mainnet
+        let path = Self.databasePath(network: other, in: databaseDirectory)
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        let otherDatabase = createIosPocketNodeCoreDatabase(path: path, queryContext: SharedRuntime.shared.defaultContext)
+        do {
+            try await RoomKmpChainEventStore(dao: otherDatabase.chainEvents())
+                .retire(walletId: walletId, nowMs: Int64((Date().timeIntervalSince1970 * 1000).rounded()))
+        } catch {
+            logger.error("retire: the other network's watch row could not be retired: \(error.localizedDescription, privacy: .public)")
+        }
+        otherDatabase.close()
+    }
+
+    /// What decides whether a list is new to ``activate(list:force:)``: the
+    /// active id, and for every record the fields the sync engine reads.
+    static func fingerprint(of list: WalletList) -> String {
+        list.activeWalletId + "|" + list.records
+            .map { "\($0.id),\($0.mainnetAddress),\($0.testnetAddress),\($0.lastActiveAt)" }
+            .joined(separator: ";")
     }
 
     /// Apply a sync mode the user picked. The first registration for a wallet
     /// that has never had one, and a fresh start for one that has.
     func choose(mode: SyncMode, customBlockHeight: Int64?) async -> Bool {
         lastError = nil
+        // The wallet this choice is for. A switch while it is in flight must
+        // not have the old wallet's answer land as the new one's mode.
+        let walletId = activeWalletId
+        guard let walletId else { return false }
         // The sheet can be confirmed seconds after launch, before the node has
         // finished coming up. `setScripts` on a node that is not running is
         // refused, and reporting that as "the light client refused" would send
         // the user looking for a problem with their choice.
         guard await waitForNode() else {
-            lastError = "The light client has not started yet."
+            lastError = String(localized: "sync.error.not_started_yet", defaultValue: "The light client has not started yet.", comment: "Sync error shown on Home")
             return false
         }
+        // A switch while the node came up: the choice was for the previous
+        // wallet and must not be registered for this one. The shared engine
+        // checks again under its lock, since a switch can still land later.
+        guard activeWalletId == walletId else { return false }
         let height = customBlockHeight.map { KotlinLong(longLong: $0) }
         do {
             let accepted = try await service.registerWallet(
                 mode: mode,
                 customBlockHeight: height,
+                expectedWalletId: walletId,
                 nodeReady: nodeReadySnapshot()
             )
             guard accepted.boolValue else {
-                lastError = "The light client refused to start syncing. Try again in a moment."
+                // Refused because the wallet changed: not the light client's
+                // doing, and nothing for the new wallet's card to say.
+                guard activeWalletId == walletId else { return false }
+                lastError = String(localized: "sync.error.refused", defaultValue: "The light client refused to start syncing. Try again in a moment.", comment: "Sync error shown on Home")
                 return false
             }
-            self.mode = mode
+            guard adoptChosenMode(mode, chosenFor: walletId) else { return false }
             service.startPolling()
             return true
         } catch {
-            lastError = error.localizedDescription
+            lastError = Self.syncFailure(error)
             logger.error("registerWallet failed: \(error.localizedDescription, privacy: .public)")
             return false
         }
     }
 
-    /// Re-run activation for the wallet already on this object.
+    /// Takes `mode` as the active wallet's only if the active wallet is still
+    /// the one it was chosen for. A switch while the registration was in
+    /// flight leaves the new wallet's own mode in place.
+    func adoptChosenMode(_ mode: SyncMode, chosenFor walletId: String?) -> Bool {
+        guard activeWalletId == walletId else { return false }
+        self.mode = mode
+        return true
+    }
+
+    /// Re-run activation for the list already on this object.
     func retry() {
-        guard let activeWallet else { return }
-        activate(wallet: activeWallet, force: true)
+        guard let lastList else { return }
+        activate(list: lastList, force: true)
     }
 
     // MARK: - Balance
@@ -735,8 +1212,12 @@ final class SyncService: SyncStatusProviding {
         let feed = activity
         let script = activeScript
         let net = network
+        balanceReadToken &+= 1
+        let token = balanceReadToken
         balanceRead = Task { @MainActor [weak self] in
-            defer { self?.balanceRead = nil }
+            defer {
+                if self?.balanceReadToken == token { self?.balanceRead = nil }
+            }
             do {
                 let response = try await feed.refreshBalance(
                     address: address,
@@ -745,6 +1226,8 @@ final class SyncService: SyncStatusProviding {
                     walletId: walletId
                 )
                 guard !Task.isCancelled else { return }
+                // A read for a wallet that is no longer active is dropped.
+                guard self?.activeWalletId == walletId else { return }
                 self?.publish(response, isCached: false)
             } catch {
                 self?.logger.error(
@@ -754,20 +1237,62 @@ final class SyncService: SyncStatusProviding {
         }
     }
 
+    func refreshBalanceAndWait() async {
+        refreshBalance()
+        await balanceRead?.value
+    }
+
     /// The last balance written to the cache, published without touching the
     /// node. What Home draws between launch and the first live read.
     ///
-    /// It only publishes through the `cachedBalance` flow observed in
-    /// ``observe()``, so a live read that has already landed is not overwritten
-    /// by an older cached one: the flow's mirror checks for that.
-    private func loadCachedBalance(walletId: String) {
-        let feed = activity
+    /// A live read that has already landed is not overwritten by an older
+    /// cached one, and a read that was out when the handoff discarded the
+    /// cache (``cacheEpoch``) is dropped.
+    func loadCachedBalance(walletId: String) {
+        let box = CacheBox(store: balanceCacheStore)
         let net = network
-        Task { _ = try? await feed.primeCachedBalance(walletId: walletId, network: net) }
+        let epoch = cacheEpoch
+        Task { @MainActor [weak self] in
+            let read = await readCachedBalance(box, network: net.name, walletId: walletId).response
+            await self?.cacheLoadHold?()
+            guard let cached = read else { return }
+            guard let self, self.activeWalletId == walletId else { return }
+            // The handoff threw this cache away while the read was out.
+            guard self.cacheEpoch == epoch else { return }
+            // A live read that has already landed wins, as in the flow mirror.
+            guard !self.balance.hasValue || self.balance.isCached else { return }
+            self.publish(cached, isCached: true)
+        }
     }
 
-    private func publish(_ response: BalanceResponse, isCached: Bool) {
-        guard verificationReady else { return }
+    /// Reads every listed wallet's cached balance into ``knownBalances``, so a
+    /// later swap to one of them needs no read.
+    private func preloadCachedBalances(of list: WalletList) {
+        let box = CacheBox(store: balanceCacheStore)
+        let net = network
+        let epoch = cacheEpoch
+        for record in list.records where knownBalances[record.id] == nil {
+            let id = record.id
+            let address = net == .mainnet ? record.mainnetAddress : record.testnetAddress
+            Task { @MainActor [weak self] in
+                guard let cached = await readCachedBalance(box, network: net.name, walletId: id).response else { return }
+                guard let self, self.cacheEpoch == epoch, cached.address == address,
+                      self.knownBalances[id] == nil else { return }
+                self.knownBalances[id] = BalanceStatus(shannons: cached.capacityAsLong(), isCached: true, hasValue: true)
+            }
+        }
+    }
+
+    /// Internal rather than private so the tests can hand it a late reading.
+    func publish(_ response: BalanceResponse, isCached: Bool) {
+        // A live reading is a chain claim and waits for the epoch handoff. A
+        // cached one is shown as "last known" and is dropped by the handoff
+        // if it finds the cache belongs to another chain.
+        guard isCached || verificationReady else { return }
+        // Live and cached readings both come through here, and the cached
+        // flow carries no wallet id, so the address is the check: a reading
+        // for the wallet that was active before a switch is not this one's.
+        guard response.address == activeAddress else { return }
         balance = BalanceStatus(
             shannons: response.capacityAsLong(),
             isCached: isCached,
@@ -776,13 +1301,22 @@ final class SyncService: SyncStatusProviding {
         // The send status poller reads this from a Kotlin thread; see
         // `balanceBox`.
         balanceBox.set(BalanceReading(shannons: balance.shannons, isCached: isCached))
+        if let id = activeWalletId {
+            knownBalances[id] = BalanceStatus(shannons: balance.shannons, isCached: true, hasValue: true)
+        }
     }
 
     private func reregister() async {
         do {
             try await service.reregisterFromSavedProgress(nodeReady: nodeReadySnapshot())
+            // And if the set that landed was not the active wallet's (a switch
+            // superseded it), register the active one once more.
+            try await service.ensureActiveRegistered(nodeReady: nodeReadySnapshot())
         } catch {
-            lastError = error.localizedDescription
+            // A swap cancels the previous activation; its cancellation is not
+            // an error for the wallet that replaced it.
+            if error is CancellationError || Task.isCancelled { return }
+            lastError = Self.syncFailure(error)
             logger.error("re-registration failed: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -839,6 +1373,41 @@ final class SyncService: SyncStatusProviding {
 
     static let nodeWaitSeconds = 30
 
+    // MARK: - Address book
+
+    /// The shared address book repository, over this network's database file.
+    /// The network is fixed for the process (a switch relaunches it), so the
+    /// book a screen reads is always the active network's. `activeWalletId` is
+    /// read on every call, never captured.
+    func makeContactRepository(activeWalletId: @escaping () -> String?) -> ContactRepository {
+        ContactRepository(
+            store: RoomKmpContactStore(dao: database.contacts()),
+            activeWalletId: activeWalletId,
+            logger: NSLogLogger(),
+            clock: SystemClock.shared,
+            newId: ContactWiring.newId
+        )
+    }
+
+    #if DEBUG
+    /// Deletes every contact of every wallet. For the UI tests' launch reset
+    /// only: contacts outlive a wallet reset and are scoped to the wallet that
+    /// added them, so no wallet's own view of the book can empty it.
+    func removeAllContactsForTesting() async {
+        // The DAO is Kotlin and not Sendable; it is used here once, for one call.
+        let box = UncheckedContactDao(dao: database.contacts())
+        await Self.deleteAllContacts(box)
+    }
+
+    private struct UncheckedContactDao: @unchecked Sendable {
+        let dao: any ContactRoomDao
+    }
+
+    private nonisolated static func deleteAllContacts(_ box: UncheckedContactDao) async {
+        try? await box.dao.deleteAllForTesting()
+    }
+    #endif
+
     // MARK: - Storage
 
     /// `Application Support/PocketNode/<network>/pocket_node.db`, in the same
@@ -855,8 +1424,13 @@ final class SyncService: SyncStatusProviding {
     /// loud outcome; what this adds is a line naming the directory, and
     /// `LightClientService` reports the same failure to the user. `static`
     /// because it runs before the instance exists, hence its own logger.
-    private static func databasePath(network: NetworkType) -> String {
+    static func databasePath(network: NetworkType, in base: URL? = nil) -> String {
         let name = network.name.lowercased()
+        if let base {
+            let folder = base.appendingPathComponent(name, isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder.appendingPathComponent("pocket_node.db").path
+        }
         let directory: URL
         do {
             directory = try AppDirectories.dataDirectory(network: name)
@@ -870,6 +1444,426 @@ final class SyncService: SyncStatusProviding {
             directory = AppDirectories.url().appendingPathComponent(name, isDirectory: true)
         }
         return directory.appendingPathComponent("pocket_node.db").path
+    }
+}
+
+// MARK: - Forgot PIN
+
+extension SyncService: LocalWalletDataErasing {
+    /// Stops everything that could still read or write about the wallets:
+    /// the watchdog, the activation and the balance read; forgets the active
+    /// wallet, the last list and the balance; then has the shared service
+    /// drop its slot, its directory and the light client's registered
+    /// scripts. The next ``activate(list:force:)`` is a first activation.
+    func quiesceForErase() async {
+        // Recorded first, for both networks: the light client keeps its
+        // registered scripts in its own store, which the erase keeps. This
+        // network's flag goes as soon as the empty set lands; the other
+        // network's on its node's next ready (`settleScriptClearIfPending`).
+        preferences.setScriptClearPending(true, network: .mainnet)
+        preferences.setScriptClearPending(true, network: .testnet)
+        stopWatchdog()
+        activation?.cancel()
+        activation = nil
+        membershipReregistration?.cancel()
+        membershipReregistration = nil
+        balanceRead?.cancel()
+        balanceRead = nil
+        balanceReadToken += 1
+        activeWalletId = nil
+        reconcileContext.set(walletId: nil)
+        activeAddress = nil
+        activeScript = nil
+        lastList = nil
+        lastFingerprint = nil
+        lastError = nil
+        mode = nil
+        isRegistered = false
+        balance = BalanceStatus()
+        balanceBox.set(BalanceReading())
+        cacheEpoch += 1
+        knownBalances.removeAll()
+        // The erase empties the cache the handoff verified: nothing cached may
+        // be read as verified again until a fresh handoff runs.
+        await resetVerification()
+        do {
+            let landed = try await service.clearWallets(nodeReady: nodeReadySnapshot())
+            if landed.boolValue { preferences.setScriptClearPending(false, network: network) }
+        } catch {
+            logger.error("erase: clearing the sync wallets failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Closes the verified-cache handoff without shutting anything down: the
+    /// next ``waitForNode()`` runs the epoch check and cleanup again.
+    private func resetVerification() async {
+        verificationTask?.cancel()
+        verificationTask = nil
+        verificationReady = false
+        await closeChainCacheGate(GateBox(gate: chainCacheGate))
+        // A read while the close waited may have started a handoff that the
+        // close then emptied: the flag follows the gate, never the other way.
+        verificationReady = chainCacheGate.isReady(network: network.name)
+    }
+
+    /// Finishes an erase's script clear on this network once its node is
+    /// running: a wallet's registration replaces the set, or, with nothing
+    /// to register, an empty set is sent. The flag goes only on a clean
+    /// answer (``ScriptClearOutcome/cleared``).
+    func settleScriptClearIfPending() async {
+        guard preferences.isScriptClearPending(network: network), isNodeRunning else { return }
+        do {
+            let outcome = try await service.settleScriptClear(nodeReady: nodeReadySnapshot())
+            if outcome == .cleared { preferences.setScriptClearPending(false, network: network) }
+        } catch {
+            logger.error("erase: the pending script clear failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Deletes the wallets' rows from this network's database, then from the
+    /// other network's, which is never open in this process (a network switch
+    /// restarts it), so it is opened, erased the same way and closed.
+    /// Contacts are kept in both. A database that is not there is not
+    /// created; one that cannot be opened is left as it is (never deleted),
+    /// and its network's script clear stays pending. Best effort, logged.
+    func eraseLocalData() async {
+        await resetVerification()
+        do {
+            try await LocalWalletDataEraser(database: database).eraseAll()
+        } catch {
+            logger.error("erase: the local wallet data could not be deleted: \(error.localizedDescription, privacy: .public)")
+        }
+        // The verified generation described the rows just deleted. Forgetting
+        // it makes the next handoff run its cleanup again, on both networks.
+        for net in [NetworkType.mainnet, NetworkType.testnet] {
+            if let directory = try? AppDirectories.dataDirectory(network: net.name.lowercased()) {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent("verified-chain-generation"))
+            }
+        }
+        let other: NetworkType = network == .mainnet ? .testnet : .mainnet
+        let path = Self.databasePath(network: other, in: databaseDirectory)
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        let otherDatabase = createIosPocketNodeCoreDatabase(path: path, queryContext: SharedRuntime.shared.defaultContext)
+        do {
+            try await LocalWalletDataEraser(database: otherDatabase).eraseAll()
+        } catch {
+            preferences.setScriptClearPending(true, network: other)
+            logger.error("erase: the other network's wallet data could not be deleted: \(error.localizedDescription, privacy: .public)")
+        }
+        otherDatabase.close()
+    }
+}
+
+// MARK: - Removing a wallet
+
+/// Resumes a continuation exactly once, from either of two racing tasks.
+/// Main-actor only, so there is no lock.
+@MainActor
+private final class ResumeOnce {
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var tasks: [Task<Void, Never>] = []
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+
+    /// The two racing tasks, so the loser can be cancelled.
+    func track(_ tasks: [Task<Void, Never>]) { self.tasks = tasks }
+
+    func resume(_ finished: Bool) {
+        continuation?.resume(returning: finished)
+        continuation = nil
+        for task in tasks { task.cancel() }
+        tasks = []
+    }
+}
+
+extension SyncService {
+    /// The wallet set changed under an unchanged active wallet (one removed,
+    /// or one added): pushes the list to the sync engine and WAITS for the
+    /// re-registration it asks for, so the node no longer watches a removed
+    /// wallet's script by the time this returns. A removal purges the
+    /// wallet's rows only after this: a registration still running could
+    /// otherwise write rows back after the purge.
+    ///
+    /// A list the engine already has, or an active wallet with no sync mode
+    /// (nothing registered), returns at once.
+    ///
+    /// Never starts sync: with no active wallet yet (sync was not activated
+    /// this launch, so nothing is registered) it does nothing and returns
+    /// true. The caller decides whether sync may run (`LaunchGate.maySync`).
+    ///
+    /// - Returns: true when the registration finished (or there was none),
+    ///   false when `timeout` ran out first; the registration carries on.
+    @discardableResult
+    func applyMembershipChange(_ list: WalletList, timeout: Duration = .seconds(30)) async -> Bool {
+        guard activeWalletId != nil else { return true }
+        activate(list: list)
+        return await Self.waitBounded(for: membershipReregistration, timeout: timeout)
+    }
+
+    /// Waits for the activation a wallet swap started, at most `timeout`:
+    /// the swap's registration and poll start. Returns true at once when none
+    /// is running. A timeout (false) is not an error; the activation carries
+    /// on.
+    @discardableResult
+    func awaitActivation(timeout: Duration = .seconds(30)) async -> Bool {
+        await Self.waitBounded(for: activation, timeout: timeout)
+    }
+
+    /// Whether the sync layer is off `removedId` and so will not write its
+    /// rows again: the activation wait finished, and the wallet it is on is
+    /// another one. Sync has no deactivate, so a reroute that never started
+    /// it for the new wallet (it may not run) leaves it on the removed one.
+    func hasMovedOff(_ removedId: String, activationFinished: Bool) -> Bool {
+        activationFinished && activeWalletId != removedId
+    }
+
+    /// True when every task finished within one `timeout` for all of them
+    /// (tasks that are nil count as finished).
+    static func waitBounded(forAll tasks: [Task<Void, Never>?], timeout: Duration) async -> Bool {
+        let present = tasks.compactMap { $0 }
+        guard !present.isEmpty else { return true }
+        let all = Task { @MainActor in
+            for task in present { await task.value }
+        }
+        let ended = await waitBounded(for: all, timeout: timeout)
+        if !ended { all.cancel() }
+        return ended
+    }
+
+    /// True when `task` finished within `timeout` (or there was none).
+    private static func waitBounded(for task: Task<Void, Never>?, timeout: Duration) async -> Bool {
+        guard let task else { return true }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let once = ResumeOnce(continuation)
+            let waiter = Task { @MainActor in
+                await task.value
+                once.resume(true)
+            }
+            let sleeper = Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                once.resume(false)
+            }
+            // The loser is cancelled once the race is decided (the waiter only
+            // ends when the awaited task does; the sleeper ends at once).
+            once.track([waiter, sleeper])
+        }
+    }
+
+    /// Starts `childId`'s `sync_progress` on the open network for an account
+    /// found by discovery, at the LOWER of its parent's saved height and where
+    /// the account's own script scan got to (the light client's live cursor
+    /// for the candidate script, else the block it was registered from).
+    /// Copying the parent's height outright would skip the blocks between the
+    /// two: a candidate is found on its first matching transaction while its
+    /// scan can still be far behind the parent's. See ``DiscoveredProgress``.
+    ///
+    /// Nothing is copied when the parent has no row, or when neither the
+    /// cursor nor the registration start is known: the account then registers
+    /// from its copied mode's start. A manually added account does not use
+    /// this. Best effort, logged; the other network's row is not copied (its
+    /// database is not open in this process).
+    func copyProgress(from parentId: String, to childId: String, accountIndex: Int) async {
+        do {
+            let rows = try await progressStore.rowsFor(network: network.name)
+            guard let row = rows.first(where: { $0.walletId == parentId }) else { return }
+            let slot = try await candidateStore.slotsOf(parentId: parentId).first { Int($0.accountIndex) == accountIndex }
+            var cursor: KotlinLong?
+            if let slot {
+                cursor = try? await service.scriptCursor(scriptArgs: slot.scriptArgs)
+            }
+            guard let start = DiscoveredProgress.shared.childStart(
+                parentSaved: KotlinLong(longLong: row.localSavedBlockNumber),
+                cursor: cursor,
+                registeredFromBlock: slot?.registeredFromBlock ?? 0
+            )?.int64Value else { return }
+            try await progressStore.saveRow(record: SyncProgressRecord(
+                walletId: childId,
+                network: row.network,
+                lightStartBlockNumber: min(row.lightStartBlockNumber, start),
+                localSavedBlockNumber: start,
+                updatedAt: Int64((Date().timeIntervalSince1970 * 1000).rounded())
+            ))
+        } catch {
+            logger.error("sub-account: the account's progress could not be copied: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func scanNotNeededKey(_ walletId: String) -> String { "pocketnode.discovery.noScan.\(walletId)" }
+
+    /// Remembers that a created wallet needs no "Scan for accounts".
+    func markScanNotNeeded(_ walletId: String) {
+        UserDefaults.standard.set(true, forKey: Self.scanNotNeededKey(walletId))
+    }
+
+    /// Whether ``markScanNotNeeded(_:)`` was called for `walletId`.
+    func isScanNotNeeded(_ walletId: String) -> Bool {
+        UserDefaults.standard.bool(forKey: Self.scanNotNeededKey(walletId))
+    }
+
+    /// Deletes one removed wallet's rows from this network's database and
+    /// from the other network's (never open in this process, so it is
+    /// opened, erased and closed). `header_cache` and contacts are kept.
+    ///
+    /// - Returns: the networks (`"mainnet"`, `"testnet"`) now clean. The
+    ///   other network's database not being there counts as clean (it is
+    ///   not created for this); one that cannot be opened or erased is left
+    ///   as it is and not reported, so the caller tries again later.
+    func purgeWallet(_ walletId: String) async -> Set<String> {
+        // The remembered "last known" figure goes with the rows: if this id
+        // ever returns to the list, the deleted wallet's number must not be
+        // shown for it. Dropped again after the erase, because a preload that
+        // read the row before it was deleted can land while the erase runs.
+        knownBalances[walletId] = nil
+        defer { knownBalances[walletId] = nil }
+        var clean: Set<String> = []
+        do {
+            try await LocalWalletDataEraser(database: database).eraseWallet(walletId: walletId)
+            clean.insert(network.name.lowercased())
+        } catch {
+            logger.error("purge: the wallet's rows could not be deleted: \(error.localizedDescription, privacy: .public)")
+        }
+        let other: NetworkType = network == .mainnet ? .testnet : .mainnet
+        let path = Self.databasePath(network: other, in: databaseDirectory)
+        guard FileManager.default.fileExists(atPath: path) else {
+            clean.insert(other.name.lowercased())
+            return clean
+        }
+        let otherDatabase = createIosPocketNodeCoreDatabase(path: path, queryContext: SharedRuntime.shared.defaultContext)
+        do {
+            try await LocalWalletDataEraser(database: otherDatabase).eraseWallet(walletId: walletId)
+            clean.insert(other.name.lowercased())
+        } catch {
+            logger.error("purge: the other network's rows could not be deleted: \(error.localizedDescription, privacy: .public)")
+        }
+        otherDatabase.close()
+        return clean
+    }
+}
+
+// MARK: - Sub-account discovery
+
+extension SyncService {
+    /// Records `parentId`'s discovery candidates (state pending) in the open
+    /// network's database and in the other network's, so either network finds
+    /// the accounts once its wallet has synced. Insert-ignore: a repeat never
+    /// resets a found or restored slot. Best effort and logged: a failure on
+    /// either database leaves that network to "Scan for accounts".
+    ///
+    /// Account-axis slots only. Nothing here, or anywhere on iOS, writes
+    /// chain-axis (gap-limit) slots, which keeps the registered candidate
+    /// scripts at five per parent.
+    func recordCandidates(parentId: String, candidates: [DiscoveryCandidate]) async {
+        guard !candidates.isEmpty else { return }
+        let pending = SubAccountCandidateRecord.companion.STATE_PENDING
+        let records = candidates.map {
+            SubAccountCandidateRecord(
+                parentWalletId: parentId,
+                derivationPath: $0.derivationPath,
+                accountIndex: Int32($0.accountIndex),
+                scriptArgs: $0.scriptArgs,
+                state: pending,
+                registeredFromBlock: 0
+            )
+        }
+        let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        await onBothCandidateStores(creatingTheOther: true, doing: "record") { store in
+            try await store.recordSlots(candidates: records, createdAt: now)
+        }
+    }
+
+    /// Marks `parentId`'s candidate at `accountIndex` restored on both
+    /// networks (the account is a wallet now). Best effort.
+    func markCandidateRestored(parentId: String, accountIndex: Int) async {
+        await setCandidateState(
+            parentId: parentId, accountIndex: accountIndex,
+            state: SubAccountCandidateRecord.companion.STATE_RESTORED, doing: "mark restored"
+        )
+    }
+
+    /// Puts `parentId`'s candidate at `accountIndex` back to pending on both
+    /// networks, for a removed account that discovery can find again. Best
+    /// effort.
+    func resetCandidate(parentId: String, accountIndex: Int) async {
+        await setCandidateState(
+            parentId: parentId, accountIndex: accountIndex,
+            state: SubAccountCandidateRecord.companion.STATE_PENDING, doing: "reset"
+        )
+    }
+
+    /// Every candidate found to have activity on the open network. Only the
+    /// open network: the other one's database is not read, so its stale state
+    /// can never leave a banner here.
+    func foundCandidates() async -> [FoundCandidate] {
+        do {
+            return try await candidateStore.slotsIn(state: SubAccountCandidateRecord.companion.STATE_FOUND)
+                .map { FoundCandidate(parentId: $0.parentWalletId, accountIndex: Int($0.accountIndex)) }
+        } catch {
+            logger.error("discovery: found candidates unreadable: \(error.localizedDescription, privacy: .public)")
+            return []
+        }
+    }
+
+    #if DEBUG
+    /// `POCKETNODE_UITEST_FOUND_CANDIDATES=1,2` makes the pending slots at
+    /// those account indices FOUND on the open network, standing in for the
+    /// light client scanning real history, which an offline UI test has not
+    /// got. Debug-only, and a no-op on every other launch.
+    func promoteCandidatesForTestingIfRequested() async {
+        guard let raw = ProcessInfo.processInfo.environment["POCKETNODE_UITEST_FOUND_CANDIDATES"] else { return }
+        let indices = Set(raw.split(separator: ",").compactMap { Int($0) })
+        let pending = SubAccountCandidateRecord.companion.STATE_PENDING
+        let foundState = SubAccountCandidateRecord.companion.STATE_FOUND
+        guard let slots = try? await candidateStore.slotsIn(state: pending) else { return }
+        for slot in slots where indices.contains(Int(slot.accountIndex)) {
+            try? await candidateStore.moveSlot(parentId: slot.parentWalletId, derivationPath: slot.derivationPath, state: foundState)
+        }
+    }
+    #endif
+
+    /// Whether any candidate is recorded for `parentId` on the open network.
+    /// True when the read fails, so a broken read never offers a scan.
+    func hasCandidates(parentId: String) async -> Bool {
+        do {
+            return !(try await candidateStore.slotsOf(parentId: parentId)).isEmpty
+        } catch {
+            logger.error("discovery: candidates unreadable: \(error.localizedDescription, privacy: .public)")
+            return true
+        }
+    }
+
+    private func setCandidateState(parentId: String, accountIndex: Int, state: String, doing label: String) async {
+        let path = "m/44'/309'/\(accountIndex)'/0/0"
+        await onBothCandidateStores(creatingTheOther: false, doing: label) { store in
+            try await store.moveSlot(parentId: parentId, derivationPath: path, state: state)
+        }
+    }
+
+    /// Runs `body` against the open network's candidate store and the other
+    /// network's (never open in this process, so it is opened, used and
+    /// closed, as ``purgeWallet(_:)`` does). A database that cannot be
+    /// reached is logged and skipped, never thrown. The other network's file
+    /// is created only when `creatingTheOther` says a write needs it.
+    private func onBothCandidateStores(
+        creatingTheOther: Bool,
+        doing label: String,
+        _ body: (RoomKmpSubAccountCandidateStore) async throws -> Void
+    ) async {
+        do {
+            try await body(candidateStore)
+        } catch {
+            logger.error("discovery: \(label, privacy: .public) failed on this network: \(error.localizedDescription, privacy: .public)")
+        }
+        let other: NetworkType = network == .mainnet ? .testnet : .mainnet
+        let path = Self.databasePath(network: other, in: databaseDirectory)
+        guard creatingTheOther || FileManager.default.fileExists(atPath: path) else { return }
+        let otherDatabase = createIosPocketNodeCoreDatabase(path: path, queryContext: SharedRuntime.shared.defaultContext)
+        do {
+            try await body(RoomKmpSubAccountCandidateStore(dao: otherDatabase.subAccountCandidates()))
+        } catch {
+            logger.error("discovery: \(label, privacy: .public) failed on the other network: \(error.localizedDescription, privacy: .public)")
+        }
+        otherDatabase.close()
     }
 }
 
@@ -944,4 +1938,42 @@ extension SyncService: RestoreHintSources {
             return []
         }
     }
+}
+
+/// The Kotlin gate crosses from the main actor to the suspend `close()`, which
+/// runs off it. The gate keeps its state in one immutable snapshot and a mutex,
+/// so it is safe to hand over; this box says so to the compiler, as
+/// `SharedSendable.swift` does for the other shared objects.
+/// The balance cache and a read out of it, for the same reason as ``GateBox``:
+/// the read runs off the main actor and its answer comes back to it.
+private struct CacheBox: @unchecked Sendable {
+    let store: RoomKmpBalanceCache
+}
+
+private struct CachedReading: @unchecked Sendable {
+    let response: BalanceResponse?
+}
+
+private func readCachedBalance(_ box: CacheBox, network: String, walletId: String) async -> CachedReading {
+    CachedReading(response: try? await box.store.getCachedBalance(network: network, walletId: walletId))
+}
+
+private struct GateBox: @unchecked Sendable {
+    let gate: RoomKmpChainCacheGate
+}
+
+/// Marks the network verified under the gate's lock. False when a close was
+/// requested after the handoff's token was read.
+private func markGateVerified(_ box: GateBox, network: String, token: Int64) async -> Bool {
+    (try? await box.gate.markVerified(network: network, token: token))?.boolValue ?? false
+}
+
+/// Waits for a cache commit already inside its transaction, then closes the gate.
+private func closeChainCacheGate(_ box: GateBox) async {
+    try? await box.gate.close()
+}
+
+/// Whether the activity feed's join finished without error; written by the join task, read once it ended.
+private final class FeedJoinOutcome: @unchecked Sendable {
+    var joined = false
 }

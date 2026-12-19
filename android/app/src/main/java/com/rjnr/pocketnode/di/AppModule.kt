@@ -27,6 +27,7 @@ import com.rjnr.pocketnode.data.database.MIGRATION_15_16
 import com.rjnr.pocketnode.data.database.MIGRATION_16_17
 import com.rjnr.pocketnode.data.database.MIGRATION_17_18
 import com.rjnr.pocketnode.data.database.MIGRATION_20_21
+import com.rjnr.pocketnode.data.database.MIGRATION_21_22
 import com.rjnr.pocketnode.data.database.MIGRATION_19_20
 import com.rjnr.pocketnode.data.database.MIGRATION_18_19
 import com.rjnr.pocketnode.data.database.dao.BalanceCacheDao
@@ -166,7 +167,7 @@ object AppModule {
     fun provideAppDatabase(@ApplicationContext context: Context): AppDatabase =
         Room.databaseBuilder(context, AppDatabase::class.java, "pocket_node.db")
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22)
             .build()
 
     @Provides
@@ -193,6 +194,9 @@ object AppModule {
 
     @Provides
     fun provideWalletDao(db: AppDatabase): WalletDao = db.walletDao()
+
+    @Provides
+    fun provideEventDao(db: AppDatabase): com.rjnr.pocketnode.data.database.dao.EventDao = db.eventDao()
 
     @Provides
     fun provideSubAccountCandidateDao(db: AppDatabase): com.rjnr.pocketnode.data.database.dao.SubAccountCandidateDao =
@@ -258,19 +262,6 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideDaoSyncManager(
-        headerCacheDao: HeaderCacheDao,
-        daoCellDao: DaoCellDao,
-        pendingDaoWithdrawDao: com.rjnr.pocketnode.data.database.dao.PendingDaoWithdrawDao,
-        pendingDaoUnlockDao: com.rjnr.pocketnode.data.database.dao.PendingDaoUnlockDao,
-        logger: Logger,
-        verificationCacheGate: com.rjnr.pocketnode.data.gateway.VerificationCacheGate,
-    ): DaoSyncManager = DaoSyncManager(
-        headerCacheDao, daoCellDao, pendingDaoWithdrawDao, pendingDaoUnlockDao, logger, verificationCacheGate,
-    )
-
-    @Provides
-    @Singleton
     fun provideTipSource(impl: GatewayRepository): TipSource = impl
 
     @Provides
@@ -282,24 +273,6 @@ object AppModule {
     @Provides
     @Singleton
     fun provideLifecycleProvider(impl: ProcessLifecycleProvider): LifecycleProvider = impl
-
-    @Provides
-    @Singleton
-    fun provideDaoGateway(
-        appDatabase: AppDatabase,
-        daoSyncManager: DaoSyncManager,
-        daoDepositReader: com.rjnr.pocketnode.data.gateway.DaoDepositReader,
-        daoHeaderResolver: com.rjnr.pocketnode.data.gateway.DaoHeaderResolver,
-        lightClient: com.rjnr.pocketnode.data.gateway.LightClientReadOnly,
-        transactionBuilder: TransactionBuilder,
-        sendPipeline: com.rjnr.pocketnode.data.send.SendPipeline,
-        logger: Logger,
-        verificationCacheGate: com.rjnr.pocketnode.data.gateway.VerificationCacheGate,
-        recovery: com.rjnr.pocketnode.data.gateway.DaoRecoveryCoordinator,
-    ): com.rjnr.pocketnode.data.gateway.DaoGateway = com.rjnr.pocketnode.data.gateway.DaoGateway(
-        appDatabase, daoSyncManager, daoDepositReader, daoHeaderResolver,
-        lightClient, transactionBuilder, sendPipeline, logger, verificationCacheGate, recovery,
-    )
 
     @Provides
     @Singleton
@@ -341,11 +314,12 @@ object AppModule {
         nodeLifecycle: com.rjnr.pocketnode.data.gateway.NodeLifecycle,
         syncEngine: com.rjnr.pocketnode.data.sync.SyncEngine,
         startupReconciler: com.rjnr.pocketnode.data.gateway.StartupReconciler,
+        eventPassRunner: com.rjnr.pocketnode.data.events.EventPassRunner,
         logger: Logger,
         // The Hilt singleton that VerificationCacheGate and WalletRepository invalidate.
         recoveryLifetime: com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime,
         upgradeRescan: com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor,
-    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncProgressDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, logger, recoveryLifetime, upgradeRescan)
+    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncProgressDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, eventPassRunner, logger, recoveryLifetime, upgradeRescan)
 
     /**
      * Production activity probe for sub-account discovery (#82 phase 2):

@@ -45,27 +45,29 @@ class SettingsNavigationTest {
                 onVersionTap = { calls += "version" }, onScanOtherAddresses = { calls += "scan" },
                 onExportRestoreHint = { calls += "hint" })
         }
-        click("Wallet protection"); click("Wallets"); click("settings_address_book")
-        click("Sync & network")
-        click("Sync Options"); click("Current Network"); click("Wallet Sync Strategy")
+        click("security_settings_title"); click("wallet_manager_title"); click("settings_address_book")
+        click("settings_sync_network")
+        click("settings_sync_options"); click("settings_current_network"); click("settings_sync_strategy_title")
         click("settings_scan_other_addresses"); click("restore_hint_export_title")
-        if (BuildConfig.BG_FGS_ENABLED) compose.onNode(isToggleable()).performScrollTo().performClick()
-        else compose.onNodeWithText("Background Sync").assertDoesNotExist()
-        click("Node Status & Logs")
+        // Background Sync is the first switch; the Notifications switch follows it (or stands alone on Play).
+        if (BuildConfig.BG_FGS_ENABLED) compose.onAllNodes(isToggleable())[0].performScrollTo().performClick()
+        else compose.onNodeWithText("settings_background_sync").assertDoesNotExist()
+        compose.onNodeWithText("event_notifications_switch").performScrollTo().assertExists()
+        click("settings_node_status_logs")
         compose.onNodeWithContentDescription("common_back_cd").performClick()
-        click("Privacy & services")
-        compose.onNodeWithText("These services see your IP address.").assertExists()
-        compose.onNodeWithText("Fiat price").assertExists()
-        compose.onNodeWithText("Update checks").assertExists()
+        click("settings_privacy_services")
+        compose.onNodeWithText("settings_these_services_see_your_ip").assertExists()
+        compose.onNodeWithText("settings_fiat_price").assertExists()
+        compose.onNodeWithText("settings_update_checks").assertExists()
         compose.onAllNodes(isToggleable())[0].performScrollTo().performClick()
         compose.onAllNodes(isToggleable())[1].performScrollTo().performClick()
         compose.onNodeWithContentDescription("common_back_cd").performClick()
-        click("Appearance")
-        click("Help & about"); click("settings_help_faq"); click("Version")
-        compose.onNodeWithText("Open Source").performScrollTo().assertExists()
+        click("settings_appearance")
+        click("settings_help_about"); click("settings_help_faq"); click("settings_version")
+        compose.onNodeWithText("settings_open_source").performScrollTo().assertExists()
         compose.onNodeWithText("settings_privacy_policy").performScrollTo().assertExists()
-        if (BuildConfig.UPDATER_ENABLED) click("Check for updates")
-        else compose.onNodeWithText("Check for updates").assertDoesNotExist()
+        if (BuildConfig.UPDATER_ENABLED) click("settings_check_for_updates")
+        else compose.onNodeWithText("settings_check_for_updates").assertDoesNotExist()
         val expected = mutableListOf("protection", "wallets", "contacts", "sync", "network", "strategy", "scan", "hint")
         if (BuildConfig.BG_FGS_ENABLED) expected += "background:false"
         expected += listOf("node", "price:false", "updates:false", "theme", "faq", "version")
@@ -78,12 +80,12 @@ class SettingsNavigationTest {
             SettingsScreenUI(remember { SnackbarHostState() }, {}, SettingsViewModel.UiState(), {}, LocalContext.current,
                 showSyncDialog = {}, requestNetworkSwitch = {}, showThemeDialog = {})
         }
-        click("Privacy & services")
+        click("settings_privacy_services")
         restoration.emulateSavedInstanceStateRestore()
-        compose.onNodeWithText("These services see your IP address.").assertExists()
+        compose.onNodeWithText("settings_these_services_see_your_ip").assertExists()
         compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
-        compose.onNodeWithText("Wallets").assertExists()
-        compose.onNodeWithText("These services see your IP address.").assertDoesNotExist()
+        compose.onNodeWithText("wallet_manager_title").assertExists()
+        compose.onNodeWithText("settings_these_services_see_your_ip").assertDoesNotExist()
     }
 
 }

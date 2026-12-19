@@ -36,19 +36,19 @@ class WalletSettingsNavigationTest {
         compose.setContent { WalletSettingsContent(WalletSettingsUiState(wallet = wallet, hasMnemonic = true),
             onNavigateToBackup = { calls += "backup" }, onRecovery = { calls += "recovery" },
             onRemove = { calls += "remove" }, onStartEditing = { calls += "rename" }, onAddAccount = { calls += "add" }) }
-        click("Wallet name"); click("Backup wallet"); click("View recovery material")
-        click("Wallet details")
+        click("wallet_settings_wallet_name"); click("wallet_settings_backup_wallet"); click("wallet_settings_view_recovery_material")
+        click("wallet_settings_wallet_details")
         compose.onNodeWithText("m/44'/309'/0'").assertExists()
-        compose.onNodeWithText("Done").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        click("Accounts"); click("wallet_settings_add_account")
+        compose.onNodeWithText("wallet_settings_done").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        click("wallet_settings_accounts"); click("wallet_settings_add_account")
         compose.onNodeWithContentDescription("common_back_cd").performClick()
-        click("How wallet protection works")
-        compose.onNodeWithText("Review wallet backup").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        click("wallet_settings_how_wallet_protection_works")
+        compose.onNodeWithText("wallet_protection_education_review_wallet_backup").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
-        compose.waitUntil { compose.onAllNodesWithText("Review wallet backup").fetchSemanticsNodes().isEmpty() }
-        compose.onNodeWithText("How wallet protection works").assertExists()
-        click("Remove this wallet")
+        compose.waitUntil { compose.onAllNodesWithText("wallet_protection_education_review_wallet_backup").fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("wallet_settings_how_wallet_protection_works").assertExists()
+        click("wallet_settings_remove_this_wallet")
         compose.runOnIdle { assertEquals(listOf("rename", "backup", "recovery", "add", "backup", "remove"), calls) }
     }
     @Test fun `rename is focused cancellable and saves the edited name`() {
@@ -59,14 +59,14 @@ class WalletSettingsNavigationTest {
             onEditName = { state = state.copy(editName = it) },
             onCancelEditing = { state = state.copy(isEditing = false) },
             onSaveName = { saved = state.editName; state = state.copy(isEditing = false) }) }
-        click("Wallet name")
+        click("wallet_settings_wallet_name")
         compose.onNode(hasSetTextAction()).performTextReplacement("Trip")
         compose.onNodeWithText("wallet_settings_save").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
         compose.waitUntil { saved == "Trip" }
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
-        click("Wallet name")
+        click("wallet_settings_wallet_name")
         compose.onNodeWithText("wallet_settings_cancel").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
@@ -81,7 +81,7 @@ class WalletSettingsNavigationTest {
             onEditName = { state = state.copy(editName = it) },
             onCancelEditing = { state = state.copy(isEditing = false) },
             onSaveName = { attempts++; if (attempts == 3) state = state.copy(isEditing = false) }) }
-        click("Wallet name")
+        click("wallet_settings_wallet_name")
         compose.onNode(hasSetTextAction()).performTextReplacement("Trip")
         repeat(2) { attempt ->
             compose.onNodeWithText("wallet_settings_save").performSemanticsAction(SemanticsActions.OnClick) { it() }
@@ -95,12 +95,12 @@ class WalletSettingsNavigationTest {
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
         compose.onNode(hasSetTextAction()).assertDoesNotExist()
-        click("Wallet details")
+        click("wallet_settings_wallet_details")
         compose.onNodeWithText("m/44'/309'/0'").assertExists()
-        compose.onNodeWithText("Done").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_settings_done").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.mainClock.advanceTimeBy(1_000)
         compose.waitForIdle()
-        click("Wallet name")
+        click("wallet_settings_wallet_name")
         compose.onNodeWithText("wallet_settings_save").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.waitForIdle()
         compose.runOnIdle { assertEquals(3, attempts) }
@@ -109,21 +109,21 @@ class WalletSettingsNavigationTest {
     @Test fun `wallet detail sheet survives saved state restoration`() {
         val restoration = StateRestorationTester(compose)
         restoration.setContent { WalletSettingsContent(WalletSettingsUiState(wallet = wallet)) }
-        click("Wallet details")
+        click("wallet_settings_wallet_details")
         restoration.emulateSavedInstanceStateRestore()
         compose.onNodeWithText("m/44'/309'/0'").assertExists()
     }
     @Test fun `private key wallet hides unsupported accounts and shows real completed backup`() {
         compose.setContent { WalletSettingsContent(WalletSettingsUiState(wallet = wallet.copy(type = "raw_key", derivationPath = null), hasMnemonic = false, isBackedUp = true)) }
-        compose.onNodeWithText("Accounts").assertDoesNotExist()
-        compose.onNodeWithText("Completed").assertExists()
-        compose.onNodeWithText("Source").assertDoesNotExist()
-        click("Wallet details")
-        compose.onNodeWithText("Imported Key").assertExists()
+        compose.onNodeWithText("wallet_settings_accounts").assertDoesNotExist()
+        compose.onNodeWithText("wallet_settings_backup_completed").assertExists()
+        compose.onNodeWithText("wallet_settings_source").assertDoesNotExist()
+        click("wallet_settings_wallet_details")
+        compose.onNodeWithText("wallet_settings_imported_key").assertExists()
     }
     @Test fun `subaccount cannot create accounts even when mnemonic is available`() {
         compose.setContent { WalletSettingsContent(WalletSettingsUiState(wallet = wallet.copy(parentWalletId = "parent"), hasMnemonic = true)) }
-        compose.onNodeWithText("Accounts").assertDoesNotExist()
-        compose.onNodeWithText("Pending").assertExists()
+        compose.onNodeWithText("wallet_settings_accounts").assertDoesNotExist()
+        compose.onNodeWithText("wallet_settings_backup_pending").assertExists()
     }
 }

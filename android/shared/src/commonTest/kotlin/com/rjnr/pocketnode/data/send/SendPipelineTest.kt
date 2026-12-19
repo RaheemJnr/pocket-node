@@ -825,10 +825,13 @@ class SendPipelineTest {
 
         val result = pipelineOver(api()).sendTransaction(ctx(this), dust)
 
-        assertEquals(
-            "Output capacity 60.0 CKB is below minimum 61 CKB",
-            result.exceptionOrNull()?.message,
-        )
+        val message = result.exceptionOrNull()?.message
+        // Log format: integer shannons, no Double, nothing a locale could misread.
+        assertEquals("Output capacity 6000000000 shannons is below the minimum 6100000000 shannons (61 CKB)", message)
+        // The screens show the keyed minimum-cell copy and withhold this raw line.
+        val classified = classifySendError(message)
+        assertEquals(SendErrorKey.BELOW_MINIMUM_CELL, classified.key)
+        assertNull(classified.shownDetail)
         assertTrue(broadcasts.byHash.isEmpty())
     }
 

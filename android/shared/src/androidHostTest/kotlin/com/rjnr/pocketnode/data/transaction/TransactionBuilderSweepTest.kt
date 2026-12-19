@@ -99,6 +99,22 @@ class TransactionBuilderSweepTest {
         )
     }
 
+    /** The refused sweep names the funds found; the classifier reads them back exactly. */
+    @Test
+    fun `refused sweep classifies with the funds found in shannons`() {
+        val found = 60 * ckb + 12_345_678L
+        val result = builder.buildSweep(
+            inputs = listOf(SweepInput(OutPoint("0x" + "%064x".format(1), "0x0"), found, sideArgsA)),
+            toScript = mainScript(),
+            network = NetworkType.TESTNET,
+        )
+        val message = result.exceptionOrNull()?.message
+        assertTrue("machine format: $message", message!!.contains("(60.12345678 CKB)"))
+        val classified = com.rjnr.pocketnode.data.send.classifySendError(message)
+        assertEquals(com.rjnr.pocketnode.data.send.SendErrorKey.SWEEP_REFUSED, classified.key)
+        assertEquals(found, classified.amountShannons)
+    }
+
     @Test
     fun `sweep with no inputs is refused`() {
         assertTrue(

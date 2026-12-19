@@ -11,28 +11,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.data.auth.SecurityBannerKind
 
 data class SecurityBannerState(
     val hasPinOrBiometrics: Boolean,
     val hasMnemonicBackup: Boolean
 ) {
-    val isVisible: Boolean get() = !hasPinOrBiometrics || !hasMnemonicBackup
-    val allComplete: Boolean get() = hasPinOrBiometrics && hasMnemonicBackup
+    /** The shared banner rule; this class only maps it to string resources. */
+    val kind: SecurityBannerKind get() = SecurityBannerKind.of(hasPinOrBiometrics, hasMnemonicBackup)
+
+    val isVisible: Boolean get() = kind.isVisible
+    val allComplete: Boolean get() = !kind.isVisible
 
     @get:StringRes val messageRes: Int
-        get() = when {
-            !hasPinOrBiometrics && !hasMnemonicBackup -> R.string.security_banner_secure_wallet
-            !hasPinOrBiometrics -> R.string.security_banner_set_up_pin
-            !hasMnemonicBackup -> R.string.security_banner_back_up_phrase
-            else -> R.string.empty
+        get() = when (kind) {
+            SecurityBannerKind.SECURE_WALLET -> R.string.security_banner_secure_wallet
+            SecurityBannerKind.SET_UP_PIN -> R.string.security_banner_set_up_pin
+            SecurityBannerKind.BACK_UP_PHRASE -> R.string.security_banner_back_up_phrase
+            SecurityBannerKind.NONE -> R.string.empty
         }
 
     @get:StringRes val actionLabelRes: Int
-        get() = when {
-            !hasPinOrBiometrics && !hasMnemonicBackup -> R.string.security_banner_action_set_up_security
-            !hasPinOrBiometrics -> R.string.security_banner_action_set_up_pin
-            !hasMnemonicBackup -> R.string.security_banner_action_back_up_now
-            else -> R.string.empty
+        get() = when (kind) {
+            SecurityBannerKind.SECURE_WALLET -> R.string.security_banner_action_set_up_security
+            SecurityBannerKind.SET_UP_PIN -> R.string.security_banner_action_set_up_pin
+            SecurityBannerKind.BACK_UP_PHRASE -> R.string.security_banner_action_back_up_now
+            SecurityBannerKind.NONE -> R.string.empty
         }
 }
 

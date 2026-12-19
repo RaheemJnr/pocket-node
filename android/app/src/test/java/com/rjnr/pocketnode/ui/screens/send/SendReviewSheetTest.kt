@@ -18,6 +18,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.AmountLocale
+import com.rjnr.pocketnode.core.format.formatCkbAmount
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.send.ReviewedTransfer
@@ -138,7 +140,7 @@ class SendReviewSheetTest {
         rule.setContent { MaterialTheme { SendReviewSheet(frozen, {}, {}) } }
         recipients.forEach { recipient ->
             assertFullWrappedAddress(recipient.address)
-            rule.onNodeWithText("${formatReviewCkb(recipient.amountShannons)} CKB").performScrollTo().assertIsDisplayed()
+            rule.onNodeWithText("${formatCkbAmount(recipient.amountShannons, AmountLocale.FALLBACK)} CKB").performScrollTo().assertIsDisplayed()
         }
         rule.onNodeWithText("Confirm").performScrollTo().assertIsDisplayed()
     }
@@ -157,6 +159,7 @@ class ReviewHostActivity : ComponentActivity() {
             override fun getString(id: Int): String = when (id) {
                 R.string.send_review_confirm -> "Confirm"
                 R.string.send_review_cancel -> "Cancel"
+                R.string.send_address_custom_lock -> com.rjnr.pocketnode.data.send.DestinationPolicy.CUSTOM_GUIDANCE
                 else -> names[id] ?: runCatching { base.getString(id) }.getOrDefault("resource-$id")
             }
             override fun getString(id: Int, vararg args: Any?): String =

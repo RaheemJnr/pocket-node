@@ -208,7 +208,7 @@ fun ContactDetailScreen(
                 }
             }
 
-            if (!contact.notes.isNullOrBlank()) {
+            contact.notes?.takeIf { it.isNotBlank() }?.let { notes ->
                 Spacer(Modifier.height(16.dp))
                 Text(
                     text = stringResource(R.string.contact_detail_notes_label),
@@ -216,16 +216,17 @@ fun ContactDetailScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(4.dp))
-                Text(contact.notes, style = MaterialTheme.typography.bodyMedium)
+                Text(notes, style = MaterialTheme.typography.bodyMedium)
             }
 
             if (contact.useCount > 0) {
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = if (contact.useCount == 1)
-                        stringResource(R.string.contact_detail_use_count_one)
-                    else
-                        stringResource(R.string.contact_detail_use_count_other, contact.useCount),
+                    text = androidx.compose.ui.res.pluralStringResource(
+                        R.plurals.contact_detail_use_count,
+                        contact.useCount,
+                        contact.useCount,
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

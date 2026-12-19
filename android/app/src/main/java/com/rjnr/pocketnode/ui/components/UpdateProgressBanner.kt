@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.components
 
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -110,7 +112,7 @@ private fun DownloadingRow(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (pct != null) "Downloading update  $pct%" else "Downloading update…",
+                text = if (pct != null) stringResource(R.string.update_progress_banner_downloading_update_2, pct) else stringResource(R.string.update_progress_banner_downloading_update),
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Medium,
@@ -134,7 +136,7 @@ private fun ReadyRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "Update ready  ·  Tap to install",
+            text = stringResource(R.string.update_progress_banner_update_ready_tap_to_install),
             color = MaterialTheme.colorScheme.onPrimary,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
@@ -158,7 +160,7 @@ private fun FailedRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = "Update download failed  ·  Tap to retry",
+            text = stringResource(R.string.update_progress_banner_update_download_failed_tap_to),
             color = MaterialTheme.colorScheme.onErrorContainer,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
@@ -166,7 +168,7 @@ private fun FailedRow(
         )
         TextButton(onClick = onDismissClick, contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
             Text(
-                "Dismiss",
+                stringResource(R.string.home_dismiss_cd),
                 color = MaterialTheme.colorScheme.onErrorContainer,
                 style = MaterialTheme.typography.labelSmall,
             )

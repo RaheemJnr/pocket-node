@@ -5,6 +5,7 @@ import androidx.room.RoomDatabase
 import com.rjnr.pocketnode.data.database.dao.BalanceCacheDao
 import com.rjnr.pocketnode.data.database.dao.ContactDao
 import com.rjnr.pocketnode.data.database.dao.DaoCellDao
+import com.rjnr.pocketnode.data.database.dao.EventDao
 import com.rjnr.pocketnode.data.database.dao.HeaderCacheDao
 import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
 import com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao
@@ -19,6 +20,8 @@ import com.rjnr.pocketnode.data.database.entity.ContactEntity
 import com.rjnr.pocketnode.data.database.entity.PendingDaoWithdrawEntity
 import com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity
 import com.rjnr.pocketnode.data.database.entity.DaoCellEntity
+import com.rjnr.pocketnode.data.database.entity.EventClaimEntity
+import com.rjnr.pocketnode.data.database.entity.EventWatchEntity
 import com.rjnr.pocketnode.data.database.entity.HeaderCacheEntity
 import com.rjnr.pocketnode.data.database.entity.KeyMaterialEntity
 import com.rjnr.pocketnode.data.database.entity.PendingBroadcastEntity
@@ -55,6 +58,8 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
         PendingDaoWithdrawEntity::class,
         SubAccountCandidateEntity::class,
         PendingDaoUnlockEntity::class,
+        EventWatchEntity::class,
+        EventClaimEntity::class,
     ],
     // Bumped from 8 to 9 in v1.5.2 because TransactionEntity / BalanceCacheEntity
     // / DaoCellEntity gained @Index(idx_tx_pending) + @ColumnInfo(defaultValue)
@@ -104,7 +109,10 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
     // Version 18 adds verified wallet envelopes, the installation passphrase profile,
     // and retained legacy ciphertext. No existing row is converted by the SQL migration.
     // Version 19 records retryable file cleanup atomically with ordinary wallet deletion.
-    version = 21,
+    // Version 21 (public 1.8.10) adds the history archive tables. Version 22 adds `event_watch` and `event_claims`, the background event detector wallet
+    // list, scan watermarks and at-most-once claims. MIGRATION_21_22 is two CREATE TABLEs and
+    // one CREATE INDEX; no existing table changes.
+    version = 22,
     // Schema export re-enabled (#149). It was OFF because Room 2.8.4's
     // bundled kotlinx-serialization-core crashed KSP with an AbstractMethodError
     // against the project's kotlinx-serialization-json:1.8.0. Verified clean
@@ -140,5 +148,6 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun contactDao(): ContactDao
     abstract fun pendingDaoWithdrawDao(): PendingDaoWithdrawDao
     abstract fun pendingDaoUnlockDao(): PendingDaoUnlockDao
+    abstract fun eventDao(): EventDao
     abstract fun subAccountCandidateDao(): com.rjnr.pocketnode.data.database.dao.SubAccountCandidateDao
 }

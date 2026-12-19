@@ -4,9 +4,8 @@ import SwiftUI
 /// The wallet's transaction history: three tabs, date-grouped rows, and a
 /// detail sheet per transaction.
 ///
-/// Android's activity screen, narrowed to what M3 ships on iOS: no CSV export
-/// (that needs a document picker and a wallet with history worth exporting) and
-/// no multi-wallet switcher.
+/// Android's activity screen, narrowed to what iOS ships: no multi-wallet
+/// switcher. History exports as CSV from the toolbar.
 struct ActivityView: View {
     let model: ActivityViewModel
     let theme: Theme
@@ -15,6 +14,12 @@ struct ActivityView: View {
     /// 2 min" ages on screen instead of freezing at the value it was drawn
     /// with. It reads the device clock only: no query, no bridge call.
     @State private var now = Date()
+
+    /// Opens the FAQ at an anchor, from the help sheet's "Open FAQ".
+    var onOpenFaq: (String) -> Void = { _ in }
+
+    /// The help topic the `?` in the toolbar opened.
+    @State private var education: EducationTopic?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,9 +32,29 @@ struct ActivityView: View {
             content
         }
         .background(theme.background)
-        .navigationTitle("Activity")
+        .navigationTitle(HomeCopy.activity)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { model.onAppear() }
+        .modifier(ActivityExportModifier(model: model))
+        // Android puts this `?` beside its "Activity" header; here the list
+        // has a screen of its own, so it sits in that screen's toolbar.
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    education = .activity
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                }
+                .accessibilityLabel(EducationCopy.helpLabel)
+                .accessibilityIdentifier("activity.help")
+            }
+        }
+        .sheet(item: $education) { topic in
+            EducationSheet(topic: topic, theme: theme) { anchor in
+                education = nil
+                onOpenFaq(anchor)
+            }
+        }
         .task(id: hasInFlight) {
             guard hasInFlight else { return }
             while !Task.isCancelled {
@@ -49,6 +74,7 @@ struct ActivityView: View {
             TransactionDetailSheet(
                 item: item,
                 network: model.network,
+                locale: model.displayLocale,
                 theme: theme,
                 elapsed: elapsed(for: item),
                 onRetry: model.canRetry ? { model.retry(txHash: $0) } : nil
@@ -83,6 +109,8 @@ struct ActivityView: View {
                     VStack(spacing: 4) {
                         Text(ActivityCopy.filterLabel(filter))
                             .font(.subheadline)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                             .fontWeight(selected ? .semibold : .regular)
                             .foregroundStyle(selected ? theme.primary : Color.secondary)
                         Rectangle()
@@ -133,7 +161,7 @@ struct ActivityView: View {
                         .listRowBackground(Color.clear)
                 }
 
-                ActivityRow(item: row.item, theme: theme, elapsed: elapsed(for: row.item))
+                ActivityRow(item: row.item, locale: model.displayLocale, theme: theme, elapsed: elapsed(for: row.item))
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                     .onTapGesture { model.selected = row.item }
@@ -165,7 +193,7 @@ struct ActivityView: View {
                 Image(systemName: "doc.text")
                     .font(.system(size: 48))
                     .foregroundStyle(.secondary.opacity(0.4))
-                Text(model.recovery?.isVisible == true ? "No verified activity to show yet" : ActivityCopy.emptyMessage(model.filter))
+                Text(model.recovery?.isVisible == true ? ActivityCopy.noVerifiedActivity : ActivityCopy.emptyMessage(model.filter))
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

@@ -113,6 +113,7 @@ final class OnboardingUITests: XCTestCase {
         if skipBiometrics.waitForExistence(timeout: 5) {
             skipBiometrics.tap()
         }
+        M3UITest.skipNotificationsStep(in: app)
 
         // Home: the wallet was just verified, so the backup nag is gone.
         XCTAssertTrue(app.staticTexts["home.address"].waitForExistence(timeout: 10))
@@ -169,6 +170,7 @@ final class OnboardingUITests: XCTestCase {
         if skipBiometrics.waitForExistence(timeout: 5) {
             skipBiometrics.tap()
         }
+        M3UITest.skipNotificationsStep(in: app)
 
         XCTAssertTrue(app.buttons["home.receive"].waitForExistence(timeout: 10))
         app.buttons["home.receive"].firstMatch.tap()
@@ -176,6 +178,46 @@ final class OnboardingUITests: XCTestCase {
         let address = app.staticTexts["receive.address"]
         XCTAssertTrue(address.waitForExistence(timeout: 10))
         XCTAssertEqual(address.label, Self.testTestnetAddress)
+    }
+
+    /// After the PIN the flow asks about wallet notifications. "Not now" asks
+    /// nothing of the system and goes on to Home, where the one-time card does
+    /// not come back (the question counts as asked).
+    func testTheNotificationsStepFollowsThePinAndNotNowReachesHome() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
+        app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
+        app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
+        app.launch()
+
+        XCTAssertTrue(app.buttons["onboarding.import"].waitForExistence(timeout: 20))
+        app.buttons["onboarding.import"].firstMatch.tap()
+        let keyMode = app.segmentedControls["import.mode"].buttons["Private key"]
+        XCTAssertTrue(keyMode.waitForExistence(timeout: 10))
+        keyMode.tap()
+        let keyField = app.secureTextFields["import.privateKey"]
+        XCTAssertTrue(keyField.waitForExistence(timeout: 10))
+        keyField.tap()
+        keyField.typeText(Self.testPrivateKeyHex)
+        app.buttons["import.submit"].firstMatch.tap()
+
+        XCTAssertTrue(app.staticTexts["Create PIN"].waitForExistence(timeout: 10))
+        Self.enterPin("123456", in: app)
+        XCTAssertTrue(app.staticTexts["Confirm PIN"].waitForExistence(timeout: 10))
+        Self.enterPin("123456", in: app)
+        let skipBiometrics = app.buttons["pinSetup.skipBiometrics"]
+        if skipBiometrics.waitForExistence(timeout: 5) {
+            skipBiometrics.tap()
+        }
+
+        XCTAssertTrue(app.staticTexts["onboarding.notifications.title"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts["onboarding.notifications.title"].label, "Get notified about your wallet?")
+        XCTAssertTrue(app.buttons["onboarding.notifications.turnOn"].exists)
+        capture(app: app, named: "85-onboarding-notifications")
+
+        app.buttons["onboarding.notifications.notNow"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["home.receive"].waitForExistence(timeout: 20))
+        XCTAssertFalse(app.otherElements["home.notificationsCard"].exists, "a skipped question is not asked again on Home")
     }
 
     /// A wallet is stored before the PIN is set, so quitting on the PIN step

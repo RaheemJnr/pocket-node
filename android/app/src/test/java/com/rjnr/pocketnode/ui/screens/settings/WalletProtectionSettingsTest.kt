@@ -41,39 +41,39 @@ class WalletProtectionSettingsTest {
                 WalletProtectionSettings(SecuritySettingsUiState(), {}, {}, { resetMode = it; calls++ }, { _, _ -> }, {})
             }
         }
-        compose.onNodeWithText("Unlock wallet with").assertExists()
-        compose.onNodeWithText("Change passphrase").assertDoesNotExist()
-        compose.onNodeWithText("Wallet passphrase").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("Forgot passphrase?").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("Other wallets keep their existing protection.", substring = true).assertExists()
-        compose.onNodeWithText("Use Android screen lock").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_unlock_wallet_with").assertExists()
+        compose.onNodeWithText("wallet_protection_settings_change_passphrase").assertDoesNotExist()
+        compose.onNodeWithText("wallet_protection_settings_wallet_passphrase").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_forgot_passphrase").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_only_wallets_you_can_authenticate").assertExists()
+        compose.onNodeWithText("wallet_protection_settings_use_android_screen_lock").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.runOnIdle { assertEquals(1, calls); assertEquals(VaultDevicePromptMode.CREDENTIAL_ONLY, resetMode) }
-        compose.onNodeWithText("Reset your passphrase").assertDoesNotExist()
+        compose.onNodeWithText("wallet_protection_settings_reset_your_passphrase").assertDoesNotExist()
     }
     @Test fun `backup selection preserves the selected wallet id`() {
         var selected: String? = null
         compose.setContent {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                WalletProtectionSettings(SecuritySettingsUiState(vaultWallets = listOf(WalletSecurityStatus("a", "Savings", ""), WalletSecurityStatus("b", "Spending", ""))), {}, {}, {}, { _, _ -> }, {}, backup = { selected = it })
+                WalletProtectionSettings(SecuritySettingsUiState(vaultWallets = listOf(WalletSecurityStatus("a", "Savings"), WalletSecurityStatus("b", "Spending"))), {}, {}, {}, { _, _ -> }, {}, backup = { selected = it })
             }
         }
-        compose.onNodeWithText("Review backups").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_review_backups").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.onNodeWithText("Spending").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.runOnIdle { assertEquals("b", selected) }
-        compose.onNodeWithText("Choose a wallet to review its recovery backup.").assertDoesNotExist()
+        compose.onNodeWithText("wallet_protection_settings_choose_a_wallet_to_review").assertDoesNotExist()
     }
     @Test fun `device enrollment preserves both authentication choices`() {
         val modes = mutableListOf<VaultDevicePromptMode?>()
         val ids = mutableListOf<String>()
         compose.setContent {
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                WalletProtectionSettings(SecuritySettingsUiState(vaultWallets = listOf(WalletSecurityStatus("a", "Savings", ""))), {}, {}, {}, { id, mode -> ids.add(id); modes.add(mode) }, {}, section = ProtectionSection.RECOVERY)
+                WalletProtectionSettings(SecuritySettingsUiState(vaultWallets = listOf(WalletSecurityStatus("a", "Savings"))), {}, {}, {}, { id, mode -> ids.add(id); modes.add(mode) }, {}, section = ProtectionSection.RECOVERY)
             }
         }
-        compose.onNodeWithText("Device access").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("Enrol Android screen lock").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("Device access").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNodeWithText("Enrol device authentication").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_device_access").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_enrol_android_screen_lock").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_device_access").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithText("wallet_protection_settings_enrol_device_authentication").performScrollTo().performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.runOnIdle { assertEquals(listOf("a", "a"), ids); assertEquals(listOf(VaultDevicePromptMode.CREDENTIAL_ONLY, null), modes) }
     }
 
@@ -83,11 +83,11 @@ class WalletProtectionSettingsTest {
         compose.setContent {
             WalletProtectionSettings(SecuritySettingsUiState(unlockPreference = preference.value), { selections.add(it); preference.value = it }, {}, {}, { _, _ -> }, {})
         }
-        compose.onNodeWithText("Unlock wallet with").performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNode(hasText("Biometrics only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsSelected()
-        compose.onNode(hasText("Wallet passphrase") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNode(hasText("Biometrics only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsNotSelected().performSemanticsAction(SemanticsActions.OnClick) { it() }
-        compose.onNode(hasText("Biometrics only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsSelected()
+        compose.onNodeWithText("wallet_protection_settings_unlock_wallet_with").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNode(hasText("wallet_protection_settings_biometrics_only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsSelected()
+        compose.onNode(hasText("wallet_protection_settings_wallet_passphrase") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNode(hasText("wallet_protection_settings_biometrics_only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsNotSelected().performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNode(hasText("wallet_protection_settings_biometrics_only") and SemanticsMatcher.keyIsDefined(androidx.compose.ui.semantics.SemanticsProperties.Selected)).assertIsSelected()
         compose.runOnIdle { assertEquals(listOf(com.rjnr.pocketnode.data.vault.VaultReadPreference.PASSPHRASE, com.rjnr.pocketnode.data.vault.VaultReadPreference.BIOMETRIC_ONLY), selections) }
     }
 

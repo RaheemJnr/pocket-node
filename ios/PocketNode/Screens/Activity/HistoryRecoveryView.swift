@@ -12,12 +12,12 @@ struct HistoryRecoveryView: View {
             Text(model.title).font(.headline)
             Text(model.explanation).font(.caption)
             if model.isRevalidating {
-                ProgressView("Checking wallet history")
+                ProgressView(ActivityCopy.recoveryChecking)
                     .font(.caption)
                     .accessibilityIdentifier("historyRecovery.progress")
             }
             if !model.transactions.isEmpty || !model.daoHints.isEmpty {
-                Button(expanded ? "Hide retained records" : "Show retained records") {
+                Button(expanded ? ActivityCopy.recoveryHide : ActivityCopy.recoveryShow) {
                     expanded.toggle()
                 }
                 .font(.footnote)
@@ -53,7 +53,7 @@ struct HistoryRecoveryView: View {
 
     private func hint(_ row: RecoveryHint) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(row.identity).font(.caption.monospaced())
+            Text(row.identity).font(.caption.monospaced()).machineText()
             Text(row.details).font(.caption).foregroundStyle(.secondary)
             Divider()
         }

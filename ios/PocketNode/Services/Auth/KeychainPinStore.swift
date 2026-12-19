@@ -104,9 +104,9 @@ enum PinPresence: Equatable, Sendable {
 ///   an unreadable store locks the app instead of opening it.
 /// - `PinService.verify` refuses to hash at all unless the store proves it can
 ///   be written (``probeWrite()``) and that the hash and salt read back
-///   cleanly. A silent `nil` salt would otherwise reach the shared policy's
-///   `getOrCreateSalt`, which would mint a fresh one and leave the stored hash
-///   unverifiable for good.
+///   cleanly. The shared policy no longer mints a salt beside a stored hash
+///   (it reports an unreadable salt instead), so a silent `nil` cannot orphan
+///   the hash; the probe still turns it into a refusal before any hashing.
 /// - `PinService.setPin` and `removePin` surface a refused write or delete as a
 ///   thrown error, since silently not storing (or not clearing) a PIN the user
 ///   believes they changed is worse than telling them it failed.
@@ -185,13 +185,12 @@ final class KeychainPinStore: NSObject, PocketNodeCore.PinStore {
     ///
     /// Whether the fields a verification depends on can actually be read.
     ///
-    /// The hash is obvious. The salt is the subtle one: the shared policy's
-    /// `getOrCreateSalt` treats a `nil` salt as "none has been generated yet"
-    /// and mints a fresh one, which is correct for a first use and catastrophic
-    /// for a transient read failure. It would overwrite the salt the stored
-    /// hash was derived from, and the user's real PIN would then never verify
-    /// again, on this launch or any later one. Checking first turns that
-    /// permanent loss into a retryable error.
+    /// The hash is obvious. The salt is the subtle one: a `nil` salt is "none
+    /// has been generated yet" for a first PIN. The shared policy mints one only
+    /// when no hash is stored and otherwise refuses (`STORE_UNREADABLE`, or a
+    /// false from `setPin`), so a transient read failure is a retryable error
+    /// rather than a lost PIN. Checking first keeps the attempt from even
+    /// starting, and keeps its counter untouched.
     ///
     /// The failure counter and the lockout are the other two. Their getters
     /// report a damaged or unreadable value as "no failures" and "no lockout",
@@ -282,9 +281,8 @@ final class KeychainPinStore: NSObject, PocketNodeCore.PinStore {
     ///
     /// 1. **A hash being removed goes first.** `removePin` clears the hash, the
     ///    salt and the KDF version together; a crash that had dropped the salt
-    ///    but kept the hash would leave a PIN that can never verify again,
-    ///    because the policy would mint a fresh salt and every entry would
-    ///    mismatch straight into the escalating lockout.
+    ///    but kept the hash would leave a PIN that can never verify again:
+    ///    the salt the hash needs would be gone, and every entry would fail.
     /// 2. **A lockout being applied goes before the counter.** The lockout is
     ///    the only field that actually gates `verify`; writing it first means an
     ///    interrupted failure record still stops the guessing.

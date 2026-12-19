@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -35,7 +37,7 @@ class ForgotPinViewModel @Inject constructor(
 
     data class UiState(
         val isResetting: Boolean = false,
-        val error: String? = null,
+        val error: UiMessage? = null,
     )
 
     private val _uiState = MutableStateFlow(UiState())
@@ -74,7 +76,7 @@ class ForgotPinViewModel @Inject constructor(
                 _uiState.update {
                     it.copy(
                         isResetting = false,
-                        error = e.message ?: "Reset failed. Try again.",
+                        error = e.message?.let { UiMessage.Raw(it) } ?: UiMessage.Resource(R.string.forgot_pin_reset_failed_try_again),
                     )
                 }
             }

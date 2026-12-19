@@ -18,7 +18,7 @@ final class SendViewModelTests: XCTestCase {
 
     override func setUp() async throws {
         service = FakeSendService()
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
     }
 
     override func tearDown() async throws {
@@ -97,9 +97,9 @@ final class SendViewModelTests: XCTestCase {
 
     // MARK: - Amount entry
 
-    /// Every keystroke goes through the shared `sanitizeAmount`, so a stray
-    /// letter or a second decimal point refuses the whole edit.
-    func testAmountEntryRunsThroughTheSharedSanitiser() {
+    /// Every keystroke goes through the shared `parseCkbAmount` (en_US here),
+    /// so a stray letter or a second decimal point refuses the whole edit.
+    func testAmountEntryRunsThroughTheSharedParser() {
         model.updateAmount("12.34")
         XCTAssertEqual(model.amount, "12.34")
 
@@ -118,14 +118,14 @@ final class SendViewModelTests: XCTestCase {
 
     func testTheAvailableRowIsFormattedByTheSharedCore() {
         service.availableShannons = 1_234_560_000_000
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         XCTAssertEqual(model.availableText, "12,345.60")
     }
 
     func testTheFeeLineReadsZeroUntilThereIsSomethingToPrice() {
         service.availableShannons = 0
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         // Two outputs at the fake's rate, so it is never actually zero here;
         // the zero branch is the one a real builder hits before a first
@@ -147,7 +147,7 @@ final class SendViewModelTests: XCTestCase {
     /// change the number.
     func testAnAmountThatWouldLeaveDustChangeWarnsWhileTyping() {
         service.availableShannons = 200 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         model.updateAmount("150")
 
@@ -163,7 +163,7 @@ final class SendViewModelTests: XCTestCase {
 
     func testAnAmountThatLeavesAUsableCellDoesNotWarn() {
         service.availableShannons = 1_000 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         model.updateAmount("100")
 
@@ -172,7 +172,7 @@ final class SendViewModelTests: XCTestCase {
 
     func testSweepingTheWholeBalanceDoesNotRaiseTheDustWarning() {
         service.availableShannons = 200 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         // Exactly the balance: the change is negative, not dust.
         model.updateAmount("200")
@@ -219,7 +219,7 @@ final class SendViewModelTests: XCTestCase {
 
     func testValidationRefusesMoreThanTheBalanceFifth() async {
         service.availableShannons = 100 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
         model.updateRecipient(SendFixtures.testnetAddress)
         model.updateAmount("500")
 
@@ -300,7 +300,7 @@ final class SendViewModelTests: XCTestCase {
 
     func testASendThatLeavesPlentyBehindCarriesNoSweepWarning() async {
         service.availableShannons = 10_000 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         await openReview(amount: "100")
 
@@ -311,14 +311,14 @@ final class SendViewModelTests: XCTestCase {
     func testASweepWarnsThatTheWalletCannotFundAnotherTransaction() async {
         service.availableShannons = 200 * ckb
         service.previewFee = 1_000
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         await openReview(amount: "150")
 
         let sweep = try? XCTUnwrap(model.review?.sweep)
         XCTAssertEqual(sweep?.belowMinCell, true)
         XCTAssertEqual(
-            sweep?.message,
+            sweep?.message(AmountLocale.enUS),
             "This sends nearly your whole balance. You will have 49.99999 CKB left, "
                 + "which is not enough for another transaction."
         )
@@ -329,14 +329,14 @@ final class SendViewModelTests: XCTestCase {
     func testABigWalletSweptToOneCellGetsTheSofterWording() async {
         service.availableShannons = 50_000 * ckb
         service.previewFee = 0
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         await openReview(amount: "49939")
 
         let sweep = try? XCTUnwrap(model.review?.sweep)
         XCTAssertEqual(sweep?.belowMinCell, false)
         XCTAssertEqual(
-            sweep?.message,
+            sweep?.message(AmountLocale.enUS),
             "This sends nearly your whole balance. You will have 61.00 CKB left."
         )
     }
@@ -344,7 +344,7 @@ final class SendViewModelTests: XCTestCase {
     func testConfirmIsBlockedUntilTheSweepIsAcknowledged() async {
         service.availableShannons = 200 * ckb
         service.previewFee = 1_000
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
         await openReview(amount: "150")
 
         XCTAssertFalse(model.canConfirm)
@@ -360,7 +360,7 @@ final class SendViewModelTests: XCTestCase {
     func testAnAcknowledgementNeverCarriesOverToTheNextDraft() async {
         service.availableShannons = 200 * ckb
         service.previewFee = 1_000
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
         await openReview(amount: "150")
         model.sweepAcknowledged = true
 
@@ -407,6 +407,18 @@ final class SendViewModelTests: XCTestCase {
 
         XCTAssertNil(model.alert)
         // The draft survives, so the user can try again without retyping.
+        XCTAssertEqual(model.amount, "100")
+    }
+
+    /// Face ID cancelled by the system or app is not the user's answer: the
+    /// send must say it stopped, with the draft kept so Try again is one tap.
+    func testAnInterruptedAuthenticationIsShownNotSwallowed() async {
+        service.sendResult = .failure(.interrupted)
+        await openReview(amount: "100")
+
+        await model.confirm()
+
+        XCTAssertEqual(model.alert?.message, AuthCopy.interrupted)
         XCTAssertEqual(model.amount, "100")
     }
 
@@ -491,6 +503,124 @@ final class SendViewModelTests: XCTestCase {
         XCTAssertTrue(service.previewCalls.isEmpty)
     }
 
+    // MARK: - A closing review sheet is not a change
+
+    /// SwiftUI tears the review sheet down after Confirm cleared the review
+    /// and calls the binding's setter with false. That is not the user
+    /// cancelling, and must not stop the send in flight.
+    func testTheReviewSheetClosingAfterConfirmDoesNotStopTheSend() async {
+        await openReview(amount: "61")
+        service.onAuth = { [weak self] in self?.model.cancelReview() }
+
+        await model.confirm()
+
+        XCTAssertEqual(service.sendCalls.count, 1)
+        XCTAssertNil(model.alert)
+    }
+
+    func testCancellingAReviewThatIsOpenStillClearsIt() async {
+        await openReview(amount: "61")
+
+        model.cancelReview()
+
+        XCTAssertNil(model.review)
+    }
+
+    func testTheSameRecipientTextDoesNotInvalidateTheReview() async {
+        await openReview(amount: "61")
+        let before = model.review
+
+        model.updateRecipient(model.recipient)
+
+        XCTAssertEqual(model.review, before)
+        XCTAssertNotNil(model.review)
+    }
+
+    func testTheSameRecipientTextDuringAuthDoesNotStopTheSend() async {
+        await openReview(amount: "61")
+        service.onAuth = { [weak self] in
+            guard let self else { return }
+            self.model.updateRecipient(self.model.recipient)
+        }
+
+        await model.confirm()
+
+        XCTAssertEqual(service.sendCalls.count, 1)
+        XCTAssertNil(model.alert)
+    }
+
+    func testARealEditDuringAuthStillStopsTheSend() async {
+        await openReview(amount: "61")
+        service.onAuth = { [weak self] in self?.model.updateRecipient(SendFixtures.mainnetAddress) }
+
+        await model.confirm()
+
+        XCTAssertTrue(service.sendCalls.isEmpty)
+        XCTAssertEqual(model.alert?.message, SendCopy.changedWhileSending)
+        XCTAssertEqual(model.alert?.title, SendCopy.sendStoppedTitle)
+        XCTAssertNotEqual(model.alert?.title, SendCopy.failedTitle)
+    }
+
+    func testMaxFillingTheTextAlreadyThereClearsTheRefusalUnderTheField() async {
+        service.availableShannons = 200_000 * ckb
+        service.maxSendable = 100 * ckb
+        model = SendViewModel(service: service, amountLocale: .enUS)
+        model.updateAmount("100")
+        model.updateAmount("100x")
+        XCTAssertNotNil(model.amountInputError)
+
+        await model.setMaxAmount()
+
+        XCTAssertEqual(model.amount, "100")
+        XCTAssertNil(model.amountInputError)
+    }
+
+    func testAStoppedSendIsNotTitledTransactionFailed() async {
+        for stopped in [SendError.changedWhileSending, .walletChanging, .walletUnreadable] {
+            await openReview(amount: "61")
+            service.sendResult = .failure(stopped)
+            await model.confirm()
+            XCTAssertEqual(model.alert?.title, SendCopy.sendStoppedTitle)
+            model.dismissAlert()
+        }
+    }
+
+    func testARealBroadcastFailureKeepsTheFailedTitle() async {
+        await openReview(amount: "61")
+        service.sendResult = .failure(SendError(message: "The node refused it"))
+
+        await model.confirm()
+
+        XCTAssertEqual(model.alert?.title, SendCopy.failedTitle)
+    }
+
+    /// From Confirm until the send resolves, the form is busy: Send and MAX are
+    /// off, and a call that gets through anyway does not stop the send.
+    func testSendAndMaxAreOffFromConfirmThroughTheAuthPrompt() async {
+        service.maxSendable = 100 * ckb
+        await openReview(amount: "61")
+        var busyDuring = false
+        var maxEnabledDuring = true
+        var canSubmitDuring = true
+        service.onAuth = { [weak self] in
+            guard let self else { return }
+            busyDuring = self.model.isBusy
+            maxEnabledDuring = self.model.isMaxEnabled
+            canSubmitDuring = self.model.canSubmit
+            await self.model.setMaxAmount()
+            await self.model.submit()
+        }
+
+        await model.confirm()
+
+        XCTAssertTrue(busyDuring)
+        XCTAssertFalse(maxEnabledDuring)
+        XCTAssertFalse(canSubmitDuring)
+        XCTAssertEqual(service.sendCalls.count, 1)
+        XCTAssertNil(model.alert)
+        XCTAssertFalse(model.isBusy, "busy ends when the send resolves")
+    }
+
     // MARK: - MAX
 
     /// Rendered with trailing zeros trimmed and a "." point, because it goes
@@ -500,7 +630,7 @@ final class SendViewModelTests: XCTestCase {
         // measured here; `testMaxNeverExceeds...` covers that.
         service.availableShannons = 200_000 * ckb
         service.maxSendable = 12_345_600_000_000
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         await model.setMaxAmount()
 
@@ -508,11 +638,11 @@ final class SendViewModelTests: XCTestCase {
     }
 
     func testMaxKeepsTheDecimalsItActuallyHas() async {
-        service.maxSendable = 6_099_999_500
+        service.maxSendable = 16_099_999_500
 
         await model.setMaxAmount()
 
-        XCTAssertEqual(model.amount, "60.999995")
+        XCTAssertEqual(model.amount, "160.999995")
     }
 
     /// The pipeline prices MAX over the cells a send would select, which
@@ -523,7 +653,7 @@ final class SendViewModelTests: XCTestCase {
     func testMaxNeverExceedsTheBalanceValidationWillMeasureAgainst() async {
         service.availableShannons = 100 * ckb
         service.maxSendable = 500 * ckb
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
 
         await model.setMaxAmount()
 
@@ -536,19 +666,31 @@ final class SendViewModelTests: XCTestCase {
         XCTAssertTrue(model.isMaxEnabled)
 
         service.availableShannons = 0
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
         XCTAssertFalse(model.isMaxEnabled)
     }
 
     // MARK: - Retry
 
     func testRetryReBroadcastsTheFailedHashExactlyOnce() async {
-        service.status = SendStatus(phase: .failed, message: "Transaction failed", txHash: SendFixtures.txHash)
+        service.status = SendStatus(phase: .failed, message: "Transaction failed", txHash: SendFixtures.txHash, walletId: "test-wallet")
 
         await model.retry()
 
         XCTAssertEqual(service.retryCalls, [SendFixtures.txHash])
+        XCTAssertEqual(service.retryWalletIds, ["test-wallet"], "the status's own wallet")
         XCTAssertNil(model.alert, "a retry that was accepted clears the failure dialog")
+    }
+
+    /// A status that does not say whose it is is never retried as the active
+    /// wallet's.
+    func testRetryWithAStatusOfNoWalletIsRefused() async {
+        service.status = SendStatus(phase: .failed, message: "Transaction failed", txHash: SendFixtures.txHash)
+
+        await model.retry()
+
+        XCTAssertTrue(service.retryCalls.isEmpty)
+        XCTAssertEqual(model.alert?.message, "Switch back to this wallet to retry.")
     }
 
     func testRetryDoesNothingWithoutAHash() async {
@@ -755,7 +897,7 @@ final class SendViewModelTests: XCTestCase {
         isStale: Bool, cancel: Bool = false, change: () -> Void
     ) async {
         service = FakeSendService()
-        model = SendViewModel(service: service)
+        model = SendViewModel(service: service, amountLocale: .enUS)
         model.updateRecipient(SendFixtures.testnetAddress)
         model.updateAmount("100")
         let gate = PreviewFailureGate()
@@ -854,8 +996,10 @@ final class SendViewModelTests: XCTestCase {
         model.updateAmount("123")
         service.maxSendable = 0
         await model.setMaxAmount()
-        XCTAssertEqual(model.amount, "0")
-        XCTAssertNil(model.alert)
+        // A resolved answer of 0 is told apart from a failed read: it says
+        // there is not enough to send instead of filling a sub-minimum amount.
+        XCTAssertEqual(model.amount, "123")
+        XCTAssertEqual(model.alert?.message, "Not enough to send. A transfer needs at least 61 CKB.")
     }
 
 }

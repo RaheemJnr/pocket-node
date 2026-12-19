@@ -39,6 +39,10 @@ final class FakeSendService: SendServicing {
     /// The same, for ``send(from:to:amount:expectedFee:)``.
     var onSend: (@MainActor () async -> Void)?
 
+    /// Run where the real service shows the Face ID or PIN prompt: after the
+    /// first currency check and before the second.
+    var onAuth: (@MainActor () async -> Void)?
+
     private(set) var previewCalls: [(from: String, recipients: [RecipientOutput])] = []
     private(set) var sendCalls: [(from: String, to: String, amount: Int64, expectedFee: Int64)] = []
     private(set) var retryCalls: [String] = []
@@ -61,6 +65,36 @@ final class FakeSendService: SendServicing {
         return maxSendable
     }
 
+    /// What the cell selection could spend, reservations excluded. Nil answers
+    /// with the whole balance (nothing reserved).
+    var spendableAnswer: Int64?
+    /// Whether an unconfirmed broadcast exists. True by default so a test that
+    /// sets `spendableAnswer` is describing a reservation.
+    var hasPendingBroadcast = true
+    var spendableError: Error?
+    private(set) var spendableCalls = 0
+    /// Run inside a spendable read, to re-enter the model the way a second request would.
+    var onSpendable: (@MainActor () async -> Void)?
+    func spendable() async throws -> SpendableAmount {
+        spendableCalls += 1
+        await onSpendable?()
+        if let spendableError { throw spendableError }
+        return SpendableAmount(shannons: spendableAnswer ?? availableShannons, hasPending: spendableAnswer != nil && hasPendingBroadcast)
+    }
+
+    /// What "send at most X" answers, and the destinations it was asked for.
+    var keepChangeMax: Int64 = 0
+    var keepChangeError: Error?
+    private(set) var keepChangeRecipients: [String] = []
+    func maxAmountKeepingChange(recipientAddress: String) async throws -> Int64 {
+        keepChangeRecipients.append(recipientAddress)
+        if let keepChangeError { throw keepChangeError }
+        return keepChangeMax
+    }
+
+    /// The change the preview's plan reports.
+    var previewChange: Int64 = 0
+
     func preview(from: String, recipients: [RecipientOutput]) async throws -> TransferPlan {
         previewCalls.append((from, recipients))
         await onPreview?()
@@ -68,10 +102,10 @@ final class FakeSendService: SendServicing {
         let amount = recipients.reduce(Int64(0)) { $0 + $1.amountShannons }
         return TransferPlan(
             selectedCells: [],
-            totalInput: amount + previewFee,
+            totalInput: amount + previewFee + previewChange,
             totalRecipientAmount: amount,
             feeShannons: previewFee,
-            changeShannons: 0
+            changeShannons: previewChange
         )
     }
 
@@ -87,13 +121,17 @@ final class FakeSendService: SendServicing {
     }
 
     func sendReviewed(_ review: ReviewedTransfer, isCurrent: @escaping @Sendable () -> Bool) async -> Result<String, SendError> {
-        guard isCurrent() else { return .failure(.cancelled) }
+        guard isCurrent() else { return .failure(.changedWhileSending) }
+        await onAuth?()
+        guard isCurrent() else { return .failure(.changedWhileSending) }
         return await send(from: review.fromAddress, to: review.recipients[0].address,
             amount: review.amountShannons, expectedFee: review.feeShannons)
     }
 
-    func retry(txHash: String) async -> Result<String, SendError> {
+    private(set) var retryWalletIds: [String] = []
+    func retry(txHash: String, walletId: String) async -> Result<String, SendError> {
         retryCalls.append(txHash)
+        retryWalletIds.append(walletId)
         return retryResult
     }
 

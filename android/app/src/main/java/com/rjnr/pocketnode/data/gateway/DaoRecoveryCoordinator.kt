@@ -15,21 +15,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import javax.inject.Inject
 import javax.inject.Singleton
-
-/** CKB indexes are hexadecimal even without 0x. Reject signed/overflow aliases. */
-data class RecoveryOutPoint(val transactionHash: String, val outputIndex: Long) {
-    companion object {
-        fun from(outPoint: OutPoint): RecoveryOutPoint {
-            val hash = outPoint.txHash.lowercase()
-            require(Regex("0x[0-9a-f]{64}").matches(hash))
-            val index = outPoint.index.removePrefix("0x")
-            require(index.isNotEmpty() && index.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' })
-            val number = requireNotNull(index.toLongOrNull(16))
-            require(number in 0..0xffff_ffffL)
-            return RecoveryOutPoint(hash, number)
-        }
-    }
-}
+import com.rjnr.pocketnode.data.storage.toEntity
+import com.rjnr.pocketnode.data.storage.toRow
 
 /** Each begin pins a native request/run and one immutable app wallet/script context. */
 @ConsistentCopyVisibility
@@ -140,7 +127,7 @@ class DaoRecoveryCoordinator @Inject constructor(
                 require(existing.all { it.walletId == context.walletId && it.genesisHash == guard.genesisHash &&
                     it.capacity == capacity && it.depositBlockNumber == depositHeight && it.scriptJson == guard.scriptJson })
                 for (row in aliases) {
-                    database.daoCellDao().upsert(row.withoutWithdrawalEvidence().copy(
+                    database.daoCellDao().upsert(row.toRow().withoutWithdrawalEvidence().toEntity().copy(
                         status = row.status, withdrawBlockNumber = height, withdrawBlockHash = validated.header.hash))
                 }
                 database.daoRecoveryDao().putGuard(guard)

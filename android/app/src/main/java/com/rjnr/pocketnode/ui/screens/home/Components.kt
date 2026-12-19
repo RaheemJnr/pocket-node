@@ -1,5 +1,11 @@
 package com.rjnr.pocketnode.ui.screens.home
 
+import androidx.compose.ui.res.pluralStringResource
+import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
+import com.rjnr.pocketnode.core.format.formatFiatCents
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -58,10 +64,6 @@ import com.rjnr.pocketnode.ui.transaction.TxDisplayState
 import com.rjnr.pocketnode.ui.transaction.statusColors
 import com.rjnr.pocketnode.ui.util.uaTestTag
 import com.rjnr.pocketnode.util.formatBlockTimestamp
-import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
-import androidx.compose.ui.res.stringResource
-import com.rjnr.pocketnode.R
-import java.util.Locale
 
 /** #638: a missing figure is "Loading balance..." until a read has failed with nothing saved. */
 internal fun balanceMissingLabelRes(balanceUnavailable: Boolean): Int =
@@ -70,14 +72,16 @@ internal fun balanceMissingLabelRes(balanceUnavailable: Boolean): Int =
 @Composable
 fun WalletBalanceCard(
     balanceShannons: Long,
+    /** Fiat value in cents ([com.rjnr.pocketnode.core.format.fiatCents]), null while there is no price. */
     hasBalance: Boolean = true,
     // A read failed and there is no saved figure; otherwise a missing figure is still loading.
     balanceUnavailable: Boolean = false,
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
-    fiatBalance: String?,
+    fiatCents: Long?,
     // #531: when the "Fiat price" network service is off, hide the line
     // entirely instead of falling back to a placeholder or a stale value.
+    // Also false on testnet: callers pass the shared isFiatShown rule.
     isFiatEnabled: Boolean = true,
     address: String,
     peerCount: Int,
@@ -99,7 +103,7 @@ fun WalletBalanceCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    "Wallet Balance",
+                    stringResource(R.string.components_wallet_balance),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -109,22 +113,23 @@ fun WalletBalanceCard(
                 ) {
                     Icon(
                         if (isBalanceHidden) Lucide.EyeOff else Lucide.Eye,
-                        contentDescription = if (isBalanceHidden) "Show balance" else "Hide balance",
+                        contentDescription = if (isBalanceHidden) stringResource(R.string.components_show_balance) else stringResource(R.string.components_hide_balance),
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
                         modifier = Modifier.size(20.dp)
                     )
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
+            val amountLocale = LocalAmountLocale.current
             Text(
-                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(balanceMissingLabelRes(balanceUnavailable)) else "${formatCkbBalanceNeverUp(balanceShannons)} CKB",
+                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(balanceMissingLabelRes(balanceUnavailable)) else stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(balanceShannons, amountLocale)),
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
             )
             if (hasBalance && isBalanceUpdating) {
                 Text(
-                    text = "Updating...",
+                    text = stringResource(R.string.home_balance_updating_label),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.uaTestTag("home-balance-updating")
@@ -132,7 +137,13 @@ fun WalletBalanceCard(
             }
             if (isFiatEnabled && hasBalance) {
                 Text(
-                    text = if (isBalanceHidden) "••••" else (fiatBalance ?: "≈ — USD"),
+                    text = if (isBalanceHidden) {
+                        "••••"
+                    } else if (fiatCents != null) {
+                        stringResource(R.string.components_fiat_usd, formatFiatCents(fiatCents, amountLocale))
+                    } else {
+                        stringResource(R.string.components_usd)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -198,7 +209,7 @@ fun WalletBalanceCard(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "$peerCount peers connected",
+                            text = pluralStringResource(R.plurals.home_peers_connected, peerCount, peerCount),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -219,21 +230,21 @@ fun ActionRow(
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         ActionButton(
             icon = Lucide.Send,
-            label = "SEND",
+            label = stringResource(R.string.components_send),
             variant = ActionVariant.Primary,
             modifier = Modifier.weight(1f),
             onAction = onSend
         )
         ActionButton(
             icon = Lucide.Download,
-            label = "RECEIVE",
+            label = stringResource(R.string.components_receive),
             variant = ActionVariant.Outline,
             modifier = Modifier.weight(1f),
             onAction = onReceive
         )
         ActionButton(
             icon = Lucide.Landmark,
-            label = "STAKE",
+            label = stringResource(R.string.components_stake),
             variant = ActionVariant.Outline,
             modifier = Modifier.weight(1f),
             onAction = onStake
@@ -352,6 +363,7 @@ fun TransactionItems(
             inFlight || isFailed -> statusColors.background.copy(alpha = 0.10f)
             else -> MaterialTheme.colorScheme.surface
         },
+        // i18n-allow: animation label, not shown
         label = "bgColor"
     )
 
@@ -437,7 +449,7 @@ fun TransactionItems(
                 Spacer(modifier = Modifier.width(16.dp))
                 Column {
                     Text(
-                        text = transaction.formattedAmount(),
+                        text = transaction.formattedAmount(LocalAmountLocale.current),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = amountColor
@@ -477,10 +489,10 @@ fun TransactionItems(
             ) {
                 if (transaction.isDaoTransaction()) {
                     val badgeLabel = when {
-                        transaction.isDaoDeposit() -> "DAO Deposit"
-                        transaction.isDaoWithdraw() -> "DAO Withdraw"
-                        transaction.isDaoUnlock() -> "DAO Unlock"
-                        else -> "DAO"
+                        transaction.isDaoDeposit() -> stringResource(R.string.components_dao_deposit)
+                        transaction.isDaoWithdraw() -> stringResource(R.string.components_dao_withdraw)
+                        transaction.isDaoUnlock() -> stringResource(R.string.components_dao_unlock)
+                        else -> stringResource(R.string.components_dao_badge)
                     }
                     Surface(
                         color = daoColor.copy(alpha = 0.1f),
@@ -501,7 +513,7 @@ fun TransactionItems(
                         shape = CircleShape
                     ) {
                         Text(
-                            "Bulk",
+                            stringResource(R.string.send_mode_bulk),
                             color = daoColor,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
@@ -532,7 +544,7 @@ fun TransactionItems(
 private fun WalletBalanceCardPreview() {
     WalletBalanceCard(
         balanceShannons = 123_456_000_000L,
-        fiatBalance = "$123,456.78",
+        fiatCents = 12_345_678L,
         address = "ckb1234567890abcdef",
         peerCount = 4,
         onCopyAddress = {}

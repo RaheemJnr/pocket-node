@@ -47,7 +47,7 @@ final class HomeSyncCardTests: XCTestCase {
     }
 
     private func makeModel(_ sync: FakeSyncStatusProvider?) -> HomeViewModel {
-        HomeViewModel(walletStore: walletStore, preferences: preferences, sync: sync)
+        HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: sync)
     }
 
     // MARK: - Which face

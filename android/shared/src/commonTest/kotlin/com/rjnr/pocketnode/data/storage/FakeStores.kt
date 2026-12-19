@@ -90,6 +90,22 @@ class FakeSubAccountCandidateStore(
     }
 
     override suspend fun allScriptArgs(): List<String> = candidates.values.map { it.scriptArgs }
+
+    /** IGNORE on the (parent, path) key, as the DAO does. */
+    override suspend fun insertAll(candidates: List<SubAccountCandidateRecord>, createdAt: Long) {
+        candidates.forEach { c ->
+            val key = c.parentWalletId to c.derivationPath
+            if (key !in this.candidates) this.candidates[key] = c
+        }
+    }
+
+    override suspend fun getByState(state: String): List<SubAccountCandidateRecord> =
+        candidates.values.filter { it.state == state }
+
+    override suspend fun updateState(parentId: String, derivationPath: String, state: String) {
+        val key = parentId to derivationPath
+        candidates[key]?.let { candidates[key] = it.copy(state = state) }
+    }
 }
 
 class FakeTransactionStore(
@@ -108,6 +124,13 @@ class FakeTransactionStore(
 
     /** Every [updateTransactionStatus] call, oldest first. */
     val statusWrites: MutableList<Pair<String, String>> = mutableListOf()
+
+    /**
+     * Cached row status by hash, what [getStatus] answers. Kept the way the real
+     * stores keep the column: [insertPendingTransaction] writes PENDING,
+     * [updateTransactionStatus] moves it and [deleteTransaction] drops it.
+     */
+    val statuses: MutableMap<String, String> = mutableMapOf()
 
     /** One optimistic activity row, as [insertPendingTransaction] was handed it. */
     data class PendingInsert(
@@ -156,6 +179,7 @@ class FakeTransactionStore(
 
     override suspend fun updateTransactionStatus(hash: String, status: String) {
         statusWrites += hash to status
+        statuses[hash] = status
     }
 
     override suspend fun insertPendingTransaction(
@@ -167,6 +191,7 @@ class FakeTransactionStore(
         fee: String,
         feeShannons: Long?,
     ) {
+        statuses[txHash] = "PENDING"
         pendingInserts += PendingInsert(
             txHash = txHash,
             network = network,
@@ -181,7 +206,20 @@ class FakeTransactionStore(
     override suspend fun deleteTransaction(txHash: String) {
         deletedHashes += txHash
         pendingInserts.removeAll { it.txHash == txHash }
+        statuses.remove(txHash)
     }
+
+    override suspend fun getStatus(txHash: String): String? = statuses[txHash]
+
+    /**
+     * Block associations by hash, for [cachedInclusion]. A hash with only a
+     * [statuses] entry answers that status with no block, which is exactly a
+     * row the verification handoff has not re-indexed yet.
+     */
+    val inclusions: MutableMap<String, CachedInclusion> = mutableMapOf()
+
+    override suspend fun cachedInclusion(txHash: String): CachedInclusion? =
+        inclusions[txHash] ?: statuses[txHash]?.let { CachedInclusion(it, 0, "", "0x0", "") }
 }
 
 class FakeBalanceCache(
@@ -221,14 +259,37 @@ class FakeHeaderCache(
     /** The network each write was scoped to, oldest first. */
     val writtenNetworks: MutableList<String> = mutableListOf()
 
-    override suspend fun get(blockHash: String): JniHeaderView? = headers[blockHash]
+    override suspend fun get(blockHash: String): JniHeaderView? {
+        if (failReads) throw IllegalStateException("header cache read failed")
+        return headers[blockHash]
+    }
+
+    override suspend fun getWithNetwork(blockHash: String): Pair<JniHeaderView, String?>? =
+        get(blockHash)?.let { it to networkByHash[blockHash] }
 
     override suspend fun getByNumber(number: String, network: String): JniHeaderView? =
         headers.values.lastOrNull { it.number == number }
 
     override suspend fun put(header: JniHeaderView, network: String) {
         headers[header.hash] = header
+        networkByHash[header.hash] = network
         writtenNetworks += network
+    }
+
+    /** The network each cached header was last written under, by block hash. */
+    private val networkByHash: MutableMap<String, String> = mutableMapOf()
+
+    /** When set, [get] throws, for the swallow-and-log paths. */
+    var failReads: Boolean = false
+
+    override suspend fun deleteByNetwork(network: String) {
+        val hashes = networkByHash.filterValues { it == network }.keys
+        hashes.forEach { headers.remove(it); networkByHash.remove(it) }
+    }
+
+    override suspend fun deleteAll() {
+        headers.clear()
+        networkByHash.clear()
     }
 }
 

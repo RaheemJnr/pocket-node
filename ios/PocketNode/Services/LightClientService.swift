@@ -11,9 +11,9 @@ enum NodeStatus: UInt8 {
 
     var label: String {
         switch self {
-        case .initializing: return "Init"
-        case .running: return "Running"
-        case .stopped: return "Stopped"
+        case .initializing: return String(localized: "node.status.initializing", defaultValue: "Init", comment: "Node status: the light client is starting")
+        case .running: return String(localized: "node.status.running", defaultValue: "Running", comment: "Node status")
+        case .stopped: return String(localized: "node.status.stopped", defaultValue: "Stopped", comment: "Node status")
         }
     }
 }
@@ -26,12 +26,23 @@ enum NodeStatus: UInt8 {
 struct NodeControls: Equatable {
     let status: NodeStatus
     let isInitialized: Bool
+    /// A start is already in flight (see ``LightClientService/start()``).
+    /// `status` only moves on the next refresh, so without this a second
+    /// caller would see a startable node and call the bridge again.
+    let isStarting: Bool
 
-    /// Startable only from the resting INIT state. `.stopped` is a dead end:
-    /// the Rust globals live in `OnceLock`s that stop cannot clear, so the
-    /// bridge would answer `Stopped` and the node would never come back.
+    init(status: NodeStatus, isInitialized: Bool, isStarting: Bool = false) {
+        self.status = status
+        self.isInitialized = isInitialized
+        self.isStarting = isStarting
+    }
+
+    /// Startable only from the resting INIT state, and only while no start is
+    /// in flight. `.stopped` is a dead end: the Rust globals live in
+    /// `OnceLock`s that stop cannot clear, so the bridge would answer
+    /// `Stopped` and the node would never come back.
     var canStart: Bool {
-        isInitialized && status == .initializing
+        isInitialized && status == .initializing && !isStarting
     }
 
     /// Only a running node has anything to shut down.
@@ -54,6 +65,7 @@ struct NodeControls: Equatable {
 /// on the pool takes a core away from every other task in the process for the
 /// duration. A private queue gives them a thread of their own to block.
 private final class SerialQueueExecutor: SerialExecutor {
+    // i18n-allow: a dispatch queue label
     private let queue = DispatchQueue(label: "com.rjnr.pocketnode.lightclient")
 
     func enqueue(_ job: consuming ExecutorJob) {
@@ -67,10 +79,22 @@ private final class SerialQueueExecutor: SerialExecutor {
     }
 }
 
+/// The UniFFI lifecycle calls, as the service uses them. A seam so a test can
+/// put a start that suspends behind it; the app always uses ``LightClientRunner``.
+protocol NodeRunner: Sendable {
+    func initialize(configPath: String, dataDir: String, listener: StatusListener?) async throws
+    func start() async throws
+    func isInitialized() async -> Bool
+    func stop() async throws
+    func status() async -> UInt8
+    func tipHeader() async throws -> String
+    func nodeInfo() async throws -> String
+}
+
 /// Serializes every UniFFI call off the main actor, onto the private queue
 /// above: `initLightClient` and `startLightClient` block while the P2P service
 /// comes up, so none of them may run on the main actor.
-private actor LightClientRunner {
+actor LightClientRunner: NodeRunner {
     private let executor = SerialQueueExecutor()
 
     nonisolated var unownedExecutor: UnownedSerialExecutor {
@@ -119,14 +143,29 @@ final class LightClientService {
     private(set) var lastError: String?
 
     private let network: NetworkType
-    private let runner = LightClientRunner()
+    private let runner: any NodeRunner
+
+    /// The one start in flight, if any. A second `start()` awaits it instead
+    /// of calling the bridge again: Rust's start is check-then-set, so a
+    /// second call while the first is suspended answers `NotInitialized`,
+    /// which would then show on Node Status as a spurious error.
+    @ObservationIgnored private var startTask: Task<Void, Never>?
+
+    /// Whether a start is in flight. Observed, unlike `startTask`: `controls.canStart` reads it,
+    /// so the Start button re-enables when a failed start ends (no other state moves then).
+    private(set) var isStarting = false
     private let logger = Logger(subsystem: "com.rjnr.pocketnode", category: "LightClientService")
 
     /// `autoStart` is off under XCTest: the unit tests run inside the app host,
     /// and a node spinning up in the background would race their assertions and
     /// leave a store behind.
-    init(network: NetworkType, autoStart: Bool = !ProcessInfo.processInfo.isRunningTests) {
+    init(
+        network: NetworkType,
+        autoStart: Bool = !ProcessInfo.processInfo.isRunningTests,
+        runner: any NodeRunner = LightClientRunner()
+    ) {
         self.network = network
+        self.runner = runner
         guard autoStart else { return }
         Task { await bootstrap() }
     }
@@ -162,7 +201,7 @@ final class LightClientService {
 
     /// Lifecycle button state for the Node Status screen.
     var controls: NodeControls {
-        NodeControls(status: status, isInitialized: isInitialized)
+        NodeControls(status: status, isInitialized: isInitialized, isStarting: isStarting)
     }
 
     /// Re-runs init after a failed bootstrap. The Rust side publishes its globals
@@ -173,15 +212,28 @@ final class LightClientService {
         await bootstrap()
     }
 
+    /// Starts the node. Concurrent callers share one start: the first calls
+    /// the bridge, the rest wait for it and return when it has finished.
     func start() async {
-        do {
-            try await runner.start()
-            lastError = nil
-            logger.info("light client started")
-        } catch {
-            report(error)
+        if let startTask {
+            await startTask.value
+            return
         }
-        await refresh()
+        let task = Task { @MainActor [self] in
+            do {
+                try await runner.start()
+                lastError = nil
+                logger.info("light client started")
+            } catch {
+                report(error)
+            }
+            await refresh()
+            startTask = nil
+            isStarting = false
+        }
+        startTask = task
+        isStarting = true
+        await task.value
     }
 
     /// Shuts the node down for the rest of this launch. The bridge cannot
@@ -251,17 +303,18 @@ final class LightClientService {
     /// Turns a `LightClientError` into something worth showing a user.
     static func describe(_ error: Error) -> String {
         guard let error = error as? LightClientError else {
-            return error.localizedDescription
+            let detail = error.localizedDescription
+            return String(localized: "node.error.unexpected", defaultValue: "Unexpected error: \(detail)", comment: "Light client error with no known cause. The argument is a technical reason in English")
         }
         switch error {
-        case .NotInitialized: return "The node is not initialized yet."
-        case .AlreadyInitialized: return "The node is already initialized."
-        case .Stopped: return "The node was stopped. Relaunch the app to start it again."
-        case let .Config(reason): return "Configuration error: \(reason)"
-        case let .Storage(reason): return "Storage error: \(reason)"
-        case let .Network(reason): return "Network error: \(reason)"
-        case let .NotFound(reason): return "Not found: \(reason)"
-        case let .Internal(reason): return "Internal error: \(reason)"
+        case .NotInitialized: return String(localized: "node.error.not_initialized", defaultValue: "The node is not initialized yet.", comment: "Light client error")
+        case .AlreadyInitialized: return String(localized: "node.error.already_initialized", defaultValue: "The node is already initialized.", comment: "Light client error")
+        case .Stopped: return String(localized: "node.error.stopped", defaultValue: "The node was stopped. Relaunch the app to start it again.", comment: "Light client error")
+        case let .Config(reason): return String(localized: "node.error.config", defaultValue: "Configuration error: \(reason)", comment: "Light client error. The argument is a technical reason in English")
+        case let .Storage(reason): return String(localized: "node.error.storage", defaultValue: "Storage error: \(reason)", comment: "Light client error. The argument is a technical reason in English")
+        case let .Network(reason): return String(localized: "node.error.network", defaultValue: "Network error: \(reason)", comment: "Light client error. The argument is a technical reason in English")
+        case let .NotFound(reason): return String(localized: "node.error.not_found", defaultValue: "Not found: \(reason)", comment: "Light client error. The argument is a technical reason in English")
+        case let .Internal(reason): return String(localized: "node.error.internal", defaultValue: "Internal error: \(reason)", comment: "Light client error. The argument is a technical reason in English")
         }
     }
 
@@ -303,6 +356,7 @@ final class LightClientService {
     /// Android does the same in `GatewayRepository.initializeNode`.
     private static func installConfig(named network: String, into dataDir: URL) throws -> URL {
         guard let source = Bundle.main.url(forResource: network, withExtension: "toml") else {
+            // i18n-allow: a technical reason, shown only inside node.error.config
             throw LightClientError.Config(reason: "\(network).toml missing from the app bundle")
         }
         let destination = dataDir.appendingPathComponent("\(network).toml")
