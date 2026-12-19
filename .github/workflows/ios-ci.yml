@@ -20,9 +20,15 @@ on:
       - 'ios/**'
       - 'external/ckb-light-client/**'
       - '.github/workflows/ios-ci.yml'
+  # UI tests (about 25 minutes) run on pushes to main, nightly and on demand,
+  # not on pull requests. To run them on a branch before merging:
+  #   gh workflow run ios-ci.yml --ref <branch>
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -149,19 +155,21 @@ jobs:
       # 45 minute job timeout.
       - name: Build PocketNode (iOS Simulator)
         working-directory: ios
+        env:
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
         run: |
           set -uo pipefail
           mkdir -p build/logs
           log=build/logs/xcodebuild-build.log
           if command -v xcbeautify >/dev/null 2>&1; then
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
-              -destination 'generic/platform=iOS Simulator' -configuration Debug \
-              CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= build 2>&1 | tee "$log" | xcbeautify
+              -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
+              CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= build-for-testing 2>&1 | tee "$log" | xcbeautify
             status=${PIPESTATUS[0]}
           else
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
-              -destination 'generic/platform=iOS Simulator' -configuration Debug \
-              CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= build > "$log" 2>&1
+              -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
+              CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= build-for-testing > "$log" 2>&1
             status=$?
           fi
           if [ "$status" -ne 0 ]; then
@@ -177,9 +185,12 @@ jobs:
         env:
           SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
           SIMULATOR_NAME: ${{ steps.simulator.outputs.name }}
+          # Pull requests run the unit tests only; see the note under `on:`.
+          SKIP_UI: ${{ github.event_name == 'pull_request' && '-skip-testing:PocketNodeUITests' || '' }}
         run: |
           set -uo pipefail
           echo "Using simulator: $SIMULATOR_NAME ($SIMULATOR_UDID)"
+          if [ -n "$SKIP_UI" ]; then echo "UI tests skipped on pull requests (run: gh workflow run ios-ci.yml --ref <branch>)"; fi
           mkdir -p build/logs
           log=build/logs/xcodebuild-test.log
           if command -v xcbeautify >/dev/null 2>&1; then
@@ -188,7 +199,7 @@ jobs:
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
               -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
               -maximum-test-execution-time-allowance 120 \
-              -resultBundlePath build/logs/PocketNodeTests.xcresult test 2>&1 | tee "$log" | xcbeautify
+              $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building 2>&1 | tee "$log" | xcbeautify
             status=${PIPESTATUS[0]}
           else
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
@@ -196,7 +207,7 @@ jobs:
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
               -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
               -maximum-test-execution-time-allowance 120 \
-              -resultBundlePath build/logs/PocketNodeTests.xcresult test > "$log" 2>&1
+              $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building > "$log" 2>&1
             status=$?
           fi
           if [ "$status" -ne 0 ]; then
