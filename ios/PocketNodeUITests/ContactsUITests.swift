@@ -103,7 +103,7 @@ final class ContactsUITests: XCTestCase {
 
         app.staticTexts["Alice"].swipeLeft()
         app.buttons["Delete"].firstMatch.tap()
-        app.alerts.buttons["Delete"].tap()
+        app.alerts.buttons["Delete"].firstMatch.tap()
 
         XCTAssertTrue(element(app, "contacts.empty").waitForExistence(timeout: 10), "the contact is still listed")
     }

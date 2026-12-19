@@ -55,7 +55,7 @@ final class ForgotPinUITests: XCTestCase {
             passcode.typeText("1234\n")
         }
 
-        let confirm = locked.alerts.buttons["forgotPin.confirm"]
+        let confirm = locked.alerts.buttons["forgotPin.confirm"].firstMatch
         if !confirm.waitForExistence(timeout: 10) {
             captureScreen(named: "82-forgot-pin-no-confirm")
             print("SPRINGBOARD \(springboard.debugDescription)")
