@@ -92,12 +92,24 @@ android {
             // heap, so run a few workers side by side (half the cores) instead of one.
             test.forkEvery = 25L
             test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
+            // The JIT compiler (C2) has crashed a test worker now and then
+            // (SIGSEGV in Node::uncast). The JVM writes its crash report and
+            // compiler replay file to the working directory by default, which
+            // is lost when a throwaway checkout is deleted. Keep them in the
+            // Gradle user home so the method being compiled can be found.
+            val jvmCrashDir = gradle.gradleUserHomeDir.resolve("pocket-node-jvm-crashes")
+            test.jvmArgs(
+                "-XX:ErrorFile=$jvmCrashDir/hs_err_pid%p.log",
+                "-XX:ReplayDataFile=$jvmCrashDir/replay_pid%p.log",
+            )
             // MockK uses ByteBuddy. On JDK 21+ self-attach is restricted (JEP 451)
             // and once one MockK test runs in a fork the second one fails with
             // "Could not initialize class io.mockk.impl.JvmMockKGateway".
             // The robust fix is to preload byte-buddy-agent as a -javaagent
             // instead of relying on dynamic attach.
             test.doFirst {
+                // The JVM does not create missing folders for these files.
+                jvmCrashDir.mkdirs()
                 val agentJar = configurations["byteBuddyAgent"]
                     .resolvedConfiguration.resolvedArtifacts
                     .map { it.file }
