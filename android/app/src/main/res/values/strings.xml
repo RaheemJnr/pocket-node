@@ -579,6 +579,10 @@
     <!-- endregion -->
 
     <!-- region: sync stall banner (#150) -->
+    <string name="screen_lock_warning_phrase">If you remove this phone\'s screen lock or add a new fingerprint or face, unlocking with them stops working for this wallet. Your wallet passphrase still opens it. Keep your recovery phrase safe in case you forget the passphrase.</string>
+    <string name="screen_lock_warning_key">If you remove this phone\'s screen lock or add a new fingerprint or face, unlocking with them stops working for this wallet. Your wallet passphrase still opens it. Keep your private key safe in case you forget the passphrase.</string>
+    <string name="screen_lock_warning_either">If you remove this phone\'s screen lock or add a new fingerprint or face, unlocking with them stops working for this wallet. Your wallet passphrase still opens it. Keep your recovery phrase or private key safe in case you forget the passphrase.</string>
+    <string name="screen_lock_warning_settings">Removing this phone\'s screen lock or adding a new fingerprint or face turns off device unlock. Wallets secured with a wallet passphrase still open with it. Older wallets not yet secured with a passphrase lose their key on this phone and need their recovery phrase or private key to restore.</string>
     <string name="mnemonic_import_screen_lock_notice">Next, Android will ask for your screen lock (fingerprint, face, or device PIN) to encrypt your keys on this device.</string>
     <string name="bg_sync_pill_title_off">Balance may be out of date</string>
     <string name="bg_sync_pill_body_off">Background sync is off, so this wallet only updates while the app is open. Turn it on to stay current.</string>

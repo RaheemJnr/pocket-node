@@ -136,6 +136,11 @@ fun MnemonicBackupScreen(
                         })
                     }
                 }
+                com.rjnr.pocketnode.ui.security.ScreenLockWarning(when (state.hasMnemonic) {
+                    true -> com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.PHRASE
+                    false -> com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.PRIVATE_KEY
+                    null -> com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.EITHER
+                })
                 ProtectionNotice(stringResource(R.string.mnemonic_backup_keep_it_private), stringResource(R.string.mnemonic_backup_anyone_with_your_recovery_phrase))
                 state.error?.let { ProtectionNotice(stringResource(R.string.mnemonic_backup_backup_did_not_complete), it.resolve(), error = true) }
                 if (state.isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())

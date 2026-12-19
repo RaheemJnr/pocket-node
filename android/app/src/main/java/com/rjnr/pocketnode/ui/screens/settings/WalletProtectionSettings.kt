@@ -67,6 +67,7 @@ internal fun WalletProtectionSettings(
                     ProtectionAction(stringResource(R.string.wallet_protection_settings_recovery_backup), stringResource(R.string.wallet_protection_settings_backup_and_recovery_options), enabled) { navigate(ProtectionSection.RECOVERY) }
                 }
                 ProtectionNotice(stringResource(R.string.wallet_protection_settings_keep_a_recovery_backup), stringResource(R.string.wallet_settings_your_wallet_passphrase_protects_this))
+                com.rjnr.pocketnode.ui.security.ScreenLockWarning(com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.SETTINGS)
                 TextButton(onClick = { sheet = ProtectionSheet.BACKUPS }, enabled = enabled) { Text(stringResource(R.string.wallet_protection_settings_review_backups)) }
                 TextButton(onClick = { navigate(ProtectionSection.GUIDE) }, enabled = enabled) { Text(stringResource(R.string.wallet_protection_settings_how_protection_works)) }
             }
