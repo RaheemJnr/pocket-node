@@ -96,9 +96,14 @@ android {
             // Merged app resources raise each Robolectric sandbox's footprint; the default
             // test heap ran out in a full run (WalletImportOperationsTest).
             test.maxHeapSize = "2g"
-            // Capped at 2: each fork carries the 2g heap above, and a full local run also has the shared
-            // test pool, the Gradle daemon and the Kotlin daemon on the same machine.
-            test.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
+            // Locally capped at 2: each fork carries the 2g heap above, and a full local run also has the
+            // shared test pool, the Gradle daemon and the Kotlin daemon on the same machine. CI runs on a
+            // dedicated 4 vCPU / 16 GB runner, where 4 forks x 2g heap fit, so it uses up to 4.
+            test.maxParallelForks = if (System.getenv("CI") == "true") {
+                Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+            } else {
+                (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
+            }
             // The JIT compiler (C2) has crashed a test worker now and then
             // (SIGSEGV in Node::uncast). The JVM writes its crash report and
             // compiler replay file to the working directory by default, which
