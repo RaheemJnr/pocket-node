@@ -21,7 +21,18 @@ runs:
         packages: platform-tools
 
     - name: Cache Gradle
+      if: github.ref == 'refs/heads/main'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ci-android-ci-${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: ci-android-ci-${{ runner.os }}-gradle-
+
+    - name: Cache Gradle (restore only)
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: |
           ~/.gradle/caches
@@ -32,7 +43,16 @@ runs:
     # Robolectric downloads android-all runtime jars into ~/.m2 on first use.
     # Cache them so a flaky Maven fetch cannot fail an otherwise green run.
     - name: Cache Robolectric runtime jars
+      if: github.ref == 'refs/heads/main'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ~/.m2/repository/org/robolectric
+        key: ci-android-ci-${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
+        restore-keys: ci-android-ci-${{ runner.os }}-robolectric-
+
+    - name: Cache Robolectric runtime jars (restore only)
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.m2/repository/org/robolectric
         key: ci-android-ci-${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
