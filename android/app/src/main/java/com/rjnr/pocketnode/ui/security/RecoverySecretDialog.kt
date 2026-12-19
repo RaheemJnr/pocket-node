@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.security
 
+import com.rjnr.pocketnode.R
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.fragment.app.FragmentActivity
@@ -23,15 +24,15 @@ class RecoverySecretDialog @Inject constructor() {
         if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@withContext null
         suspendCancellableCoroutine { continuation ->
             val dialog = SecureWalletSheet(activity,
-                if (importing) { if (privateKey) "Import private key" else "Import recovery phrase" }
-                else if (privateKey) "Recover with private key" else "Recover with recovery phrase",
-                if (importing) "Enter or paste your recovery material. Your independent wallet passphrase will protect the imported wallet."
-                else if (privateKey) "This restores spending for this wallet only. It cannot reconstruct a lost seed or other derived accounts. Existing readable seeds are preserved."
-                else "Enter your external recovery phrase. It must match the stored wallet address and derivation path.",
-                if (importing) "Import wallet" else "Verify recovery material")
-            val fields = listOf(dialog.credential(if (privateKey) "Private key (64 hex characters)" else "Recovery phrase",
+                if (importing) { if (privateKey) activity.getString(R.string.recovery_secret_dialog_import_private_key) else activity.getString(R.string.recovery_secret_dialog_import_recovery_phrase) }
+                else if (privateKey) activity.getString(R.string.recovery_secret_dialog_recover_with_private_key) else activity.getString(R.string.recovery_secret_dialog_recover_with_recovery_phrase),
+                if (importing) activity.getString(R.string.recovery_secret_dialog_enter_or_paste_your_recovery)
+                else if (privateKey) activity.getString(R.string.recovery_secret_dialog_this_restores_spending_for_this)
+                else activity.getString(R.string.recovery_secret_dialog_enter_your_external_recovery_phrase),
+                if (importing) activity.getString(R.string.recovery_secret_dialog_import_wallet) else activity.getString(R.string.recovery_secret_dialog_verify_recovery_material))
+            val fields = listOf(dialog.credential(if (privateKey) activity.getString(R.string.recovery_secret_dialog_private_key_64_hex_characters) else activity.getString(R.string.security_checklist_recovery_phrase),
                 if (privateKey) 128 else 2048))
-            dialog.education("Keep your recovery material private", "Never share these words or keys with anyone, including support.")
+            dialog.education(activity.getString(R.string.recovery_secret_dialog_keep_your_recovery_material_private), activity.getString(R.string.recovery_secret_dialog_never_share_these_words_or))
             var finished = false
             var lockJob: Job? = null
             lateinit var observer: LifecycleEventObserver
@@ -63,7 +64,7 @@ class RecoverySecretDialog @Inject constructor() {
                 if (valid) finish(first)
                 else {
                     first.fill('\u0000')
-                    dialog.showError(fields.last(), "Enter your recovery secret")
+                    dialog.showError(fields.last(), activity.getString(R.string.recovery_secret_dialog_enter_your_recovery_secret))
                 }
             }
         }

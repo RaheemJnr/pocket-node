@@ -29,6 +29,10 @@ import com.rjnr.pocketnode.data.wallet.MnemonicManager
 import com.rjnr.pocketnode.data.wallet.SubAccountDiscovery
 import com.rjnr.pocketnode.data.wallet.WalletPreferences
 import com.rjnr.pocketnode.data.wallet.WalletRepository
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpStatusCode
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -45,6 +49,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -90,6 +95,8 @@ class HomeViewModelWalletChangeTest {
     private var historyRowsFor: String? = null
     private var historyRowsGate: java.util.concurrent.CountDownLatch? = null
     private val rowsReturned = AtomicInteger()
+    /** Holds a refresh open at its peer read, so a second refresh can arrive meanwhile. */
+    private var peersGate: CompletableDeferred<Unit>? = null
 
     private fun historyPage(owner: String): String {
         val lock = script(owner)
@@ -107,6 +114,7 @@ class HomeViewModelWalletChangeTest {
     }
 
     private val ledgerLight = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true)
+    private val eventNotifier = mockk<com.rjnr.pocketnode.data.events.EventNotifier>(relaxed = true)
     private val recoveryLifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
     private val upgradeRescan = mockk<com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor>(relaxed = true)
     private val gatewayLight = mockk<LightClientReadOnly>(relaxed = true)
@@ -221,16 +229,21 @@ class HomeViewModelWalletChangeTest {
         db.close()
     }
 
-    private fun newViewModel(): HomeViewModel {
+    private fun newViewModel(
+        priceRepository: PriceRepository = PriceRepository(
+            mockk(relaxed = true), Json, ApplicationProvider.getApplicationContext(), NoopLogger, prefs,
+        ),
+    ): HomeViewModel {
         val homeLight = mockk<LightClientReadOnly>(relaxed = true)
         coEvery { homeLight.getPeers() } coAnswers {
             refreshes.incrementAndGet()
+            peersGate?.await()
             null
         }
         val context = ApplicationProvider.getApplicationContext<Context>()
         return HomeViewModel(
             repository = gateway,
-            priceRepository = PriceRepository(mockk(relaxed = true), Json, context, NoopLogger, prefs),
+            priceRepository = priceRepository,
             walletRepository = walletRepository,
             // Real repositories with their services off: they answer with a
             // real Result.failure, which a MockK stub cannot return (#563).
@@ -246,6 +259,7 @@ class HomeViewModelWalletChangeTest {
             pendingBroadcastDao = db.pendingBroadcastDao(),
             savedStateHandle = SavedStateHandle(),
             logger = NoopLogger,
+            eventNotifier = eventNotifier,
         ).also { it.elapsedRealtime = { fakeNow } }
     }
 
@@ -283,6 +297,34 @@ class HomeViewModelWalletChangeTest {
      * read the active wallet id once, so after a wallet change Home kept the
      * old wallet's in-flight sends and never showed the new wallet's.
      */
+    /**
+     * Testnet shows no fiat value, so Home never asks CoinGecko or Binance there: not at
+     * start, not on resume or the ticker, not when the price service is turned back on.
+     */
+    @Test
+    fun `makes no price request on testnet even with the price service on`() {
+        prefs.setPriceServiceEnabled(true)
+        val requests = AtomicInteger()
+        val client = HttpClient(MockEngine {
+            requests.incrementAndGet()
+            respond("""{"nervos-network":{"usd":0.005}}""", HttpStatusCode.OK)
+        })
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = newViewModel(PriceRepository(client, Json, context, NoopLogger, prefs))
+        // Seeded from the node's network, before any collector has run.
+        assertEquals(NetworkType.TESTNET, vm.uiState.value.currentNetwork)
+
+        vm.started()
+        vm.refreshPriceIfStale()
+        prefs.setPriceServiceEnabled(false)
+        prefs.setPriceServiceEnabled(true)
+        settle()
+
+        assertEquals(0, requests.get())
+        assertNull(vm.uiState.value.fiatCents)
+        assertNull(vm.uiState.value.ckbUsdPrice)
+    }
+
     private val TIP_HEADER = """{"hash":"0x1","number":"0x2000","epoch":"0x0","timestamp":"0x1000",
         |"parent_hash":"0x0","transactions_root":"0x0","proposals_hash":"0x0","extra_hash":"0x0",
         |"dao":"0x0","nonce":"0x0"}""".trimMargin()
@@ -423,6 +465,42 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
+    fun `card Turn on after a grant enables notifications and dismisses the card for good`() {
+        every { eventNotifier.systemBlock() } returns com.rjnr.pocketnode.data.events.EventNotifier.SystemBlock.NONE
+        val vm = newViewModel(); vm.started()
+
+        assertTrue(vm.onEventNotificationsCardTurnOn(granted = true))
+
+        assertTrue(prefs.isEventNotificationsEnabled())
+        assertTrue(prefs.hasAskedEventNotifications())
+        assertTrue(prefs.isEventNotificationsCardDismissed())
+        assertTrue(!vm.uiState.value.eventNotificationsCardEligible)
+    }
+
+    @Test
+    fun `card Turn on after a denial enables nothing but still dismisses the card`() {
+        every { eventNotifier.systemBlock() } returns com.rjnr.pocketnode.data.events.EventNotifier.SystemBlock.NONE
+        val vm = newViewModel(); vm.started()
+
+        assertTrue(!vm.onEventNotificationsCardTurnOn(granted = false))
+
+        assertTrue(!prefs.isEventNotificationsEnabled())
+        assertTrue(prefs.hasAskedEventNotifications())
+        assertTrue(prefs.isEventNotificationsCardDismissed())
+    }
+
+    @Test
+    fun `card Turn on while Android would hide the notifications does not enable them`() {
+        every { eventNotifier.systemBlock() } returns com.rjnr.pocketnode.data.events.EventNotifier.SystemBlock.APP_OFF
+        val vm = newViewModel(); vm.started()
+
+        assertTrue(!vm.onEventNotificationsCardTurnOn(granted = true))
+
+        assertTrue(!prefs.isEventNotificationsEnabled())
+        assertTrue(prefs.isEventNotificationsCardDismissed())
+    }
+
+    @Test
     fun `scan aborts when selected wallet changes during authentication`() {
         coEvery { seedAuthorizer.authorize(any(), "A", any(), any()) } answers {
             prefs.setActiveWalletId("B")
@@ -430,7 +508,7 @@ class HomeViewModelWalletChangeTest {
         }
         val vm = newViewModel(); vm.started()
         vm.runGapLimitScan(com.rjnr.pocketnode.data.wallet.ForegroundTestHost().activity); scheduler.runCurrent()
-        assertTrue(vm.uiState.value.error.toString().contains("wallet changed", ignoreCase = true))
+        assertTrue(vm.uiState.value.error.toString().contains("wallet_changed", ignoreCase = true))
     }
 
     @Test
@@ -580,6 +658,7 @@ class HomeViewModelWalletChangeTest {
         assertEquals(1, refreshes.get() - before)
         assertEquals(SyncMode.FULL_HISTORY, vm.uiState.value.currentSyncMode)
     }
+
     @Test fun `scan and sweep suspended before derivation cancel and reset progress on stop resume`() {
         gateway = io.mockk.spyk(gateway)
         coEvery { seedAuthorizer.authorize(any(), "A", any(), any()) } returns

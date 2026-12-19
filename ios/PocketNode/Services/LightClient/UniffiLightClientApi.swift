@@ -1,6 +1,6 @@
 import CkbLightClient
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import os
 
 /// iOS binding of the shared `LightClientApi` protocol to the UniFFI bridge.

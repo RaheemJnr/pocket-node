@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.recovery
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,9 +24,9 @@ data class MissingWallet(
 data class RecoveryUiState(
     val stage: RecoveryStage = RecoveryStage.RESTORE_FAILED,
     val missingWallets: List<MissingWallet> = emptyList(),
-    val outcomes: Map<String, String> = emptyMap(),
+    val outcomes: Map<String, UiMessage> = emptyMap(),
     val restoredWalletCount: Int = 0,
-    val error: String? = null,
+    val error: UiMessage? = null,
     val walletsLoaded: Boolean = false,
 ) {
     val missingWalletNames get() = missingWallets.map { it.name }
@@ -40,7 +42,7 @@ class RecoveryViewModel @Inject constructor(private val operations: RecoveryOper
     init { viewModelScope.launch {
         try { refresh() }
         catch (e: CancellationException) { throw e }
-        catch (_: Exception) { _uiState.update { it.copy(error = "Could not check wallet recovery. Keep your app data and try again.") } }
+        catch (_: Exception) { _uiState.update { it.copy(error = UiMessage.Resource(R.string.recovery_could_not_check_wallet_recovery)) } }
     } }
 
     private suspend fun refresh() {
@@ -55,9 +57,9 @@ class RecoveryViewModel @Inject constructor(private val operations: RecoveryOper
     fun recoverExternal(activity: FragmentActivity, id: String, privateKey: Boolean) {
         run(id) {
             when (val result = operations.external(activity, id, privateKey)) {
-                RecoveredKeyRestorer.RekeyResult.InvalidInput -> RecoveredKeyRestorer.Outcome.Failed("Invalid recovery secret. Check the words or 64-character private key.")
+                RecoveredKeyRestorer.RekeyResult.InvalidInput -> RecoveredKeyRestorer.Outcome.Failed(activity.getString(R.string.recovery_invalid_recovery_secret_check_the))
                 RecoveredKeyRestorer.RekeyResult.NotThisWallet -> RecoveredKeyRestorer.Outcome.AddressMismatch
-                RecoveredKeyRestorer.RekeyResult.NotMissing -> RecoveredKeyRestorer.Outcome.Failed("Wallet state changed. Refresh and retry authentication.")
+                RecoveredKeyRestorer.RekeyResult.NotMissing -> RecoveredKeyRestorer.Outcome.Failed(activity.getString(R.string.recovery_wallet_state_changed_refresh_and))
                 is RecoveredKeyRestorer.RekeyResult.Done -> {
                     result.outcomes.forEach { (wallet, outcome) -> record(wallet, outcome) }
                     result.outcomes[id] ?: RecoveredKeyRestorer.Outcome.Cancelled
@@ -80,21 +82,21 @@ class RecoveryViewModel @Inject constructor(private val operations: RecoveryOper
                 _uiState.update { it.copy(stage = RecoveryStage.RESTORE_FAILED) }
                 throw e
             } catch (_: Exception) {
-                _uiState.update { it.copy(stage = RecoveryStage.RESTORE_FAILED, error = "Recovery did not complete. Saved wallet data is preserved; retry authentication.") }
+                _uiState.update { it.copy(stage = RecoveryStage.RESTORE_FAILED, error = UiMessage.Resource(R.string.recovery_recovery_did_not_complete_saved)) }
             }
         }
     }
     private fun record(id: String, outcome: RecoveredKeyRestorer.Outcome) {
         if (outcome == RecoveredKeyRestorer.Outcome.Restored) restored += id
         val message = when (outcome) {
-            RecoveredKeyRestorer.Outcome.Restored -> "Access restored and verified."
-            RecoveredKeyRestorer.Outcome.Cancelled -> "Cancelled. Saved recovery data is preserved."
-            RecoveredKeyRestorer.Outcome.CleanupRequired -> "Wallet protection is saved, but this wallet remains blocked by retained legacy sources. Retry in wallet recovery if a source becomes readable. Unreadable or conflicting sources may prevent cleanup indefinitely. Keep all recovery phrases and backups; this screen cannot discard an unknown source."
-            RecoveredKeyRestorer.Outcome.AddressMismatch -> "This recovery secret does not match this wallet. Nothing was replaced."
-            RecoveredKeyRestorer.Outcome.NoBackup -> "No usable backup. Keep this wallet read-only or use your external recovery secret."
-            RecoveredKeyRestorer.Outcome.NoWalletRow -> "Wallet no longer exists."
-            RecoveredKeyRestorer.Outcome.NeedsNoLockConsent -> "Wallet passphrase protection is required."
-            is RecoveredKeyRestorer.Outcome.Failed -> outcome.reason
+            RecoveredKeyRestorer.Outcome.Restored -> UiMessage.Resource(R.string.recovery_access_restored_and_verified)
+            RecoveredKeyRestorer.Outcome.Cancelled -> UiMessage.Resource(R.string.recovery_cancelled_saved_recovery_data_is)
+            RecoveredKeyRestorer.Outcome.CleanupRequired -> UiMessage.Resource(R.string.recovery_wallet_protection_is_saved_but)
+            RecoveredKeyRestorer.Outcome.AddressMismatch -> UiMessage.Resource(R.string.recovery_this_recovery_secret_does_not)
+            RecoveredKeyRestorer.Outcome.NoBackup -> UiMessage.Resource(R.string.recovery_no_usable_backup_keep_this)
+            RecoveredKeyRestorer.Outcome.NoWalletRow -> UiMessage.Resource(R.string.recovery_wallet_no_longer_exists)
+            RecoveredKeyRestorer.Outcome.NeedsNoLockConsent -> UiMessage.Resource(R.string.recovery_wallet_passphrase_protection_is_required)
+            is RecoveredKeyRestorer.Outcome.Failed -> UiMessage.Raw(outcome.reason)
         }
         _uiState.update { state -> state.copy(outcomes = state.outcomes + (id to message),
             missingWallets = if (outcome == RecoveredKeyRestorer.Outcome.CleanupRequired)

@@ -4,6 +4,7 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.history.ElapsedUnit
 import com.rjnr.pocketnode.data.history.TxDisplayState
+import com.rjnr.pocketnode.data.send.SendErrorKey
 
 /**
  * The recorded M3 answers, as data.
@@ -354,88 +355,83 @@ object M3ParityFixtures {
     // Send: what a rejection reads as
     // ------------------------------------------------------------------
 
-    /** One `mapSendErrorMessage(raw)` answer. */
-    data class SendErrorCase(val raw: String, val expected: String, val note: String)
+    /** One `classifySendError(raw)` answer. */
+    data class SendErrorCase(val raw: String, val expectedKey: SendErrorKey, val note: String)
 
     /**
-     * One row per branch of `mapSendErrorMessage`, in the order the function
+     * One row per branch of `classifySendError`, in the order the function
      * tries them. The order is load-bearing: several of these inputs match more
      * than one branch, and moving a branch changes which message a user reads.
      */
     val sendErrors: List<SendErrorCase> = listOf(
         SendErrorCase(
             raw = "Failed to get cells from the node",
-            expected = "Could not fetch your available funds. Please ensure your wallet is synced and try again.",
+            expectedKey = SendErrorKey.FETCH_CELLS_FAILED,
             note = "the cell fetch itself failed",
         ),
         SendErrorCase(
             raw = "No cells available for this wallet",
-            expected = "Not enough funds available. Please wait for your wallet to fully sync.",
+            expectedKey = SendErrorKey.NO_CELLS_AVAILABLE,
             note = "nothing indexed yet",
         ),
         SendErrorCase(
             raw = "Insufficient balance for the requested amount",
-            expected = "Insufficient balance for this transaction.",
+            expectedKey = SendErrorKey.INSUFFICIENT_BALANCE,
             note = "matched before the cell branches could claim the word Insufficient",
         ),
         SendErrorCase(
             raw = "Output is below the minimum of 61 CKB",
-            expected = "Minimum transfer amount is 61 CKB due to CKB's cell model.",
+            expectedKey = SendErrorKey.BELOW_MINIMUM_CELL,
             note = "needs both the word minimum and the number 61",
         ),
         SendErrorCase(
             raw = "Dust change refused: 3.5 CKB",
-            expected = "This exact amount would leave less than 61 CKB of change, which CKB cannot " +
-                "store as a separate output and the protocol would silently absorb into the " +
-                "transaction fee. Try sending a slightly different amount, or send your full " +
-                "balance minus the fee.",
+            expectedKey = SendErrorKey.DUST_CHANGE,
             note = "the one refusal that comes with its own remedy",
         ),
         SendErrorCase(
             raw = "Broadcast rejected: Resolve failed Unknown(OutPoint(0xabc))",
-            expected = "This send depends on a previous transaction that hasn't confirmed yet. " +
-                "Wait for it to confirm, or reopen the app and try again.",
+            expectedKey = SendErrorKey.UNCONFIRMED_DEPENDENCY,
             note = "an unconfirmed parent, named by the bridge",
         ),
         SendErrorCase(
             raw = "Broadcast rejected: Resolve failed Dead(OutPoint(0xabc))",
-            expected = "Some of the coins for this transaction were already spent. " +
-                "Reopen the app to refresh your balance, then try again.",
+            expectedKey = SendErrorKey.INPUT_ALREADY_SPENT,
             note = "already-spent inputs, named by the bridge",
         ),
         SendErrorCase(
             raw = "light client not ready",
-            expected = "The wallet is still starting up. Please wait a moment and try again.",
+            expectedKey = SendErrorKey.NODE_NOT_READY,
             note = "the node has not come up yet",
         ),
         SendErrorCase(
             raw = "Broadcast rejected: script verification failed",
-            expected = "The network rejected this transaction. Reopen the app to refresh your wallet, then try again.",
+            expectedKey = SendErrorKey.VERIFICATION_FAILED,
             note = "a local verification failure, ahead of the generic rejection",
         ),
         SendErrorCase(
             raw = "Broadcast rejected: TransactionFailedToResolve",
-            expected = "The network rejected this transaction. Please reopen the app and try again.",
+            expectedKey = SendErrorKey.BROADCAST_REJECTED,
             note = "a rejection with no cause this mapping recognises",
         ),
         SendErrorCase(
             raw = "Send failed - native returned null",
-            expected = "Could not send the transaction. Please reopen the app and try again.",
+            expectedKey = SendErrorKey.SEND_FAILED,
             note = "the bridge answered nothing at all",
         ),
         SendErrorCase(
             raw = "Wallet is not synced yet",
-            expected = "Wallet is still syncing. Please wait for sync to complete before sending.",
+            expectedKey = SendErrorKey.NOT_SYNCED,
             note = "reached only after every broadcast branch has declined it",
         ),
         SendErrorCase(
             raw = "Malformed json in the response",
-            expected = "Internal error processing transaction data. Please try again or restart the app.",
+            expectedKey = SendErrorKey.INTERNAL_DATA_ERROR,
             note = "a parsing failure, which is a bug rather than a user problem",
         ),
         SendErrorCase(
             raw = "kaboom",
-            expected = "Transaction failed: kaboom",
+            expectedKey = SendErrorKey.OTHER,
             note = "an unrecognised reason is carried through rather than swallowed",
         ),
     )

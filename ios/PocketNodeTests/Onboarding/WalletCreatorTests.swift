@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -44,7 +44,7 @@ final class WalletCreatorTests: XCTestCase {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.rjnr.pocketnode.tests.creator-\(UUID().uuidString)")
         walletStore = WalletStore(directory: directory)
-        creator = WalletCreator(keyStore: keyStore, walletStore: walletStore, now: { 1_700_000_000_000 })
+        creator = WalletCreator(keyStore: keyStore, walletStore: walletStore, now: { 1_700_000_000_000 }, newWalletID: { TestWallet.id })
     }
 
     override func tearDown() async throws {
@@ -96,7 +96,7 @@ final class WalletCreatorTests: XCTestCase {
     func testCreateStoresTheKeyBundleAndTheMetadataRecord() async throws {
         let created = try await creator.createWallet(wordCount: 12, name: "Main")
 
-        let stored = try await keyStore.load(reason: "test")
+        let stored = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(stored.mnemonic, created.mnemonic.joined(separator: " "))
         XCTAssertEqual(stored.privateKeyHex.count, 64)
         XCTAssertEqual(walletStore.load(), created.record)
@@ -116,7 +116,7 @@ final class WalletCreatorTests: XCTestCase {
         await assertFails(.invalidWordCount) {
             _ = try await self.creator.createWallet(wordCount: 15, name: "Main")
         }
-        let nothingStored = await keyStore.hasWallet
+        let nothingStored = await keyStore.hasAnyWallet
         XCTAssertFalse(nothingStored)
     }
 
@@ -160,7 +160,7 @@ final class WalletCreatorTests: XCTestCase {
         )
         XCTAssertTrue(created.mnemonic.isEmpty, "only a generated phrase is handed back")
 
-        let stored = try await keyStore.load(reason: "test")
+        let stored = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(stored.privateKeyHex, Self.testPrivateKeyHex)
         XCTAssertEqual(stored.mnemonic, Self.testPhrase.joined(separator: " "))
     }
@@ -183,7 +183,7 @@ final class WalletCreatorTests: XCTestCase {
         await assertFails(.invalidMnemonic) {
             _ = try await self.creator.importMnemonic(words: words, name: "Restored")
         }
-        let nothingStored = await keyStore.hasWallet
+        let nothingStored = await keyStore.hasAnyWallet
         XCTAssertFalse(nothingStored)
         XCTAssertFalse(walletStore.hasWallet)
     }
@@ -226,7 +226,7 @@ final class WalletCreatorTests: XCTestCase {
         XCTAssertNil(created.record.derivationPath, "a raw key was not derived from a path")
         XCTAssertFalse(created.record.mnemonicBackedUp)
 
-        let stored = try await keyStore.load(reason: "test")
+        let stored = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(stored.privateKeyHex, Self.testPrivateKeyHex)
         XCTAssertNil(stored.mnemonic, "a raw-key wallet has no phrase to store")
     }
@@ -265,7 +265,7 @@ final class WalletCreatorTests: XCTestCase {
                 _ = try await self.creator.importPrivateKey(hex: hex, name: "Key")
             }
         }
-        let nothingStored = await keyStore.hasWallet
+        let nothingStored = await keyStore.hasAnyWallet
         XCTAssertFalse(nothingStored)
     }
 
@@ -301,7 +301,7 @@ final class WalletCreatorTests: XCTestCase {
                 _ = try await self.creator.importPrivateKey(hex: hex, name: "Key")
             }
         }
-        let nothingStored = await keyStore.hasWallet
+        let nothingStored = await keyStore.hasAnyWallet
         XCTAssertFalse(nothingStored)
     }
 
@@ -331,24 +331,24 @@ final class WalletCreatorTests: XCTestCase {
         try Data("not a directory".utf8).write(to: blocked)
         defer { try? FileManager.default.removeItem(at: blocked) }
 
-        let creator = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked))
+        let creator = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked), newWalletID: { TestWallet.id })
         await assertFails(.metadataStorageFailed) {
             _ = try await creator.createWallet(wordCount: 12, name: "Main")
         }
 
-        let orphan = await keyStore.hasWallet
+        let orphan = await keyStore.hasAnyWallet
         XCTAssertFalse(orphan, "the envelope must be rolled back, or onboarding is bricked")
 
         // Repair the directory and try again: nothing from the failed attempt
         // is in the way.
         try FileManager.default.removeItem(at: blocked)
         try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
-        let repaired = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked))
+        let repaired = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked), newWalletID: { TestWallet.id })
 
         let created = try await repaired.createWallet(wordCount: 12, name: "Main")
 
         XCTAssertTrue(created.record.testnetAddress.hasPrefix("ckt1"))
-        let stored = await keyStore.hasWallet
+        let stored = await keyStore.hasAnyWallet
         XCTAssertTrue(stored)
     }
 
@@ -358,13 +358,13 @@ final class WalletCreatorTests: XCTestCase {
         try Data("not a directory".utf8).write(to: blocked)
         defer { try? FileManager.default.removeItem(at: blocked) }
 
-        let creator = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked))
+        let creator = WalletCreator(keyStore: keyStore, walletStore: WalletStore(directory: blocked), newWalletID: { TestWallet.id })
 
         await assertFails(.metadataStorageFailed) {
             _ = try await creator.importPrivateKey(hex: Self.testPrivateKeyHex, name: "Key")
         }
 
-        let orphan = await keyStore.hasWallet
+        let orphan = await keyStore.hasAnyWallet
         XCTAssertFalse(orphan)
     }
 

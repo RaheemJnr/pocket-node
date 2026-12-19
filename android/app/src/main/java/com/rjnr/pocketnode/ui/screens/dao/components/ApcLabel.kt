@@ -1,5 +1,10 @@
 package com.rjnr.pocketnode.ui.screens.dao.components
 
+import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.AmountLocale
+import com.rjnr.pocketnode.core.format.formatPercent
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -50,14 +55,14 @@ fun ApcLabel(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Text(
-            text = "$prefix ~${"%.2f".format(apc)}%",
+            text = stringResource(R.string.apc_label_value, prefix, formatApcPercent(apc, LocalAmountLocale.current)),
             style = style,
             color = color,
             textDecoration = TextDecoration.Underline,
         )
         Icon(
             imageVector = Lucide.Info,
-            contentDescription = "What is APC?",
+            contentDescription = stringResource(R.string.apc_label_what_is_apc),
             tint = color,
             modifier = Modifier.size(12.dp),
         )
@@ -66,29 +71,27 @@ fun ApcLabel(
     if (showInfo) {
         AlertDialog(
             onDismissRequest = { showInfo = false },
-            title = { Text("About this APC") },
+            title = { Text(stringResource(R.string.apc_label_about_this_apc)) },
             text = {
                 Text(
-                    text = "This number is the realized annual compensation rate: " +
-                        "the actual CKB earned on this deposit divided by the time " +
-                        "it has been deposited.\n\n" +
-                        "It may differ from the APC shown by other CKB wallets such " +
-                        "as Neuron. Neuron displays a theoretical APC computed from " +
-                        "the protocol's tokenomics — a forward-looking projection " +
-                        "assuming idealised conditions. Realized APC tracks what " +
-                        "your specific deposit has earned, which fluctuates with " +
-                        "actual on-chain participation.\n\n" +
-                        "Both numbers are valid. The realized number is the truth " +
-                        "about your deposit; the theoretical number is an estimate " +
-                        "of what a new deposit might earn.",
+                    text = stringResource(R.string.apc_label_this_number_is_the_realized),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
             confirmButton = {
                 TextButton(onClick = { showInfo = false }) {
-                    Text("Got it")
+                    Text(stringResource(R.string.edu_got_it))
                 }
             },
         )
     }
 }
+
+/**
+ * The APC percentage with two fraction digits in [locale]'s decimal separator and digits,
+ * through the shared [formatPercent] (iOS calls the same function), so the APC reads with the
+ * same symbols as every amount beside it. Rounding is HALF_UP on the decimal form the APC
+ * prints as (1.005 -> "1.01"), not on the binary product. A NaN or infinite APC (not loaded)
+ * reads as zero.
+ */
+internal fun formatApcPercent(apc: Double, locale: AmountLocale): String = formatPercent(apc, locale)

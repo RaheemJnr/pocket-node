@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -188,7 +188,7 @@ final class ActivityPresentationTests: XCTestCase {
     func testAFeePayingRecordShowsItsFeeAndAReceiveShowsNone() {
         let sent = ActivityFixtures.record(direction: "out", feeShannons: 100_000)
         XCTAssertTrue(sent.paysNetworkFee())
-        XCTAssertEqual(sent.formattedFee(), "0.001 CKB")
+        XCTAssertEqual(sent.formattedFee(locale: AmountLocale.enUS), "0.001 CKB")
 
         let received = ActivityFixtures.record(balanceChange: "0x5f5e100", direction: "in")
         XCTAssertFalse(received.paysNetworkFee(), "the sender paid it, so no fee row")
@@ -197,7 +197,7 @@ final class ActivityPresentationTests: XCTestCase {
         // zero: no real transaction pays zero.
         let unresolved = ActivityFixtures.record(direction: "out", feeShannons: nil)
         XCTAssertTrue(unresolved.paysNetworkFee())
-        XCTAssertNil(unresolved.formattedFee())
+        XCTAssertNil(unresolved.formattedFee(locale: AmountLocale.enUS))
     }
 
     func testTypeAndAmountLabelsMatchTheDirection() {
@@ -206,11 +206,11 @@ final class ActivityPresentationTests: XCTestCase {
         XCTAssertEqual(ActivityCopy.typeLabel(ActivityFixtures.record(direction: "self")), "Self Transfer")
         XCTAssertEqual(
             ActivityCopy.typeLabel(ActivityFixtures.record(direction: "dao_deposit")),
-            "Dao Deposit"
+            "DAO Deposit"
         )
         XCTAssertEqual(
             ActivityCopy.typeLabel(ActivityFixtures.record(direction: "dao_unlock")),
-            "Dao Unlock"
+            "DAO Unlock"
         )
         // The one place the amount card differs: a self transfer has no
         // direction worth naming above a number.
@@ -221,11 +221,11 @@ final class ActivityPresentationTests: XCTestCase {
     }
 
     func testAnAmountIsSignedByDirection() {
-        XCTAssertTrue(ActivityFixtures.record(direction: "in").formattedAmount().hasPrefix("+"))
-        XCTAssertTrue(ActivityFixtures.record(direction: "dao_unlock").formattedAmount().hasPrefix("+"))
-        XCTAssertTrue(ActivityFixtures.record(direction: "out").formattedAmount().hasPrefix("-"))
-        XCTAssertTrue(ActivityFixtures.record(direction: "self").formattedAmount().hasPrefix("1"))
-        XCTAssertTrue(ActivityFixtures.record(direction: "out").formattedAmount().hasSuffix(" CKB"))
+        XCTAssertTrue(ActivityFixtures.record(direction: "in").formattedAmount(locale: AmountLocale.enUS).hasPrefix("+"))
+        XCTAssertTrue(ActivityFixtures.record(direction: "dao_unlock").formattedAmount(locale: AmountLocale.enUS).hasPrefix("+"))
+        XCTAssertTrue(ActivityFixtures.record(direction: "out").formattedAmount(locale: AmountLocale.enUS).hasPrefix("-"))
+        XCTAssertTrue(ActivityFixtures.record(direction: "self").formattedAmount(locale: AmountLocale.enUS).hasPrefix("1"))
+        XCTAssertTrue(ActivityFixtures.record(direction: "out").formattedAmount(locale: AmountLocale.enUS).hasSuffix(" CKB"))
     }
 
     func testBlockNumberIsGroupedDecimalAndAHashIsTruncated() {

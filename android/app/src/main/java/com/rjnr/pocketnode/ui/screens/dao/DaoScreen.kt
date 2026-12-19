@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.dao
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +29,8 @@ import com.rjnr.pocketnode.data.auth.AuthMethod
 import com.rjnr.pocketnode.data.gateway.models.DaoAction
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.data.gateway.models.DaoCellStatus
 import com.rjnr.pocketnode.data.gateway.models.DaoDeposit
 import com.rjnr.pocketnode.ui.util.resolveString
@@ -152,14 +155,12 @@ fun DaoScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "${uiState.outsideWindowCount} deposit(s) were made before this wallet's sync window",
+                                    text = pluralStringResource(R.plurals.dao_deposits_made_before_sync_window, uiState.outsideWindowCount, uiState.outsideWindowCount),
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
                                 Text(
-                                    text = "Shown from this device's records. Status and compensation may be " +
-                                        "outdated, and they aren't counted in your live balance. Run a deep " +
-                                        "rescan to re-index them on-chain.",
+                                    text = stringResource(R.string.dao_shown_from_this_devices_records),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
@@ -171,7 +172,7 @@ fun DaoScreen(
                                         onClick = { showDeepRescanConfirm = true },
                                         enabled = !uiState.isDeepRescanning,
                                     ) {
-                                        Text(if (uiState.isDeepRescanning) "Starting…" else "Deep rescan")
+                                        Text(if (uiState.isDeepRescanning) stringResource(R.string.dao_starting) else stringResource(R.string.dao_deep_rescan))
                                     }
                                 }
                             }
@@ -198,11 +199,7 @@ fun DaoScreen(
                                     color = PendingAmber
                                 )
                                 Text(
-                                    text = when (action) {
-                                        is DaoAction.Depositing -> "Depositing ${formatCkb(action.amount)} CKB..."
-                                        is DaoAction.Withdrawing -> "Withdrawing from DAO..."
-                                        is DaoAction.Unlocking -> "Unlocking DAO deposit..."
-                                    },
+                                    text = daoPendingActionText(action),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = PendingAmber
                                 )
@@ -231,13 +228,13 @@ fun DaoScreen(
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = "No completed deposits",
+                                    text = stringResource(R.string.dao_no_completed_deposits),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = "Fully unlocked deposits are consumed on-chain. Check your transaction history for past DAO activity.",
+                                    text = stringResource(R.string.dao_fully_unlocked_deposits_are_consumed),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                                     textAlign = TextAlign.Center,
@@ -266,23 +263,20 @@ fun DaoScreen(
     if (showDeepRescanConfirm) {
         AlertDialog(
             onDismissRequest = { showDeepRescanConfirm = false },
-            title = { Text("Deep rescan for older deposits?") },
+            title = { Text(stringResource(R.string.dao_deep_rescan_for_older_deposits)) },
             text = {
                 Text(
-                    "Your wallet will re-scan the chain from just before your oldest " +
-                        "recorded deposit. On mainnet this can take several hours; the " +
-                        "app stays usable while it runs. Balance and history keep " +
-                        "updating as the scan progresses."
+                    stringResource(R.string.dao_your_wallet_will_rescan_the)
                 )
             },
             confirmButton = {
                 Button(onClick = {
                     showDeepRescanConfirm = false
                     viewModel.deepRescanForOlderDeposits()
-                }) { Text("Start rescan") }
+                }) { Text(stringResource(R.string.dao_start_rescan)) }
             },
             dismissButton = {
-                TextButton(onClick = { showDeepRescanConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { showDeepRescanConfirm = false }) { Text(stringResource(R.string.common_cancel)) }
             }
         )
     }
@@ -365,74 +359,102 @@ fun DaoScreen(
 
     // Withdraw confirmation
     withdrawTarget?.let { deposit ->
-        AlertDialog(
-            onDismissRequest = { withdrawTargetKey = null },
-            title = { Text(stringResource(R.string.dao_withdraw_title)) },
-            text = {
-                Column {
-                    Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkb(deposit.capacity)))
-                    Text(stringResource(R.string.dao_withdraw_earned, formatCkb(deposit.compensation)))
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Your funds will remain locked until the current 180-epoch cycle ends.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        DaoWithdrawDialog(
+            deposit = deposit,
+            onConfirm = {
+                val activity = context as? FragmentActivity
+                if (activity != null) viewModel.withdrawWithActivity(activity, deposit)
+                else viewModel.withdraw(deposit)
+                withdrawTargetKey = null
             },
-            confirmButton = {
-                Button(onClick = {
-                    val activity = context as? FragmentActivity
-                    if (activity != null) viewModel.withdrawWithActivity(activity, deposit)
-                    else viewModel.withdraw(deposit)
-                    withdrawTargetKey = null
-                }) {
-                    Text(stringResource(R.string.dao_withdraw_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { withdrawTargetKey = null }) {
-                    Text(stringResource(R.string.dao_withdraw_cancel))
-                }
-            }
+            onDismiss = { withdrawTargetKey = null },
         )
     }
 
     // Unlock confirmation
     unlockTarget?.let { deposit ->
-        val totalReceived = deposit.capacity + deposit.compensation
-        AlertDialog(
-            onDismissRequest = { unlockTargetKey = null },
-            title = { Text(stringResource(R.string.dao_unlock_title)) },
-            text = {
-                Column {
-                    Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkb(deposit.capacity)))
-                    Text(stringResource(R.string.dao_unlock_compensation, formatCkb(deposit.compensation)))
-                    Text(stringResource(R.string.dao_unlock_total, formatCkb(totalReceived)))
-                    Text(stringResource(R.string.dao_unlock_fee))
-                }
+        DaoUnlockDialog(
+            deposit = deposit,
+            onConfirm = {
+                val activity = context as? FragmentActivity
+                if (activity != null) viewModel.unlockWithActivity(activity, deposit)
+                else viewModel.unlock(deposit)
+                unlockTargetKey = null
             },
-            confirmButton = {
-                Button(onClick = {
-                    val activity = context as? FragmentActivity
-                    if (activity != null) viewModel.unlockWithActivity(activity, deposit)
-                    else viewModel.unlock(deposit)
-                    unlockTargetKey = null
-                }) {
-                    Text(stringResource(R.string.dao_unlock_confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { unlockTargetKey = null }) {
-                    Text(stringResource(R.string.dao_unlock_cancel))
-                }
-            }
+            onDismiss = { unlockTargetKey = null },
         )
     }
 }
 
+/** The in-flight banner's text; a deposit names its amount in the device locale. */
 @Composable
-private fun DaoOverviewCard(
+internal fun daoPendingActionText(action: DaoAction): String = when (action) {
+    is DaoAction.Depositing -> stringResource(R.string.dao_depositing_ckb, formatCkbBalance(action.amount, LocalAmountLocale.current))
+    is DaoAction.Withdrawing -> stringResource(R.string.dao_withdrawing_from_dao)
+    is DaoAction.Unlocking -> stringResource(R.string.dao_unlocking_dao_deposit)
+}
+
+/** Withdraw confirmation: the deposit and what it earned, in the device locale. */
+@Composable
+internal fun DaoWithdrawDialog(deposit: DaoDeposit, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.dao_withdraw_title)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalance(deposit.capacity, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_withdraw_earned, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)))
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.dao_your_funds_will_remain_locked),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(stringResource(R.string.dao_withdraw_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.dao_withdraw_cancel))
+            }
+        }
+    )
+}
+
+/** Unlock confirmation: deposit, compensation and total received, in the device locale. */
+@Composable
+internal fun DaoUnlockDialog(deposit: DaoDeposit, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val totalReceived = deposit.capacity + deposit.compensation
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.dao_unlock_title)) },
+        text = {
+            Column {
+                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalance(deposit.capacity, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_unlock_compensation, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_unlock_total, formatCkbBalance(totalReceived, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_unlock_fee))
+            }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm) {
+                Text(stringResource(R.string.dao_unlock_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.dao_unlock_cancel))
+            }
+        }
+    )
+}
+
+@Composable
+internal fun DaoOverviewCard(
     overview: DaoOverview,
     availableBalance: Long,
     networkType: NetworkType,
@@ -447,7 +469,7 @@ private fun DaoOverviewCard(
             modifier = Modifier.padding(20.dp)
         ) {
             Text(
-                text = "Nervos DAO",
+                text = stringResource(R.string.dao_nervos_dao),
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -455,7 +477,7 @@ private fun DaoOverviewCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = formatCkbBalanceNeverUp(overview.totalLocked) + " CKB",
+                text = stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(overview.totalLocked, LocalAmountLocale.current)),
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
@@ -464,7 +486,7 @@ private fun DaoOverviewCard(
             Spacer(modifier = Modifier.height(4.dp))
 
             Text(
-                text = "+${formatCkbBalanceNeverUp(overview.totalCompensation)} CKB",
+                text = stringResource(R.string.common_ckb_amount_gain, formatCkbBalanceNeverUp(overview.totalCompensation, LocalAmountLocale.current)),
                 style = MaterialTheme.typography.bodyMedium,
                 color = DaoGreen
             )
@@ -490,12 +512,12 @@ private fun DaoOverviewCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = "Available Balance",
+                    text = stringResource(R.string.dao_available_balance),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    text = "${formatCkbBalanceNeverUp(availableBalance)} CKB",
+                    text = stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(availableBalance, LocalAmountLocale.current)),
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurface
@@ -503,7 +525,7 @@ private fun DaoOverviewCard(
             }
 
             Text(
-                text = if (networkType == NetworkType.TESTNET) "Testnet" else "Mainnet",
+                text = if (networkType == NetworkType.TESTNET) stringResource(R.string.dao_testnet) else stringResource(R.string.dao_mainnet),
                 style = MaterialTheme.typography.labelSmall,
                 color = if (networkType == NetworkType.TESTNET) TestnetOrange
                         else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
@@ -539,8 +561,8 @@ private fun DaoTabRow(
                 .padding(4.dp)
         ) {
             val tabs = listOf(
-                DaoTab.ACTIVE to "Active ($activeCount)",
-                DaoTab.COMPLETED to "Completed ($completedCount)"
+                DaoTab.ACTIVE to stringResource(R.string.dao_active, activeCount),
+                DaoTab.COMPLETED to stringResource(R.string.dao_completed, completedCount)
             )
             tabs.forEach { (tab, label) ->
                 val isSelected = selectedTab == tab
@@ -585,7 +607,7 @@ private fun DaoEmptyState(onDepositClick: () -> Unit) {
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "Earn rewards with Nervos DAO",
+            text = stringResource(R.string.dao_earn_rewards_with_nervos_dao),
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
@@ -594,7 +616,7 @@ private fun DaoEmptyState(onDepositClick: () -> Unit) {
         Spacer(modifier = Modifier.height(8.dp))
 
         Text(
-            text = "Deposit CKB to earn ~2.5% annual compensation. 180-epoch lock cycles.",
+            text = stringResource(R.string.dao_deposit_ckb_to_earn_25),
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -612,22 +634,12 @@ private fun DaoEmptyState(onDepositClick: () -> Unit) {
         Spacer(modifier = Modifier.height(16.dp))
 
         Text(
-            text = "Not seeing expected deposits? Try resyncing from an earlier block in Settings.",
+            text = stringResource(R.string.dao_not_seeing_expected_deposits_try),
             style = MaterialTheme.typography.bodySmall,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
         )
     }
-}
-
-internal fun formatCkb(shannons: Long): String {
-    val ckb = shannons / 100_000_000.0
-    return String.format("%,.2f", ckb)
-}
-
-internal fun formatCkbFull(shannons: Long): String {
-    val ckb = shannons / 100_000_000.0
-    return String.format("%,.8f", ckb)
 }
 
 /** Saved identity of a deposit for the withdraw / unlock dialogs (#524). */

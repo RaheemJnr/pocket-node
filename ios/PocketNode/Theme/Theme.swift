@@ -44,6 +44,55 @@ struct Theme {
     static let successGreen = Color(hex: 0x22C55E)
     static let errorRed = Color(hex: 0xFF4444)
     static let pendingAmber = Color(hex: 0xF59E0B)
+
+    /// The Nervos DAO screen's colours, Android's `DaoScreen` values: the
+    /// brand green for amounts and the bar, the cycle bar's amber and red
+    /// phases, its dark track, and the orange the network chip uses for
+    /// testnet.
+    static let daoGreen = Color(hex: 0x1ED882)
+    static let daoCycleSuggested = Color(hex: 0xF59E0B)
+    static let daoCycleEnding = Color(hex: 0xEF4444)
+    static let daoTrack = Color(hex: 0x252525)
+    static let testnetOrange = Color(hex: 0xF57C00)
+}
+
+extension Theme {
+    /// The eight wallet colours, Android's `WALLET_COLORS` in the same order
+    /// (`ui/components/WalletAvatar.kt`). A record's `colorIndex` picks one.
+    static let walletPaletteHex: [UInt32] = [
+        0x6366F1, // Indigo
+        0xF59E0B, // Amber
+        0x10B981, // Emerald
+        0xEF4444, // Red
+        0x0EA5E9, // Sky
+        0x8B5CF6, // Violet
+        0xEC4899, // Pink
+        0x14B8A6, // Teal
+    ]
+
+    /// The colour for `index`, clamped into the palette as Android does.
+    static func walletColor(_ index: Int) -> Color {
+        Color(hex: walletPaletteHex[clampedPaletteIndex(index)])
+    }
+
+    /// Whether initials on this palette colour are black. Android picks
+    /// black when the colour's relative luminance is above 0.179, the sRGB
+    /// threshold for text contrast; all eight palette colours clear it.
+    static func walletUsesDarkText(_ index: Int) -> Bool {
+        let hex = walletPaletteHex[clampedPaletteIndex(index)]
+        func linear(_ byte: UInt32) -> Double {
+            let value = Double(byte) / 255
+            return value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear((hex >> 16) & 0xFF)
+            + 0.7152 * linear((hex >> 8) & 0xFF)
+            + 0.0722 * linear(hex & 0xFF)
+        return luminance > 0.179
+    }
+
+    private static func clampedPaletteIndex(_ index: Int) -> Int {
+        min(max(index, 0), walletPaletteHex.count - 1)
+    }
 }
 
 extension Color {

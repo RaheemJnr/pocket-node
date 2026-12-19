@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.vault
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.data.crypto.KeyBackupManager
 import com.rjnr.pocketnode.data.database.AppDatabase
@@ -26,7 +27,7 @@ class LegacyBackupRecovery @Inject constructor(
 
     private suspend fun recoverSources(activity: FragmentActivity, walletId: String, allowArchive: Boolean): VaultAccessResult = try {
         VaultOperationSession.run(activity) {
-            val wallet = db.walletDao().getById(walletId) ?: return@run unavailable(allowArchive)
+            val wallet = db.walletDao().getById(walletId) ?: return@run unavailable(allowArchive, activity)
             val original = db.walletVaultDao().get(walletId)
             val source = db.keyMaterialDao().getByWalletId(walletId)
             val legacySources = setOf(walletId, "default").associateWith {
@@ -40,10 +41,10 @@ class LegacyBackupRecovery @Inject constructor(
                 val hasBackup = captured.values.flatten().any { it != null }
                 val scoped = legacySources.getValue(walletId)
                 val v2Sources = listOfNotNull(scoped.first, scoped.second).distinct().filter { it.kdfVersion == 2 }
-                if (!hasBackup && (!allowArchive || original == null || scoped.second?.kdfVersion !in 1..2)) return@run unavailable(allowArchive)
+                if (!hasBackup && (!allowArchive || original == null || scoped.second?.kdfVersion !in 1..2)) return@run unavailable(allowArchive, activity)
                 val copies: Map<String, List<LegacyBackupProof.Copy?>>? = if (hasBackup) {
-                    val pin = prompt.requestLegacyPin(activity, "Old backup PIN for ${wallet.name}",
-                        "Enter the app PIN used when this backup was created. It may differ from your current app PIN. Cancel keeps all recovery data.")
+                    val pin = prompt.requestLegacyPin(activity, activity.getString(R.string.legacy_backup_recovery_old_backup_pin_for, wallet.name),
+                        activity.getString(R.string.legacy_backup_recovery_enter_the_app_pin_used))
                         ?: return@run VaultAccessResult.Cancelled
                     try {
                         withContext(Dispatchers.IO) {
@@ -54,11 +55,11 @@ class LegacyBackupRecovery @Inject constructor(
                         }
                     } finally { pin.fill('\u0000') }
                 } else captured.mapValues { (_, values) -> values.map { null } }
-                if (copies == null) return@run unavailable(allowArchive)
+                if (copies == null) return@run unavailable(allowArchive, activity)
                 val backups = withContext(Dispatchers.IO) {
                     copies.values.flatten().filterNotNull().map { it.material }.filter { validator.validate(it, wallet) }
                 }
-                if (hasBackup && backups.isEmpty() && !allowArchive) return@run unavailable(allowArchive)
+                if (hasBackup && backups.isEmpty() && !allowArchive) return@run unavailable(allowArchive, activity)
                 val authenticated = mutableMapOf<com.rjnr.pocketnode.data.database.entity.KeyMaterialEntity, com.rjnr.pocketnode.data.crypto.KeyMaterial>()
                 val inaccessible = mutableSetOf<com.rjnr.pocketnode.data.database.entity.KeyMaterialEntity>()
                 // Authenticate exact bundles, including archived copies, before any raw activation.
@@ -68,12 +69,12 @@ class LegacyBackupRecovery @Inject constructor(
                             val value = com.rjnr.pocketnode.data.crypto.KeyMaterial(
                                 extracted.privateKey.joinToString("") { "%02x".format(it) }, extracted.mnemonic,
                                 if (extracted.mnemonic == null) "raw_key" else "mnemonic", extracted.mnemonicBackedUp)
-                            if (!validator.validate(value, wallet) || backups.firstOrNull()?.let { it.privateKey != value.privateKey } == true) return@run unavailable(allowArchive)
+                            if (!validator.validate(value, wallet) || backups.firstOrNull()?.let { it.privateKey != value.privateKey } == true) return@run unavailable(allowArchive, activity)
                             authenticated[row] = value
                         } finally { extracted.privateKey.fill(0) }
                         com.rjnr.pocketnode.data.wallet.WalletKeyReader.MaterialResult.Cancelled -> return@run VaultAccessResult.Cancelled
                         com.rjnr.pocketnode.data.wallet.WalletKeyReader.MaterialResult.KeyInvalidated -> inaccessible += row
-                        else -> return@run VaultAccessResult.Unavailable("Existing wallet authentication must finish before recovery. No source was replaced.")
+                        else -> return@run VaultAccessResult.Unavailable(activity.getString(R.string.legacy_backup_recovery_existing_wallet_authentication_must_finish))
                     }
                 }
                 val readableArchived = if (allowArchive && original != null) scoped.second?.takeIf { it.kdfVersion == 1 }?.let { row ->
@@ -86,14 +87,14 @@ class LegacyBackupRecovery @Inject constructor(
                 val authority = if (independentlyAuthenticated.isNotEmpty()) LegacyRecoveryAuthority.FRESH_SOURCE_AUTHENTICATED
                     else LegacyRecoveryAuthority.CURRENT_PROFILE_REQUIRED
                 val matchingMaterials = independentlyAuthenticated + listOfNotNull(readableArchived)
-                if (matchingMaterials.isEmpty()) return@run unavailable(allowArchive)
+                if (matchingMaterials.isEmpty()) return@run unavailable(allowArchive, activity)
                 // Internal V1/ESP can add capabilities, but the coordinator must authenticate the
                 // current profile and vault before using it; only fresh PIN/V2 proof grants reset.
                 val globalFiles = preferenceSources.getValue("default")
                 val preferences = preferenceSources.mapValues { (id, capturedFiles) ->
-                    if (keyManager.preferenceCleanupSnapshot(id) != capturedFiles) return@run unavailable(allowArchive)
+                    if (keyManager.preferenceCleanupSnapshot(id) != capturedFiles) return@run unavailable(allowArchive, activity)
                     val data = keyManager.preferencesForVaultCleanup(id)
-                    if (keyManager.preferenceCleanupSnapshot(id) != capturedFiles) return@run unavailable(allowArchive)
+                    if (keyManager.preferenceCleanupSnapshot(id) != capturedFiles) return@run unavailable(allowArchive, activity)
                     data
                 }
                 LegacyBackupProof(wallet, original, source, legacySources, globalFiles, copies, authority).use { proof ->
@@ -113,22 +114,22 @@ class LegacyBackupRecovery @Inject constructor(
                     }
                     // Only permanent key loss may offer deliberate spending-only recovery, after
                     // every readable source and every actual backup copy has been authenticated.
-                    if (inaccessible.isNotEmpty() && prompt.choose(activity, "Recover without the inaccessible source?",
-                            "The existing device key is permanently missing or invalidated. This backup restores spending, but cannot restore a seed absent from all readable sources. Continue only if you accept losing that inaccessible seed and its other accounts. All readable recovery phrases are preserved.",
-                            "Recover spending only", "Cancel") != true) return@run VaultAccessResult.Cancelled
+                    if (inaccessible.isNotEmpty() && prompt.choose(activity, activity.getString(R.string.legacy_backup_recovery_recover_without_the_inaccessible_source),
+                            activity.getString(R.string.legacy_backup_recovery_the_existing_device_key_is),
+                            activity.getString(R.string.recovered_key_restorer_recover_spending_only), activity.getString(R.string.legacy_backup_recovery_cancel)) != true) return@run VaultAccessResult.Cancelled
                     proof.authenticatedSources = authenticated
                     proof.acknowledgedInaccessibleSources = inaccessible.map { LegacySourceAcknowledgment(wallet, it, original) }.toSet()
                     // Keep the actual seed whenever any authenticated copy contains it.
                     val material = matches.firstOrNull { it.mnemonic != null } ?: matches.first()
-                    if (matches.any { it.mnemonic != null && it.mnemonic != material.mnemonic }) return@run unavailable(allowArchive)
+                    if (matches.any { it.mnemonic != null && it.mnemonic != material.mnemonic }) return@run unavailable(allowArchive, activity)
                     coordinator.recoverWithLegacyProof(activity, walletId, material, proof)
                 }
             } finally { captured.values.flatten().forEach { it?.fill(0) } }
         }
     } catch (error: CancellationException) { throw error }
-      catch (_: Exception) { unavailable(allowArchive) }
+      catch (_: Exception) { unavailable(allowArchive, activity) }
 
-    private fun unavailable(resume: Boolean) = VaultAccessResult.Unavailable(
-        if (resume) "Legacy source authentication or cleanup did not complete. Sources remain preserved; retry authentication."
-        else "No matching backup could be authenticated. Keep this wallet read-only and retry its old app PIN or recover with its recovery phrase/private key.")
+    private fun unavailable(resume: Boolean, activity: androidx.fragment.app.FragmentActivity) = VaultAccessResult.Unavailable(
+        if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup)
+        else activity.getString(R.string.legacy_backup_recovery_no_matching_backup_could_be))
 }

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.activity
 
+import com.rjnr.pocketnode.ui.util.UiMessage
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -15,7 +16,7 @@ import androidx.paging.cachedIn
 import androidx.paging.map
 import com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao
 import com.rjnr.pocketnode.data.database.dao.TransactionDao
-import com.rjnr.pocketnode.data.export.TransactionExporter
+import com.rjnr.pocketnode.data.export.toCsv
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
@@ -227,7 +228,7 @@ class ActivityViewModel @Inject constructor(
                 check(verificationCacheGate.isReady(network)) { "Chain cache verification is not ready" }
                 val entities = transactionDao.getAllByWalletAndNetwork(walletId, network)
                 check(verificationCacheGate.isReady(network) && verificationCacheGate.currentRevision() == revision) { "Chain cache verification changed" }
-                TransactionExporter().exportToCsv(entities)
+                entities.toCsv()
             }.onSuccess { csv ->
                 pendingCsvExport = csv
                 _exportFiles.send("transactions.csv")

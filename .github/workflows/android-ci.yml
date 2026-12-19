@@ -145,6 +145,10 @@ jobs:
             fi
           fi
 
+      - name: Lint (new errors fail, baseline holds the old ones)
+        working-directory: android
+        run: ./gradlew :app:lintDebug -x cargoBuild
+
       - name: Upload test results
         if: failure() && needs.changes.outputs.code == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

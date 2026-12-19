@@ -18,7 +18,7 @@ struct ReceiveView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            Text("Receive CKB")
+            Text(ReceiveCopy.title)
                 .font(.title2.weight(.semibold))
 
             qrCard
@@ -28,8 +28,9 @@ struct ReceiveView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("receive.networkHeading")
 
-            Text(viewModel.address.isEmpty ? "Loading..." : viewModel.address)
+            Text(viewModel.address.isEmpty ? CommonCopy.loadingEllipsis : viewModel.address)
                 .font(.footnote.monospaced())
+                .machineText()
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
@@ -40,14 +41,14 @@ struct ReceiveView: View {
 
             if !viewModel.address.isEmpty {
                 ShareLink(item: viewModel.address) {
-                    Label("Share", systemImage: "square.and.arrow.up")
+                    Label(ReceiveCopy.share, systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("receive.share")
             }
 
-            Text("Share this address to receive CKB tokens")
+            Text(ReceiveCopy.shareHint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -63,14 +64,14 @@ struct ReceiveView: View {
             viewModel.refresh()
         }
         .alert(
-            "Protect your wallet",
+            ReceiveCopy.protectTitle,
             isPresented: Binding(
                 get: { viewModel.showBackupPrompt },
                 set: { presented in if !presented { viewModel.dismissBackupPrompt() } }
             )
         ) {
-            Button("Back up now") { viewModel.backUpNow() }
-            Button("Not now", role: .cancel) { viewModel.dismissBackupPrompt() }
+            Button(ReceiveCopy.backUpNow) { viewModel.backUpNow() }
+            Button(CommonCopy.notNow, role: .cancel) { viewModel.dismissBackupPrompt() }
         } message: {
             Text(viewModel.backupPromptMessage)
         }
@@ -88,12 +89,12 @@ struct ReceiveView: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: 220, height: 220)
-                    .accessibilityLabel("QR code")
+                    .accessibilityLabel(ReceiveCopy.qrCode)
             } else if viewModel.address.isEmpty {
                 // No wallet record yet: there is nothing to generate a code
                 // for, so say that rather than spinning forever waiting on a
                 // QR image that will never arrive.
-                Text("No wallet yet")
+                Text(ReceiveCopy.noWallet)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(width: 220, height: 220)
@@ -113,7 +114,7 @@ struct ReceiveView: View {
         Button {
             copyAddress()
         } label: {
-            Label(didCopy ? "Copied" : "Copy Address", systemImage: didCopy ? "checkmark" : "doc.on.doc")
+            Label(didCopy ? ReceiveCopy.copied : ReceiveCopy.copyAddress, systemImage: didCopy ? "checkmark" : "doc.on.doc")
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)

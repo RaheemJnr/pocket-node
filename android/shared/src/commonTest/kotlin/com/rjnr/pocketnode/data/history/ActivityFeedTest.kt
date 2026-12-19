@@ -25,13 +25,18 @@ import com.rjnr.pocketnode.data.storage.PendingBroadcastRow
 import com.rjnr.pocketnode.data.storage.RoomKmpPendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.RoomKmpTransactionStore
 import com.rjnr.pocketnode.data.sync.SyncEngine
+import com.rjnr.pocketnode.data.gateway.LightClientApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -68,7 +73,8 @@ class ActivityFeedTest {
     private val progressStore = FakeSyncProgressStore()
 
     private fun feedOver(
-        api: FakeLightClientApi, now: Long = NOW,
+        api: LightClientApi,
+        now: Long = NOW,
         broadcasts: RoomKmpPendingBroadcastStore = broadcastStore,
         scopeContext: kotlin.coroutines.CoroutineContext = Dispatchers.Default,
     ): ActivityFeed {
@@ -369,6 +375,38 @@ class ActivityFeedTest {
 
         val response = feed.refreshBalance(ADDRESS, script, NETWORK, WALLET)
         assertEquals(response, balanceCache.rows[WALLET to NETWORK.name])
+    }
+
+    @Test
+    fun `refreshes that overlap share one history walk`() = runTest {
+        val empty = """{"objects":[],"last_cursor":""}"""
+        // More responses than callers: without the dedupe each caller walks
+        // and the count assertion fails, rather than the fake running dry.
+        val fake = FakeLightClientApi()
+        repeat(6) { fake.enqueue("getTransactions", empty) }
+        // The walk runs on the feed's scope. Putting that scope on the test
+        // scheduler means it cannot start until this test suspends, so all
+        // three callers are registered before any walk runs. Single thread,
+        // no spinning, nothing to race.
+        val feed = feedOver(fake, scopeContext = StandardTestDispatcher(testScheduler))
+
+        var joined = 0
+        val callers = List(3) {
+            launch {
+                joined++
+                feed.refresh(script, WALLET, NETWORK)
+            }
+        }
+        // Callers run first (FIFO on the scheduler); the walk is queued behind them.
+        runCurrent()
+        assertEquals(3, joined, "all three callers arrived")
+
+        callers.joinAll()
+        assertEquals(1, fake.callsTo("getTransactions").size, "three overlapping refreshes read the history once")
+
+        // The next refresh, after the walk ended, starts a new walk.
+        feed.refresh(script, WALLET, NETWORK)
+        assertEquals(2, fake.callsTo("getTransactions").size)
     }
 
     @Test

@@ -24,15 +24,19 @@ struct ImportWalletView: View {
     @State private var wordCount = 12
     @State private var words = [String](repeating: "", count: 24)
     @State private var privateKey = ""
-    @State private var name = "Imported Wallet"
+    @State private var name: String
     @State private var pasteFailed = false
     @State private var isPickingRestoreHint = false
+    @State private var isChoosingWallet = false
     @FocusState private var focusedWord: Int?
+    @Environment(\.scenePhase) private var scenePhase
 
     init(model: OnboardingViewModel, initialMode: Mode? = nil) {
         self.model = model
         // A restore opens on whichever half matches the wallet being restored.
         let restoringKey = model.restoringRecord?.type == WalletCreator.typeRawKey
+        // An added wallet starts with an empty name: it has to be typed.
+        self._name = State(initialValue: model.purpose == .add ? "" : OnboardingCopy.defaultImportedName)
         self._mode = State(initialValue: initialMode ?? (restoringKey ? .privateKey : .phrase))
     }
 
@@ -50,12 +54,12 @@ struct ImportWalletView: View {
                 if let record = model.restoringRecord {
                     restoreHeader(record)
                 } else {
-                    if model.replacesUnusableKeys {
+                    if model.recoveryHeaderMessage != nil {
                         replaceHeader
                     }
-                    Picker("What are you importing", selection: $mode) {
-                        Text("Recovery phrase").tag(Mode.phrase)
-                        Text("Private key").tag(Mode.privateKey)
+                    Picker(OnboardingCopy.importMode, selection: $mode) {
+                        Text(OnboardingCopy.modePhrase).tag(Mode.phrase)
+                        Text(OnboardingCopy.modeKey).tag(Mode.privateKey)
                     }
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("import.mode")
@@ -76,9 +80,9 @@ struct ImportWalletView: View {
                 // unusable keys has no name left to keep, so it asks.
                 if model.restoringRecord == nil {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Wallet name")
+                        Text(OnboardingCopy.walletName)
                             .font(.headline)
-                        TextField("Imported Wallet", text: $name)
+                        TextField(model.purpose == .add ? OnboardingCopy.walletName : OnboardingCopy.defaultImportedName, text: $name)
                             .textFieldStyle(.roundedBorder)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.words)
@@ -91,23 +95,32 @@ struct ImportWalletView: View {
                 }
 
                 if model.canRetryUnlock && model.showsReinstallHint {
-                    Text(OnboardingViewModel.reinstallHint)
+                    Text(model.reinstallHintText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("import.reinstallHint")
                 }
 
+                Text(SettingsCopy.passcodeRemovalWarning)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("import.passcodeWarning")
+
                 Button(action: submit) {
                     if model.isBusy {
                         ProgressView().frame(maxWidth: .infinity)
                     } else {
-                        Text(model.isRestoring ? "Restore wallet" : "Import wallet").frame(maxWidth: .infinity)
+                        Text(model.isRestoring ? OnboardingCopy.restoreWallet : OnboardingCopy.importWallet).frame(maxWidth: .infinity)
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(model.isBusy || !canSubmit)
                 .accessibilityIdentifier("import.submit")
+
+                if !model.otherWallets.isEmpty {
+                    switchWalletButton
+                }
 
                 // Keys that are only suspended may still open: a decrypt
                 // refusal does not always repeat.
@@ -127,8 +140,54 @@ struct ImportWalletView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .privacySensitive()
-        .navigationTitle(model.isRestoring ? "Restore wallet" : "Import wallet")
+        .navigationTitle(model.isRestoring ? OnboardingCopy.restoreWallet : OnboardingCopy.importWallet)
         .navigationBarTitleDisplayMode(.inline)
+        // An add that is running cannot be walked away from: it would land
+        // on a screen the user has left.
+        .navigationBarBackButtonHidden(model.purpose == .add && model.isBusy)
+        // The unmatched-keys restore asks again on every return to the
+        // front, so a state that resolved meanwhile is never a dead end.
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, model.restoresUnmatchedKeys else { return }
+            Task { await model.recheckUnmatchedKeys() }
+        }
+    }
+
+    // MARK: - Another wallet
+
+    /// "Use a different wallet": opens another listed wallet instead of this
+    /// one, so a wallet whose keys cannot be restored here never blocks the
+    /// others.
+    private var switchWalletButton: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                isChoosingWallet = true
+            } label: {
+                Text(OnboardingViewModel.switchWalletTitle).frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(model.isBusy)
+            .accessibilityIdentifier("import.switchWallet")
+            .confirmationDialog(
+                OnboardingViewModel.switchWalletDialogTitle,
+                isPresented: $isChoosingWallet,
+                titleVisibility: .visible
+            ) {
+                ForEach(model.otherWallets) { target in
+                    Button(target.name) {
+                        Task { await model.switchWallet(to: target.id) }
+                    }
+                }
+            }
+
+            if let message = model.switchErrorMessage {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(Color.red)
+                    .accessibilityIdentifier("import.switchFailed")
+            }
+        }
     }
 
     // MARK: - Restore hint (#559)
@@ -183,16 +242,22 @@ struct ImportWalletView: View {
     /// brought the wallet's address across but not the means to spend from it.
     private func restoreHeader(_ record: WalletRecord) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Restore \(record.name)")
+            Text(OnboardingCopy.restoreNamed(WalletDisplayName.name(record.name)))
                 .font(.headline)
+            if let line = model.restoringLine {
+                Text(line)
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("import.restoringName")
+            }
             Text(model.restoreExplanation ?? "")
             .font(.subheadline)
             .foregroundStyle(.secondary)
-            Text("If it is lost, this wallet cannot be restored here.")
+            Text(OnboardingCopy.restoreLostWarning)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text(HomeViewModel.shortened(record.mainnetAddress))
                 .font(.footnote.monospaced())
+                .machineText()
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("import.restoreAddress")
         }
@@ -200,35 +265,40 @@ struct ImportWalletView: View {
         .accessibilityIdentifier("import.restore")
     }
 
-    /// The import over keys this device can no longer decrypt, with no
-    /// wallet left to name: any phrase or key restores a wallet here.
+    /// A recovery with no wallet left to name: the import over keys this
+    /// device can no longer decrypt, or the restore beside keys no record
+    /// matches. Any phrase or key restores a wallet here.
     private var replaceHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Restore a wallet")
+            Text(OnboardingCopy.restoreAWallet)
                 .font(.headline)
-            Text(OnboardingViewModel.replaceUnusableKeysMessage)
+            Text(model.recoveryHeaderMessage ?? "")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("import.replaceKeys")
+        .accessibilityIdentifier(model.restoresUnmatchedKeys ? "import.unmatchedKeys" : "import.replaceKeys")
     }
 
     /// A wallet type this version cannot restore: a plain explanation and
     /// no fields. The way out is on the toolbar (`OnboardingView`).
     private func unsupportedRestore(_ record: WalletRecord) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Restore \(record.name)")
+            Text(OnboardingCopy.restoreNamed(WalletDisplayName.name(record.name)))
                 .font(.headline)
-            Text("This version of Pocket Node cannot restore this kind of wallet. Update the app and try again.")
+            Text(OnboardingCopy.restoreUnsupported)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            if !model.otherWallets.isEmpty {
+                switchWalletButton
+                    .padding(.top, 16)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(24)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("import.unsupportedRestore")
-        .navigationTitle("Restore wallet")
+        .navigationTitle(OnboardingCopy.restoreWallet)
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -236,9 +306,9 @@ struct ImportWalletView: View {
 
     private var phraseSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Picker("Recovery phrase length", selection: $wordCount) {
-                Text("12 words").tag(12)
-                Text("24 words").tag(24)
+            Picker(OnboardingCopy.phraseLength, selection: $wordCount) {
+                Text(OnboardingCopy.words12).tag(12)
+                Text(OnboardingCopy.words24).tag(24)
             }
             .pickerStyle(.segmented)
             .accessibilityIdentifier("import.wordCount")
@@ -253,7 +323,7 @@ struct ImportWalletView: View {
             .accessibilityIdentifier("import.paste")
 
             if pasteFailed {
-                Text("The clipboard has no recovery phrase in it.")
+                Text(OnboardingCopy.clipboardEmpty)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -265,7 +335,7 @@ struct ImportWalletView: View {
             }
 
             if let firstBadWord {
-                Text("Word \(firstBadWord + 1) is not on the recovery phrase word list.")
+                Text(OnboardingCopy.badWord(firstBadWord + 1))
                     .font(.caption)
                     .foregroundStyle(Color.red)
                     .accessibilityIdentifier("import.wordError")
@@ -275,11 +345,11 @@ struct ImportWalletView: View {
 
     private func wordField(_ index: Int) -> some View {
         HStack(spacing: 6) {
-            Text("\(index + 1)")
+            Text(verbatim: "\(index + 1)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)
                 .frame(width: 20, alignment: .trailing)
-            TextField("", text: binding(for: index))
+            TextField(String(), text: binding(for: index))
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -342,15 +412,19 @@ struct ImportWalletView: View {
 
     private var privateKeySection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Private key")
+            Text(OnboardingCopy.modeKey)
                 .font(.headline)
-            SecureField("0x…", text: $privateKey)
+            // A plain field, like the phrase words, not a SecureField: iOS
+            // treats a submitted SecureField as a password and offers
+            // "Save Password?", which would put the private key in the
+            // Passwords app and iCloud Keychain. Seen on the iOS 18 simulator.
+            TextField(String("0x…"), text: $privateKey) // i18n-allow: a hex prefix, not words
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .keyboardType(.asciiCapable)
                 .accessibilityIdentifier("import.privateKey")
-            Text("64 hexadecimal characters, with or without the 0x prefix. A wallet imported this way has no recovery phrase.")
+            Text(OnboardingCopy.keyHint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.vault
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -76,7 +77,7 @@ class DeviceVaultKeyStore internal constructor(
                 .take(12).joinToString("") { "%02x".format(it) }
             val alias = "pocket_node_vault_${id}_${envelope.generation}_${UUID.randomUUID()}"
             val cipher = keys.encryptionCipher(alias)
-            return when (val result = authentication.authenticate(activity, cipher, "Enable device authentication", "Your wallet passphrase remains the recovery fallback", mode)) {
+            return when (val result = authentication.authenticate(activity, cipher, activity.getString(R.string.device_vault_key_store_enable_device_authentication), activity.getString(R.string.device_vault_key_store_your_wallet_passphrase_remains_the), mode)) {
                 is AuthManager.CipherAuthResult.Success -> {
                     if (result.cipher !== cipher) return DeviceVaultResult.Unavailable("crypto-authentication-failed")
                     // AndroidKeyStore may cache an auth error if AAD is sent before the per-use prompt.

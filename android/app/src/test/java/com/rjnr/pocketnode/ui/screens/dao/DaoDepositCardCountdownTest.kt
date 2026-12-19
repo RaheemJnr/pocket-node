@@ -37,10 +37,10 @@ class DaoDepositCardCountdownTest {
         compose.onNodeWithText("dao_checking_withdrawal_details").assertExists()
         compose.onNodeWithText("dao_card_unlock").assertDoesNotExist()
         compose.runOnIdle { current.value = current.value.copy(status = DaoCellStatus.UNLOCKING) }
-        compose.onNodeWithText("Confirming...").assertExists()
+        compose.onNodeWithText("dao_deposit_card_confirming").assertExists()
         compose.onNodeWithText("dao_checking_withdrawal_details").assertDoesNotExist()
         compose.runOnIdle { current.value = current.value.copy(status = DaoCellStatus.COMPLETED) }
-        compose.onNodeWithText("Completed").assertExists()
+        compose.onNodeWithText("dao_deposit_card_completed").assertExists()
         compose.onNodeWithText("dao_checking_withdrawal_details").assertDoesNotExist()
     }
 
@@ -56,7 +56,7 @@ class DaoDepositCardCountdownTest {
     @Test fun `known zero hour locked wait uses localized sub-hour copy`() {
         compose.setContent { DaoDepositCard(position, {}, {}) }
         compose.onNodeWithText("dao_unlock_less_than_hour").assertExists()
-        compose.onNodeWithText("Withdrawal in progress · Unlock in 0h").assertDoesNotExist()
+        compose.onNodeWithText("dao_deposit_card_withdrawal_in_progress_unlock_in").assertDoesNotExist()
         compose.onNodeWithText("dao_card_unlock").assertDoesNotExist()
     }
 
@@ -73,11 +73,23 @@ class DaoDepositCardCountdownTest {
         compose.setContent { DaoDepositCard(current.value, {}, {}) }
         for ((hours, text) in listOf(1 to "1h", 24 to "1d", 25 to "1d 1h")) {
             compose.runOnIdle { current.value = position.copy(lockRemainingHours = hours) }
-            compose.onNodeWithText("Withdrawal in progress · Unlock in $text").assertExists()
+            compose.onNodeWithText("dao_deposit_card_withdrawal_in_progress_unlock_in").assertExists()
         }
         compose.runOnIdle { current.value = position.copy(status = DaoCellStatus.UNLOCKABLE) }
-        compose.onNodeWithText("Ready to unlock!").assertExists()
+        compose.onNodeWithText("dao_deposit_card_ready_to_unlock").assertExists()
         compose.runOnIdle { current.value = position.copy(status = DaoCellStatus.UNLOCKING) }
-        compose.onNodeWithText("Confirming...").assertExists()
+        compose.onNodeWithText("dao_deposit_card_confirming").assertExists()
+    }
+
+    @Test fun `a handed back position shows its normal action and the earlier-transaction line`() {
+        val current = mutableStateOf(position.copy(status = DaoCellStatus.DEPOSITED, earlierTxNotConfirmed = true))
+        compose.setContent { DaoDepositCard(current.value, {}, {}) }
+        compose.onNodeWithText("dao_card_earlier_tx_not_confirmed").assertExists()
+        compose.onNodeWithText("dao_card_withdraw").assertExists()
+        compose.runOnIdle { current.value = position.copy(status = DaoCellStatus.UNLOCKABLE, earlierTxNotConfirmed = true) }
+        compose.onNodeWithText("dao_card_earlier_tx_not_confirmed").assertExists()
+        compose.onNodeWithText("dao_card_unlock").assertExists()
+        compose.runOnIdle { current.value = position.copy(status = DaoCellStatus.DEPOSITED) }
+        compose.onNodeWithText("dao_card_earlier_tx_not_confirmed").assertDoesNotExist()
     }
 }

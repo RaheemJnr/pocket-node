@@ -13,55 +13,58 @@ struct HomeView: View {
     let onSend: () -> Void
     let onActivity: () -> Void
     let onBackUp: () -> Void
+    /// Where the banner leads, which decides its title: the backup flow, or
+    /// the security checklist when more than the backup is missing.
+    var securityBannerRoute: SecurityBannerRoute = .backup
+    /// The Nervos DAO screen. Defaulted so the screenshot tests that predate
+    /// it still build.
+    var onDao: () -> Void = {}
+    /// Opens the FAQ at an anchor, from an education sheet's "Open FAQ".
+    /// Defaulted for the same reason as `onDao`.
+    var onOpenFaq: (String) -> Void = { _ in }
+
+    /// Set by the add flow after an imported wallet became active: the sync
+    /// choice is the next thing it needs, so the sheet opens at once. Cleared
+    /// when taken.
+    var syncChoiceRequest: Binding<Bool>?
 
     /// Whether the sync-mode sheet is up. Both the "choose" button on a wallet
     /// that has never synced and the "Change" link on one that has present it.
     @State private var isChoosingSyncMode = false
 
-    /// While "Start restore" is applying a restore hint's start.
-    @State private var isApplyingRestoreHint = false
+    /// The help topic the sync card's `?` opened.
+    @State private var education: EducationTopic?
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                walletCard
-
-                if let notice = model.storeResetNotice {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("home.storeResetNotice")
-                }
-
-                if let recovery = model.recovery, recovery.isVisible {
-                    HistoryRecoveryView(model: recovery, theme: theme)
-                }
-
-                if model.showsSync {
-                    syncCard
-                }
-
-                if model.needsBackup {
-                    backupBanner
-                }
-
-                actionButtons
-
-                Spacer(minLength: 0)
+        // A scroll view only so the screen can be pulled down to refresh. The
+        // content is given at least the screen's height and kept at the top,
+        // so a short Home looks exactly as it did and nothing jumps.
+        GeometryReader { proxy in
+            ScrollView {
+                content
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .top)
             }
-            .padding()
+            .scrollBounceBehavior(.always)
+            .refreshable { await model.pullToRefresh() }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(theme.background)
         // Covers both the first draw and returning from a pushed screen, so a
         // backup finished on `BackupView` clears the banner on the way back.
         .onAppear { model.refresh() }
+        .onChange(of: syncChoiceRequest?.wrappedValue ?? false, initial: true) { _, requested in
+            guard requested else { return }
+            isChoosingSyncMode = true
+            syncChoiceRequest?.wrappedValue = false
+        }
         .sheet(isPresented: $isChoosingSyncMode) {
             SyncModeSheet(
                 theme: theme,
                 selected: model.syncMode,
-                errorMessage: model.syncError
+                errorMessage: model.syncError,
+                onOpenFaq: { anchor in
+                    isChoosingSyncMode = false
+                    onOpenFaq(anchor)
+                }
             ) { mode, height in
                 await model.chooseSyncMode(mode, customBlockHeight: height)
             }
@@ -74,16 +77,66 @@ struct HomeView: View {
         .accessibilityIdentifier("home.root")
     }
 
+    private var content: some View {
+        VStack(spacing: 16) {
+            walletCard
+
+            if let notice = model.storeResetNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("home.storeResetNotice")
+            }
+
+            if let recovery = model.recovery, recovery.isVisible {
+                HistoryRecoveryView(model: recovery, theme: theme)
+            }
+
+            if model.showsSync {
+                syncCard
+            }
+
+            if model.needsBackup {
+                backupBanner
+            }
+
+            if model.showsNotificationsCard {
+                notificationsCard
+            }
+
+            actionButtons
+
+            Spacer(minLength: 0)
+        }
+        .padding()
+        #if DEBUG
+        // How many pull-to-refresh gestures the screen has taken, for the UI
+        // tests. An overlay, so it takes no room, and only present when a UI
+        // test launched the app.
+        .overlay(alignment: .bottomTrailing) {
+            if ProcessInfo.processInfo.environment["POCKETNODE_UITEST_ALLOW_CAPTURE"] == "1" {
+                Text(verbatim: "\(model.pullRefreshCount)")
+                    .font(.system(size: 1))
+                    .opacity(0.02)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("home.pullRefreshCount")
+            }
+        }
+        #endif
+    }
+
     // MARK: - Wallet
 
     private var walletCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(model.walletName.isEmpty ? "Wallet" : model.walletName)
+            Text(model.walletName.isEmpty ? HomeCopy.walletFallbackName : model.walletName)
                 .font(.headline)
                 .accessibilityIdentifier("home.walletName")
 
-            Text(model.address.isEmpty ? "No address yet" : model.shortAddress)
+            Text(model.address.isEmpty ? HomeCopy.noAddressYet : model.shortAddress)
                 .font(.footnote.monospaced())
+                .machineText()
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("home.address")
 
@@ -113,14 +166,14 @@ struct HomeView: View {
                     .font(.largeTitle.weight(.bold).monospacedDigit())
                     .accessibilityIdentifier("home.balance")
             } else {
-                Text("Reading your balance")
+                Text(HomeCopy.readingBalance)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.balance")
             }
 
             if model.isBalanceCached {
-                Text("Last known balance, checking for a newer one")
+                Text(HomeCopy.lastKnownBalance)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.balanceCached")
@@ -136,14 +189,16 @@ struct HomeView: View {
     /// shows, so a user moving between the two apps reads the same thing.
     private var syncCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(model.recovery?.isRevalidating == true ? "Node sync" : "Sync")
+            HStack(spacing: 0) {
+                Text(model.recovery?.isRevalidating == true ? HomeCopy.nodeSyncTitle : HomeCopy.syncTitle)
                     .font(.headline)
+
+                HelpButton(identifier: "home.syncHelp") { education = .sync }
 
                 Spacer(minLength: 0)
 
                 if !model.needsSyncMode {
-                    Button("Change") { isChoosingSyncMode = true }
+                    Button(HomeCopy.change) { isChoosingSyncMode = true }
                         .font(.footnote)
                         .accessibilityIdentifier("home.syncChangeButton")
                 }
@@ -170,6 +225,12 @@ struct HomeView: View {
             RoundedRectangle(cornerRadius: 16)
                 .stroke(theme.primary.opacity(0.35), lineWidth: 1)
         )
+        .sheet(item: $education) { topic in
+            EducationSheet(topic: topic, theme: theme) { anchor in
+                education = nil
+                onOpenFaq(anchor)
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.syncCard")
     }
@@ -187,15 +248,18 @@ struct HomeView: View {
                         .accessibilityIdentifier("home.restoreHintRejected")
                 }
 
-                Text("Your phone checks the blockchain itself. Tell it how far back to look and it will start.")
+                Text(HomeCopy.syncExplainer)
                     .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.secondary)
 
                 Button {
                     isChoosingSyncMode = true
                 } label: {
-                    Text("Choose how far back to sync")
+                    Text(HomeCopy.chooseSyncDepth)
                         .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("home.syncChooseButton")
@@ -215,17 +279,13 @@ struct HomeView: View {
                 .accessibilityIdentifier("home.restoreHintReady")
 
             Button {
-                isApplyingRestoreHint = true
-                Task {
-                    _ = await model.applyRestoreHint()
-                    isApplyingRestoreHint = false
-                }
+                Task { _ = await model.applyRestoreHint() }
             } label: {
-                Text(isApplyingRestoreHint ? "Starting..." : RestoreHintCopy.startRestore)
+                Text(model.isApplyingRestoreHint ? HomeCopy.starting : RestoreHintCopy.startRestore)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(isApplyingRestoreHint)
+            .disabled(model.isApplyingRestoreHint)
             .accessibilityIdentifier("home.restoreHintStart")
 
             // The hint stays until a choice is applied, so cancelling the
@@ -233,11 +293,13 @@ struct HomeView: View {
             Button {
                 isChoosingSyncMode = true
             } label: {
-                Text("Choose how far back to sync")
+                Text(HomeCopy.chooseSyncDepth)
                     .frame(maxWidth: .infinity)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .buttonStyle(.bordered)
-            .disabled(isApplyingRestoreHint)
+            .disabled(model.isApplyingRestoreHint)
             .accessibilityIdentifier("home.syncChooseButton")
         }
     }
@@ -255,13 +317,13 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("Starting up, looking for peers")
+                Text(HomeCopy.startingUp)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
             .accessibilityIdentifier("home.syncStarting")
         } else {
-            Text("Not registered yet")
+            Text(HomeCopy.notRegistered)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("home.syncNotRegistered")
@@ -275,7 +337,7 @@ struct HomeView: View {
                 .foregroundStyle(theme.error)
                 .accessibilityIdentifier("home.syncError")
 
-            Button("Retry") { model.retrySync() }
+            Button(HomeCopy.retry) { model.retrySync() }
                 .font(.footnote)
                 .accessibilityIdentifier("home.syncRetryButton")
         }
@@ -286,7 +348,7 @@ struct HomeView: View {
     private var syncProgress: some View {
         let status = model.syncStatus
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Catching up from \(status.syncedToBlock.formatted()) to \(status.tipBlockNumber.formatted())")
+            Text(HomeCopy.catchingUp(from: status.syncedToBlock.formatted(), to: status.tipBlockNumber.formatted()))
                 .font(.footnote)
                 .accessibilityIdentifier("home.syncCatchingUp")
 
@@ -294,15 +356,15 @@ struct HomeView: View {
                 .tint(theme.primary)
 
             HStack {
-                Text("\(Int(status.percentage.rounded()))%")
+                Text(HomeCopy.percent(Int(status.percentage.rounded())))
                     .font(.footnote.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.syncPercentage")
 
                 Spacer(minLength: 0)
 
-                if !status.etaDisplay.isEmpty {
-                    Text(status.etaDisplay)
+                if let eta = HomeCopy.eta(status) {
+                    Text(eta)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("home.syncEta")
@@ -315,7 +377,7 @@ struct HomeView: View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(theme.primary)
-            Text(model.recovery?.isRevalidating == true ? "Node caught up" : "Synced")
+            Text(model.recovery?.isRevalidating == true ? HomeCopy.nodeCaughtUp : HomeCopy.synced)
                 .font(.subheadline)
         }
         .accessibilityIdentifier("home.syncSynced")
@@ -334,9 +396,9 @@ struct HomeView: View {
                     .foregroundStyle(.orange)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Back up your wallet")
+                    Text(securityBannerRoute.bannerTitle)
                         .font(.headline)
-                    Text("Your recovery phrase is the only way to restore this wallet. Write it down before you receive funds.")
+                    Text(securityBannerRoute.bannerBody)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
@@ -356,6 +418,46 @@ struct HomeView: View {
         .accessibilityIdentifier("home.backupBanner")
     }
 
+    // MARK: - Notifications card
+
+    /// The one-time offer of wallet notifications. The permission request is
+    /// owned by the view model, not by this card, which disappears as soon as
+    /// it is answered.
+    private var notificationsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "bell.badge")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(NotificationsCopy.cardTitle)
+                        .font(.headline)
+                    Text(NotificationsCopy.cardBody)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            HStack(spacing: 12) {
+                Button(NotificationsCopy.cardTurnOn) {
+                    Task { await model.acceptNotificationsCard() }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isRequestingNotifications)
+                .accessibilityIdentifier("home.notificationsCard.turnOn")
+                Button(NotificationsCopy.cardNoThanks) { model.declineNotificationsCard() }
+                    .buttonStyle(.bordered)
+                    .disabled(model.isRequestingNotifications)
+                    .accessibilityIdentifier("home.notificationsCard.noThanks")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("home.notificationsCard")
+    }
+
     // MARK: - Actions
 
     /// Receive and Activity side by side. Android reaches both from its home
@@ -364,26 +466,37 @@ struct HomeView: View {
         VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Button(action: onSend) {
-                    Label("Send", systemImage: "arrow.up.right")
+                    Label(HomeCopy.send, systemImage: "arrow.up.right")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("home.send")
 
                 Button(action: onReceive) {
-                    Label("Receive", systemImage: "qrcode")
+                    Label(HomeCopy.receive, systemImage: "qrcode")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("home.receive")
             }
 
-            Button(action: onActivity) {
-                Label("Activity", systemImage: "list.bullet")
-                    .frame(maxWidth: .infinity)
+            HStack(spacing: 12) {
+                Button(action: onActivity) {
+                    Label(HomeCopy.activity, systemImage: "list.bullet")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("home.activity")
+
+                // Android's quick action is "Stake" with a lock; the screen it
+                // opens is titled "Nervos DAO".
+                Button(action: onDao) {
+                    Label(DaoCopy.homeEntry, systemImage: "lock")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("home.stake")
             }
-            .buttonStyle(.bordered)
-            .accessibilityIdentifier("home.activity")
         }
     }
 }

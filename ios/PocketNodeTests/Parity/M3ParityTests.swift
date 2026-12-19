@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -611,8 +611,8 @@ final class M3ParityTests: XCTestCase {
                 feeShannons: row.feeShannons
             )
 
-            XCTAssertEqual(record.formattedAmount(), row.expectedAmount, row.note)
-            XCTAssertEqual(record.formattedFee(), row.expectedFee, row.note)
+            XCTAssertEqual(record.formattedAmount(locale: AmountLocale.enUS), row.expectedAmount, row.note)
+            XCTAssertEqual(record.formattedFee(locale: AmountLocale.enUS), row.expectedFee, row.note)
             XCTAssertEqual(record.paysNetworkFee(), row.expectedPaysNetworkFee, row.note)
         }
     }
@@ -636,7 +636,7 @@ final class M3ParityTests: XCTestCase {
             }
             XCTAssertEqual(warning.remainingShannons, row.expectedRemainingShannons, row.note)
             XCTAssertEqual(warning.belowMinCell, row.expectedBelowMinCell, row.note)
-            XCTAssertEqual(SweepNotice(warning).message, row.expectedMessage, row.note)
+            XCTAssertEqual(SweepNotice(warning).message(AmountLocale.enUS), row.expectedMessage, row.note)
         }
     }
 
@@ -651,10 +651,10 @@ final class M3ParityTests: XCTestCase {
             let service = FakeSendService()
             service.availableShannons = row.balanceShannons
             service.previewFee = row.feeShannons
-            let model = SendViewModel(service: service)
+            let model = SendViewModel(service: service, amountLocale: .enUS)
 
             model.updateRecipient(SendFixtures.testnetAddress)
-            model.updateAmount(formatCkbTrimmed(shannons: row.amountShannons))
+            model.updateAmount(formatCkbForInput(shannons: row.amountShannons, locale: AmountLocale.enUS))
             await model.submit()
 
             guard let review = model.review else {
@@ -662,13 +662,13 @@ final class M3ParityTests: XCTestCase {
                 continue
             }
             XCTAssertEqual(review.amountShannons, row.amountShannons, row.note)
-            XCTAssertEqual(review.sweep?.message, row.expectedMessage, row.note)
+            XCTAssertEqual(review.sweep?.message(AmountLocale.enUS), row.expectedMessage, row.note)
         }
     }
 
     func testEveryRecordedRejectionReadsAsTheMappingSays() {
         for row in M3Parity.sendErrors {
-            XCTAssertEqual(mapSendErrorMessage(message: row.raw), row.expected, "\(row.raw): \(row.note)")
+            XCTAssertEqual(SendErrorCopy.message(forRaw: row.raw), row.expected, "\(row.raw): \(row.note)")
         }
     }
 
@@ -677,12 +677,12 @@ final class M3ParityTests: XCTestCase {
     func testEveryRecordedValueFormatsAsABalanceAndAsAnAmount() {
         for row in M3Parity.formats {
             XCTAssertEqual(
-                formatCkbBalance(shannons: row.shannons, groupSeparator: ",", decimalSeparator: "."),
+                formatCkbBalance(shannons: row.shannons, locale: AmountLocale.enUS),
                 row.expectedBalance,
                 row.note
             )
             XCTAssertEqual(
-                formatCkbAmount(shannons: row.shannons, groupSeparator: ",", decimalSeparator: "."),
+                formatCkbAmount(shannons: row.shannons, locale: AmountLocale.enUS),
                 row.expectedAmount,
                 row.note
             )
@@ -709,12 +709,16 @@ final class M3ParityTests: XCTestCase {
             let sync = FakeSyncStatusProvider(
                 balance: BalanceStatus(shannons: row.shannons, isCached: false, hasValue: true)
             )
-            let home = HomeViewModel(walletStore: walletStore, preferences: preferences, sync: sync)
-            XCTAssertEqual(home.balanceText, "\(row.expectedBalance) CKB", row.note)
+            let home = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: sync)
+            // Android's rule rounds half up; iOS screens never show more than the
+            // wallet holds, so the one recorded row that rounds up reads one
+            // hundredth lower (see BalanceDisplayTests).
+            let onScreen = row.shannons == 999_999_999 ? "9.99" : row.expectedBalance
+            XCTAssertEqual(home.balanceText, "\(onScreen) CKB", row.note)
 
             let service = FakeSendService()
             service.availableShannons = row.shannons
-            XCTAssertEqual(SendViewModel(service: service).availableText, row.expectedBalance, row.note)
+            XCTAssertEqual(SendViewModel(service: service, amountLocale: .enUS).availableText, onScreen, row.note)
         }
     }
 

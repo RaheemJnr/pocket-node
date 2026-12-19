@@ -47,6 +47,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,9 +68,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.rjnr.pocketnode.data.events.EventNotifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.composables.icons.lucide.ArrowLeft
+import com.composables.icons.lucide.Bell
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.CircleDollarSign
 import com.composables.icons.lucide.CircleHelp
@@ -87,7 +94,7 @@ import com.composables.icons.lucide.Wallet
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
-import com.rjnr.pocketnode.data.gateway.models.displayName
+import com.rjnr.pocketnode.ui.util.localizedName
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.ui.util.resolveString
 import com.rjnr.pocketnode.ui.components.SyncOptionsSheet
@@ -121,6 +128,7 @@ fun SettingsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+    val notificationNeededMessage = stringResource(R.string.settings_background_sync_needs_notification_permission)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -147,10 +155,32 @@ fun SettingsScreen(
         } else {
             scope.launch {
                 snackbarHostState.showSnackbar(
-                    "Background sync needs notification permission to keep running"
+                    notificationNeededMessage
                 )
             }
         }
+    }
+
+    // Wallet notifications: the same POST_NOTIFICATIONS request, answered to the ViewModel,
+    // which only turns the switch on after a grant.
+    val eventNotificationsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val canAskAgain = (context as? FragmentActivity)?.let {
+            ActivityCompat.shouldShowRequestPermissionRationale(
+                it, Manifest.permission.POST_NOTIFICATIONS
+            )
+        } ?: true
+        viewModel.onEventNotificationsPermissionResult(granted, canAskAgain)
+    }
+    // Back from Android's notification settings: read the system state again.
+    val settingsLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(settingsLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshEventNotifications()
+        }
+        settingsLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { settingsLifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (showNotificationExplanation) {
@@ -159,11 +189,7 @@ fun SettingsScreen(
             title = { Text(stringResource(R.string.settings_allow_notifications_title)) },
             text = {
                 Text(
-                    "Pocket Node needs notification permission to show sync progress " +
-                        "when the app is in the background.\n\n" +
-                        "You'll see a small notification with the current sync percentage " +
-                        "and estimated time remaining. This helps you know when your wallet " +
-                        "is fully synced without opening the app."
+                    stringResource(R.string.settings_pocket_node_needs_notification_permission)
                 )
             },
             confirmButton = {
@@ -231,12 +257,10 @@ fun SettingsScreen(
     if (uiState.showNetworkSwitchDialog && pendingSwitch != null) {
         AlertDialog(
             onDismissRequest = { viewModel.cancelNetworkSwitch() },
-            title = { Text(stringResource(R.string.settings_switch_network_title, pendingSwitch.displayName)) },
+            title = { Text(stringResource(R.string.settings_switch_network_title, pendingSwitch.localizedName())) },
             text = {
                 Text(
-                    "The app will close and reopen on CKB ${pendingSwitch.displayName}. " +
-                            "Your wallet and data on the current network are safe — " +
-                            "you can switch back at any time."
+                    stringResource(R.string.settings_the_app_will_close_and, pendingSwitch.localizedName())
                 )
             },
             confirmButton = {
@@ -312,9 +336,9 @@ fun SettingsScreen(
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 when (mode) {
-                                    ThemeMode.SYSTEM -> "System Default"
-                                    ThemeMode.LIGHT -> "Light"
-                                    ThemeMode.DARK -> "Dark"
+                                    ThemeMode.SYSTEM -> stringResource(R.string.settings_system_default)
+                                    ThemeMode.LIGHT -> stringResource(R.string.settings_light)
+                                    ThemeMode.DARK -> stringResource(R.string.settings_dark)
                                 }
                             )
                         }
@@ -392,6 +416,12 @@ fun SettingsScreen(
             }
             viewModel.toggleBackgroundSync(enabled)
         },
+        onToggleEventNotifications = { on ->
+            if (viewModel.onEventNotificationsSwitch(on)) {
+                eventNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        },
+        onOpenNotificationSettings = { block -> openNotificationSettings(context, block) },
         onTogglePriceService = { viewModel.togglePriceService(it) },
         onToggleUpdateService = { viewModel.toggleUpdateService(it) }
     )
@@ -417,6 +447,8 @@ internal fun SettingsScreenUI(
     onScanOtherAddresses: () -> Unit = {},
     onExportRestoreHint: () -> Unit = {},
     onToggleBackgroundSync: (Boolean) -> Unit = {},
+    onToggleEventNotifications: (Boolean) -> Unit = {},
+    onOpenNotificationSettings: (EventNotifier.SystemBlock) -> Unit = {},
     onTogglePriceService: (Boolean) -> Unit = {},
     onToggleUpdateService: (Boolean) -> Unit = {}
 ) {
@@ -426,7 +458,7 @@ internal fun SettingsScreenUI(
         containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
             TopAppBar(
-                title = { Text(destination ?: stringResource(R.string.settings_title), fontWeight = FontWeight.SemiBold) },
+                title = { Text(destination?.let { stringResource(settingsDestinationTitle(it)) } ?: stringResource(R.string.settings_title), fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     if (destination != null) IconButton(onClick = { destination = null }) {
                         Icon(Lucide.ArrowLeft, contentDescription = stringResource(R.string.common_back_cd))
@@ -450,31 +482,31 @@ internal fun SettingsScreenUI(
             if (destination == null) {
                 item {
                     SettingsDestinationGroup {
-                        SettingsDestinationRow(Lucide.Shield, "Wallet protection", "Passphrase, unlock and recovery", onNavigateToSecuritySettings)
-                        SettingsDestinationRow(Lucide.Wallet, "Wallets", "Manage wallets and accounts", onNavigateToWalletManager)
+                        SettingsDestinationRow(Lucide.Shield, stringResource(R.string.security_settings_title), stringResource(R.string.settings_passphrase_unlock_and_recovery), onNavigateToSecuritySettings)
+                        SettingsDestinationRow(Lucide.Wallet, stringResource(R.string.wallet_manager_title), stringResource(R.string.settings_manage_wallets_and_accounts), onNavigateToWalletManager)
                         SettingsDestinationRow(Lucide.Users, stringResource(R.string.settings_address_book), onClick = onNavigateToContacts)
                     }
                 }
                 item {
                     SettingsDestinationGroup {
-                        SettingsDestinationRow(Lucide.RefreshCw, "Sync & network", "${uiState.currentNetwork.displayName} · Sync preferences", { destination = "Sync & network" })
-                        SettingsDestinationRow(Lucide.ShieldCheck, "Privacy & services", "Optional external connections", { destination = "Privacy & services" })
-                        SettingsDestinationRow(Lucide.Moon, "Appearance", "${uiState.themeMode.name.lowercase().replaceFirstChar { it.uppercase() }} theme", showThemeDialog)
+                        SettingsDestinationRow(Lucide.RefreshCw, stringResource(R.string.settings_sync_network), stringResource(R.string.settings_network_and_sync_preferences, uiState.currentNetwork.localizedName()), { destination = DEST_SYNC })
+                        SettingsDestinationRow(Lucide.ShieldCheck, stringResource(R.string.settings_privacy_services), stringResource(R.string.settings_optional_external_connections), { destination = DEST_PRIVACY })
+                        SettingsDestinationRow(Lucide.Moon, stringResource(R.string.settings_appearance), stringResource(when (uiState.themeMode) { ThemeMode.SYSTEM -> R.string.settings_theme_summary_system; ThemeMode.LIGHT -> R.string.settings_theme_summary_light; ThemeMode.DARK -> R.string.settings_theme_summary_dark }), showThemeDialog)
                     }
                 }
                 item {
                     SettingsDestinationGroup {
-                        SettingsDestinationRow(Lucide.CircleHelp, "Help & about", "Help, version and updates", { destination = "Help & about" })
+                        SettingsDestinationRow(Lucide.CircleHelp, stringResource(R.string.settings_help_about), stringResource(R.string.settings_help_version_and_updates), { destination = DEST_HELP })
                     }
                 }
             }
-            if (destination == "Sync & network") {
+            if (destination == DEST_SYNC) {
                 item {
                     val isTestnet = uiState.currentNetwork == NetworkType.TESTNET
                     SettingsValueRow(
                         icon = Lucide.Network,
-                        title = "Current Network",
-                        value = "CKB ${uiState.currentNetwork.displayName}",
+                        title = stringResource(R.string.settings_current_network),
+                        value = stringResource(R.string.common_ckb_network, uiState.currentNetwork.localizedName()),
                         valueColor = if (isTestnet) ColorAmber else MaterialTheme.colorScheme.primary,
                         onClick = {
                             val target = if (isTestnet) NetworkType.MAINNET else NetworkType.TESTNET
@@ -486,7 +518,7 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsLinkRow(
                         icon = Lucide.RefreshCw,
-                        title = "Sync Options",
+                        title = stringResource(R.string.settings_sync_options),
                         badgeText = syncModeLabel(uiState.syncMode),
                         onClick = { showSyncDialog() }
                     )
@@ -530,7 +562,7 @@ internal fun SettingsScreenUI(
                     item {
                         SettingsSwitchRow(
                             icon = Lucide.RefreshCw,
-                            title = "Background Sync",
+                            title = stringResource(R.string.settings_background_sync),
                             checked = uiState.isBackgroundSyncEnabled,
                             onCheckedChange = onToggleBackgroundSync
                         )
@@ -539,9 +571,7 @@ internal fun SettingsScreenUI(
                     // #286: one-line tradeoff blurb at the point of choice.
                     item {
                         Text(
-                            text = "Keeps your balance fresh while the app is closed, with a small " +
-                            "ongoing notification. Android may still pause it after extended " +
-                            "background time.",
+                            text = stringResource(R.string.settings_keeps_your_balance_fresh_while),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
@@ -554,7 +584,7 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsValueRow(
                         icon = Lucide.RefreshCw,
-                        title = "Wallet Sync Strategy",
+                        title = stringResource(R.string.settings_sync_strategy_title),
                         value = syncStrategyLabel(uiState.syncStrategy),
                         onClick = { showSyncStrategyDialog() }
                     )
@@ -563,13 +593,71 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsLinkRow(
                         icon = Lucide.Terminal,
-                        title = "Node Status & Logs",
+                        title = stringResource(R.string.settings_node_status_logs),
                         onClick = onNavigateToNodeStatus
                     )
                 }
 
+                // Wallet notifications (opt-in, off by default). The switch shows the saved
+                // choice; when the system would hide them, the row below says so and opens
+                // Android's settings.
+                item { SectionHeader(stringResource(R.string.event_notifications_section).uppercase()) }
+                item {
+                    SettingsSwitchRow(
+                        icon = Lucide.Bell,
+                        title = stringResource(R.string.event_notifications_switch),
+                        checked = uiState.eventNotificationsEnabled,
+                        onCheckedChange = onToggleEventNotifications
+                    )
+                }
+                item {
+                    Text(
+                        text = stringResource(R.string.event_notifications_blurb),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 4.dp, bottom = 8.dp)
+                    )
+                }
+                if (uiState.eventNotificationsSystemBlock != EventNotifier.SystemBlock.NONE) {
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = stringResource(R.string.event_notifications_system_off),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { onOpenNotificationSettings(uiState.eventNotificationsSystemBlock) }) {
+                                Text(stringResource(R.string.event_notifications_open_settings))
+                            }
+                        }
+                    }
+                }
+                // Decision 7: on a build with a background-sync foreground service, the
+                // checks only run while that sync runs.
+                if (BuildConfig.BG_FGS_ENABLED && uiState.eventNotificationsEnabled && !uiState.isBackgroundSyncEnabled) {
+                    item {
+                        Text(
+                            text = stringResource(R.string.event_notifications_bg_sync_off),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 8.dp)
+                        )
+                    }
+                }
+
             }
-            if (destination == "Privacy & services") {
+            if (destination == DEST_PRIVACY) {
                 // ── NETWORK SERVICES ─────────────────────────────────────────
                 // Pocket Node talks to CKB through its embedded light client, not
                 // through company servers. These two optional features are the
@@ -577,10 +665,10 @@ internal fun SettingsScreenUI(
                 // tap (#531). Each gets its own switch; one line under the header
                 // says what they receive. Explorer links the user taps to open a
                 // browser do not count and are not listed here.
-                item { SectionHeader("NETWORK SERVICES") }
+                item { SectionHeader(stringResource(R.string.settings_network_services)) }
                 item {
                     Text(
-                        text = "These services see your IP address.",
+                        text = stringResource(R.string.settings_these_services_see_your_ip),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -592,14 +680,14 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsSwitchRow(
                         icon = Lucide.CircleDollarSign,
-                        title = "Fiat price",
+                        title = stringResource(R.string.settings_fiat_price),
                         checked = uiState.isPriceServiceEnabled,
                         onCheckedChange = onTogglePriceService
                     )
                 }
                 item {
                     Text(
-                        text = "Run by CoinGecko and Binance. Shows your balance in USD.",
+                        text = stringResource(R.string.settings_run_by_coingecko_and_binance),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -611,14 +699,14 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsSwitchRow(
                         icon = Lucide.RefreshCw,
-                        title = "Update checks",
+                        title = stringResource(R.string.settings_update_checks),
                         checked = uiState.isUpdateServiceEnabled,
                         onCheckedChange = onToggleUpdateService
                     )
                 }
                 item {
                     Text(
-                        text = "Checks GitHub for a new release on launch.",
+                        text = stringResource(R.string.settings_checks_github_for_a_new),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -628,9 +716,9 @@ internal fun SettingsScreenUI(
                 }
 
             }
-            if (destination == "Help & about") {
+            if (destination == DEST_HELP) {
                 // ── ABOUT ─────────────────────────────────────────────────────
-                item { SectionHeader("ABOUT") }
+                item { SectionHeader(stringResource(R.string.settings_about)) }
 
                 item {
                     SettingsLinkRow(
@@ -645,7 +733,7 @@ internal fun SettingsScreenUI(
                     val available = updateStatus as? SettingsViewModel.UpdateStatus.Available
                     SettingsValueRow(
                         icon = Lucide.Info,
-                        title = "Version",
+                        title = stringResource(R.string.settings_version),
                         value = BuildConfig.VERSION_NAME,
                         // Tapping counts toward the hidden bulk-airdrop unlock
                         // (7 taps, dev-options style). When an update also exists,
@@ -658,7 +746,7 @@ internal fun SettingsScreenUI(
                             available != null -> {
                                 {
                                     Text(
-                                        text = "Update available",
+                                        text = stringResource(R.string.settings_update_available),
                                         color = MaterialTheme.colorScheme.primary,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold
@@ -679,18 +767,18 @@ internal fun SettingsScreenUI(
                     item {
                         val updateStatus = uiState.updateStatus
                         val statusText = when (updateStatus) {
-                            is SettingsViewModel.UpdateStatus.Checking -> "Checking..."
-                            is SettingsViewModel.UpdateStatus.UpToDate -> "Up to date"
+                            is SettingsViewModel.UpdateStatus.Checking -> stringResource(R.string.settings_checking)
+                            is SettingsViewModel.UpdateStatus.UpToDate -> stringResource(R.string.home_sync_status_up_to_date)
                             is SettingsViewModel.UpdateStatus.Available ->
-                            "Version ${updateStatus.version} available"
-                            is SettingsViewModel.UpdateStatus.Failed -> "Couldn't check. Tap to retry"
+                            stringResource(R.string.settings_version_available, updateStatus.version)
+                            is SettingsViewModel.UpdateStatus.Failed -> stringResource(R.string.settings_couldnt_check_tap_to_retry)
                             // #531: the "Update checks" switch above is off.
-                            is SettingsViewModel.UpdateStatus.Disabled -> "Update checks are off"
+                            is SettingsViewModel.UpdateStatus.Disabled -> stringResource(R.string.settings_update_checks_are_off)
                             is SettingsViewModel.UpdateStatus.Idle -> null
                         }
                         SettingsValueRow(
                             icon = Lucide.RefreshCw,
-                            title = "Check for updates",
+                            title = stringResource(R.string.settings_check_for_updates),
                             value = statusText.orEmpty(),
                             valueColor = MaterialTheme.colorScheme.onSurfaceVariant,
                             onClick = {
@@ -710,8 +798,8 @@ internal fun SettingsScreenUI(
                 item {
                     SettingsLinkRow(
                         icon = Lucide.Github,
-                        title = "Open Source",
-                        badgeText = "Github",
+                        title = stringResource(R.string.settings_open_source),
+                        badgeText = stringResource(R.string.settings_github),
                         onClick = {
                             // Custom Tabs keeps the GitHub round-trip inside the app
                             // task, same reasoning as the explorer launches (#138).
@@ -733,6 +821,22 @@ internal fun SettingsScreenUI(
             }
             item { Spacer(Modifier.height(24.dp)) }
         }
+    }
+}
+
+/** Open Android's own notification settings: the channel page when only the channel is off. */
+private fun openNotificationSettings(context: Context, block: EventNotifier.SystemBlock) {
+    val intent = if (block == EventNotifier.SystemBlock.CHANNEL_OFF) {
+        Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, EventNotifier.CHANNEL_ID)
+    } else {
+        Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+    }.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(intent)
+    } catch (_: android.content.ActivityNotFoundException) {
+        // No settings screen to open on this device; the row stays as the explanation.
     }
 }
 
@@ -928,6 +1032,7 @@ fun DebugBuildPill(gitSha: String) {
         shape = RoundedCornerShape(100.dp)
     ) {
         Text(
+            // i18n-allow: debug-build-only badge
             text = "DEBUG • $gitSha",
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
             color = MaterialTheme.colorScheme.onErrorContainer,
@@ -979,8 +1084,8 @@ fun SettingsSwitchRow(
 @Composable
 private fun StatusPill(
     enabled: Boolean,
-    enabledLabel: String = "Enabled",
-    disabledLabel: String = "Disabled"
+    enabledLabel: String = stringResource(R.string.settings_enabled),
+    disabledLabel: String = stringResource(R.string.settings_disabled)
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1020,23 +1125,26 @@ private fun ChevronTrailing() {
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
+@Composable
 private fun syncModeLabel(mode: SyncMode): String = when (mode) {
-    SyncMode.NEW_WALLET -> "New Wallet"
-    SyncMode.RECENT -> "Recent"
-    SyncMode.FULL_HISTORY -> "Full History"
-    SyncMode.CUSTOM -> "Custom"
+    SyncMode.NEW_WALLET -> stringResource(R.string.add_wallet_new_wallet)
+    SyncMode.RECENT -> stringResource(R.string.settings_recent)
+    SyncMode.FULL_HISTORY -> stringResource(R.string.settings_full_history)
+    SyncMode.CUSTOM -> stringResource(R.string.settings_custom)
 }
 
+@Composable
 private fun syncStrategyLabel(strategy: SyncStrategy): String = when (strategy) {
-    SyncStrategy.ACTIVE_ONLY -> "Active Only"
-    SyncStrategy.ALL_WALLETS -> "All Wallets"
-    SyncStrategy.BALANCED -> "Balanced"
+    SyncStrategy.ACTIVE_ONLY -> stringResource(R.string.settings_active_only)
+    SyncStrategy.ALL_WALLETS -> stringResource(R.string.settings_all_wallets)
+    SyncStrategy.BALANCED -> stringResource(R.string.settings_balanced)
 }
 
+@Composable
 private fun syncStrategyDescription(strategy: SyncStrategy): String = when (strategy) {
-    SyncStrategy.ACTIVE_ONLY -> "Only syncs the wallet you're using"
-    SyncStrategy.ALL_WALLETS -> "Keeps all wallets synced (up to 3)"
-    SyncStrategy.BALANCED -> "Active wallet real-time, others every 15 min"
+    SyncStrategy.ACTIVE_ONLY -> stringResource(R.string.settings_only_syncs_the_wallet_youre)
+    SyncStrategy.ALL_WALLETS -> stringResource(R.string.settings_keeps_all_wallets_synced_up)
+    SyncStrategy.BALANCED -> stringResource(R.string.settings_active_wallet_realtime_others_every)
 }
 
 @Preview(showBackground = true)
@@ -1059,4 +1167,15 @@ private fun SettingsScreenUIPreview() {
             showThemeDialog = {}
         )
     }
+}
+
+// Stable keys for the saved settings sub-page (resource ids change between builds).
+private const val DEST_SYNC = "sync_network"
+private const val DEST_PRIVACY = "privacy_services"
+private const val DEST_HELP = "help_about"
+
+private fun settingsDestinationTitle(key: String): Int = when (key) {
+    DEST_SYNC -> R.string.settings_sync_network
+    DEST_PRIVACY -> R.string.settings_privacy_services
+    else -> R.string.settings_help_about
 }

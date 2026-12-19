@@ -16,8 +16,9 @@ import kotlin.concurrent.Volatile
  * reference is the whole of the thread safety: a reader sees either the
  * previous list or the next one, never a half-written one.
  *
- * Android never uses this. `RoomWalletRegistry` reads the real `wallets`
- * table, which is what multi-wallet needs and what iOS gets in M4.
+ * Test-only now. iOS no longer uses it: its wallet list goes through
+ * [SyncWalletDirectory], which carries the active wallet too. Android never
+ * used it; `RoomWalletRegistry` reads the real `wallets` table.
  */
 class InMemoryWalletRegistry : WalletRegistry {
 

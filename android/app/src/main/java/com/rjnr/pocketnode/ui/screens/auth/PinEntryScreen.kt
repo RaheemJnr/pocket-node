@@ -1,5 +1,9 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.resolve
+import androidx.compose.ui.res.pluralStringResource
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -96,16 +100,16 @@ fun PinEntryScreen(
             onDismissRequest = { viewModel.dismissRecoveryDialog() },
             title = {
                 Text(
-                    if (uiState.isPermanentlyLocked) "Wallet locked"
-                    else "Out of PIN attempts"
+                    if (uiState.isPermanentlyLocked) stringResource(R.string.pin_entry_wallet_locked)
+                    else stringResource(R.string.pin_entry_out_of_pin_attempts)
                 )
             },
             text = {
                 Text(
                     if (uiState.isPermanentlyLocked) {
-                        "Too many incorrect PIN attempts. To regain access, reset this wallet and restore it from your recovery phrase. Your funds are safe as long as you have your recovery phrase."
+                        stringResource(R.string.pin_entry_too_many_incorrect_pin_attempts)
                     } else {
-                        "You've used all your PIN attempts for now. You can wait for the timer and try again, or reset this wallet and restore it from your recovery phrase. Your funds are safe as long as you have your recovery phrase."
+                        stringResource(R.string.pin_entry_youve_used_all_your_pin)
                     }
                 )
             },
@@ -114,13 +118,13 @@ fun PinEntryScreen(
                     viewModel.dismissRecoveryDialog()
                     onForgotPin()
                 }) {
-                    Text("Reset & restore")
+                    Text(stringResource(R.string.pin_entry_reset_restore))
                 }
             },
             dismissButton = {
                 if (!uiState.isPermanentlyLocked) {
                     TextButton(onClick = { viewModel.dismissRecoveryDialog() }) {
-                        Text("Wait and try again")
+                        Text(stringResource(R.string.pin_entry_wait_and_try_again))
                     }
                 }
             }
@@ -135,7 +139,7 @@ fun PinEntryScreen(
                 navigationIcon = {
                     if (showBackArrow) {
                         IconButton(onClick = onNavigateBack) {
-                            Icon(Lucide.ArrowLeft, "Back")
+                            Icon(Lucide.ArrowLeft, stringResource(R.string.common_back_cd))
                         }
                     }
                 },
@@ -155,14 +159,14 @@ fun PinEntryScreen(
             Spacer(modifier = Modifier.height(32.dp))
 
             Text(
-                text = uiState.title,
+                text = uiState.title.resolve(),
                 style = MaterialTheme.typography.headlineMedium
             )
 
             uiState.subtitle?.let { subtitle ->
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = subtitle,
+                    text = subtitle.resolve(),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -204,7 +208,7 @@ fun PinEntryScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "Verifying...",
+                            text = stringResource(R.string.pin_entry_verifying),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -212,35 +216,35 @@ fun PinEntryScreen(
                 }
                 uiState.isPermanentlyLocked -> {
                     Text(
-                        text = "Too many attempts. Reset and restore from your recovery phrase to regain access.",
+                        text = stringResource(R.string.pin_entry_too_many_attempts_reset_and),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 uiState.isLockedOut -> {
                     Text(
-                        text = "Too many attempts. Try again in ${uiState.lockoutRemainingSeconds}s",
+                        text = stringResource(R.string.pin_entry_too_many_attempts_try_again, uiState.lockoutRemainingSeconds),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 uiState.errorMessage != null -> {
                     Text(
-                        text = uiState.errorMessage.orEmpty(),
+                        text = uiState.errorMessage?.resolve().orEmpty(),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 mode == PinMode.VERIFY && uiState.remainingAttempts == 0 -> {
                     Text(
-                        text = "No attempts left right now. Wait for the timer, or reset and restore from your recovery phrase.",
+                        text = stringResource(R.string.pin_entry_no_attempts_left_right_now),
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 mode == PinMode.VERIFY && uiState.remainingAttempts < PinManager.MAX_ATTEMPTS -> {
                     Text(
-                        text = "${uiState.remainingAttempts} attempts remaining",
+                        text = pluralStringResource(R.plurals.pin_entry_attempts_remaining, uiState.remainingAttempts, uiState.remainingAttempts),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -276,7 +280,7 @@ fun PinEntryScreen(
                                 ) {
                                     Icon(
                                         Lucide.Delete,
-                                        contentDescription = "Delete"
+                                        contentDescription = stringResource(R.string.wallet_settings_delete)
                                     )
                                 }
                             }
@@ -313,11 +317,11 @@ fun PinEntryScreen(
                         onClick = onForgotPin,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Forgot PIN? Reset & restore from seed")
+                        Text(stringResource(R.string.pin_entry_forgot_pin_reset_restore_from))
                     }
                 } else {
                     TextButton(onClick = onForgotPin) {
-                        Text("Forgot PIN?")
+                        Text(stringResource(R.string.pin_entry_forgot_pin))
                     }
                 }
             }

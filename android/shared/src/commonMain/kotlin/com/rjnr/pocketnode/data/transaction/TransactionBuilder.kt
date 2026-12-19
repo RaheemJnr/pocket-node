@@ -249,10 +249,7 @@ class TransactionBuilder(
         val fee = estimateSweepFee(inputs.size, groupCount)
         val outputCapacity = total - fee
         if (outputCapacity < MIN_CELL_CAPACITY) {
-            throw IllegalStateException(
-                "Sweep refused: the funds found (${total / 100_000_000.0} CKB) minus the " +
-                    "fee would be below the ${MIN_CELL_CAPACITY / 100_000_000} CKB minimum cell capacity."
-            )
+            throw IllegalStateException(AmountRefusalText.sweep(total, MIN_CELL_CAPACITY / 100_000_000))
         }
 
         val secpTxHash = if (network == NetworkType.MAINNET) MAINNET_SECP256K1_TX_HASH else TESTNET_SECP256K1_TX_HASH
@@ -615,10 +612,13 @@ class TransactionBuilder(
                 val minCkb = MIN_CELL_CAPACITY / 100_000_000
                 logger.w(TAG, "  Dust change refused: $change shannons ($changeCkbStr CKB) below min $MIN_CELL_CAPACITY")
                 throw IllegalStateException(
-                    "Dust change refused: this send would leave $changeCkbStr CKB of change " +
-                        "below the $minCkb CKB minimum cell capacity, which would be silently absorbed as " +
-                        "transaction fee. Try sending a slightly different amount or sending your full balance " +
-                        "minus the fee."
+                    AmountRefusalText.dustChange(
+                        operation = "send",
+                        changeShannons = change,
+                        rest = "of change below the $minCkb CKB minimum cell capacity, which would be silently " +
+                            "absorbed as transaction fee. Try sending a slightly different amount or sending " +
+                            "your full balance minus the fee.",
+                    )
                 )
             }
         }
@@ -669,13 +669,16 @@ class TransactionBuilder(
         network = network,
     )
 
-    fun buildDaoDeposit(
-        amountShannons: Long,
-        availableCells: List<Cell>,
-        senderScript: Script,
-        signer: Signer,
-        network: NetworkType
-    ): Transaction {
+    /**
+     * Cell selection, fee and change for a DAO deposit, with no signing and no
+     * side effects. [buildDaoDeposit] runs this first, so a caller can ask
+     * before any prompt whether the deposit would be refused.
+     *
+     * Throws the build's own refusals: below the minimum deposit, not enough
+     * balance, and change that would fall below one whole cell (#287: the
+     * deposit must not silently burn sub-61 CKB change into the fee).
+     */
+    fun planDaoDeposit(amountShannons: Long, availableCells: List<Cell>, senderScript: Script? = null): TransferPlan {
         require(amountShannons >= DaoConstants.MIN_DEPOSIT_SHANNONS) {
             "Minimum DAO deposit is ${DaoConstants.MIN_DEPOSIT_SHANNONS / 100_000_000} CKB"
         }
@@ -687,6 +690,35 @@ class TransactionBuilder(
 
         val fee = estimateTransferFee(selectedCells.size, 2) // deposit + change
         val change = totalInput - amountShannons - fee
+        if (change != 0L && change < MIN_CELL_CAPACITY) {
+            throw IllegalStateException(
+                AmountRefusalText.dustChange(
+                    operation = "DAO deposit",
+                    changeShannons = change,
+                    rest = "below the ${MIN_CELL_CAPACITY / 100_000_000} CKB minimum, which would be silently " +
+                        "absorbed as transaction fee. Adjust the deposit amount and retry.",
+                )
+            )
+        }
+        return TransferPlan(
+            selectedCells = selectedCells,
+            totalInput = totalInput,
+            totalRecipientAmount = amountShannons,
+            feeShannons = fee,
+            changeShannons = change,
+        )
+    }
+
+    fun buildDaoDeposit(
+        amountShannons: Long,
+        availableCells: List<Cell>,
+        senderScript: Script,
+        signer: Signer,
+        network: NetworkType
+    ): Transaction {
+        val plan = planDaoDeposit(amountShannons, availableCells, senderScript)
+        val selectedCells = plan.selectedCells
+        val change = plan.changeShannons
 
         val inputs = selectedCells.map { CellInput(previousOutput = it.outPoint) }
 
@@ -701,22 +733,10 @@ class TransactionBuilder(
             "0x" + DaoConstants.DAO_DEPOSIT_DATA.toHexStringNoPrefix()
         )
 
-        // Same dust-change refusal as buildTransfer (#287). DAO deposit must
-        // not silently burn change capacity below 61 CKB into the fee.
-        when {
-            change == 0L -> Unit
-            change >= MIN_CELL_CAPACITY -> {
-                outputs.add(CellOutput(capacity = "0x${change.toString(16)}", lock = senderScript))
-                outputsData.add("0x")
-            }
-            else -> {
-                val changeCkbStr = shannonsToCkbString(change)
-                throw IllegalStateException(
-                    "Dust change refused: this DAO deposit would leave $changeCkbStr CKB " +
-                        "below the ${MIN_CELL_CAPACITY / 100_000_000} CKB minimum, which would be silently absorbed " +
-                        "as transaction fee. Adjust the deposit amount and retry."
-                )
-            }
+        // The plan already refused dust change, so change is 0 or a whole cell.
+        if (change >= MIN_CELL_CAPACITY) {
+            outputs.add(CellOutput(capacity = "0x${change.toString(16)}", lock = senderScript))
+            outputsData.add("0x")
         }
 
         val secp256k1Dep = when (network) {
@@ -785,9 +805,7 @@ class TransactionBuilder(
         // and the output's type script.
         val fee = estimateTransferFee(inputCount = 1 + feeCells.size, outputCount = 2)
         if (feeTotal < fee) {
-            throw Exception(
-                "Insufficient balance to cover withdraw fee. Need $fee shannons, have $feeTotal"
-            )
+            throw Exception(AmountRefusalText.withdrawFee(feeShannons = fee, haveShannons = feeTotal))
         }
 
         // Output mirrors the deposit cell but with block number as data
@@ -820,11 +838,14 @@ class TransactionBuilder(
                 outputsData.add("0x")
             }
             else -> {
-                val changeCkbStr = shannonsToCkbString(change)
                 throw IllegalStateException(
-                    "Dust change refused: this DAO withdraw would leave $changeCkbStr CKB " +
-                        "below the ${MIN_CELL_CAPACITY / 100_000_000} CKB minimum, which would be silently absorbed " +
-                        "as transaction fee. Use a wallet cell with a slightly different capacity to cover the fee."
+                    AmountRefusalText.dustChange(
+                        operation = "DAO withdraw",
+                        changeShannons = change,
+                        rest = "below the ${MIN_CELL_CAPACITY / 100_000_000} CKB minimum, which would be silently " +
+                            "absorbed as transaction fee. Use a wallet cell with a slightly different capacity " +
+                            "to cover the fee.",
+                    )
                 )
             }
         }

@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<issues format="6" by="lint 8.13.2" type="baseline" client="gradle" dependencies="false" name="AGP (8.13.2)" variant="all" version="8.13.2">
+
+    <issue
+        id="RestrictedApi"
+        message="NavController.getCurrentBackStack can only be called from within the same library group (referenced groupId=`androidx.navigation` from groupId=`CKBWallet`)"
+        errorLine1="        return controller.currentBackStack.value.mapNotNull { it.destination.route }"
+        errorLine2="                          ~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/MainActivity.kt"
+            line="308"
+            column="27"/>
+    </issue>
+
+    <issue
+        id="RestrictedApi"
+        message="NavController.getCurrentBackStack can only be called from within the same library group (referenced groupId=`androidx.navigation` from groupId=`CKBWallet`)"
+        errorLine1="    currentBackStack.value.forEach { entry ->"
+        errorLine2="    ~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/navigation/PinFlowState.kt"
+            line="52"
+            column="5"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = androidx.compose.ui.platform.LocalContext.current"
+        errorLine2="                   ^">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/wallet/AddWalletScreen.kt"
+            line="97"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = LocalContext.current as FragmentActivity"
+        errorLine2="                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/onboarding/MnemonicBackupScreen.kt"
+            line="89"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = androidx.compose.ui.platform.LocalContext.current as FragmentActivity"
+        errorLine2="                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/onboarding/MnemonicImportScreen.kt"
+            line="299"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = androidx.compose.ui.platform.LocalContext.current"
+        errorLine2="                   ^">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/onboarding/OnboardingScreen.kt"
+            line="34"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = LocalContext.current as? FragmentActivity"
+        errorLine2="                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/auth/ReauthOverlay.kt"
+            line="62"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="ContextCastToActivity"
+        message="LocalContext should not be cast to Activity, use LocalActivity instead"
+        errorLine1="    val activity = LocalContext.current as FragmentActivity"
+        errorLine2="                   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/recovery/RecoveryScreen.kt"
+            line="26"
+            column="20"/>
+    </issue>
+
+    <issue
+        id="LocalContextGetResourceValueCall"
+        message="Querying resource values using LocalContext.current"
+        errorLine1="                snackbarHostState.showSnackbar(context.getString(R.string.event_notifications_denied))"
+        errorLine2="                                               ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/screens/home/HomeScreen.kt"
+            line="172"
+            column="48"/>
+    </issue>
+
+    <issue
+        id="UnusedBoxWithConstraintsScope"
+        message="BoxWithConstraints scope is not used"
+        errorLine1="    ) {"
+        errorLine2="      ^">
+        <location
+            file="src/main/java/com/rjnr/pocketnode/ui/education/coachmark/SyncCoachmark.kt"
+            line="80"
+            column="7"/>
+    </issue>
+
+</issues>

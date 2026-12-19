@@ -72,6 +72,7 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.ui.util.resolveString
 import com.rjnr.pocketnode.ui.education.TransactionStatusExplainer
 import com.rjnr.pocketnode.ui.theme.ErrorRed
@@ -231,7 +232,7 @@ fun ActivityScreen(
                 pagingItems.loadState.refresh is LoadState.Error && pagingItems.itemCount == 0 -> {
                     ErrorState(
                         message = uiState.loadError?.resolveString(context)
-                            ?: context.getString(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed),
+                            ?: stringResource(R.string.vm_error_load_transactions_failed),
                         onRetry = { viewModel.refreshCache() }
                     )
                 }
@@ -334,9 +335,9 @@ private fun FilterTabRow(
     ) {
         ActivityViewModel.Filter.entries.forEach { filter ->
             val label = when (filter) {
-                ActivityViewModel.Filter.ALL -> "All"
-                ActivityViewModel.Filter.RECEIVED -> "Received"
-                ActivityViewModel.Filter.SENT -> "Sent"
+                ActivityViewModel.Filter.ALL -> stringResource(R.string.activity_all)
+                ActivityViewModel.Filter.RECEIVED -> stringResource(R.string.home_received)
+                ActivityViewModel.Filter.SENT -> stringResource(R.string.home_sent)
             }
             FilterTab(
                 label = label,
@@ -397,7 +398,7 @@ private fun DateGroupHeader(label: String) {
 // ─── Transaction Row ──────────────────────────────────────────────────────────
 
 @Composable
-private fun ActivityTransactionItem(
+internal fun ActivityTransactionItem(
     transaction: TransactionRecord,
     broadcast: BroadcastInfo?,
     nowMillis: Long,
@@ -426,12 +427,12 @@ private fun ActivityTransactionItem(
     }
 
     val typeLabel = when {
-        transaction.isDaoDeposit() -> "Dao Deposit"
-        transaction.isDaoWithdraw() -> "Dao Withdraw"
-        transaction.isDaoUnlock() -> "Dao Unlock"
-        transaction.isIncoming() -> "Received"
-        transaction.isSelfTransfer() -> "Self Transfer"
-        else -> "Sent"
+        transaction.isDaoDeposit() -> stringResource(R.string.activity_dao_deposit)
+        transaction.isDaoWithdraw() -> stringResource(R.string.activity_dao_withdraw)
+        transaction.isDaoUnlock() -> stringResource(R.string.activity_dao_unlock)
+        transaction.isIncoming() -> stringResource(R.string.home_received)
+        transaction.isSelfTransfer() -> stringResource(R.string.home_self_transfer)
+        else -> stringResource(R.string.home_sent)
     }
 
     // In-flight rows get a tinted ground and a left accent bar so they read as
@@ -510,7 +511,7 @@ private fun ActivityTransactionItem(
                         shape = RoundedCornerShape(4.dp)
                     ) {
                         Text(
-                            text = "Bulk",
+                            text = stringResource(R.string.send_mode_bulk),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -546,7 +547,7 @@ private fun ActivityTransactionItem(
         // Right: amount + time
         Column(horizontalAlignment = Alignment.End) {
             Text(
-                text = transaction.formattedAmount(),
+                text = transaction.formattedAmount(LocalAmountLocale.current),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = amountColor
@@ -574,10 +575,10 @@ private fun ActivityTransactionItem(
 
 @Composable
 private fun EmptyState(filter: ActivityViewModel.Filter, hasRetainedHistory: Boolean = false) {
-    val message = if (hasRetainedHistory) "No verified activity to show yet" else when (filter) {
-        ActivityViewModel.Filter.ALL -> "No transactions yet"
-        ActivityViewModel.Filter.RECEIVED -> "No received transactions"
-        ActivityViewModel.Filter.SENT -> "No sent transactions"
+    val message = if (hasRetainedHistory) stringResource(R.string.home_no_verified_activity) else when (filter) {
+        ActivityViewModel.Filter.ALL -> stringResource(R.string.home_no_transactions_yet)
+        ActivityViewModel.Filter.RECEIVED -> stringResource(R.string.activity_no_received_transactions)
+        ActivityViewModel.Filter.SENT -> stringResource(R.string.activity_no_sent_transactions)
     }
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -612,7 +613,7 @@ private fun ErrorState(message: String?, onRetry: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = message ?: "Failed to load transactions",
+                text = message ?: stringResource(R.string.activity_failed_to_load_transactions),
                 style = MaterialTheme.typography.bodyMedium,
                 color = ErrorRed,
                 textAlign = TextAlign.Center,
@@ -683,7 +684,7 @@ private fun TransactionDetailSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Transaction Details",
+                    text = stringResource(R.string.home_transaction_details),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -719,20 +720,20 @@ private fun TransactionDetailSheet(
                 ) {
                     Text(
                         text = when {
-                            transaction.isDaoDeposit() -> "Dao Deposit"
-                            transaction.isDaoWithdraw() -> "Dao Withdraw"
-                            transaction.isDaoUnlock() -> "Dao Unlock"
-                            transaction.isIncoming() -> "Received"
-                            transaction.isSelfTransfer() -> "Self Transfer"
-                            transaction.isOutgoing() -> "Sent"
-                            else -> "Amount"
+                            transaction.isDaoDeposit() -> stringResource(R.string.activity_dao_deposit)
+                            transaction.isDaoWithdraw() -> stringResource(R.string.activity_dao_withdraw)
+                            transaction.isDaoUnlock() -> stringResource(R.string.activity_dao_unlock)
+                            transaction.isIncoming() -> stringResource(R.string.home_received)
+                            transaction.isSelfTransfer() -> stringResource(R.string.home_self_transfer)
+                            transaction.isOutgoing() -> stringResource(R.string.home_sent)
+                            else -> stringResource(R.string.send_review_amount)
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = transaction.formattedAmount(),
+                        text = transaction.formattedAmount(LocalAmountLocale.current),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = amountColor
@@ -749,7 +750,7 @@ private fun TransactionDetailSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "TX Hash",
+                        text = stringResource(R.string.home_tx_hash),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -790,7 +791,7 @@ private fun TransactionDetailSheet(
             // Block number. An in-flight tx is in no block yet, so say that
             // rather than rendering an empty value or a bare dash.
             DetailRow(
-                label = "Block Number",
+                label = stringResource(R.string.home_block_number),
                 value = if (TransactionStatusUi.showsElapsed(displayState)) {
                     stringResource(R.string.tx_detail_not_in_block)
                 } else {
@@ -802,7 +803,7 @@ private fun TransactionDetailSheet(
             if (transaction.blockHash.isNotBlank() && transaction.blockHash != "0x0") {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
                 DetailRow(
-                    label = "Block Hash",
+                    label = stringResource(R.string.home_block_hash),
                     value = truncateHash(transaction.blockHash)
                 )
             }
@@ -815,7 +816,7 @@ private fun TransactionDetailSheet(
                 label = if (TransactionStatusUi.showsElapsed(displayState)) {
                     stringResource(R.string.tx_detail_submitted)
                 } else {
-                    "Time"
+                    stringResource(R.string.home_time)
                 },
                 value = if (TransactionStatusUi.showsElapsed(displayState)) {
                     elapsedText(
@@ -834,8 +835,8 @@ private fun TransactionDetailSheet(
             if (transaction.paysNetworkFee()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
                 DetailRow(
-                    label = "Network fee",
-                    value = transaction.formattedFee() ?: "Pending"
+                    label = stringResource(R.string.send_review_fee),
+                    value = transaction.formattedFee(LocalAmountLocale.current) ?: stringResource(R.string.tx_status_pending)
                 )
             }
 
@@ -887,23 +888,24 @@ private fun DetailRow(label: String, value: String) {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /** Returns a human-readable date group label for inline date headers in the paged list. */
+@Composable
 private fun TransactionRecord.dateLabel(): String {
     val hex = blockTimestampHex
-    if (hex.isNullOrBlank() || hex == "0x0" || hex == "0") return "Pending"
+    if (hex.isNullOrBlank() || hex == "0x0" || hex == "0") return stringResource(R.string.tx_status_pending)
     val millis = runCatching {
         if (hex.startsWith("0x", ignoreCase = true))
             hex.removePrefix("0x").removePrefix("0X").toLong(16)
         else hex.toLong()
     }.getOrElse { 0L }
-    if (millis <= 0L) return "Pending"
+    if (millis <= 0L) return stringResource(R.string.tx_status_pending)
     val today = LocalDate.now(ZoneId.systemDefault())
     val date = Instant.ofEpochMilli(millis)
         .atZone(ZoneId.systemDefault())
         .toLocalDate()
     return when (date) {
-        today -> "Today"
-        today.minusDays(1) -> "Yesterday"
-        else -> "Earlier"
+        today -> stringResource(R.string.activity_today)
+        today.minusDays(1) -> stringResource(R.string.activity_yesterday)
+        else -> stringResource(R.string.activity_earlier)
     }
 }
 

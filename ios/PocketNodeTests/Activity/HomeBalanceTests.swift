@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -41,7 +41,50 @@ final class HomeBalanceTests: XCTestCase {
     }
 
     private func model(_ sync: FakeSyncStatusProvider) -> HomeViewModel {
-        HomeViewModel(walletStore: walletStore, preferences: preferences, sync: sync)
+        HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: sync)
+    }
+
+    // MARK: - Pull to refresh
+
+    func testPullingHomeDownReadsTheBalanceAgainAndWaitsForIt() async {
+        let sync = FakeSyncStatusProvider(balance: BalanceStatus(shannons: 1, isCached: false, hasValue: true))
+        let home = model(sync)
+
+        await home.pullToRefresh()
+
+        XCTAssertEqual(home.pullRefreshCount, 1)
+        XCTAssertEqual(sync.awaitedRefreshCount, 1, "the spinner waits for the read")
+        XCTAssertGreaterThanOrEqual(sync.balanceRefreshCount, 1)
+    }
+
+    func testPullingHomeAlsoRefreshesHistory() async {
+        var historyRefreshes = 0
+        let home = HomeViewModel(
+            walletStore: walletStore, preferences: preferences, amountLocale: .enUS,
+            sync: FakeSyncStatusProvider(), refreshHistory: { historyRefreshes += 1 }
+        )
+
+        await home.pullToRefresh()
+
+        XCTAssertEqual(historyRefreshes, 1)
+    }
+
+    func testPullingTwiceIsSafeWhateverIsAlreadyRunning() async {
+        let sync = FakeSyncStatusProvider()
+        let home = model(sync)
+
+        await home.pullToRefresh()
+        await home.pullToRefresh()
+
+        XCTAssertEqual(home.pullRefreshCount, 2)
+    }
+
+    func testPullingWithNoSyncLayerDoesNothingAndDoesNotCrash() async {
+        let home = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: nil)
+
+        await home.pullToRefresh()
+
+        XCTAssertEqual(home.pullRefreshCount, 1)
     }
 
     func testRecoveryStaysDistinctFromCaughtUpNodeAndKeepsUnconfirmedHistoricalHints() {
@@ -58,6 +101,13 @@ final class HomeBalanceTests: XCTestCase {
     }
 
     // MARK: - Formatting
+
+    func testTheBalanceNeverReadsHigherThanTheWalletHolds() {
+        let sync = FakeSyncStatusProvider(
+            balance: BalanceStatus(shannons: 989_999_999_000, isCached: false, hasValue: true)
+        )
+        XCTAssertEqual(model(sync).balanceText, "9,899.99 CKB")
+    }
 
     func testTheBalanceIsFormattedByTheSharedCoreFromShannons() {
         let sync = FakeSyncStatusProvider(
@@ -130,7 +180,7 @@ final class HomeBalanceTests: XCTestCase {
     }
 
     func testAHomeWithNoSyncLayerStillDrawsWithoutABalance() {
-        let model = HomeViewModel(walletStore: walletStore, preferences: preferences, sync: nil)
+        let model = HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: nil)
 
         XCTAssertFalse(model.hasBalance)
         XCTAssertEqual(model.balanceText, "0.00 CKB")

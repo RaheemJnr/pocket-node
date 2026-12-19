@@ -15,6 +15,17 @@ import Foundation
 @MainActor
 protocol AuthGating: AnyObject {
     func requireAuth(reason: String) async -> Bool
+    /// ``requireAuth(reason:)`` that tells the user's refusal from an
+    /// interruption and returns the evaluated biometric context for the key
+    /// unwrap to reuse (one Face ID prompt per action).
+    func requireAuthGrant(reason: String) async -> AuthGrant
+    /// ``requireAuthGrant(reason:)`` for an action that unwraps the wallet key
+    /// right after this step (send, phrase reveal, DAO, restore hint export).
+    /// When iOS itself will prompt for that key, the app's own PIN is skipped
+    /// and the user answers one system prompt, not two. Actions that never
+    /// touch the key keep ``requireAuthGrant(reason:)``. `keyID` is the key of
+    /// the wallet the action targets, which is not always the active one.
+    func requireKeyAuthGrant(reason: String, keyID: WalletKeyID?) async -> AuthGrant
     /// Bumped on every session lock. A reveal records it before prompting and
     /// drops its result if it moved, so a phrase never lands behind the lock.
     ///
@@ -25,3 +36,16 @@ protocol AuthGating: AnyObject {
 }
 
 extension AuthService: AuthGating {}
+
+extension AuthGating {
+    /// For gates with no key prompt to defer to: the plain grant.
+    func requireKeyAuthGrant(reason: String, keyID: WalletKeyID?) async -> AuthGrant {
+        await requireAuthGrant(reason: reason)
+    }
+
+    /// For gates with no context to give: the Bool answer, every refusal read
+    /// as the user's own.
+    func requireAuthGrant(reason: String) async -> AuthGrant {
+        await requireAuth(reason: reason) ? .granted(nil) : .declined
+    }
+}

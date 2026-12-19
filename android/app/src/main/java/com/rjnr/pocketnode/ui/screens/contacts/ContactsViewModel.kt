@@ -3,7 +3,8 @@ package com.rjnr.pocketnode.ui.screens.contacts
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.data.contacts.ContactRepository
-import com.rjnr.pocketnode.data.database.entity.ContactEntity
+import com.rjnr.pocketnode.data.contacts.deleteResult
+import com.rjnr.pocketnode.data.storage.ContactRow
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -36,7 +37,7 @@ class ContactsViewModel @Inject constructor(
 ) : ViewModel() {
 
     data class UiState(
-        val contacts: List<ContactEntity> = emptyList(),
+        val contacts: List<ContactRow> = emptyList(),
         val query: String = "",
         val isLoading: Boolean = true,
     )
@@ -73,7 +74,7 @@ class ContactsViewModel @Inject constructor(
 
     fun delete(id: String) {
         viewModelScope.launch {
-            contactRepository.delete(id)
+            contactRepository.deleteResult(id)
         }
     }
 }

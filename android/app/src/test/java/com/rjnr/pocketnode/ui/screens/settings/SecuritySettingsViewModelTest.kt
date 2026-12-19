@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.settings
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.ui.util.UiMessageText
 import androidx.lifecycle.SavedStateHandle
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.auth.AuthManager
@@ -158,14 +160,14 @@ class SecuritySettingsViewModelTest {
     @Test
     fun `partial reset exposes per wallet outcomes and never reports inaccessible wallet updated`() = runTest {
         val operations = mockk<SecurityVaultOperations>(relaxed = true)
-        coEvery { operations.reset(any(), any()) } returns VaultSettingsResult("Partial reset", listOf(
-            WalletSecurityStatus("a", "Savings", "Passphrase updated"),
-            WalletSecurityStatus("b", "Other", "Not reset. previous protection preserved; recovery required")))
+        coEvery { operations.reset(any(), any()) } returns VaultSettingsResult(UiMessage.Raw("Partial reset"), listOf(
+            WalletSecurityStatus("a", "Savings", UiMessage.Raw("Passphrase updated")),
+            WalletSecurityStatus("b", "Other", UiMessage.Raw("Not reset. previous protection preserved; recovery required"))))
         val vm = newViewModel(operations); advanceUntilIdle()
         vm.resetPassphrase(mockk()); advanceUntilIdle()
         assertEquals(false, vm.uiState.value.vaultBusy)
-        assertEquals("Partial reset", vm.uiState.value.vaultMessage)
-        assertEquals("b", vm.uiState.value.vaultWallets.single { it.message.startsWith("Not reset") }.walletId)
+        assertEquals(UiMessage.Raw("Partial reset"), vm.uiState.value.vaultMessage)
+        assertEquals("b", vm.uiState.value.vaultWallets.single { UiMessageText.resolve(it.message!!).startsWith("Not reset") }.walletId)
     }
     @Test
     fun `cancelling pending reset returns settings to idle without another authentication route`() = runTest {
@@ -176,7 +178,7 @@ class SecuritySettingsViewModelTest {
         assertEquals(true, vm.uiState.value.vaultBusy)
         vm.cancelVaultOperation(); advanceUntilIdle()
         assertEquals(false, vm.uiState.value.vaultBusy)
-        org.junit.Assert.assertTrue(vm.uiState.value.vaultMessage!!.contains("Cancelled"))
+        org.junit.Assert.assertTrue(vm.uiState.value.vaultMessage!!.let { UiMessageText.resolve(it) }.contains("Cancelled"))
         coVerify(exactly = 0) { operations.change(any()) }
         coVerify(exactly = 0) { operations.enroll(any(), any(), any()) }
     }

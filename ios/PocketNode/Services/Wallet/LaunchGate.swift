@@ -11,6 +11,9 @@ import Foundation
 final class LaunchGate {
     let pinService: PinService
     let auth: AuthService
+    /// The lock every wallet write flow holds (see ``WalletWriteLock``),
+    /// shared with `WalletCreator` and Forgot PIN.
+    let writeLock: WalletWriteLock
 
     private let walletStore: WalletStore
     private let walletKeyStore: WalletKeyStore
@@ -18,6 +21,29 @@ final class LaunchGate {
     private let pinKeychain: any KeyValueStoring
     private let preferences: UserDefaultsPreferences
     private let skipsOnboarding: Bool
+    private let now: () -> Int64
+    private let activityGuard: WalletActivityGuard
+
+    /// Run after a restore-screen switch has written, with the new active id:
+    /// hides what belonged to the wallet left behind (a payment status, a DAO
+    /// draft). Set by `AppContainer`, which owns those objects.
+    var afterSwitchAway: @MainActor (String) -> Void = { _ in }
+    /// Deletes a removed wallet's rows from the databases of both networks
+    /// and answers with the networks (`"mainnet"`, `"testnet"`) that
+    /// succeeded. Set by `AppContainer`, which owns the sync layer. The
+    /// default purges nothing, so a gate with no sync layer never marks a
+    /// network purged.
+    var purgeRemovedWalletData: @MainActor (String) async -> Set<String> = { _ in [] }
+    /// Clears what a removed wallet left in memory or preferences outside its
+    /// key slot: its per-wallet settings, DAO claims and draft, restore hint.
+    /// Idempotent. Set by `AppContainer`.
+    var clearRemovedWalletState: @MainActor (String) -> Void = { _ in }
+    /// Removals still running (see ``RemovalsInFlight``): the settle skips
+    /// these tombstones whole, keys and rows. Shared with `WalletRemover` by
+    /// `AppContainer`.
+    var removalsInFlight = RemovalsInFlight()
+    /// Keys with no record beside the list are logged once per launch.
+    private var didReportUnlistedKeys = false
 
     /// - Parameter skipsOnboarding: the debug `POCKETNODE_SKIP_ONBOARDING`
     ///   hook, for the UI tests that drive the wallet shell over a seeded,
@@ -30,8 +56,14 @@ final class LaunchGate {
         preferences: UserDefaultsPreferences,
         biometrics: any BiometricAuthenticating,
         pinCost: Argon2Cost = .production,
-        skipsOnboarding: Bool = false
+        skipsOnboarding: Bool = false,
+        writeLock: WalletWriteLock = WalletWriteLock(),
+        activityGuard: WalletActivityGuard = WalletActivityGuard(),
+        now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
     ) {
+        self.writeLock = writeLock
+        self.activityGuard = activityGuard
+        self.now = now
         self.walletStore = walletStore
         self.walletKeyStore = walletKeyStore
         self.keyKeychain = keyKeychain
@@ -67,7 +99,7 @@ final class LaunchGate {
     var hasWallet: Bool {
         get async {
             if walletStore.hasWallet { return true }
-            return await walletKeyStore.hasWallet
+            return await walletKeyStore.hasAnyWallet
         }
     }
 
@@ -92,14 +124,28 @@ final class LaunchGate {
             if hasWallet && skipsOnboarding { return .wallet }
             let pinPresence: PinPresence = auth.state == .noPin ? .absent : pinService.pinPresence
             if !hasWallet, pinPresence != .absent {
-                let envelope = await walletKeyStore.envelopePresence
+                let envelope = await walletKeyStore.anyEnvelopePresence
                 if envelope == .unknown { return .wallet }
             }
-            return OnboardingViewModel.launchDestination(
+            let record = walletStore.load()
+            let destination = OnboardingViewModel.launchDestination(
                 hasWallet: hasWallet,
                 pinPresence: pinPresence,
-                record: walletStore.load()
+                record: record
             )
+            // The backup step reads the phrase from the keys of the wallet
+            // its record names; with no record (or an id that names no key
+            // slot) it could only fail. Keys no record can match go to their
+            // restore. Anything else (keys that cannot be read yet, a
+            // migration still finishing) goes to the wallet phase's
+            // stand-in, which never shows the shell without a PIN and asks
+            // again on every return to the front, where the rebuild or the
+            // restore takes over once the keys answer.
+            if destination == .onboarding(.backup), record?.keyID == nil {
+                let applies = await UnmatchedKeysRestore.applies(keyStore: walletKeyStore, walletStore: walletStore)
+                return applies == true ? .recoverUnmatchedKeys : .wallet
+            }
+            return destination
         }
     }
 
@@ -161,9 +207,10 @@ final class LaunchGate {
     /// Welcome says so when a wallet is started, as at launch.
     private func startOverIfNoWalletAfterAll() async -> OnboardingViewModel.LaunchDestination? {
         guard !skipsOnboarding else { return nil }
+        let envelope = await walletKeyStore.anyEnvelopePresence
         let check = Self.provisionalWalletCheck(
             metadataExists: walletStore.hasWallet,
-            envelope: await walletKeyStore.envelopePresence
+            envelope: envelope
         )
         guard check == .startOver else { return nil }
         OrphanedPin.removeIfOrphaned(
@@ -178,7 +225,7 @@ final class LaunchGate {
 
     // MARK: - Starting sync
 
-    /// Whether the sync layer may be pointed at the stored wallet now.
+    /// Whether the sync layer may be pointed at the active wallet now.
     ///
     /// Only a wallet that is really there: its record can be read, its keys
     /// read as ``KeyHealth/usable``, its PIN is set and no recovery is
@@ -218,10 +265,12 @@ final class LaunchGate {
     func maySync(pendingRestore: Bool) async -> Bool {
         let record = walletStore.load()
         if skipsOnboarding { return record != nil }
-        guard record != nil else { return false }
+        guard let record else { return false }
+        await walletKeyStore.migrateLegacyKeysIfNeeded(metadata: .from(walletStore.loadState()))
+        let health = await keyHealth(for: record)
         return Self.maySync(
             record: record,
-            health: await walletKeyStore.keyHealth,
+            health: health,
             needsSecuritySetup: needsSecuritySetup,
             pendingRestore: pendingRestore
         )
@@ -258,6 +307,12 @@ final class LaunchGate {
         /// ``keysInvalidated(_:)``, plus "Try unlocking again", which
         /// decrypts once more and brings the wallet back if it works.
         case keysSuspended(WalletRecord)
+        /// Keys with no metadata that no single wallet provably owns (the
+        /// legacy envelope beside another wallet's: an older build installed
+        /// over a newer one). Nothing can be rebuilt or deleted, so the way
+        /// out is a phrase restore under a new id, beside the keys already
+        /// here (``WalletCreator/restoreUnmatchedKeys(words:name:)``).
+        case unmatchedKeys
 
         /// Stable while the same recovery stays pending, for `RootView`'s
         /// retry task.
@@ -268,6 +323,7 @@ final class LaunchGate {
             case .rebuildMetadata: return "rebuild"
             case .replaceKeys: return "replace"
             case .keysSuspended(let record): return "suspended-\(record.id)"
+            case .unmatchedKeys: return "unmatched"
             }
         }
     }
@@ -285,6 +341,9 @@ final class LaunchGate {
 
     /// What `wallet.json` holds, as far as the launch can tell.
     enum MetadataState: Equatable {
+        /// The ACTIVE wallet's record. With several wallets only the active
+        /// one routes: a non-active wallet whose keys are broken never
+        /// blocks the app (``walletHealth()`` reports it).
         case record(WalletRecord)
         /// No file.
         case missing
@@ -358,9 +417,33 @@ final class LaunchGate {
         // The metadata-only wallet `POCKETNODE_SKIP_ONBOARDING` seeds for
         // the wallet shell UI tests has no keys on purpose.
         if skipsOnboarding { return .none }
+        // Before any health is read, so a legacy device is read through the
+        // slot it is migrating to. Prompt-free; a pass that has to wait
+        // leaves every read on a usable slot and runs again next time.
+        await walletKeyStore.migrateLegacyKeysIfNeeded(metadata: .from(walletStore.loadState()))
+        // Before the health read too, so a wallet whose add finished its
+        // keys but not its list write is listed (non-active) before
+        // anything routes. Prompt-free.
+        await settlePendingWallets()
+        // Then a removed wallet's leftovers: its keys, then its rows.
+        await settleRemovedWallets()
+        await reportUnlistedKeysOnce()
         let metadata = metadataState
-        let health = await walletKeyStore.keyHealth
-        switch Self.recoveryDecision(metadata: metadata, health: health) {
+        let health: KeyHealth
+        var unmatched = false
+        if case .record(let record) = metadata {
+            health = await keyHealth(for: record)
+        } else {
+            health = await walletKeyStore.soleKeyHealth
+            if metadata != .unreadable {
+                let applies = await UnmatchedKeysRestore.applies(keyStore: walletKeyStore, walletStore: walletStore)
+                unmatched = applies == true
+            }
+        }
+        let decision = unmatched
+            ? RecoveryDecision.recover(.unmatchedKeys)
+            : Self.recoveryDecision(metadata: metadata, health: health)
+        switch decision {
         case .none:
             return .none
         case .wait:
@@ -380,6 +463,13 @@ final class LaunchGate {
         return walletStore.hasUndecodableRecord ? .undecodable : .unreadable
     }
 
+    /// `record`'s key health. A record whose id cannot name a key slot is
+    /// ``KeyHealth/unknown``: never absent, so it never routes to a restore.
+    private func keyHealth(for record: WalletRecord) async -> KeyHealth {
+        guard let id = record.keyID else { return .unknown }
+        return await walletKeyStore.keyHealth(for: id)
+    }
+
     /// What follows an attempt to rebuild the metadata.
     enum RebuildOutcome: Equatable {
         /// `wallet.json` is back; carry on with the PIN routing.
@@ -395,6 +485,14 @@ final class LaunchGate {
         /// another try, but only when the user asks: retrying on a timer
         /// would put the system prompt up again and again.
         case retryOnRequest
+        /// The secure storage is not ready yet: the reinstall wipe has not
+        /// completed, or the legacy keys are still being moved
+        /// (``WalletKeyStoreError/installCleanupPending``,
+        /// ``WalletKeyStoreError/migrationPending``). A retry once the
+        /// iPhone is unlocked can succeed; it never counts as a failed
+        /// attempt and never leads to the reinstall hint, since deleting the
+        /// app is exactly the wrong advice for keys that are fine.
+        case storageNotReady
     }
 
     /// Classifies the result of ``WalletCreator/rebuildMetadata(reason:)``
@@ -408,13 +506,16 @@ final class LaunchGate {
     /// requires that same health. A failure the store does not count (a
     /// dismissed prompt) stays a retry.
     static func rebuildOutcome(error: Error?, healthAfter: KeyHealth) -> RebuildOutcome {
-        guard error != nil else { return .rebuilt }
+        guard let error else { return .rebuilt }
+        if let creation = error as? WalletCreationError, creation.isStorageNotReady {
+            return .storageNotReady
+        }
         return healthAfter == .invalidated ? .keysUnusable : .retryOnRequest
     }
 
     /// ``rebuildOutcome(error:healthAfter:)`` with the health read now.
     func rebuildOutcome(error: Error?) async -> RebuildOutcome {
-        let health = await walletKeyStore.keyHealth
+        let health = await walletKeyStore.soleKeyHealth
         return Self.rebuildOutcome(error: error, healthAfter: health)
     }
 
@@ -426,6 +527,288 @@ final class LaunchGate {
     /// wait for.
     static func mayStartRestore(pinPresence: PinPresence, sessionUnlocked: Bool) -> Bool {
         pinPresence == .absent || sessionUnlocked
+    }
+
+    // MARK: - Several wallets
+
+    /// Finishes or drops the adds the pending-add journal still holds
+    /// (``PendingWalletPlanner``): a wallet whose keys landed is listed as a
+    /// non-active wallet, one whose keys never landed is dropped from the
+    /// journal. Never a prompt and never a key action.
+    ///
+    /// Only when the wallet write lock is free, so it can never commit or
+    /// drop an add that is still running. Errors are swallowed: the next
+    /// reroute asks again.
+    func settlePendingWallets() async {
+        _ = await writeLock.withLockIfFree {
+            await self.settlePendingWalletsLocked()
+        }
+    }
+
+    private func settlePendingWalletsLocked() async {
+        guard case .loaded(_, isReadOnly: false) = walletStore.loadState() else { return }
+        let pending = walletStore.pendingAdds()
+        guard !pending.isEmpty else { return }
+        for entry in pending {
+            let envelope: KeyMaterialPresence
+            if let id = entry.keyID {
+                envelope = await walletKeyStore.envelopePresence(for: id)
+            } else {
+                envelope = .absent
+            }
+            // Re-planned against a fresh read: the list may have moved while
+            // the Keychain answered.
+            guard case .loaded(let list, isReadOnly: false) = walletStore.loadState(),
+                  let current = walletStore.pendingAdds().first(where: { $0.id == entry.id })
+            else { continue }
+            let action = PendingWalletPlanner.plan(
+                pending: current,
+                listedIds: Set(list.records.map(\.id)),
+                envelope: envelope
+            )
+            switch action {
+            case .commit(let id):
+                try? walletStore.commitAdd(id: id)
+            case .discard(let id):
+                try? walletStore.abandonAdd(id: id)
+            case .wait:
+                continue
+            }
+        }
+    }
+
+    /// Finishes the cleanup of wallets removed from the list
+    /// (``RemovedWalletPlanner``): their keys, then their database rows on
+    /// both networks, then the tombstone. Never a prompt.
+    ///
+    /// Only when the wallet write lock is free, so it never races a removal
+    /// or an add that is still running; a held lock simply means the next
+    /// reroute asks again. Errors are swallowed for the same reason.
+    func settleRemovedWallets(purging: Bool = true) async {
+        _ = await writeLock.withLockIfFree {
+            await self.settleRemovedWalletsLocked(purging: purging)
+        }
+    }
+
+    /// The most steps one pass takes for one tombstone: delete the keys,
+    /// mark them gone, purge, drop. Each step is its own await-then-act
+    /// round, so the whole cleanup of a wallet finishes in one pass.
+    private static let removedWalletStepLimit = 5
+
+    /// The body of ``settleRemovedWallets()``, run holding the lock. Takes no
+    /// lock itself: a flow that already holds it calls this directly.
+    func settleRemovedWalletsLocked(purging: Bool = true) async {
+        guard case .loaded(_, isReadOnly: false) = walletStore.loadState() else { return }
+        for entry in walletStore.removedWallets() {
+            for _ in 0..<Self.removedWalletStepLimit {
+                guard await settleRemovedWalletStep(id: entry.id, purging: purging) else { break }
+            }
+        }
+    }
+
+    /// One round for one tombstone: every Keychain await first, then a
+    /// synchronous re-read of the list and the tombstone, then exactly one
+    /// action. True when the action made progress and another round may
+    /// follow.
+    private func settleRemovedWalletStep(id: String, purging: Bool) async -> Bool {
+        // A removal still running owns this tombstone: nothing is deleted
+        // until it says the sync layer has moved off the wallet.
+        guard !removalsInFlight.contains(id) else { return false }
+        let keyID = WalletKeyID(id)
+        let envelope: KeyMaterialPresence
+        if let keyID {
+            envelope = await walletKeyStore.envelopePresence(for: keyID)
+        } else {
+            // An id that cannot name a key slot has no keys to delete.
+            envelope = .absent
+        }
+        // Read again after the await: only what is checked now is acted on.
+        guard !removalsInFlight.contains(id) else { return false }
+        guard case .loaded(let list, isReadOnly: false) = walletStore.loadState(),
+              let current = walletStore.removedWallets().first(where: { $0.id == id })
+        else { return false }
+        let pending = walletStore.pendingAdds()
+        let named = Set(list.records.map(\.id)).union(pending.map(\.id))
+        let action = RemovedWalletPlanner.plan(
+            tombstone: current,
+            listedOrPendingIds: named,
+            envelope: envelope,
+            openNetwork: preferences.getSelectedNetwork().name.lowercased()
+        )
+        switch action {
+        case .dropTombstone(let id):
+            return (try? walletStore.dropRemoved(id: id)) != nil
+        case .markKeysGone(let id):
+            return (try? walletStore.markRemoved(id: id, keysGone: true)) != nil
+        case .deleteKeys(let id):
+            guard let keyID else { return false }
+            // The keys of every listed and pending wallet: the key store
+            // refuses to delete any of them.
+            let mustKeep = Set((list.records + pending).compactMap(\.keyID))
+            let after: KeyMaterialPresence
+            do {
+                after = try await walletKeyStore.deleteRemovedWalletKeys(keyID, mustKeep: mustKeep)
+            } catch {
+                return false
+            }
+            guard after == .absent else { return false }
+            return (try? walletStore.markRemoved(id: id, keysGone: true)) != nil
+        case .purge(let id, _):
+            // A pass that may not purge (the sync move timed out) leaves the
+            // rows and the tombstone for the next launch.
+            guard purging, !removalsInFlight.isPurgeDeferred(id) else { return false }
+            clearRemovedWalletState(id)
+            let purged = await purgeRemovedWalletData(id)
+            // Progress only when a network newly succeeded, so a network that
+            // keeps failing ends the pass instead of looping.
+            guard !purged.subtracting(current.purgedNetworks).isEmpty else { return false }
+            return (try? walletStore.markRemoved(id: id, purged: purged)) != nil
+        case .wait:
+            return false
+        }
+    }
+
+    /// One wallet's prompt-free key health.
+    struct WalletHealth: Equatable {
+        let record: WalletRecord
+        let health: KeyHealth
+    }
+
+    /// Every listed wallet's key health, prompt-free: the active wallet
+    /// first, then the others in list order. Empty with no readable list.
+    /// Reporting only: a non-active wallet's broken keys never route.
+    func walletHealth() async -> [WalletHealth] {
+        guard case .loaded(let list, _) = walletStore.loadState() else { return [] }
+        let ordered = [list.active] + list.records.filter { $0.id != list.activeWalletId }
+        var result: [WalletHealth] = []
+        for record in ordered {
+            result.append(WalletHealth(record: record, health: await keyHealth(for: record)))
+        }
+        return result
+    }
+
+    /// Key ids with an envelope on this device that no listed or pending
+    /// wallet names, or nil when there is no readable list or the Keychain
+    /// cannot answer. What a downgrade that saved the list leaves behind.
+    /// Reported only, never acted on: such keys are never deleted while a
+    /// list exists (`WalletCreator.adoptUnlistedKeys` brings one back).
+    func unlistedKeyIDs() async -> Set<WalletKeyID>? {
+        await UnlistedKeys.ids(keyStore: walletKeyStore, walletStore: walletStore)
+    }
+
+    /// Logs how many unlisted keys there are, once per launch.
+    private func reportUnlistedKeysOnce() async {
+        guard !didReportUnlistedKeys else { return }
+        guard let unlisted = await unlistedKeyIDs() else { return }
+        didReportUnlistedKeys = true
+        if !unlisted.isEmpty {
+            NSLog("W/LaunchGate: %d key envelope(s) on this device belong to no listed wallet; kept", unlisted.count)
+        }
+    }
+
+    /// The other listed wallets a restore screen for `broken` may switch to:
+    /// every one whose key health is known, usable or broken. A broken one
+    /// counts because a device whose passcode was removed loses every
+    /// wallet's keys at once, and each must still reach its own restore.
+    func switchTargets(from broken: WalletRecord) async -> [WalletHealth] {
+        await walletHealth().filter { $0.record.id != broken.id && $0.health != .unknown }
+    }
+
+    /// "Use a different wallet" on the restore screen: makes `target` the
+    /// active wallet in place of `broken`, under the write lock. Re-checks
+    /// after the tap, and writes nothing on any mismatch: the list is one
+    /// this build may write; `broken` is still active and its keys are still
+    /// absent, invalidated or suspended; `target` is listed, is not `broken`,
+    /// and its key health is known.
+    ///
+    /// Takes the wallet-change hold first, so it is refused (``SwitchAwayResult/busy(_:)``,
+    /// nothing written) while a payment or a DAO operation is running, and
+    /// no payment or DAO operation starts under it. After the write it runs
+    /// ``afterSwitchAway``; the caller then routes again, which rebuilds Home.
+    func switchAwayResult(from broken: String, to target: String) async -> SwitchAwayResult {
+        do {
+            return try await writeLock.withLock(timeout: switchAwayLockTimeout) {
+                await switchAwayLocked(from: broken, to: target)
+            }
+        } catch {
+            // Another wallet flow held the lock past the wait (a prompt, say).
+            return .busy(.walletChange)
+        }
+    }
+
+    /// How long a switch away waits for another wallet flow before it reports
+    /// busy. A test shortens it, so it is settable in debug builds only.
+    #if DEBUG
+    var switchAwayLockTimeout: Duration = .seconds(3)
+    #else
+    let switchAwayLockTimeout: Duration = .seconds(3)
+    #endif
+
+    /// The body of ``switchAwayResult(from:to:)``, run holding the lock.
+    private func switchAwayLocked(from broken: String, to target: String) async -> SwitchAwayResult {
+        guard let hold = activityGuard.tryBegin(.walletChange) else {
+            return .busy(activityGuard.blockingReason ?? .walletChange)
+        }
+        defer { activityGuard.end(hold) }
+        guard case .loaded(let list, isReadOnly: false) = walletStore.loadState(),
+              list.activeWalletId == broken,
+              target != broken,
+              let targetRecord = list.records.first(where: { $0.id == target })
+        else { return .refused }
+        let brokenHealth = await keyHealth(for: list.active)
+        guard [.absent, .invalidated, .suspended].contains(brokenHealth) else { return .refused }
+        let targetHealth = await keyHealth(for: targetRecord)
+        guard targetHealth != .unknown else { return .refused }
+        // Read again after the awaits: only the state checked is written.
+        guard case .loaded(let again, isReadOnly: false) = walletStore.loadState(),
+              again.activeWalletId == broken,
+              again.records.contains(where: { $0.id == target })
+        else { return .refused }
+        do {
+            try walletStore.setActive(target, now: now())
+        } catch {
+            return .refused
+        }
+        afterSwitchAway(target)
+        return .switched
+    }
+
+    /// ``switchAwayResult(from:to:)`` as a yes or no.
+    func switchAway(from broken: String, to target: String) async -> Bool {
+        await switchAwayResult(from: broken, to: target) == .switched
+    }
+
+    /// Whether a wallet may be added beside the ones listed now: a PIN is
+    /// set, the session is unlocked with it, no security setup is pending,
+    /// and the list is one this build may write.
+    func mayAddWallet() async -> Bool {
+        await refreshForWalletChange()
+        return mayChangeWalletsNow
+    }
+
+    /// The prompt-free awaits ``mayChangeWalletsNow`` depends on, done before
+    /// the write lock is taken so the check under it can be synchronous.
+    func refreshForWalletChange() async {
+        await auth.refresh()
+    }
+
+    /// The synchronous half of ``mayAddWallet()``: the same conditions,
+    /// read from what ``refreshForWalletChange()`` last loaded. A wallet
+    /// switch calls it inside the lock, with no await before the write.
+    var mayChangeWalletsNow: Bool {
+        guard pinService.pinPresence == .present,
+              auth.state == .unlocked,
+              !needsSecuritySetup,
+              case .loaded(_, isReadOnly: false) = walletStore.loadState()
+        else { return false }
+        return true
+    }
+
+    /// One wallet's key health, prompt-free, or nil when it is not listed or
+    /// the list cannot be read. What a wallet switch asks about its target.
+    func health(ofWallet id: String) async -> KeyHealth? {
+        guard let record = walletStore.record(id: id) else { return nil }
+        return await keyHealth(for: record)
     }
 
     // MARK: - Starting a new wallet
@@ -465,9 +848,9 @@ final class LaunchGate {
         keyKeychain: any KeyValueStoring
     ) {
         guard walletStore.hasUndecodableRecord else { return }
-        guard let hasEnvelope = try? keyKeychain.contains(account: WalletKeyAccount.envelope),
-              !hasEnvelope
-        else { return }
+        // Any envelope counts (legacy, per-wallet, adopted or malformed), and
+        // a refused lookup is not an absence.
+        guard WalletKeyAccount.anyEnvelopePresence(in: keyKeychain) == .absent else { return }
         try? walletStore.setAsideUndecodableRecord()
     }
 }

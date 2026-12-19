@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.send
 
+import com.rjnr.pocketnode.ui.util.UiMessageText
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.auth.AuthManager
@@ -173,6 +174,7 @@ class SendReviewStateMachineTest {
         contactRepository = contactRepository,
         errorJournal = errorJournal,
         uiPreferences = uiPreferences,
+        amountLocaleSource = com.rjnr.pocketnode.core.locale.AmountLocaleSource(androidx.test.core.app.ApplicationProvider.getApplicationContext(), NoopLogger),
         logger = NoopLogger,
         bulkQuarantineStore = quarantineStore,
     )
@@ -187,7 +189,9 @@ class SendReviewStateMachineTest {
         coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("fixture skips cell-count preview")
         val vm = newViewModel(); advanceUntilIdle()
         vm.updateRecipient(recipient)
-        listOf("٦١", "６１", "6١", "-61", "+61", "6e1", "1,000", "61,5", " 61 ",
+        // Full-width digits and edge spaces are exact under the locale parser, so
+        // "６１" and " 61 " moved from this list to the accepted-as-typed check below.
+        listOf("٦١", "6١", "-61", "+61", "6e1", "1,000", "61,5",
             "61.000000009", "92233720368.54775808").forEach { invalid ->
             vm.updateAmount("")
             vm.updateAmount(invalid)
@@ -204,7 +208,8 @@ class SendReviewStateMachineTest {
         assertEquals(6_100_000_001L, vm.uiState.value.reviewRequest!!.transfers.single().amountShannons)
         vm.updateSendMode(SendMode.BULK); vm.updateBulkRecipients(recipient)
         vm.updateAmount("61."); vm.updateAmount("６１")
-        assertEquals("61.", vm.uiState.value.amountCkb)
+        // Accepted, and kept exactly as typed: the parse reads a normalised copy only.
+        assertEquals("６１", vm.uiState.value.amountCkb)
         vm.sendTransaction(); advanceUntilIdle()
         assertEquals(6_100_000_000L, vm.uiState.value.reviewRequest!!.transfers.single().amountShannons)
     }
@@ -227,7 +232,7 @@ class SendReviewStateMachineTest {
             assertEquals(custom, transfer.recipients.single().address)
             vm.updateSendMode(SendMode.BULK); vm.updateBulkRecipients("$bad\n$custom"); advanceUntilIdle()
             assertEquals(listOf(custom), vm.uiState.value.bulkValidRecipients)
-            assertTrue(vm.uiState.value.bulkInvalidEntries.single().contains("Invalid built-in lock parameters"))
+            assertTrue(vm.uiState.value.bulkInvalidEntries.single().let { UiMessageText.resolve(it) }.contains("Invalid built-in lock parameters"))
         } finally { androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() } }
     }
 
@@ -834,19 +839,22 @@ class SendReviewStateMachineTest {
         } finally { androidx.lifecycle.ViewModelStore().apply { put("plainMax", vm); clear() }; runCurrent() }
     }
 
-    @Test fun `MAX timeout and lost page show user copy not raw text`() = runTest(testDispatcher) {
+    @Test fun `MAX timeout and lost page show localized user copy not raw text`() = runTest(testDispatcher) {
         coEvery { repository.maxSendable(any(), any()) } throws com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException()
         val vm = newViewModel(); runCurrent()
         try {
             vm.setMaxAmount(); runCurrent()
-            assertTrue(vm.uiState.value.error.toString().contains("still syncing"))
+            assertEquals(com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_error_not_synced), vm.uiState.value.error)
             coEvery { repository.maxSendable(any(), any()) } throws com.rjnr.pocketnode.data.gateway.PartialLedgerReadException("cells")
             vm.setMaxAmount(); runCurrent()
-            assertTrue(vm.uiState.value.error.toString().contains("Could not fetch your available funds"))
+            assertEquals(com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_error_fetch_cells_failed), vm.uiState.value.error)
+            coEvery { repository.maxSendable(any(), any()) } throws com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException()
+            vm.setMaxAmount(); runCurrent()
+            assertEquals(com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_error_wallet_too_large_for_max), vm.uiState.value.error)
         } finally { androidx.lifecycle.ViewModelStore().apply { put("maxCopy", vm); clear() }; runCurrent() }
     }
 
-    private fun feeContact(address: String) = com.rjnr.pocketnode.data.database.entity.ContactEntity(
+    private fun feeContact(address: String) = com.rjnr.pocketnode.data.storage.ContactRow(
         id = address, walletId = null, name = "Fee fixture", address = address, network = NetworkType.TESTNET.name,
         notes = null, tags = null, createdAt = 1, updatedAt = 1, lastUsedAt = null, useCount = 0)
 
@@ -868,7 +876,7 @@ class SendReviewStateMachineTest {
             vm.selectContact(custom)
             assertNull(vm.uiState.value.reviewRequest)
             assertEquals(1670L, vm.uiState.value.estimatedFee)
-            assertTrue(vm.uiState.value.burnWarning!!.contains("60.9999933"))
+            assertTrue(vm.uiState.value.burnWarning!!.let { UiMessageText.resolve(it) }.contains("60.9999933"))
             assertEquals(custom, vm.uiState.value.matchedContact)
             assertTrue(vm.uiState.value.recipientSuggestions.isEmpty())
             advanceTimeBy(300); runCurrent()
@@ -1753,7 +1761,7 @@ class SendReviewStateMachineTest {
             vm.clearTxHash(); release.complete(Unit); runCurrent()
             assertEquals(TransactionState.IDLE, vm.uiState.value.transactionState)
             assertEquals(0, vm.uiState.value.confirmations)
-            assertEquals("", vm.uiState.value.statusMessage)
+            assertNull(vm.uiState.value.statusMessage)
             assertNull(vm.uiState.value.txHash)
             coVerify(exactly = 1) { repository.getTransactionStatus(evidenceHash) }
         } finally { release.complete(Unit); disposeStatusTest(vm); runCurrent() }
@@ -1773,7 +1781,7 @@ class SendReviewStateMachineTest {
             advanceTimeBy(6001L)
             vm.clearTxHash(); release.complete(Unit); runCurrent()
             assertEquals(TransactionState.IDLE, vm.uiState.value.transactionState)
-            assertEquals("", vm.uiState.value.statusMessage)
+            assertNull(vm.uiState.value.statusMessage)
             assertNull(vm.uiState.value.txHash)
         } finally { release.complete(Unit); disposeStatusTest(vm); runCurrent() }
     }

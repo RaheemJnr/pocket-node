@@ -13,7 +13,8 @@ import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.EmptySubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
-import com.rjnr.pocketnode.data.storage.InMemoryWalletRegistry
+import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
+import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -64,12 +65,13 @@ class SingleWalletSyncServiceRegistrationLockTest {
     private val network = NetworkType.TESTNET
     private val tip = LightClientFixtures.TIP_HEADER_NUMBER
     private val key = walletId to network.name
+    private val record = WalletRecord(walletId, mainnetAddress = "", testnetAddress = address, lastActiveAt = 0L)
 
     private val fake = FakeLightClientApi()
     private val preferences = FakeSyncPreferences()
     private val rows = FakeSyncProgressStore()
     private val store = HookedProgressStore(rows)
-    private val registry = InMemoryWalletRegistry()
+    private val registry = SyncWalletDirectory()
     private val clock = FakeClock()
 
     private val coordinator = SyncCoordinator(
@@ -89,7 +91,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
         coordinator = coordinator,
         engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined),
         syncProgressStore = store,
-        walletRegistry = registry,
+        directory = registry,
         syncPreferences = preferences,
         logger = NoopLogger,
         clock = clock,
@@ -137,12 +139,11 @@ class SingleWalletSyncServiceRegistrationLockTest {
     }
 
     private fun activate() {
-        service.setWallet(
-            wallet = ActiveWallet(address, scriptArgs),
-            walletId = walletId,
+        service.setWallets(
+            wallets = listOf(record),
+            activeWallet = ActiveWallet(address, scriptArgs),
+            activeWalletId = walletId,
             network = network,
-            mainnetAddress = "",
-            testnetAddress = address,
         )
     }
 
@@ -151,7 +152,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
         activate()
-        assertTrue(service.registerWallet(SyncMode.RECENT, null) { true })
+        assertTrue(service.registerWallet(SyncMode.RECENT, null, walletId) { true })
         assertEquals(tip - 200_000L, rows.rows[key]?.localSavedBlockNumber)
     }
 
@@ -159,6 +160,19 @@ class SingleWalletSyncServiceRegistrationLockTest {
         json.decodeFromString<List<JniScriptStatus>>(
             fake.callsTo("setScripts").last().args[0] as String
         ).single().blockNumber
+
+    /** The light client's script list with this wallet's lock at [block]. */
+    private fun statusesAt(block: Long): List<JniScriptStatus> = listOf(
+        JniScriptStatus(
+            script = Script(
+                codeHash = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
+                hashType = "type",
+                args = scriptArgs,
+            ),
+            scriptType = "lock",
+            blockNumber = "0x${block.toString(16)}",
+        )
+    )
 
     /** Start [block] now, on this test's scheduler, running until it first suspends. */
     private fun TestScope.startNow(block: suspend () -> Unit): Job =
@@ -177,10 +191,10 @@ class SingleWalletSyncServiceRegistrationLockTest {
         var registration: Job? = null
         store.beforeGetAll = {
             registration = startNow {
-                assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null) { true })
+                assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
             }
         }
-        service.recordProgress(staleBlock, epochDuringPoll)
+        service.recordProgress(statusesAt(staleBlock), epochDuringPoll)
         assertNotNull(registration).join()
 
         val row = rows.rows[key]
@@ -199,7 +213,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
         store.beforeUpsert = {
             reregistration = startNow { service.reregisterFromSavedProgress { true } }
         }
-        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null) { true })
+        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
         assertNotNull(reregistration).join()
 
         assertEquals(SyncMode.FULL_HISTORY, preferences.getSyncModeOrNull(walletId = walletId))
@@ -217,11 +231,11 @@ class SingleWalletSyncServiceRegistrationLockTest {
         val epoch = service.registrationEpoch
         val block = tip - 100_000L
 
-        coordinator.withRegistrationLock { service.recordProgress(block, epoch) }
+        coordinator.withRegistrationLock { assertFalse(service.recordProgress(statusesAt(block), epoch)) }
         assertEquals(tip - 200_000L, rows.rows[key]?.localSavedBlockNumber, "skipped, not queued")
 
         // Control: the same write with the lock free lands.
-        service.recordProgress(block, epoch)
+        assertTrue(service.recordProgress(statusesAt(block), epoch))
         assertEquals(block, rows.rows[key]?.localSavedBlockNumber)
     }
 
@@ -240,7 +254,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
 
         store.failUpdateLightStart = true
         assertFailsWith<IllegalStateException> {
-            service.registerWallet(SyncMode.FULL_HISTORY, null) { true }
+            service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true }
         }
 
         // The light client took FULL_HISTORY, so the row and the prefs must
@@ -275,19 +289,21 @@ class SingleWalletSyncServiceRegistrationLockTest {
             ),
             engine = SyncEngine(refusingFake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined),
             syncProgressStore = store,
-            walletRegistry = registry,
+            directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,
             clock = clock,
         )
-        refusing.setWallet(ActiveWallet(address, scriptArgs), walletId, network, "", address)
+        refusing.setWallets(listOf(record), ActiveWallet(address, scriptArgs), walletId, network)
+        // Pointing it at the wallet bumps the epoch once; the refused set must not.
+        val refusingEpoch = refusing.registrationEpoch
 
-        assertFalse(refusing.registerWallet(SyncMode.FULL_HISTORY, null) { true })
+        assertFalse(refusing.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
 
         assertEquals(1, refusingFake.callsTo("setScripts").size, "the set was asked for")
         assertEquals(tip - 200_000L, rows.rows[key]?.localSavedBlockNumber, "RECENT's progress kept")
         assertEquals(SyncMode.RECENT, preferences.getSyncModeOrNull(walletId = walletId))
-        assertEquals(0L, refusing.registrationEpoch, "no epoch bump for a refused set")
+        assertEquals(refusingEpoch, refusing.registrationEpoch, "no epoch bump for a refused set")
         assertEquals(epochBefore, service.registrationEpoch)
         refusing.close()
     }

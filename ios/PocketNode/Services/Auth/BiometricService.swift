@@ -25,7 +25,7 @@ enum BiometricAvailability: Equatable, Sendable {
         switch self {
         case .faceID: return "Face ID"
         case .touchID: return "Touch ID"
-        case .notEnrolled, .lockedOut, .unavailable: return "Biometrics"
+        case .notEnrolled, .lockedOut, .unavailable: return String(localized: "auth.biometric.generic_name", defaultValue: "Biometrics", comment: "Name of the biometric sensor when it is neither Face ID nor Touch ID")
         }
     }
 
@@ -49,6 +49,10 @@ enum BiometricAvailability: Equatable, Sendable {
 enum BiometricError: Error, Equatable, Sendable {
     /// The user dismissed the prompt without asking for another route.
     case cancelled
+    /// The system or the app cancelled the prompt (`appCancel`,
+    /// `systemCancel`): the user did not choose this, so it must never be
+    /// treated as a refusal.
+    case interrupted
     /// The user tapped the fallback button; show the PIN.
     case fallbackRequested
     /// Too many failed attempts; biometry is locked until a device unlock.
@@ -73,6 +77,28 @@ enum BiometricError: Error, Equatable, Sendable {
 protocol BiometricAuthenticating: Sendable {
     var availability: BiometricAvailability { get }
     func authenticate(reason: String) async -> Result<Void, BiometricError>
+    /// ``authenticate(reason:)``, keeping the evaluated `LAContext` so the
+    /// Secure Enclave unwrap can reuse it instead of prompting again. A
+    /// conformer with no context to give returns nil.
+    func authenticateKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError>
+    /// ``authenticateKeepingContext(reason:)`` under the device-owner policy:
+    /// Face ID or Touch ID with the device passcode as the system's own
+    /// fallback, the same two branches the wallet key's access control
+    /// accepts. Used only when iOS is going to raise that prompt for the key
+    /// anyway, so the user sees it once (see
+    /// ``AuthGating/requireKeyAuthGrant(reason:)``). A conformer with no such
+    /// policy falls back to the biometric-only evaluation.
+    func authenticateForKeyKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError>
+}
+
+extension BiometricAuthenticating {
+    func authenticateKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError> {
+        await authenticate(reason: reason).map { _ in nil }
+    }
+
+    func authenticateForKeyKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError> {
+        await authenticateKeepingContext(reason: reason)
+    }
 }
 
 /// `LocalAuthentication` wrapper for Face ID and Touch ID.
@@ -85,12 +111,14 @@ protocol BiometricAuthenticating: Sendable {
 ///
 /// A fresh `LAContext` per call. Reusing one caches the last successful
 /// evaluation, which would let a second `authenticate` return without
-/// prompting at all.
+/// prompting at all. The one deliberate reuse is
+/// ``authenticateKeepingContext(reason:)``: its context goes to the Secure
+/// Enclave unwrap exactly once and is invalidated there.
 struct BiometricService: BiometricAuthenticating {
     /// Shown on the prompt's fallback button. Tapping it returns
     /// ``BiometricError/fallbackRequested`` rather than raising the device
     /// passcode sheet, because the policy above is biometrics-only.
-    static let fallbackTitle = "Use PIN"
+    static var fallbackTitle: String { String(localized: "auth.biometric.fallback", defaultValue: "Use PIN", comment: "Face ID prompt: fallback button that switches to the PIN pad") }
 
     var availability: BiometricAvailability {
         let context = LAContext()
@@ -113,18 +141,52 @@ struct BiometricService: BiometricAuthenticating {
     }
 
     func authenticate(reason: String) async -> Result<Void, BiometricError> {
-        let context = LAContext()
-        context.localizedFallbackTitle = Self.fallbackTitle
-        context.localizedCancelTitle = "Cancel"
+        await authenticateKeepingContext(reason: reason).map { $0?.invalidate() }
+    }
 
+    func authenticateKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError> {
+        await evaluate(policy: .deviceOwnerAuthenticationWithBiometrics, reason: reason)
+    }
+
+    /// The device-owner policy: the system shows its own passcode fallback, so
+    /// no custom fallback title is set (our PIN is not offered here).
+    func authenticateForKeyKeepingContext(reason: String) async -> Result<EvaluatedAuthContext?, BiometricError> {
+        await evaluate(policy: Self.keyEvaluationPolicy, reason: reason)
+    }
+
+    /// The policy the key path evaluates: device owner (Face ID or Touch ID
+    /// with the passcode fallback), the same two branches the key accepts.
+    /// Biometrics-only here would leave a passcode-only user with no way in.
+    static let keyEvaluationPolicy: LAPolicy = .deviceOwnerAuthentication
+
+    /// The context an evaluation runs on. The biometric-only policy shows our
+    /// PIN as its fallback button; the device-owner policy shows the system's
+    /// own passcode fallback and sets none.
+    static func makeContext(policy: LAPolicy) -> LAContext {
+        let context = LAContext()
+        if policy == .deviceOwnerAuthenticationWithBiometrics {
+            context.localizedFallbackTitle = fallbackTitle
+        }
+        return context
+    }
+
+    private func evaluate(policy: LAPolicy, reason: String) async -> Result<EvaluatedAuthContext?, BiometricError> {
+        let context = Self.makeContext(policy: policy)
+        context.localizedCancelTitle = String(localized: "common.cancel", defaultValue: "Cancel", comment: "Button that dismisses a sheet, alert or prompt without acting")
+
+        // Wrapped before the reply closure, so the closure captures the
+        // Sendable wrapper and not the bare `LAContext`.
+        let evaluated = EvaluatedAuthContext(context)
         return await withCheckedContinuation { continuation in
-            context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) { success, error in
+            context.evaluatePolicy(policy, localizedReason: reason) { success, error in
                 // Mapped inside the callback so only the `Sendable` result
                 // crosses back; the `NSError` never leaves this closure.
                 if success {
-                    continuation.resume(returning: .success(Void()))
+                    continuation.resume(returning: .success(evaluated))
                 } else {
-                    continuation.resume(returning: .failure(Self.map(error)))
+                    let mapped = Self.map(error)
+                    SendAuthLog.logger.debug("biometric evaluate failed: \((error as NSError?)?.code ?? 0, privacy: .public) -> \(String(describing: mapped), privacy: .public)")
+                    continuation.resume(returning: .failure(mapped))
                 }
             }
         }
@@ -136,7 +198,8 @@ struct BiometricService: BiometricAuthenticating {
             return .systemError(nsError.code)
         }
         switch LAError.Code(rawValue: nsError.code) {
-        case .userCancel, .appCancel, .systemCancel: return .cancelled
+        case .userCancel: return .cancelled
+        case .appCancel, .systemCancel: return .interrupted
         case .userFallback: return .fallbackRequested
         case .biometryLockout: return .lockedOut
         case .biometryNotEnrolled: return .notEnrolled

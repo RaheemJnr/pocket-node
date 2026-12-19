@@ -198,6 +198,16 @@ class RoomKmpTransactionStore(
     override suspend fun cachedDirectionAndFee(txHash: String, network: String): Pair<String, Long?>? =
         dao.getByHash(txHash, network)?.let { it.direction to it.feeShannons }
 
+    /** By hash alone, for the same reason [deleteTransaction] is. Propagates. */
+    override suspend fun getStatus(txHash: String): String? =
+        dao.getStatusOnAnyNetwork(txHash)
+
+    /** By hash alone, like [getStatus]. Propagates. */
+    override suspend fun cachedInclusion(txHash: String): CachedInclusion? =
+        dao.getByHashOnAnyNetwork(txHash)?.let {
+            CachedInclusion(it.status, it.confirmations, it.blockHash, it.blockNumber, it.network)
+        }
+
     // --- Paging, for the activity list ---
 
     /**

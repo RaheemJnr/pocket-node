@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import com.rjnr.pocketnode.core.format.AmountLocale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -19,6 +20,8 @@ import org.junit.Test
  *    known 0, which would read as "this transaction was free".
  */
 class TransactionRecordFeeTest {
+
+    private val EN_US = requireNotNull(AmountLocale.of(".", ",", "0"))
 
     private fun makeRecord(
         direction: String = "out",
@@ -54,7 +57,7 @@ class TransactionRecordFeeTest {
         assertTrue(makeRecord(direction = "dao_unlock", feeShannons = 10_000L).paysNetworkFee())
         assertEquals(
             "0.0001 CKB",
-            makeRecord(direction = "dao_unlock", feeShannons = 10_000L).formattedFee()
+            makeRecord(direction = "dao_unlock", feeShannons = 10_000L).formattedFee(EN_US)
         )
     }
 
@@ -72,7 +75,7 @@ class TransactionRecordFeeTest {
         // Contrast with the unlock above: a transfer's fee does arrive once
         // the light client resolves its inputs, so the row stays.
         assertTrue(makeRecord(direction = "out", feeShannons = null).paysNetworkFee())
-        assertNull(makeRecord(direction = "out", feeShannons = null).formattedFee())
+        assertNull(makeRecord(direction = "out", feeShannons = null).formattedFee(EN_US))
     }
 
     // --- formatting ---
@@ -80,24 +83,24 @@ class TransactionRecordFeeTest {
     @Test
     fun `formats the smoke transaction fee`() {
         // #497 acceptance: 1,000 shannons renders as 0.00001 CKB.
-        assertEquals("0.00001 CKB", makeRecord(feeShannons = 1_000L).formattedFee())
+        assertEquals("0.00001 CKB", makeRecord(feeShannons = 1_000L).formattedFee(EN_US))
     }
 
     @Test
     fun `trims trailing zeros but keeps full precision`() {
-        assertEquals("1 CKB", makeRecord(feeShannons = 100_000_000L).formattedFee())
-        assertEquals("0.00000001 CKB", makeRecord(feeShannons = 1L).formattedFee())
-        assertEquals("0.001 CKB", makeRecord(feeShannons = 100_000L).formattedFee())
+        assertEquals("1 CKB", makeRecord(feeShannons = 100_000_000L).formattedFee(EN_US))
+        assertEquals("0.00000001 CKB", makeRecord(feeShannons = 1L).formattedFee(EN_US))
+        assertEquals("0.001 CKB", makeRecord(feeShannons = 100_000L).formattedFee(EN_US))
     }
 
     @Test
     fun `unknown fee is null so the sheet can say Pending`() {
-        assertNull(makeRecord(feeShannons = null).formattedFee())
+        assertNull(makeRecord(feeShannons = null).formattedFee(EN_US))
     }
 
     @Test
     fun `a known zero fee is not the same as unknown`() {
-        assertEquals("0 CKB", makeRecord(feeShannons = 0L).formattedFee())
+        assertEquals("0 CKB", makeRecord(feeShannons = 0L).formattedFee(EN_US))
     }
 
     @Test

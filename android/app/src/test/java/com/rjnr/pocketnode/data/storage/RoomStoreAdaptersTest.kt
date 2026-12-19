@@ -160,6 +160,30 @@ class RoomStoreAdaptersTest {
     }
 
     @Test
+    fun `candidate store writes, reads by state and moves a state like the DAO`() = runTest {
+        val store = RoomSubAccountCandidateStore(db.subAccountCandidateDao())
+        val first = SubAccountCandidateRecord("p", "m/44'/309'/1'/0/0", 1, "0x01")
+        val second = SubAccountCandidateRecord("p", "m/44'/309'/2'/0/0", 2, "0x02", registeredFromBlock = 9L)
+
+        store.insertAll(listOf(first, second), createdAt = 77L)
+        assertEquals(listOf(first, second), store.getForParent("p"))
+        assertEquals(77L, db.subAccountCandidateDao().getForParent("p").first().createdAt)
+
+        store.updateState("p", first.derivationPath, SubAccountCandidateRecord.STATE_FOUND)
+        assertEquals(listOf(first.copy(state = SubAccountCandidateRecord.STATE_FOUND)),
+            store.getByState(SubAccountCandidateRecord.STATE_FOUND))
+        assertEquals(listOf(second), store.getByState(SubAccountCandidateRecord.STATE_PENDING))
+
+        // IGNORE: a re-import must not clobber a FOUND state.
+        store.insertAll(listOf(first), createdAt = 99L)
+        assertEquals(SubAccountCandidateRecord.STATE_FOUND, store.getForParent("p").first().state)
+
+        // A missing row is a no-op, not an insert.
+        store.updateState("p", "m/44'/309'/9'/0/0", SubAccountCandidateRecord.STATE_FOUND)
+        assertEquals(2, store.getForParent("p").size)
+    }
+
+    @Test
     fun `transaction store returns the cached block numbers for one wallet and network`() = runTest {
         db.transactionDao().insert(transaction("tx1", "w1", "TESTNET", "0x64"))
         db.transactionDao().insert(transaction("tx2", "w1", "TESTNET", "0xc8"))
@@ -196,6 +220,54 @@ class RoomStoreAdaptersTest {
 
         store.updateTransactionStatus("tx2", "FAILED")
         assertEquals(emptyList<String>(), store.getOrphanPendingHashes("w1", "TESTNET"))
+    }
+
+    @Test
+    fun `a handed-back DAO transaction becomes an orphan the startup reconciler settles if it lands late`() = runTest {
+        val store = transactionStore()
+        val broadcasts = RoomPendingBroadcastStore(db.pendingBroadcastDao())
+        db.transactionDao().insert(transaction("tx9", "w1", "TESTNET", "").copy(status = "PENDING", isLocal = true))
+        db.pendingBroadcastDao().insert(broadcast("tx9", "w1", "TESTNET", "BROADCAST"))
+        assertEquals("a watched broadcast is not an orphan", emptyList<String>(), store.getOrphanPendingHashes("w1", "TESTNET"))
+
+        // The DAO handback releases the watchdog row and nothing else.
+        broadcasts.delete("tx9")
+        assertEquals("PENDING", store.getStatus("tx9"))
+        assertEquals(listOf("tx9"), store.getOrphanPendingHashes("w1", "TESTNET"))
+
+        // The old transaction commits late: the reconciler settles it from terminal evidence.
+        com.rjnr.pocketnode.data.gateway.StartupReconciler(broadcasts, store, NoopLogger).reconcile(
+            "w1", "TESTNET", this, { "w1" to "TESTNET" },
+        ) {
+            Result.success(
+                com.rjnr.pocketnode.data.gateway.models.TransactionStatusResponse(
+                    txHash = it,
+                    status = "committed",
+                    confirmations = 3,
+                    blockHash = "0xfb27201670e48f65b93b58c4cac7348c54554ad831ed5c1b386c9bd3c24fa911",
+                )
+            )
+        }
+        // Room runs its queries on its own executor, so wait on the clock the
+        // database really uses, not on the test scheduler's virtual one.
+        testScheduler.advanceUntilIdle()
+        withContext(Dispatchers.Default) {
+            repeat(100) { if (store.getStatus("tx9") != "CONFIRMED") delay(50) }
+        }
+
+        assertEquals("CONFIRMED", store.getStatus("tx9"))
+    }
+
+    @Test
+    fun `transaction store reads a status by hash on any network, null without a row`() = runTest {
+        val store = transactionStore()
+        assertNull(store.getStatus("tx1"))
+
+        db.transactionDao().insert(transaction("tx1", "w1", "MAINNET", "0x64").copy(status = "PENDING"))
+        assertEquals("PENDING", store.getStatus("tx1"))
+
+        store.updateTransactionStatus("tx1", "CONFIRMED")
+        assertEquals("CONFIRMED", store.getStatus("tx1"))
     }
 
     @Test

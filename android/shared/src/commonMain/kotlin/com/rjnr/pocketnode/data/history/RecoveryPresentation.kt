@@ -1,6 +1,6 @@
 package com.rjnr.pocketnode.data.history
 
-import com.rjnr.pocketnode.core.format.formatCkbTrimmed
+import com.rjnr.pocketnode.core.format.formatCkbMachine
 import com.rjnr.pocketnode.data.storage.DaoHistoryArchiveRow
 import com.rjnr.pocketnode.data.storage.HistoryArchiveRow
 import com.rjnr.pocketnode.data.storage.HistoryRecoveryJob
@@ -38,7 +38,7 @@ data class RecoveryPresentation(
                 "Historical hints, unverified",
                 row.depositBlockHint?.let { "Deposit block: $it" } ?: "Deposit block unknown",
                 row.withdrawBlockHint?.let { "Withdrawal block: $it" } ?: "Withdrawal block unknown",
-                row.capacityHint?.let { "Capacity: ${formatCkbTrimmed(it)} CKB" } ?: "Capacity unknown",
+                row.capacityHint?.let { "Capacity: ${formatCkbMachine(it)} CKB" } ?: "Capacity unknown",
                 row.statusHint?.let { "Old status: $it" } ?: "Old status unknown",
             ).joinToString(" · ")) },
         )
@@ -52,6 +52,6 @@ data class RecoveryPresentation(
             else -> "Direction unknown"
         }
 
-        private fun hexAmount(value: String): String? = value.removePrefix("0x").toLongOrNull(16)?.let(::formatCkbTrimmed)
+        private fun hexAmount(value: String): String? = value.removePrefix("0x").toLongOrNull(16)?.let(::formatCkbMachine)
     }
 }

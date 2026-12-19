@@ -11,6 +11,10 @@ enum KeyWrapperError: Error, Equatable {
     case keyNotFound
     /// The user dismissed the biometric or passcode prompt.
     case authenticationCancelled
+    /// The system or the app cancelled the prompt (`appCancel`,
+    /// `systemCancel`): the user did not choose this, so no caller may treat
+    /// it as the user's own cancel and go quiet.
+    case authenticationInterrupted
     /// The user failed to authenticate, or biometry is locked out.
     case authenticationFailed
     /// Creating the key pair failed.
@@ -26,6 +30,12 @@ enum KeyWrapperError: Error, Equatable {
     /// see `UnusableKeyProofTests`). This, and only this, of the decrypt's
     /// failures says the key and the envelope do not belong together.
     case decryptionFailed(OSStatus)
+}
+
+extension KeyWrapping {
+    func unwrap(_ wrapped: Data, reason: String, context: EvaluatedAuthContext?) throws -> Data {
+        try unwrap(wrapped, reason: reason)
+    }
 }
 
 /// The wrapping key's identity as a prompt-free lookup sees it.
@@ -73,6 +83,11 @@ protocol KeyWrapping: Sendable {
     /// text the system shows.
     func unwrap(_ wrapped: Data, reason: String) throws -> Data
 
+    /// ``unwrap(_:reason:)`` through a context the app's own auth step already
+    /// evaluated, so the key use does not prompt a second time. A wrapper with
+    /// no use for the context (a test double) ignores it.
+    func unwrap(_ wrapped: Data, reason: String, context: EvaluatedAuthContext?) throws -> Data
+
     /// Removes the key pair. Deleting a key that is not there succeeds.
     func deleteKey() throws
 }
@@ -113,7 +128,7 @@ final class SecureEnclaveKeyWrapper: KeyWrapping {
     }
 
     var isHardwareBacked: Bool {
-        guard let key = try? loadKey(context: nil) else { return false }
+        guard let key = try? loadKey(context: Self.noInteractionContext()) else { return false }
         guard let attributes = SecKeyCopyAttributes(key) as? [String: Any] else { return false }
         guard let token = attributes[kSecAttrTokenID as String] as? String else { return false }
         return token == (kSecAttrTokenIDSecureEnclave as String)
@@ -200,11 +215,42 @@ final class SecureEnclaveKeyWrapper: KeyWrapping {
     }
 
     func unwrap(_ wrapped: Data, reason: String) throws -> Data {
-        let context = LAContext()
-        context.localizedReason = reason
+        try unwrap(wrapped, reason: reason, context: nil)
+    }
 
-        guard let privateKey = try loadKey(context: context) else {
-            throw KeyWrapperError.keyNotFound
+    /// With an `evaluated` context, the key is looked up under the context
+    /// the app's auth step already evaluated, so the decrypt is authorised by
+    /// that one Face ID match and no second prompt appears. Without one, a
+    /// fresh context makes the key use prompt for itself (the PIN path).
+    ///
+    /// Reuse does not weaken the key: its access control is unchanged
+    /// (`biometryCurrentSet` or device passcode), the context is the system's
+    /// own proof of a biometric match from this process, it is never stored,
+    /// and it is invalidated here, so it opens exactly this one decrypt.
+    func unwrap(_ wrapped: Data, reason: String, context evaluated: EvaluatedAuthContext?) throws -> Data {
+        let context = Self.authenticationContext(reusing: evaluated, reason: reason)
+        defer { evaluated?.invalidate() }
+        // The key's own prompt (no evaluated context, or one the key does not
+        // accept) makes the scene inactive like any system sheet. The shield
+        // stands down for it, so it cannot cancel the prompt it sits over.
+        return try SystemPromptScope.shared.run {
+            try unwrapUnderPromptScope(wrapped, context: context)
+        }
+    }
+
+    private func unwrapUnderPromptScope(_ wrapped: Data, context: LAContext) throws -> Data {
+
+        let log = SendAuthLog.logger
+        let privateKey: SecKey
+        do {
+            guard let key = try loadKey(context: context) else {
+                log.debug("unwrap: key not found")
+                throw KeyWrapperError.keyNotFound
+            }
+            privateKey = key
+        } catch {
+            log.debug("unwrap: key lookup failed: \(String(describing: error), privacy: .public)")
+            throw error
         }
 
         // A refused decrypt is tried once more with the same key reference,
@@ -218,10 +264,39 @@ final class SecureEnclaveKeyWrapper: KeyWrapping {
                 wrapped as CFData,
                 &error
             ) as Data? else {
-                throw Self.classifyDecryption(error?.takeRetainedValue())
+                let failure = error?.takeRetainedValue()
+                let mapped = Self.classifyDecryption(failure)
+                let code = (failure as Error?).map { ($0 as NSError).code } ?? 0
+                log.debug("unwrap: decrypt failed, code \(code, privacy: .public) -> \(String(describing: mapped), privacy: .public)")
+                throw mapped
             }
             return dataKey
         }
+    }
+
+    /// A context that forbids any UI, so a lookup made under it can never
+    /// prompt (it fails instead).
+    static func noInteractionContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
+    }
+
+    /// The context the key lookup is made under: the evaluated one when the
+    /// caller has it (no second prompt), otherwise a fresh one carrying our
+    /// prompt text (the key use prompts for itself). Split out so a test can
+    /// pin that a supplied context is the one used.
+    static func authenticationContext(reusing evaluated: EvaluatedAuthContext?, reason: String) -> LAContext {
+        if let evaluated {
+            // A context that evaluated a biometric but does not satisfy the
+            // key (the enrolment changed) falls to the passcode branch, which
+            // prompts with this context: it needs the reason too.
+            evaluated.context.localizedReason = reason
+            return evaluated.context
+        }
+        let fresh = LAContext()
+        fresh.localizedReason = reason
+        return fresh
     }
 
     /// Runs `attempt`, and once more if it fails with
@@ -356,15 +431,20 @@ final class SecureEnclaveKeyWrapper: KeyWrapping {
     /// into a case the store can act on. Cancellation has to stay
     /// distinguishable from failure so the UI can stay silent when the user
     /// simply dismissed the prompt.
-    private static func classify(_ error: CFError?) -> KeyWrapperError {
+    static func classify(_ error: CFError?) -> KeyWrapperError {
         guard let error else { return .operationFailed("unknown Security framework error") }
         let nsError = error as Error as NSError
+        // Temporary, for the on-device check: tells an LAError cancel from an
+        // errSecUserCanceled one. Domain and code only; no behaviour change.
+        SendAuthLog.logger.debug("classify: domain \(nsError.domain, privacy: .public) code \(nsError.code, privacy: .public)")
 
         if nsError.domain == LAError.errorDomain {
             guard let code = LAError.Code(rawValue: nsError.code) else { return .authenticationFailed }
             switch code {
-            case .userCancel, .appCancel, .systemCancel:
+            case .userCancel:
                 return .authenticationCancelled
+            case .appCancel, .systemCancel:
+                return .authenticationInterrupted
             default:
                 return .authenticationFailed
             }
@@ -384,5 +464,94 @@ final class SecureEnclaveKeyWrapper: KeyWrapping {
         }
 
         return .operationFailed(nsError.localizedDescription)
+    }
+}
+
+/// The family of Secure Enclave tags the wallet keys live under.
+///
+/// - The legacy tag, ``legacyTag``: the one key every build before per-wallet
+///   keys used. It still wraps the legacy envelope and every adopted one
+///   (``WalletKeyAccount/adopted(for:)``).
+/// - One per-wallet tag per wallet, `<legacyTag>.wallet.<id>`
+///   (``perWalletTag(_:)``), wrapping that wallet's own envelope.
+///
+/// Every delete names an exact tag; nothing matches by prefix.
+struct WrappingKeyNamespace: Sendable, Equatable {
+    let legacyTag: String
+
+    static let production = WrappingKeyNamespace(legacyTag: SecureEnclaveKeyWrapper.defaultTag)
+
+    private var perWalletPrefix: String { legacyTag + ".wallet." }
+
+    func perWalletTag(_ id: WalletKeyID) -> String {
+        perWalletPrefix + id.rawValue
+    }
+
+    /// Whether `tag` is one of this family's: the legacy tag exactly, or the
+    /// per-wallet prefix followed by a valid ``WalletKeyID``.
+    func owns(_ tag: String) -> Bool {
+        if tag == legacyTag { return true }
+        guard tag.hasPrefix(perWalletPrefix) else { return false }
+        return WalletKeyID(tag.dropFirst(perWalletPrefix.count)) != nil
+    }
+}
+
+/// Hands out the wrapping key for a tag. ``KeyWrapping`` stays one instance
+/// per tag; this is what lets the store address more than one.
+protocol KeyWrapperProviding: Sendable {
+    var namespace: WrappingKeyNamespace { get }
+    func wrapper(forTag tag: String) -> any KeyWrapping
+    /// Every owned tag that has a key, legacy and per-wallet. Attributes
+    /// only, under an `interactionNotAllowed` context, so it never prompts.
+    /// A best-effort inventory for the reinstall sweep and diagnostics: no
+    /// routing or delete decision about a live wallet depends on it.
+    func storedTags() throws -> [String]
+}
+
+/// The production provider: a ``SecureEnclaveKeyWrapper`` per tag.
+struct SecureEnclaveKeyWrapperProvider: KeyWrapperProviding {
+    let namespace: WrappingKeyNamespace
+
+    init(namespace: WrappingKeyNamespace = .production) {
+        self.namespace = namespace
+    }
+
+    func wrapper(forTag tag: String) -> any KeyWrapping {
+        SecureEnclaveKeyWrapper(tag: tag)
+    }
+
+    /// The same prompt-free lookup as ``SecureEnclaveKeyWrapper/keyLabel``,
+    /// with `kSecMatchLimitAll` and no tag, filtered to ``namespace``.
+    func storedTags() throws -> [String] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+            kSecUseAuthenticationContext as String: context,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let items = result as? [[String: Any]] else { return [] }
+            var tags: [String] = []
+            for item in items {
+                guard let data = item[kSecAttrApplicationTag as String] as? Data,
+                      let tag = String(data: data, encoding: .utf8),
+                      namespace.owns(tag),
+                      !tags.contains(tag)
+                else { continue }
+                tags.append(tag)
+            }
+            return tags
+        case errSecItemNotFound:
+            return []
+        default:
+            throw KeychainError(status: status)
+        }
     }
 }

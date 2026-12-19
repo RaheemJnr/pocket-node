@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.ui.util.UiMessage
 import android.app.Application
 import android.content.ComponentName
 import androidx.compose.ui.semantics.SemanticsActions
@@ -38,48 +39,48 @@ class MnemonicBackupScreenTest {
 
     @Test fun `entry has short steps and starts only after action with app bar back`() {
         show()
-        compose.onNodeWithText("1. Authenticate").assertExists()
-        compose.onNodeWithText("2. Record your recovery material").assertExists()
-        compose.onNodeWithText("3. Check your backup").assertExists()
+        compose.onNodeWithText("mnemonic_backup_1_authenticate").assertExists()
+        compose.onNodeWithText("mnemonic_backup_2_record_your_recovery_material").assertExists()
+        compose.onNodeWithText("mnemonic_backup_3_check_your_backup").assertExists()
         verify(exactly = 0) { vm.backup(any()) }
-        click("Authenticate and back up")
+        click("mnemonic_backup_authenticate_and_back_up")
         verify(exactly = 1) { vm.backup(any()) }
-        compose.onNodeWithContentDescription("Back").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithContentDescription("common_back_cd").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.runOnIdle { assertEquals(1, backs); assertEquals(0, homes) }
     }
     @Test fun `busy prevents duplicate start and offers cancellation and back`() {
         state.value = MnemonicBackupUiState(isLoading = true)
         show()
-        compose.onNodeWithText("Working…").assertIsNotEnabled()
-        click("Cancel")
+        compose.onNodeWithText("mnemonic_backup_working").assertIsNotEnabled()
+        click("common_cancel")
         verify(exactly = 1) { vm.cancel() }
-        compose.onNodeWithContentDescription("Back").performSemanticsAction(SemanticsActions.OnClick) { it() }
+        compose.onNodeWithContentDescription("common_back_cd").performSemanticsAction(SemanticsActions.OnClick) { it() }
         compose.runOnIdle { assertEquals(1, backs) }
     }
     @Test fun `error stays visible and action can retry`() {
-        state.value = MnemonicBackupUiState(error = "Try again")
+        state.value = MnemonicBackupUiState(error = UiMessage.Raw("Try again"))
         show()
         compose.onNodeWithText("Try again").assertExists()
-        click("Authenticate and back up")
+        click("mnemonic_backup_authenticate_and_back_up")
         verify(exactly = 1) { vm.backup(any()) }
     }
     @Test fun `unknown and private key material never claim verified phrase success`() {
         state.value = MnemonicBackupUiState(currentStep = 3)
         show()
-        compose.onNodeWithText("Your recovery phrase backup was verified.", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("mnemonic_backup_your_recovery_phrase_backup_was").assertDoesNotExist()
         compose.runOnIdle { state.value = MnemonicBackupUiState(currentStep = 3, hasMnemonic = false) }
-        compose.onNodeWithText("private key", substring = true).assertExists()
-        compose.onNodeWithText("Your recovery phrase backup was verified.", substring = true).assertDoesNotExist()
-        click("Continue")
+        compose.onNodeWithText("mnemonic_backup_keep_your_private_key_safe").assertExists()
+        compose.onNodeWithText("mnemonic_backup_your_recovery_phrase_backup_was").assertDoesNotExist()
+        click("recovery_phrase_pin_continue")
         compose.runOnIdle { assertEquals(1, homes) }
     }
     @Test fun `verified phrase success and known key entry explain the right material`() {
         state.value = MnemonicBackupUiState(hasMnemonic = false)
         show()
-        compose.onNodeWithText("Saving a key backs up this account only.", substring = true).assertExists()
+        compose.onNodeWithText("mnemonic_backup_save_your_private_key_somewhere").assertExists()
         compose.runOnIdle { state.value = MnemonicBackupUiState(currentStep = 3, hasMnemonic = true) }
-        compose.onNodeWithText("Your recovery phrase backup was verified.", substring = true).assertExists()
-        click("Continue")
+        compose.onNodeWithText("mnemonic_backup_your_recovery_phrase_backup_was").assertExists()
+        click("recovery_phrase_pin_continue")
         compose.runOnIdle { assertEquals(1, homes) }
     }
     @Test fun `large text on a small screen can scroll to a full width primary action`() {
@@ -89,10 +90,10 @@ class MnemonicBackupScreenTest {
                 androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(density.density, 1.8f),
             ) { MnemonicBackupScreen({}, {}, viewModel = vm) }
         }
-        compose.onNodeWithText("Authenticate and back up").performScrollTo().assertIsDisplayed()
-        val bounds = compose.onNodeWithText("Authenticate and back up").getUnclippedBoundsInRoot()
+        compose.onNodeWithText("mnemonic_backup_authenticate_and_back_up").performScrollTo().assertIsDisplayed()
+        val bounds = compose.onNodeWithText("mnemonic_backup_authenticate_and_back_up").getUnclippedBoundsInRoot()
         assertTrue("CTA spans the content width", bounds.right.value - bounds.left.value >= 260f)
-        compose.onNodeWithContentDescription("Back").assertIsDisplayed()
+        compose.onNodeWithContentDescription("common_back_cd").assertIsDisplayed()
     }
     @Test fun `leaving composition cancels the backup operation`() {
         val visible = androidx.compose.runtime.mutableStateOf(true)

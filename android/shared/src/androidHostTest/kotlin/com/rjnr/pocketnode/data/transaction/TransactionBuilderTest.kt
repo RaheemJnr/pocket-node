@@ -90,6 +90,25 @@ class TransactionBuilderTest {
         )
     }
 
+    @Test
+    fun `an insufficient balance refusal names have and need as shannons`() {
+        val cells = listOf(makeCell("0x${(50_00000000L).toString(16)}", "0x" + "bb".repeat(32), "0x0"))
+        val error = runCatching {
+            builder.buildTransfer(
+                fromAddress = TESTNET_ADDRESS,
+                toAddress = TESTNET_ADDRESS_2,
+                amountShannons = 100_00000000L,
+                availableCells = cells,
+                privateKey = ByteArray(32) { 1 },
+                network = NetworkType.TESTNET
+            )
+        }.exceptionOrNull()
+        val classified = com.rjnr.pocketnode.data.send.classifySendError(error?.message)
+        assertEquals(error?.message, com.rjnr.pocketnode.data.send.SendErrorKey.INSUFFICIENT_BALANCE, classified.key)
+        assertEquals(error?.message, 50_00000000L, classified.haveShannons)
+        assertEquals(error?.message, 100_00000000L + TransactionBuilder.MIN_FEE, classified.needShannons)
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun `buildMultiTransfer rejects empty recipients`() {
         val cells = listOf(makeCell("0x${(200_00000000L).toString(16)}", "0x" + "cc".repeat(32), "0x0"))

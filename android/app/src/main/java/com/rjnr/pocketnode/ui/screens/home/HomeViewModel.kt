@@ -1,7 +1,8 @@
 package com.rjnr.pocketnode.ui.screens.home
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
-import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,8 +19,11 @@ import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.auth.AuthManager
 import com.rjnr.pocketnode.data.auth.PinManager
+import com.rjnr.pocketnode.data.price.PricePolicy
 import com.rjnr.pocketnode.data.price.PriceRepository
 import com.rjnr.pocketnode.data.price.PriceServiceDisabledException
+import com.rjnr.pocketnode.data.price.fiatCentsFor
+import com.rjnr.pocketnode.data.price.isFiatShown
 import com.rjnr.pocketnode.data.update.UpdateDownloader
 import com.rjnr.pocketnode.data.update.UpdateInfo
 import com.rjnr.pocketnode.data.update.UpdateRepository
@@ -35,19 +39,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
-import java.util.Locale
 import javax.inject.Inject
 import com.rjnr.pocketnode.util.redactAddress
 
 private const val TAG = "HomeViewModel"
 
-// Price refresh tunables (#117 deferred items).
-//   PRICE_REFRESH_INTERVAL_MS — how often the periodic ticker fires.
-//   PRICE_STALENESS_THRESHOLD_MS — minimum age before refreshPriceIfStale
+// Price refresh tunables (#117 deferred items), shared with iOS in PricePolicy.
+//   PRICE_REFRESH_INTERVAL_MS: how often the periodic ticker fires.
+//   PRICE_STALENESS_THRESHOLD_MS: minimum age before refreshPriceIfStale
 //     actually re-fetches. Lower than the interval so a foreground tap can
 //     bypass the timer and refresh immediately if the cached price is old.
-private const val PRICE_REFRESH_INTERVAL_MS: Long = 5L * 60L * 1000L
-private const val PRICE_STALENESS_THRESHOLD_MS: Long = 60L * 1000L
+private const val PRICE_REFRESH_INTERVAL_MS: Long = PricePolicy.REFRESH_INTERVAL_MS
+private const val PRICE_STALENESS_THRESHOLD_MS: Long = PricePolicy.STALENESS_THRESHOLD_MS
 
 @HiltViewModel
 class HomeViewModel @Inject constructor(
@@ -68,6 +71,7 @@ class HomeViewModel @Inject constructor(
     private val pendingBroadcastDao: com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao,
     private val savedStateHandle: androidx.lifecycle.SavedStateHandle,
     private val logger: Logger,
+    private val eventNotifier: com.rjnr.pocketnode.data.events.EventNotifier,
 ) : ViewModel() {
 
     /**
@@ -123,6 +127,8 @@ class HomeViewModel @Inject constructor(
             showSyncOptionsDialog = savedStateHandle.get<Boolean>(SAVED_KEY_SHOW_SYNC_OPTIONS) ?: false,
             showPostImportSyncDialog = savedStateHandle.get<Boolean>(SAVED_KEY_SHOW_POST_IMPORT_SYNC) ?: false,
             isPriceServiceEnabled = walletPreferences.isPriceServiceEnabled(),
+            // Seeded so the first frame on testnet never shows the fiat placeholder.
+            currentNetwork = repository.currentNetwork,
         )
     )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -192,9 +198,6 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    private fun formatFiat(ckb: Double, price: Double): String =
-        String.format(Locale.US, "≈ $%.2f USD", ckb * price)
-
     // 1-second clock tick used by the sync coachmark combine. Cancelled with
     // viewModelScope. Kept as a class-level Flow (rather than a suspend loop) so
     // we can compose it into `combine` cleanly. Declared before `init` because
@@ -248,7 +251,7 @@ class HomeViewModel @Inject constructor(
                 if (enabled) {
                     fetchPrice()
                 } else {
-                    _uiState.update { it.copy(fiatBalance = null, ckbUsdPrice = null) }
+                    _uiState.update { it.copy(fiatCents = null, ckbUsdPrice = null) }
                 }
             }
         }
@@ -278,16 +281,15 @@ class HomeViewModel @Inject constructor(
 
         viewModelScope.launch {
             repository.balance.collect { balance ->
-                val ckb = balance?.capacityAsCkb() ?: 0.0
+                val shannons = balance?.capacityAsLong() ?: 0L
                 _uiState.update { current ->
                     val price = current.ckbUsdPrice
-                    val fiat = if (price != null) formatFiat(ckb, price) else null
+                    val fiat = fiatCentsFor(current.currentNetwork, shannons, price)
                     current.copy(
-                        balanceCkb = ckb,
-                        balanceShannons = balance?.capacityAsLong() ?: 0L,
+                        balanceShannons = shannons,
                         hasBalance = balance != null,
                         balanceReadFailed = if (balance != null) false else current.balanceReadFailed,
-                        fiatBalance = fiat ?: current.fiatBalance
+                        fiatCents = fiat ?: current.fiatCents
                     )
                 }
             }
@@ -349,6 +351,8 @@ class HomeViewModel @Inject constructor(
             }
         }
 
+        refreshEventNotificationsCard()
+
         // Sync coachmark visibility (#90): show first-run education when sync has
         // been catching up for at least the grace period. Combines the prefs flag,
         // the repository SyncProgress, and a 1-second clock tick so the UI updates
@@ -395,21 +399,26 @@ class HomeViewModel @Inject constructor(
      * Failures are silent — the UI falls back to "≈ — USD".
      */
     private suspend fun fetchPrice() {
+        // Mainnet only, and only while the service is on: testnet shows no fiat value, so the
+        // providers are not asked at all there (shared PricePolicy.shouldFetch).
+        if (!PricePolicy.shouldFetch(repository.currentNetwork, walletPreferences.isPriceServiceEnabled())) {
+            _uiState.update { it.copy(fiatCents = null, ckbUsdPrice = null) }
+            return
+        }
         priceRepository.getCkbUsdPrice()
             .onSuccess { price ->
-                val balanceCkb = _uiState.value.balanceCkb
-                val formatted = formatFiat(balanceCkb, price)
-                _uiState.update { it.copy(fiatBalance = formatted, ckbUsdPrice = price) }
+                val cents = fiatCentsFor(_uiState.value.currentNetwork, _uiState.value.balanceShannons, price)
+                _uiState.update { it.copy(fiatCents = cents, ckbUsdPrice = price) }
                 lastPriceFetchAt = System.currentTimeMillis()
-                logger.d(TAG, "CKB price: $$price, fiat balance: $formatted")
+                logger.d(TAG, "CKB price: $$price, fiat balance cents: $cents")
             }
             .onFailure { error ->
                 if (error is PriceServiceDisabledException) {
                     // #531: hide the fiat line rather than show a stale value.
-                    _uiState.update { it.copy(fiatBalance = null, ckbUsdPrice = null) }
+                    _uiState.update { it.copy(fiatCents = null, ckbUsdPrice = null) }
                 } else {
                     logger.w(TAG, "Price fetch failed (non-critical): ${error.message}")
-                    // Leave fiatBalance as-is; UI shows "≈ — USD" when null
+                    // Leave fiatCents as-is; UI shows "≈ — USD" when null
                 }
             }
     }
@@ -421,7 +430,7 @@ class HomeViewModel @Inject constructor(
      * hammering CoinGecko/Binance on rapid foreground/background cycles.
      */
     fun refreshPriceIfStale() {
-        if (!walletPreferences.isPriceServiceEnabled()) return
+        if (!PricePolicy.shouldFetch(repository.currentNetwork, walletPreferences.isPriceServiceEnabled())) return
         val now = System.currentTimeMillis()
         if (now - lastPriceFetchAt < PRICE_STALENESS_THRESHOLD_MS) return
         viewModelScope.launch { fetchPrice() }
@@ -609,7 +618,7 @@ class HomeViewModel @Inject constructor(
                     // Recompute fiat with the cached price if available
                     val price = _uiState.value.ckbUsdPrice
                     if (price != null) {
-                        _uiState.update { it.copy(fiatBalance = formatFiat(balance.capacityAsCkb(), price)) }
+                        _uiState.update { it.copy(fiatCents = fiatCentsFor(it.currentNetwork, balance.capacityAsLong(), price)) }
                     }
                 }
                 .onFailure { error ->
@@ -679,18 +688,18 @@ class HomeViewModel @Inject constructor(
                 .onFailure { logger.w(TAG, "Failed to refresh balance for ${wallet.walletId}", it) }
         }
 
-        val balanceMap = mutableMapOf<String, String>()
+        val balanceMap = mutableMapOf<String, Long>()
         for (wallet in wallets) {
             try {
                 val cached = cacheManager.getCachedBalance(networkName, walletId = wallet.walletId)
                 if (cached != null) {
-                    balanceMap[wallet.walletId] = "${formatCkbBalanceNeverUp(cached.capacityAsLong())} CKB"
+                    balanceMap[wallet.walletId] = cached.capacityAsLong()
                 }
             } catch (e: Exception) {
                 logger.w(TAG, "Failed to get cached balance for ${wallet.walletId}", e)
             }
         }
-        _uiState.update { it.copy(walletBalances = balanceMap) }
+        _uiState.update { it.copy(walletBalanceShannons = balanceMap) }
     }
 
     /** [TxLoad.SKIPPED] when a load was already in flight, else whether this load worked. */
@@ -1027,11 +1036,10 @@ class HomeViewModel @Inject constructor(
             // Clear UI state for fresh network
             _uiState.update {
                 it.copy(
-                    balanceCkb = 0.0,
                     balanceShannons = 0L,
                     hasBalance = false,
                     balanceReadFailed = false,
-                    fiatBalance = null,
+                    fiatCents = null,
                     ckbUsdPrice = null,
                     transactions = emptyList(),
                     syncProgress = 0.0,
@@ -1257,11 +1265,11 @@ class HomeViewModel @Inject constructor(
         promptSubtitle: String,
     ): SeedAcquire {
         val walletId = walletRepository.activeWalletIdSnapshot()?.takeIf { it.isNotEmpty() }
-            ?: return SeedAcquire.Failed("No active wallet")
+            ?: return SeedAcquire.Failed(activity.getString(R.string.vm_error_no_active_wallet_dao))
         return when (val r = seedPhraseAuthorizer.authorize(activity, walletId, promptTitle, promptSubtitle)) {
             is com.rjnr.pocketnode.data.wallet.SeedPhraseAuthorizer.SeedResult.Words ->
                 if (walletRepository.activeWalletIdSnapshot() == walletId) SeedAcquire.Words(r.words)
-                else SeedAcquire.Failed("Active wallet changed. Try again.")
+                else SeedAcquire.Failed(activity.getString(R.string.settings_active_wallet_changed_try_again))
             com.rjnr.pocketnode.data.wallet.SeedPhraseAuthorizer.SeedResult.Cancelled -> SeedAcquire.Cancelled
             com.rjnr.pocketnode.data.wallet.SeedPhraseAuthorizer.SeedResult.KeyInvalidated -> SeedAcquire.KeyInvalidated
             is com.rjnr.pocketnode.data.wallet.SeedPhraseAuthorizer.SeedResult.Failed -> SeedAcquire.Failed(r.reason)
@@ -1280,8 +1288,8 @@ class HomeViewModel @Inject constructor(
                     _uiState.update { it.copy(gapLimitScanning = true, gapLimitScanAvailable = false) }
                     val result: Result<Int> = when (val seed = acquireSeed(
                         activity,
-                        "Authenticate to scan",
-                        "Verify your identity to scan for funds on other addresses",
+                        activity.getString(R.string.settings_authenticate_to_scan),
+                        activity.getString(R.string.settings_verify_your_identity_to_scan),
                     )) {
                         is SeedAcquire.Words -> repository.runGapLimitScan(seed.words)
                         SeedAcquire.Cancelled -> {
@@ -1294,7 +1302,7 @@ class HomeViewModel @Inject constructor(
                                     gapLimitScanning = false, gapLimitScanAvailable = true,
                                     error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
                                         com.rjnr.pocketnode.R.string.gap_limit_scan_failed,
-                                        listOf("Biometric changed. Re-import this wallet from its recovery phrase."),
+                                        listOf(activity.getString(R.string.settings_biometric_changed_reimport_this_wallet)),
                                     ),
                                 )
                             }
@@ -1352,9 +1360,7 @@ class HomeViewModel @Inject constructor(
                 .onFailure { e ->
                     _uiState.update {
                         it.copy(
-                            error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
-                                com.rjnr.pocketnode.R.string.sweep_failed, listOf(e.message ?: "")
-                            ),
+                            error = com.rjnr.pocketnode.ui.util.sweepFailureMessage(e.message),
                         )
                     }
                 }
@@ -1372,8 +1378,8 @@ class HomeViewModel @Inject constructor(
                     _uiState.update { it.copy(sweepPreview = null, sweepInProgress = true) }
                     val result: Result<String> = when (val seed = acquireSeed(
                         activity,
-                        "Authenticate to move funds",
-                        "Verify your identity to move funds to your main wallet",
+                        activity.getString(R.string.home_authenticate_to_move_funds),
+                        activity.getString(R.string.home_verify_your_identity_to_move),
                     )) {
                         is SeedAcquire.Words -> repository.sweepGapLimitFunds(seed.words)
                         SeedAcquire.Cancelled -> {
@@ -1386,7 +1392,7 @@ class HomeViewModel @Inject constructor(
                                     sweepInProgress = false,
                                     error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
                                         com.rjnr.pocketnode.R.string.sweep_failed,
-                                        listOf("Biometric changed. Re-import this wallet from its recovery phrase."),
+                                        listOf(activity.getString(R.string.settings_biometric_changed_reimport_this_wallet)),
                                     ),
                                 )
                             }
@@ -1422,9 +1428,7 @@ class HomeViewModel @Inject constructor(
                             _uiState.update {
                                 it.copy(
                                     sweepInProgress = false,
-                                    error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(
-                                        com.rjnr.pocketnode.R.string.sweep_failed, listOf(e.message ?: "")
-                                    ),
+                                    error = com.rjnr.pocketnode.ui.util.sweepFailureMessage(e.message),
                                 )
                             }
                         }
@@ -1436,6 +1440,40 @@ class HomeViewModel @Inject constructor(
                 throw cancelled
             }
         }
+    }
+
+    /**
+     * One-time wallet notifications offer: eligible until the user turns notifications on, answers
+     * the permission question anywhere, or taps either card button. Read again on resume so a
+     * switch flipped in Settings hides the card.
+     */
+    fun refreshEventNotificationsCard() {
+        val eligible = eventNotificationsCardEligible(
+            enabled = walletPreferences.isEventNotificationsEnabled(),
+            asked = walletPreferences.hasAskedEventNotifications(),
+            dismissed = walletPreferences.isEventNotificationsCardDismissed(),
+        )
+        _uiState.update { it.copy(eventNotificationsCardEligible = eligible) }
+    }
+
+    /**
+     * The card's "Turn on" answer, after the screen ran the permission flow ([granted] is true on
+     * Android before 13 and after a grant). Either way the card is gone for good. Notifications
+     * turn on only when permission is there and Android would also show them (app and channel
+     * notifications on); answers whether they were turned on, so the screen can say when not.
+     */
+    fun onEventNotificationsCardTurnOn(granted: Boolean): Boolean {
+        val enable = granted && eventNotifier.systemBlock() == com.rjnr.pocketnode.data.events.EventNotifier.SystemBlock.NONE
+        if (enable) walletPreferences.setEventNotificationsEnabled(true)
+        walletPreferences.markEventNotificationsAsked()
+        dismissEventNotificationsCard()
+        return enable
+    }
+
+    /** "No thanks" (and the end of "Turn on"): the card never comes back. */
+    fun dismissEventNotificationsCard() {
+        walletPreferences.dismissEventNotificationsCard()
+        _uiState.update { it.copy(eventNotificationsCardEligible = false) }
     }
 
     /** #286 pill: permanent dismissal — informational, not a nag surface. */
@@ -1482,6 +1520,10 @@ class HomeViewModel @Inject constructor(
 
         private const val COACHMARK_GRACE_MS = 2_000L
 
+        /** True while the one-time wallet notifications card may still be offered. */
+        fun eventNotificationsCardEligible(enabled: Boolean, asked: Boolean, dismissed: Boolean): Boolean =
+            !enabled && !asked && !dismissed
+
         /**
          * True when the user has not seen the sync coachmark yet AND sync has been
          * actively catching up for at least [COACHMARK_GRACE_MS]. The grace prevents
@@ -1522,11 +1564,12 @@ data class HomeUiState(
     val tipBlockNumber: String = "",
     val walletInfo: WalletInfo? = null,
     val address: String = "",
-    val balanceCkb: Double = 0.0,
+    /** The active wallet's balance in shannons; composables format it in the device locale. */
     val balanceShannons: Long = 0L,
+    /** Its fiat value in cents from [fiatCents], or null while there is no price. */
+    val fiatCents: Long? = null,
     /** A balance read failed and no saved figure exists; the card says unavailable only then. */
     val balanceReadFailed: Boolean = false,
-    val fiatBalance: String? = null,
     val ckbUsdPrice: Double? = null,
     // #531: mirrors WalletPreferences.priceServiceEnabledFlow so the balance
     // card can hide the fiat line entirely when off, rather than fall back
@@ -1560,7 +1603,8 @@ data class HomeUiState(
     val hasMnemonicBackup: Boolean = false,
     val isSwitchingWallet: Boolean = false,
     val savedCustomBlockHeight: Long? = null,
-    val walletBalances: Map<String, String> = emptyMap(),
+    /** Cached balance per wallet id in shannons, for the account switcher. */
+    val walletBalanceShannons: Map<String, Long> = emptyMap(),
     val showSyncCoachmark: Boolean = false,
     val showSyncStallBanner: Boolean = false,
     val syncStallMinutes: Long = 0L,
@@ -1582,7 +1626,32 @@ data class HomeUiState(
     val sweepPreview: com.rjnr.pocketnode.data.wallet.GapLimitSweepPreview? = null,
     val sweepInProgress: Boolean = false,
     val bgSyncEnabledAtOpen: Boolean = false,
+    // One-time wallet notifications offer (see HomeViewModel.refreshEventNotificationsCard)
+    val eventNotificationsCardEligible: Boolean = false,
 ) {
     // One clear action: while the Scan banner is up, the retained-records panel waits.
     val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner
+
+    /**
+     * The card yields to every other card Home can show: the PIN and backup security banner,
+     * backup reminder, stalled sync, gap-limit and found-funds notices, the stale background sync
+     * notice and the sync coachmark. Never during onboarding: Home is not reached until
+     * onboarding is done.
+     */
+    val showEventNotificationsCard: Boolean
+        get() = eventNotificationsCardEligible &&
+            hasPinOrBiometrics && hasMnemonicBackup &&
+            !showSyncCoachmark &&
+            !showBackupReminder &&
+            !showSyncStallBanner &&
+            !showGapLimitBanner &&
+            foundFundsAddressCount == 0 &&
+            !showBgSyncStalePill
+
+    /**
+     * Whether the balance card shows the fiat line: only on mainnet, and only while the
+     * price service is on. Testnet CKB has no market price, so it is never shown in USD.
+     */
+    val isFiatShown: Boolean
+        get() = isFiatShown(currentNetwork, isPriceServiceEnabled)
 }

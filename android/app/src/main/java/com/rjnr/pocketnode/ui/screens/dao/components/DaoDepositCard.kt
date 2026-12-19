@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.dao.components
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -17,8 +18,9 @@ import com.rjnr.pocketnode.data.gateway.models.DaoCellStatus
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.gateway.models.DaoDeposit
-import com.rjnr.pocketnode.ui.screens.dao.formatCkb
-import com.rjnr.pocketnode.ui.screens.dao.formatCkbFull
+import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.format.formatCkbFixed
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -45,7 +47,7 @@ fun DaoDepositCard(
         Column(modifier = Modifier.padding(16.dp)) {
             // Full-precision amount
             Text(
-                text = "${formatCkbFull(deposit.capacity)} CKB",
+                text = stringResource(R.string.common_ckb_amount, formatCkbFixed(deposit.capacity, 8, LocalAmountLocale.current)),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
@@ -54,7 +56,7 @@ fun DaoDepositCard(
             if (deposit.compensation > 0) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "+${formatCkb(deposit.compensation)} CKB",
+                        text = stringResource(R.string.common_ckb_amount_gain, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)),
                         style = MaterialTheme.typography.bodySmall,
                         color = DaoGreen
                     )
@@ -86,8 +88,8 @@ fun DaoDepositCard(
                 DaoCellStatus.DEPOSITED -> {
                     val remainingProgress = 1f - deposit.compensationCycleProgress
                     val remainingDays = (remainingProgress * DaoConstants.WITHDRAW_EPOCHS * DaoConstants.HOURS_PER_EPOCH / 24).toInt()
-                    if (remainingDays > 0) "The next compensation cycle starts in ~$remainingDays days"
-                    else "Compensation cycle ending soon"
+                    if (remainingDays > 0) pluralStringResource(R.plurals.dao_deposit_card_next_cycle_days, remainingDays, remainingDays)
+                    else stringResource(R.string.dao_deposit_card_compensation_cycle_ending_soon)
                 }
                 DaoCellStatus.LOCKED -> {
                     // Missing evidence cannot be presented as a zero-hour wait.
@@ -101,16 +103,16 @@ fun DaoDepositCard(
                         val days = hours / 24
                         val h = hours % 24
                         val timeStr = when {
-                            days > 0 && h > 0 -> "${days}d ${h}h"
-                            days > 0 -> "${days}d"
-                            else -> "${h}h"
+                            days > 0 && h > 0 -> stringResource(R.string.duration_days_hours, days, h)
+                            days > 0 -> stringResource(R.string.duration_days, days)
+                            else -> stringResource(R.string.duration_hours, h)
                         }
-                        "Withdrawal in progress · Unlock in $timeStr"
+                        stringResource(R.string.dao_deposit_card_withdrawal_in_progress_unlock_in, timeStr)
                     }
                 }
-                DaoCellStatus.UNLOCKABLE -> "Ready to unlock!"
+                DaoCellStatus.UNLOCKABLE -> stringResource(R.string.dao_deposit_card_ready_to_unlock)
                 DaoCellStatus.DEPOSITING, DaoCellStatus.WITHDRAWING, DaoCellStatus.UNLOCKING ->
-                    "Confirming..."
+                    stringResource(R.string.dao_deposit_card_confirming)
                 else -> ""
             }
             if (cycleText.isNotEmpty()) {
@@ -140,6 +142,29 @@ fun DaoDepositCard(
                     text = formatStatusWithDate(deposit.status, deposit.depositTimestamp),
                     style = MaterialTheme.typography.bodySmall,
                     fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // A cached row the light client has not re-read yet: its button
+            // is disabled, so say why rather than leave it silently grey.
+            if (deposit.awaitingIndex) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.dao_card_rereading),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // An earlier withdraw or unlock for this position left the pool and
+            // never confirmed, so the position was handed back. Its normal
+            // action below is the retry.
+            if (deposit.earlierTxNotConfirmed) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.dao_card_earlier_tx_not_confirmed),
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -195,12 +220,13 @@ fun DaoDepositCard(
     }
 }
 
+@Composable
 private fun formatStatusWithDate(status: DaoCellStatus, timestampMs: Long): String {
     val prefix = when (status) {
-        DaoCellStatus.DEPOSITED, DaoCellStatus.DEPOSITING -> "Deposited"
-        DaoCellStatus.LOCKED, DaoCellStatus.UNLOCKABLE -> "Locked"
-        DaoCellStatus.WITHDRAWING, DaoCellStatus.UNLOCKING -> "Withdrawing"
-        DaoCellStatus.COMPLETED -> "Completed"
+        DaoCellStatus.DEPOSITED, DaoCellStatus.DEPOSITING -> stringResource(R.string.dao_deposit_card_deposited)
+        DaoCellStatus.LOCKED, DaoCellStatus.UNLOCKABLE -> stringResource(R.string.dao_deposit_card_locked)
+        DaoCellStatus.WITHDRAWING, DaoCellStatus.UNLOCKING -> stringResource(R.string.dao_deposit_card_withdrawing)
+        DaoCellStatus.COMPLETED -> stringResource(R.string.dao_deposit_card_completed)
     }
     if (timestampMs <= 0L) return prefix
     val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())

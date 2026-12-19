@@ -1,5 +1,8 @@
 package com.rjnr.pocketnode.ui.navigation
 
+import androidx.annotation.StringRes
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -125,11 +128,11 @@ sealed class Screen(val route: String) {
     }
 }
 
-sealed class BottomTab(val route: String, val label: String) {
-    object Home     : BottomTab("tab_home",     "Wallet")
-    object Activity : BottomTab("tab_activity", "Activity")
-    object DAO      : BottomTab("tab_dao",      "DAO")
-    object Settings : BottomTab("tab_settings", "Settings")
+sealed class BottomTab(val route: String, @StringRes val labelRes: Int) {
+    object Home     : BottomTab("tab_home",     R.string.nav_graph_wallet)
+    object Activity : BottomTab("tab_activity", R.string.home_activity_section_title)
+    object DAO      : BottomTab("tab_dao",      R.string.nav_graph_dao)
+    object Settings : BottomTab("tab_settings", R.string.settings_title)
 
     companion object {
         val entries = listOf(Home, Activity, DAO, Settings)

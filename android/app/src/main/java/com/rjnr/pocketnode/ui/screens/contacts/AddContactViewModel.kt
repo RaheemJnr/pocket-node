@@ -4,8 +4,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.contacts.ContactRepository
+import com.rjnr.pocketnode.data.contacts.addResult
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.ui.util.inSentence
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,7 +47,7 @@ class AddContactViewModel @Inject constructor(
         }
         _uiState.update { it.copy(isSaving = true, error = null) }
         viewModelScope.launch {
-            val result = contactRepository.add(
+            val result = contactRepository.addResult(
                 name = state.name,
                 address = state.address,
                 notes = state.notes.ifBlank { null },
@@ -64,7 +66,7 @@ class AddContactViewModel @Inject constructor(
         is ContactRepository.ContactError.InvalidAddress ->
             UiMessage.Resource(R.string.contact_error_invalid_address)
         is ContactRepository.ContactError.WrongNetwork ->
-            UiMessage.Resource(R.string.contact_error_wrong_network, listOf(e.actual.name.lowercase()))
+            UiMessage.Resource(R.string.contact_error_wrong_network, listOf(e.actual.inSentence()))
         is ContactRepository.ContactError.DuplicateAddress ->
             UiMessage.Resource(R.string.contact_error_duplicate)
         is ContactRepository.ContactError.InvalidName ->

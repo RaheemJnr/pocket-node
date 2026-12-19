@@ -1,5 +1,9 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.ui.util.resolve
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -33,7 +37,7 @@ data class MnemonicBackupUiState(
     val isLoading: Boolean = false,
     val currentStep: Int = 1,
     val hasMnemonic: Boolean? = null,
-    val error: String? = null,
+    val error: UiMessage? = null,
 )
 
 @HiltViewModel
@@ -54,14 +58,14 @@ class MnemonicBackupViewModel @Inject constructor(
             try {
                 val id = walletIdArg ?: walletRepository.getActive()?.walletId
                 if (id == null) {
-                    _uiState.update { it.copy(error = "Wallet unavailable") }
+                    _uiState.update { it.copy(error = UiMessage.Resource(R.string.mnemonic_backup_wallet_unavailable)) }
                     return@launch
                 }
                 when (val result = operations.show(activity, id, verify = true)) {
                     is WalletBackupOperations.Outcome.Shown -> _uiState.update {
                         it.copy(hasMnemonic = result.hasMnemonic, currentStep = if (result.backedUp) 3 else 1)
                     }
-                    is WalletBackupOperations.Outcome.Failed -> _uiState.update { it.copy(error = result.message) }
+                    is WalletBackupOperations.Outcome.Failed -> _uiState.update { it.copy(error = UiMessage.Raw(result.message)) }
                     WalletBackupOperations.Outcome.Cancelled -> Unit
                 }
             } catch (e: CancellationException) { throw e }
@@ -87,10 +91,10 @@ fun MnemonicBackupScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (state.currentStep == 3) "Backup complete" else "Back up your wallet") },
+                title = { Text(if (state.currentStep == 3) stringResource(R.string.mnemonic_backup_backup_complete) else stringResource(R.string.mnemonic_backup_back_up_your_wallet)) },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.common_back_cd))
                     }
                 },
             )
@@ -102,33 +106,33 @@ fun MnemonicBackupScreen(
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             if (state.currentStep == 3) {
-                Text("Keep your backup safe", style = MaterialTheme.typography.headlineSmall)
+                Text(stringResource(R.string.mnemonic_backup_keep_your_backup_safe), style = MaterialTheme.typography.headlineSmall)
                 Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                     Text(
                         when (state.hasMnemonic) {
-                            true -> "Your recovery phrase backup was verified. Keep it private and separate from your wallet passphrase."
-                            false -> "Keep your private key safe. Saving a key backs up this account only; viewing it does not verify an external backup."
-                            null -> "Keep your recovery material private and separate from your wallet passphrase."
+                            true -> stringResource(R.string.mnemonic_backup_your_recovery_phrase_backup_was)
+                            false -> stringResource(R.string.mnemonic_backup_keep_your_private_key_safe)
+                            null -> stringResource(R.string.mnemonic_backup_keep_your_recovery_material_private)
                         },
                         modifier = Modifier.padding(20.dp),
                     )
                 }
-                Button(onClick = onNavigateToHome, modifier = Modifier.fillMaxWidth()) { Text("Continue") }
+                Button(onClick = onNavigateToHome, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.recovery_phrase_pin_continue)) }
             } else {
-                Text("Keep a way back in", style = MaterialTheme.typography.headlineSmall)
-                Text("Create an external backup in case you lose access to this device.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(stringResource(R.string.mnemonic_backup_keep_a_way_back_in), style = MaterialTheme.typography.headlineSmall)
+                Text(stringResource(R.string.mnemonic_backup_create_an_external_backup_in), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        BackupStep("1. Authenticate", "Authenticate to view your recovery material.")
+                        BackupStep(stringResource(R.string.mnemonic_backup_1_authenticate), stringResource(R.string.mnemonic_backup_authenticate_to_view_your_recovery))
                         HorizontalDivider()
-                        BackupStep("2. Record your recovery material", if (state.hasMnemonic == false)
-                            "Save your private key somewhere safe. Saving a key backs up this account only."
-                        else "Write down your phrase or save your private key outside this app.")
+                        BackupStep(stringResource(R.string.mnemonic_backup_2_record_your_recovery_material), if (state.hasMnemonic == false)
+                            stringResource(R.string.mnemonic_backup_save_your_private_key_somewhere)
+                        else stringResource(R.string.mnemonic_backup_write_down_your_phrase_or))
                         HorizontalDivider()
-                        BackupStep("3. Check your backup", when (state.hasMnemonic) {
-                            true -> "Confirm three randomly selected words to verify your recovery phrase backup."
-                            false -> "Keep a readable copy of your private key. Viewing it does not verify an external backup."
-                            null -> "For a recovery phrase, confirm three randomly selected words."
+                        BackupStep(stringResource(R.string.mnemonic_backup_3_check_your_backup), when (state.hasMnemonic) {
+                            true -> stringResource(R.string.mnemonic_backup_confirm_three_randomly_selected_words)
+                            false -> stringResource(R.string.mnemonic_backup_keep_a_readable_copy_of)
+                            null -> stringResource(R.string.mnemonic_backup_for_a_recovery_phrase_confirm)
                         })
                     }
                 }
@@ -137,15 +141,15 @@ fun MnemonicBackupScreen(
                     false -> com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.PRIVATE_KEY
                     null -> com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.EITHER
                 })
-                ProtectionNotice("Keep it private", "Anyone with your recovery phrase or private key can access your funds.")
-                state.error?.let { ProtectionNotice("Backup did not complete", it, error = true) }
+                ProtectionNotice(stringResource(R.string.mnemonic_backup_keep_it_private), stringResource(R.string.mnemonic_backup_anyone_with_your_recovery_phrase))
+                state.error?.let { ProtectionNotice(stringResource(R.string.mnemonic_backup_backup_did_not_complete), it.resolve(), error = true) }
                 if (state.isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 Button(
                     onClick = { viewModel.backup(activity) },
                     enabled = !state.isLoading,
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (state.isLoading) "Working…" else "Authenticate and back up") }
-                if (state.isLoading) TextButton(onClick = viewModel::cancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+                ) { Text(if (state.isLoading) stringResource(R.string.mnemonic_backup_working) else stringResource(R.string.mnemonic_backup_authenticate_and_back_up)) }
+                if (state.isLoading) TextButton(onClick = viewModel::cancel, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.common_cancel)) }
             }
         }
     }

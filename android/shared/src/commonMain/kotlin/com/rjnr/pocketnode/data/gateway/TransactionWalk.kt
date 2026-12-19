@@ -66,6 +66,57 @@ suspend fun <T> walkAllPages(
 }
 
 /**
+ * Walk a NEWEST-FIRST (`desc`) light-client read only as far as [watermark]: stop at the first row
+ * whose block is at or below it, and keep just the rows above it. Rows come back ordered by
+ * (block, tx index, io index), so every row of a block sits together and every row at or below the
+ * watermark sits after every row above it.
+ *
+ * The result never splits a block. Rows are only ever dropped from the tail by whole blocks:
+ * - reaching a row at or below the watermark ends the walk with [WalkResult.complete] true and
+ *   every row of every block above it;
+ * - a short page ends it the same way (the whole history is shorter than the watermark reaches);
+ * - a failed page, a row whose block number is unreadable ([blockOf] answers a negative number), an
+ *   empty cursor on a full page, or the [maxPages] cap ends it with `complete` false, and the last block read is dropped because its remaining rows may be on the next page
+ *   ([WalkResult.hitCap] is true only for the cap).
+ *
+ * A caller that needs a transaction's complete interaction set must treat an incomplete result as
+ * "no answer", not as a short list.
+ */
+suspend fun <T> walkUntil(
+    pageLimit: Int,
+    maxPages: Int,
+    watermark: Long,
+    blockOf: (T) -> Long,
+    fetchPage: suspend (cursor: String?) -> JniPagination<T>?,
+): WalkResult<T> {
+    val kept = mutableListOf<T>()
+    var cursor: String? = null
+    var pages = 0
+
+    fun withoutLastBlock(): List<T> {
+        if (kept.isEmpty()) return kept
+        val last = blockOf(kept.last())
+        return kept.dropLastWhile { blockOf(it) == last }
+    }
+
+    while (pages < maxPages) {
+        val page = fetchPage(cursor) ?: return WalkResult(withoutLastBlock(), pages, false, false)
+        pages++
+        for (item in page.objects) {
+            val block = blockOf(item)
+            // An unreadable block number must not read as "at or below the watermark".
+            if (block < 0) return WalkResult(withoutLastBlock(), pages, false, false)
+            if (block <= watermark) return WalkResult(kept, pages, false, true)
+            kept.add(item)
+        }
+        if (page.objects.size < pageLimit) return WalkResult(kept, pages, false, true)
+        if (page.lastCursor.isNullOrEmpty()) return WalkResult(withoutLastBlock(), pages, false, false)
+        cursor = page.lastCursor
+    }
+    return WalkResult(withoutLastBlock(), pages, true, false)
+}
+
+/**
  * The light client returns one entry per cell interaction, each carrying the
  * FULL transaction, so a tx spending K of our cells arrives K times and used to
  * cost ~K^2 once every page was retained. This makes every interaction of one

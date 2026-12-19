@@ -10,46 +10,49 @@ struct NodeStatusView: View {
 
     var body: some View {
         List {
-            Section("Node") {
-                row("Status", service.status.label, id: "nodeStatus.status")
-                row("Network", "CKB Testnet")
+            Section(NodeStatusCopy.sectionNode) {
+                row(NodeStatusCopy.rowStatus, service.status.label, id: "nodeStatus.status")
+                // The network the node and the database were opened on at
+                // launch, not the saved preference: the two only differ in
+                // the launch after a switch is saved.
+                row(NodeStatusCopy.rowNetwork, NodeStatusCopy.network(container.sync.network), id: "nodeStatus.network")
             }
 
-            Section("Chain") {
-                row("Tip block", service.tipNumber.formatted(.number.grouping(.automatic)), id: "nodeStatus.tipBlock")
-                row("Tip hash", shortHash(service.tipHash), id: "nodeStatus.tipHash")
-                row("Peers", "\(service.peerCount)", id: "nodeStatus.peers")
+            Section(NodeStatusCopy.sectionChain) {
+                row(NodeStatusCopy.rowTipBlock, service.tipNumber.formatted(.number.grouping(.automatic)), id: "nodeStatus.tipBlock")
+                row(NodeStatusCopy.rowTipHash, shortHash(service.tipHash), id: "nodeStatus.tipHash")
+                row(NodeStatusCopy.rowPeers, String(service.peerCount), id: "nodeStatus.peers")
             }
 
             if let error = service.lastError {
-                Section("Last error") {
+                Section(NodeStatusCopy.sectionLastError) {
                     Text(error)
                         .font(.footnote)
                         .foregroundStyle(theme.error)
 
                     if !service.isInitialized {
-                        Button("Retry") { Task { await service.retryInit() } }
+                        Button(CommonCopy.retry) { Task { await service.retryInit() } }
                             .accessibilityIdentifier("nodeStatus.retry")
                     }
                 }
             }
 
             Section {
-                Button("Start") { Task { await service.start() } }
+                Button(NodeStatusCopy.start) { Task { await service.start() } }
                     .disabled(!service.controls.canStart)
-                Button("Stop") { Task { await service.stop() } }
+                Button(NodeStatusCopy.stop) { Task { await service.stop() } }
                     .disabled(!service.controls.canStop)
             } footer: {
                 // Stopping is terminal: the Rust bridge keeps its runtime,
                 // storage and network handles in globals it cannot clear, so
                 // Start never comes back this launch (#487).
                 if service.controls.showsRelaunchNotice {
-                    Text("The node stays stopped until you relaunch the app.")
+                    Text(NodeStatusCopy.relaunchNotice)
                         .accessibilityIdentifier("nodeStatus.relaunchNotice")
                 }
             }
         }
-        .navigationTitle("Node Status")
+        .navigationTitle(NodeStatusCopy.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             // Poll while the screen is visible; the task is cancelled on exit.
@@ -74,7 +77,7 @@ struct NodeStatusView: View {
     }
 
     private func shortHash(_ hash: String) -> String {
-        guard hash.count > 18 else { return hash.isEmpty ? "—" : hash }
+        guard hash.count > 18 else { return hash.isEmpty ? "-" : hash }
         return "\(hash.prefix(10))…\(hash.suffix(6))"
     }
 }

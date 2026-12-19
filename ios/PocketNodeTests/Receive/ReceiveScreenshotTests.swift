@@ -1,4 +1,5 @@
-import PocketNodeCore
+import CoreImage
+@preconcurrency import PocketNodeCore
 import SwiftUI
 import UIKit
 import XCTest
@@ -53,6 +54,42 @@ final class ReceiveScreenshotTests: XCTestCase {
         let image = render(ReceiveView(viewModel: vm))
 
         save(image, named: "516-receive")
+    }
+
+    /// Machine pin (D-M4-3) at the view: decodes the QR the real
+    /// `ReceiveView` draws. Whatever the view hands the generator, this reads
+    /// back, so a view that encoded the address plus an amount fails here even
+    /// though `QrCodeGenerator.payload(for:)` alone would still pass.
+    func testTheQrTheViewDrawsDecodesToExactlyTheAddress() throws {
+        let address = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqjmpk4"
+        try walletStore.save(
+            WalletRecord(
+                id: "w1",
+                name: "Main Wallet",
+                type: "mnemonic",
+                derivationPath: "m/44'/309'/0'/0/0",
+                mainnetAddress: "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqjmpk4",
+                testnetAddress: address,
+                mnemonicBackedUp: true,
+                createdAt: 1_700_000_000_000
+            )
+        )
+        let preferences = UserDefaultsPreferences(defaults: defaults)
+        preferences.setSelectedNetwork(network: .testnet)
+        let vm = ReceiveViewModel(walletStore: walletStore, preferences: preferences, hasPin: { true }, onBackUp: {})
+        let detector = try XCTUnwrap(
+            CIDetector(ofType: CIDetectorTypeQRCode, context: nil, options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        )
+
+        // The image arrives from `.task`; render until a code shows up.
+        var messages: [String] = []
+        for _ in 0..<10 where messages.isEmpty {
+            let image = render(ReceiveView(viewModel: vm))
+            let ciImage = try XCTUnwrap(CIImage(image: image))
+            messages = detector.features(in: ciImage).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        }
+
+        XCTAssertEqual(messages, [address])
     }
 
     // MARK: - Rendering (mirrors AuthScreenshotTests)

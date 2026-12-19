@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-TEAM_ID="${DEVELOPMENT_TEAM:-ARF4H4N5CV}"
+TEAM_ID="${DEVELOPMENT_TEAM:-8Y4Y46VA52}"
 ARCHIVE_PATH="$IOS_DIR/build/PocketNode.xcarchive"
 EXPORT_OPTIONS_PLIST="$IOS_DIR/build/ExportOptions.plist"
 EXPORT_PATH="$IOS_DIR/build/export"

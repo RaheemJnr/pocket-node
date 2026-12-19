@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.security
 
+import com.rjnr.pocketnode.R
 import android.view.WindowManager
 import android.widget.EditText
 import androidx.fragment.app.FragmentActivity
@@ -20,19 +21,19 @@ class WalletPassphraseDialog : VaultPrompt {
         credentials(activity, title, message, confirm, legacyPin = false)
 
     override suspend fun requestLegacyPin(activity: FragmentActivity, title: String, message: String): CharArray? =
-        credentials(activity, title, "$message\nThis six-digit app PIN is only for legacy wallets and backups. It cannot protect the new wallet vault.", false, legacyPin = true)
+        credentials(activity, title, activity.getString(R.string.wallet_passphrase_dialog_this_sixdigit_app_pin_is, message), false, legacyPin = true)
 
     private suspend fun credentials(activity: FragmentActivity, title: String, message: String, confirm: Boolean, legacyPin: Boolean): CharArray? = withContext(Dispatchers.Main.immediate) {
         if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@withContext null
         suspendCancellableCoroutine { continuation ->
             val dialog = SecureWalletSheet(activity, title, message,
-                if (legacyPin) "Unlock backup" else if (confirm) "Set wallet passphrase" else "Unlock")
+                if (legacyPin) activity.getString(R.string.wallet_passphrase_dialog_unlock_backup) else if (confirm) activity.getString(R.string.wallet_passphrase_dialog_set_wallet_passphrase) else activity.getString(R.string.wallet_passphrase_dialog_unlock))
             val fields = List(if (confirm) 2 else 1) { index ->
-                dialog.credential(if (index == 1) "Confirm passphrase" else if (legacyPin) "Old backup PIN" else "Wallet passphrase",
+                dialog.credential(if (index == 1) activity.getString(R.string.wallet_passphrase_dialog_confirm_passphrase) else if (legacyPin) activity.getString(R.string.wallet_passphrase_dialog_old_backup_pin) else activity.getString(R.string.wallet_protection_settings_wallet_passphrase),
                     if (legacyPin) 6 else WalletPassphrasePolicy.MAX_UTF16_UNITS, legacyPin)
             }
-            if (confirm) dialog.education("Keep an external recovery backup",
-                "Your wallet passphrase protects this installation. Keep your recovery phrase or private key for uninstall, cleared app data or device loss. Before removing your device lock, finish wallet protection and verify your backup.")
+            if (confirm) dialog.education(activity.getString(R.string.wallet_passphrase_dialog_keep_an_external_recovery_backup),
+                activity.getString(R.string.wallet_passphrase_dialog_your_wallet_passphrase_protects_this))
             var finished = false
             var lockJob: Job? = null
             lateinit var observer: LifecycleEventObserver
@@ -69,9 +70,9 @@ class WalletPassphraseDialog : VaultPrompt {
                 else {
                     first.fill('\u0000')
                     when {
-                        legacyPin -> dialog.showError(fields[0], "Enter the six-digit PIN used for this backup")
-                        !policyValid -> dialog.showError(fields[0], "Use at least 16 characters")
-                        else -> dialog.showError(fields.last(), "Passphrases must match exactly")
+                        legacyPin -> dialog.showError(fields[0], activity.getString(R.string.wallet_passphrase_dialog_enter_the_sixdigit_pin_used))
+                        !policyValid -> dialog.showError(fields[0], activity.getString(R.string.wallet_passphrase_dialog_use_at_least_16_characters))
+                        else -> dialog.showError(fields.last(), activity.getString(R.string.wallet_passphrase_dialog_passphrases_must_match_exactly))
                     }
                 }
             }
@@ -82,7 +83,7 @@ class WalletPassphraseDialog : VaultPrompt {
         choice(activity, title, message, positiveLabel, negativeLabel)
 
     override suspend fun notify(activity: FragmentActivity, title: String, message: String) {
-        choice(activity, title, message, "OK", null)
+        choice(activity, title, message, activity.getString(R.string.wallet_passphrase_dialog_ok), null)
     }
 
     private suspend fun choice(activity: FragmentActivity, title: String, message: String, positive: String, negative: String?): Boolean? = withContext(Dispatchers.Main.immediate) {

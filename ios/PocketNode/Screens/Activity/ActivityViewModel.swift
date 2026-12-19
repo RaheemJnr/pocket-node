@@ -1,5 +1,6 @@
 import Foundation
-import PocketNodeCore
+import os
+@preconcurrency import PocketNodeCore
 
 /// One row as the list draws it: the transaction, plus whether a date header
 /// belongs above it and what that header says.
@@ -49,7 +50,7 @@ enum ActivityGrouping {
             // transactions that are still on their way. It is the opposite of
             // pending: nothing is coming. Its own header says so.
             let label = item.displayState == TxDisplayState.failed
-                ? "FAILED"
+                ? String(localized: "activity.group.failed", defaultValue: "FAILED", comment: "Activity list section header, uppercase: transactions marked failed")
                 : ActivityFormat.dateGroup(
                     blockTimestampHex: item.record.blockTimestampHex,
                     now: now,
@@ -120,6 +121,14 @@ final class ActivityViewModel {
     private(set) var pageError: String?
     private(set) var refreshError: String?
 
+    private static let logger = Logger(subsystem: "com.rjnr.pocketnode", category: "ActivityViewModel")
+
+    /// The technical text of a failure. Logged only: the screen shows fixed
+    /// copy, because the text can be an out-of-memory error or a bridge detail.
+    private static func detail(of error: Error) -> String {
+        (error as NSError).kotlinMessage ?? error.localizedDescription
+    }
+
     /// False once a page came back short, so the list stops asking.
     private(set) var hasMore = true
 
@@ -150,7 +159,75 @@ final class ActivityViewModel {
     /// Whether the detail sheet may offer Retry at all.
     var canRetry: Bool { onRetry != nil }
 
+    // MARK: - CSV export
+
+    /// True once any filter has shown a row, false while the unfiltered list
+    /// is known to be empty. What the Export button enables on: a filter tab
+    /// that happens to be empty must not disable exporting real history.
+    private(set) var hasHistory = false
+
+    /// The CSV waiting for the system "save as" sheet, or nil.
+    private(set) var exportDocument: CsvDocument?
+
+    /// The suggested name for [exportDocument].
+    private(set) var exportFileName = ""
+
+    /// Drives the exporter sheet. Cleared by ``exportSheetClosed(error:)``
+    /// whichever way the sheet ends.
+    var isExportPresented = false
+
+    private(set) var isExporting = false
+
+    /// Why the last export did not produce a file, or nil.
+    private(set) var exportError: String?
+
+    var canExport: Bool { hasHistory && !isExporting }
+
+    /// Reads the whole cached history and raises the exporter sheet.
+    func exportHistory(now: Date = Date(), timeZone: TimeZone = .current) {
+        guard canExport else { return }
+        isExporting = true
+        exportError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isExporting = false }
+            do {
+                let all = try await self.source.allHistory()
+                self.exportDocument = CsvDocument(text: ActivityCsv.build(all, timeZone: timeZone))
+                self.exportFileName = ActivityCsv.fileName(
+                    network: self.source.network,
+                    now: now,
+                    timeZone: timeZone
+                )
+                self.isExportPresented = true
+            } catch {
+                self.exportError = ActivityCopy.exportFailed
+            }
+        }
+    }
+
+    /// The exporter sheet ended: saved (nil [error]), cancelled (nil) or
+    /// failed. The pending CSV is dropped either way.
+    func exportSheetClosed(error: Error? = nil) {
+        isExportPresented = false
+        exportDocument = nil
+        if error != nil { exportError = ActivityCopy.exportSaveFailed }
+    }
+
+    func dismissExportError() {
+        exportError = nil
+    }
+
     private let source: any ActivityPaging
+
+    /// The number symbols amounts and fees are shown with.
+    private let amountLocale: AmountLocaleStore
+
+    /// The device's number symbols for the rows and the detail sheet. Reading
+    /// it subscribes the reader to a change. The CSV export never uses it: its
+    /// amounts are machine text.
+    var displayLocale: AmountLocale { amountLocale.current }
+
     private let retryDelay: Duration
     private let retryWait: @MainActor (Duration) async throws -> Void
     private var nextPageIndex = 0
@@ -174,11 +251,13 @@ final class ActivityViewModel {
     ///   supplied delay, while tests can hold a scheduled retry at an exact stage.
     init(
         source: any ActivityPaging,
+        amountLocale: AmountLocaleStore,
         onRetry: RetryHandler? = nil,
         retryDelay: Duration = ActivityViewModel.defaultRetryDelay,
         retryWait: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.source = source
+        self.amountLocale = amountLocale
         self.onRetry = onRetry
         self.retryDelay = retryDelay
         self.retryWait = retryWait
@@ -216,7 +295,8 @@ final class ActivityViewModel {
                 try await self.source.refreshHistory()
                 self.refreshError = nil
             } catch {
-                self.refreshError = error.localizedDescription
+                Self.logger.error("history refresh failed: \(Self.detail(of: error), privacy: .private)")
+                self.refreshError = ActivityCopy.refreshFailed()
             }
             self.isRefreshing = false
             // Read BEFORE `startOver`, which empties the array as its first
@@ -388,7 +468,8 @@ final class ActivityViewModel {
                 self.pageError = nil
             } catch {
                 guard !Task.isCancelled else { return }
-                self.pageError = error.localizedDescription
+                Self.logger.error("history page failed: \(Self.detail(of: error), privacy: .private)")
+                self.pageError = ActivityCopy.pageFailed()
             }
         }
     }
@@ -400,6 +481,11 @@ final class ActivityViewModel {
         calendar: Calendar = .current
     ) {
         items = next
+        if !next.isEmpty {
+            hasHistory = true
+        } else if filter == ActivityFilter.all {
+            hasHistory = false
+        }
         rows = ActivityGrouping.assemble(next, now: now, calendar: calendar)
         assembledOnDay = calendar.startOfDay(for: now)
     }

@@ -31,9 +31,9 @@ struct PinSetupView: View {
             switch step {
             case .create, .confirm:
                 PinEntryView(
-                    title: step == .create ? "Create PIN" : "Confirm PIN",
-                    subtitle: step == .create ? "Choose a 6-digit PIN" : "Re-enter your PIN",
-                    footnote: step == .create ? "A 6-digit PIN that only you know." : nil,
+                    title: step == .create ? AuthCopy.createPin : AuthCopy.confirmPin,
+                    subtitle: step == .create ? AuthCopy.choosePin : AuthCopy.reenterPin,
+                    footnote: step == .create ? AuthCopy.pinFootnote : nil,
                     error: errorMessage,
                     errorToken: errorToken,
                     isBusy: isSaving,
@@ -62,11 +62,11 @@ struct PinSetupView: View {
                 .font(.system(size: 44))
                 .foregroundStyle(.secondary)
 
-            Text("Unlock with \(auth.biometricAvailability.displayName)?")
+            Text(AuthCopy.biometricOfferTitle(auth.biometricAvailability.displayName))
                 .font(.title2.weight(.semibold))
                 .multilineTextAlignment(.center)
 
-            Text("Your PIN still works, and it is what you will use if \(auth.biometricAvailability.displayName) fails.")
+            Text(AuthCopy.biometricOfferBody(auth.biometricAvailability.displayName))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -75,13 +75,13 @@ struct PinSetupView: View {
                 auth.isBiometricEnabled = true
                 onFinished()
             } label: {
-                Text("Turn on \(auth.biometricAvailability.displayName)")
+                Text(AuthCopy.biometricTurnOn(auth.biometricAvailability.displayName))
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("pinSetup.enableBiometrics")
 
-            Button("Not now") {
+            Button(CommonCopy.notNow) {
                 auth.isBiometricEnabled = false
                 onFinished()
             }
@@ -105,7 +105,7 @@ struct PinSetupView: View {
                 first = ""
                 digits = ""
                 errorToken += 1
-                errorMessage = "PINs don't match. Try again."
+                errorMessage = AuthCopy.pinsDoNotMatch
                 step = .create
                 return
             }
@@ -123,11 +123,10 @@ struct PinSetupView: View {
         if error as? AuthServiceError == .pinAlreadySet {
             return pinAlreadySetMessage
         }
-        return "Could not save your PIN. Try again."
+        return AuthCopy.pinSaveFailed
     }
 
-    static let pinAlreadySetMessage =
-        "Could not check your PIN. Close the app, open it again and unlock if asked."
+    static var pinAlreadySetMessage: String { AuthCopy.pinAlreadySet }
 
     private func save(_ pin: String) async {
         isSaving = true

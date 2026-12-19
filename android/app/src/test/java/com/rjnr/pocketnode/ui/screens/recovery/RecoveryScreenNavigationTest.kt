@@ -33,9 +33,9 @@ class RecoveryScreenNavigationTest {
         val vm = RecoveryViewModel(operations)
         var completed = 0; var readOnly = 0
         compose.setContent { RecoveryScreen({ completed++ }, { readOnly++ }, vm) }
-        compose.onNodeWithText("Why keep a recovery backup?").performScrollTo().performClick()
-        compose.onNodeWithText("A new passphrase cannot recreate a lost wallet key.", substring = true).assertExists()
-        compose.onNodeWithText("Keep wallets read-only and continue").performScrollTo().performClick()
+        compose.onNodeWithText("recovery_why_keep_a_recovery_backup").performScrollTo().performClick()
+        compose.onNodeWithText("recovery_your_app_pin_opens_the").assertExists()
+        compose.onNodeWithText("recovery_keep_wallets_readonly_and_continue").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(1, readOnly); assertEquals(0, completed); assertEquals(RecoveryStage.RESTORE_FAILED, vm.uiState.value.stage) }
         coVerify(exactly = 0) { operations.complete() }
         compose.onAllNodes(hasSetTextAction()).assertCountEquals(0)
@@ -45,13 +45,13 @@ class RecoveryScreenNavigationTest {
         coEvery { operations.wallets() } returns listOf(MissingWallet("a", "Savings", false, cleanupPending = true, hasLegacyArchive = true))
         val vm = RecoveryViewModel(operations)
         compose.setContent { RecoveryScreen({}, {}, vm) }
-        compose.onNodeWithText("Resume legacy cleanup").performScrollTo().assertExists()
-        compose.onNodeWithText("Use recovery phrase").assertDoesNotExist()
-        compose.onNodeWithText("Other recovery methods").performScrollTo().performClick()
-        compose.onNodeWithText("Use recovery phrase").performScrollTo().performClick()
+        compose.onNodeWithText("recovery_resume_legacy_cleanup").performScrollTo().assertExists()
+        compose.onNodeWithText("recovery_use_recovery_phrase").assertDoesNotExist()
+        compose.onNodeWithText("recovery_other_recovery_methods").performScrollTo().performClick()
+        compose.onNodeWithText("recovery_use_recovery_phrase").performScrollTo().performClick()
         coVerify(exactly = 1) { operations.external(any(), "a", false) }
-        compose.onNodeWithText("Use private key (spending only)").assertExists()
-        compose.onNodeWithText("Authenticate old backup PIN").assertDoesNotExist()
+        compose.onNodeWithText("recovery_use_private_key_spending_only").assertExists()
+        compose.onNodeWithText("recovery_authenticate_old_backup_pin").assertDoesNotExist()
     }
     @Test fun `empty recovery list offers neutral continuation without marking recovery complete`() {
         val operations = mockk<RecoveryOperations>(relaxed = true)
@@ -59,9 +59,9 @@ class RecoveryScreenNavigationTest {
         val vm = RecoveryViewModel(operations)
         var completed = 0; var continued = 0
         compose.setContent { RecoveryScreen({ completed++ }, { continued++ }, vm) }
-        compose.onNodeWithText("No wallets currently need recovery").assertExists()
-        compose.onNodeWithText("Keep wallets read-only and continue").assertDoesNotExist()
-        compose.onNodeWithText("Done").performClick()
+        compose.onNodeWithText("recovery_no_wallets_currently_need_recovery").assertExists()
+        compose.onNodeWithText("recovery_keep_wallets_readonly_and_continue").assertDoesNotExist()
+        compose.onNodeWithText("recovery_done").performClick()
         compose.runOnIdle { assertEquals(1, continued); assertEquals(0, completed) }
         coVerify(exactly = 0) { operations.complete() }
     }
@@ -72,10 +72,10 @@ class RecoveryScreenNavigationTest {
         coEvery { operations.wallets() } coAnswers { response.await() }
         val vm = RecoveryViewModel(operations)
         compose.setContent { RecoveryScreen({}, {}, vm) }
-        compose.onNodeWithText("Checking wallet recovery…").assertExists()
-        compose.onNodeWithText("No wallets currently need recovery").assertDoesNotExist()
+        compose.onNodeWithText("recovery_checking_wallet_recovery").assertExists()
+        compose.onNodeWithText("recovery_no_wallets_currently_need_recovery").assertDoesNotExist()
         compose.runOnIdle { response.complete(emptyList()) }
-        compose.onNodeWithText("No wallets currently need recovery").assertExists()
+        compose.onNodeWithText("recovery_no_wallets_currently_need_recovery").assertExists()
     }
 
     @Test fun `empty list while completion suspends remains restoring and can cancel`() {
@@ -87,13 +87,13 @@ class RecoveryScreenNavigationTest {
         val vm = RecoveryViewModel(operations)
         var completed = 0; var continued = 0
         compose.setContent { RecoveryScreen({ completed++ }, { continued++ }, vm) }
-        compose.onNodeWithText("Use wallet passphrase").performClick()
-        compose.onNodeWithText("Restoring wallet access…").assertExists()
-        compose.onNodeWithText("Done").assertDoesNotExist()
-        compose.onNodeWithText("Keep wallets read-only and continue").assertIsNotEnabled()
-        compose.onNodeWithText("Cancel").performScrollTo().performClick()
+        compose.onNodeWithText("recovery_use_wallet_passphrase").performClick()
+        compose.onNodeWithText("recovery_restoring_wallet_access").assertExists()
+        compose.onNodeWithText("recovery_done").assertDoesNotExist()
+        compose.onNodeWithText("recovery_keep_wallets_readonly_and_continue").assertIsNotEnabled()
+        compose.onNodeWithText("common_cancel").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(RecoveryStage.RESTORE_FAILED, vm.uiState.value.stage); assertEquals(0, completed); assertEquals(0, continued) }
-        compose.onNodeWithText("Done").assertExists()
+        compose.onNodeWithText("recovery_done").assertExists()
     }
 
 }

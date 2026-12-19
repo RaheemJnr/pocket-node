@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -19,12 +19,12 @@ final class SendCopyTests: XCTestCase {
 
     func testTheSharedMappingNamesTheRealCauseOfARejection() {
         XCTAssertEqual(
-            mapSendErrorMessage(message: "Broadcast rejected: Resolve failed Unknown(OutPoint(0xabc))"),
+            SendErrorCopy.message(forRaw: "Broadcast rejected: Resolve failed Unknown(OutPoint(0xabc))"),
             "This send depends on a previous transaction that hasn't confirmed yet. "
                 + "Wait for it to confirm, or reopen the app and try again."
         )
         XCTAssertEqual(
-            mapSendErrorMessage(message: "Broadcast rejected: Resolve failed Dead(OutPoint(0xabc))"),
+            SendErrorCopy.message(forRaw: "Broadcast rejected: Resolve failed Dead(OutPoint(0xabc))"),
             "Some of the coins for this transaction were already spent. "
                 + "Reopen the app to refresh your balance, then try again."
         )
@@ -35,17 +35,17 @@ final class SendCopyTests: XCTestCase {
     /// and this is what the user reads instead of "native returned null".
     func testABareNullAndARealReasonReadDifferently() {
         XCTAssertEqual(
-            mapSendErrorMessage(message: "Send failed - native returned null"),
+            SendErrorCopy.message(forRaw: "Send failed - native returned null"),
             "Could not send the transaction. Please reopen the app and try again."
         )
         XCTAssertEqual(
-            mapSendErrorMessage(message: "Broadcast rejected: script verification failed"),
+            SendErrorCopy.message(forRaw: "Broadcast rejected: script verification failed"),
             "The network rejected this transaction. Reopen the app to refresh your wallet, then try again."
         )
     }
 
     func testAnUnrecognisedReasonIsCarriedThroughRatherThanSwallowed() {
-        XCTAssertEqual(mapSendErrorMessage(message: "kaboom"), "Transaction failed: kaboom")
+        XCTAssertEqual(SendErrorCopy.message(forRaw: "kaboom"), "Transaction failed: kaboom")
     }
 
     // MARK: - Alert presentation
@@ -65,18 +65,37 @@ final class SendCopyTests: XCTestCase {
         XCTAssertNil(alert.truncatedDetail)
     }
 
-    func testTheTipsFollowTheMessageTheUserIsLookingAt() {
+    /// Tips follow the cause, never the (translated) words of the message.
+    func testTheTipsFollowTheCauseNotTheWords() {
         XCTAssertEqual(
-            SendAlert(message: "Insufficient balance", detail: nil, canRetry: false).tips,
+            SendAlert(message: "Saldo insuficiente", detail: nil, canRetry: false, tips: [.coverAmountAndFee]).tips,
             ["Make sure you have enough CKB to cover the amount plus network fees."]
         )
         XCTAssertEqual(
-            SendAlert(message: "Minimum transfer is 61 CKB", detail: nil, canRetry: false).tips,
+            SendAlert(message: "La transferencia minima", detail: nil, canRetry: false, tips: [.minimumOutput]).tips,
             ["CKB requires a minimum of 61 CKB per transaction output."]
         )
-        XCTAssertTrue(
-            SendAlert(message: "Transaction failed: kaboom", detail: nil, canRetry: false).tips.isEmpty
-        )
+        // English words with no cause behind them raise no tip any more.
+        XCTAssertTrue(SendAlert(message: "Insufficient balance, minimum 61", detail: nil, canRetry: false).tips.isEmpty)
+        XCTAssertTrue(SendAlert(message: "Transaction failed: kaboom", detail: nil, canRetry: false).tips.isEmpty)
+    }
+
+    /// A broadcast failure takes its tips from the shared classification of
+    /// its raw detail, whatever the message says.
+    func testABroadcastFailureTakesItsTipsFromTheClassifiedDetail() {
+        let insufficient = SendAlert(message: "x", detail: "Insufficient balance: need 100 CKB, have 50 CKB", canRetry: false)
+        XCTAssertEqual(insufficient.tipKinds, SendAlert.tips(for: classifySendError(raw: "Insufficient balance: need 100 CKB, have 50 CKB").key))
+        XCTAssertEqual(SendAlert.tips(for: SendErrorKey.insufficientBalance), [.coverAmountAndFee])
+        XCTAssertEqual(SendAlert.tips(for: SendErrorKey.belowMinimumCell), [.minimumOutput])
+        XCTAssertEqual(SendAlert.tips(for: SendErrorKey.dustChange), [.minimumOutput])
+        XCTAssertEqual(SendAlert.tips(for: SendErrorKey.sweepRefused), [.minimumOutput])
+        XCTAssertEqual(SendAlert.tips(for: SendErrorKey.sendFailed), [])
+        XCTAssertTrue(SendAlert(message: "x", detail: "some unknown node error", canRetry: false).tips.isEmpty)
+    }
+
+    /// The view model's own refusals carry their cause.
+    func testTheValidationRefusalsCarryTheirTips() {
+        XCTAssertEqual(SendAlert(message: SendCopy.insufficientBalance, detail: nil, canRetry: false, tips: [.coverAmountAndFee]).tipKinds, [.coverAmountAndFee])
     }
 
     // MARK: - Sweep rule
@@ -156,6 +175,7 @@ final class SendCopyTests: XCTestCase {
         let progress = SendProgress(
             state: SendState.pending,
             statusMessage: SendStatusPoller.companion.SUBMITTED,
+            statusKey: SendStatusKey.submitted,
             confirmations: 0,
             txHash: SendFixtures.txHash
         )
@@ -166,6 +186,41 @@ final class SendCopyTests: XCTestCase {
         XCTAssertEqual(status.message, "Transaction submitted. Waiting for confirmation...")
         XCTAssertEqual(status.txHash, SendFixtures.txHash)
         XCTAssertTrue(status.isActive)
+    }
+
+    /// The sheet words the line from the shared key, not from the Kotlin
+    /// English, and the English it draws is the shared core's.
+    func testTheStatusLineIsWordedFromItsKey() {
+        let poller = SendStatusPoller.companion
+        XCTAssertEqual(SendStatusLine(SendStatusKey.submitted), .submitted)
+        XCTAssertEqual(SendStatus(line: .submitted).displayMessage, poller.SUBMITTED)
+        XCTAssertEqual(SendStatus(line: .building).displayMessage, poller.BUILDING)
+        XCTAssertEqual(SendStatus(line: .broadcasting).displayMessage, poller.BROADCASTING)
+        XCTAssertEqual(SendStatus(line: .awaitingNetwork).displayMessage, poller.AWAITING_NETWORK)
+        XCTAssertEqual(SendStatus(line: .pending).displayMessage, poller.PENDING)
+        XCTAssertEqual(SendStatus(line: .proposed).displayMessage, poller.PROPOSED)
+        XCTAssertEqual(SendStatus(line: .processing).displayMessage, poller.PROCESSING)
+        XCTAssertEqual(SendStatus(line: .failed).displayMessage, poller.FAILED)
+        XCTAssertEqual(SendStatus(line: .rejected).displayMessage, poller.REJECTED)
+        XCTAssertEqual(SendStatus(line: .timedOut).displayMessage, poller.TIMED_OUT)
+        XCTAssertEqual(SendStatus(confirmations: 1, line: .confirming).displayMessage, "1 confirmation (waiting for 2 more)...")
+        XCTAssertEqual(SendStatus(confirmations: 2, line: .confirming).displayMessage, "2 confirmations (waiting for 1 more)...")
+        XCTAssertEqual(SendStatus(confirmations: 3, line: .fullyConfirmed).displayMessage, "Fully confirmed with 3 confirmations")
+        // A line wins over whatever English rode along with it.
+        XCTAssertEqual(SendStatus(message: "anything", line: .pending).displayMessage, poller.PENDING)
+        XCTAssertEqual(SendStatus(message: "hand built").displayMessage, "hand built")
+    }
+
+    /// The destination verdict is worded from its kind.
+    func testTheDestinationVerdictIsWordedFromItsKind() {
+        let policy = DestinationPolicy.shared
+        XCTAssertEqual(SendCopy.destination(DestinationAssessment(kind: .custom, message: "x", invalidReason: nil), scanned: nil, selected: "testnet"), policy.CUSTOM_GUIDANCE)
+        XCTAssertEqual(SendCopy.destination(DestinationAssessment(kind: .invalidFormat, message: "x", invalidReason: nil), scanned: nil, selected: "testnet"), policy.INVALID_FORMAT)
+        XCTAssertEqual(SendCopy.destination(DestinationAssessment(kind: .recognized, message: "x", invalidReason: nil), scanned: nil, selected: "testnet"), policy.RECOGNIZED)
+        XCTAssertEqual(SendCopy.destination(DestinationAssessment(kind: .knownInvalid, message: "x", invalidReason: .lockParameters), scanned: nil, selected: "testnet"), policy.INVALID_PARAMETERS)
+        XCTAssertEqual(SendCopy.destination(DestinationAssessment(kind: .knownInvalid, message: "x", invalidReason: .otherNetworkLock), scanned: nil, selected: "testnet"), policy.OTHER_NETWORK_LOCK)
+        let mainnetOnTestnet = policy.assess(address: SendFixtures.mainnetAddress, network: .testnet)
+        XCTAssertEqual(SendCopy.destination(mainnetOnTestnet, scanned: "mainnet", selected: "testnet"), mainnetOnTestnet.message)
     }
 
 }

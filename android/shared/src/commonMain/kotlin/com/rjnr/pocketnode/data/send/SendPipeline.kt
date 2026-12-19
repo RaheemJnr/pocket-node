@@ -181,8 +181,25 @@ class SendPipeline(
     private val heldInputs = mutableMapOf<String, HeldInputs>()
 
     /**
-     * Per (wallet, network), bumped on every change to that wallet's [heldInputs] (a hold noted, learned or retired). It changes only
-     * under [sendMutex] and is read under [sessionMutex]. A walk is stamped with the value it
+     * Forget the inputs held for [txHash]. For a caller that deleted the row itself (the DAO
+     * handback). A vanished row otherwise reads as "confirmed, not yet indexed" and keeps its
+     * inputs reserved. What decides a handback is absence, not proof: the node answered
+     * not-found repeatedly, sync is past the submit tip and the marker is old enough. This only
+     * frees a reservation, so a wrong call costs a rejected later send, never a Failed mark.
+     * Call it after the row delete has committed, not inside the transaction.
+     */
+    suspend fun releaseHeldInputs(txHash: String) {
+        sessionMutex.withLock {
+            val held = heldInputs.remove(txHash) ?: return@withLock
+            bumpGeneration(held.walletId, held.network)
+        }
+    }
+
+    /**
+     * Per (wallet, network), bumped on every change to that wallet's [heldInputs] (a hold noted, learned or retired). It changes under
+     * [sendMutex] (a hold noted, learned or retired) and, for [releaseHeldInputs], under [sessionMutex]
+     * alone; it is read under [sessionMutex]. A release only frees inputs, so a bump from it can
+     * only make an in-flight walk stale (one more walk), never let a stale walk offer a held input. A walk is stamped with the value it
      * started under and is accepted under the lock only if the value is unchanged: a walk that
      * started before a hold change is never used (the caller walks again), so an older snapshot
      * that still lists a retired hold's inputs can never offer them.
@@ -232,6 +249,26 @@ class SendPipeline(
         val walletId = ctx.walletId
         return quote(fromAddress, senderNetwork, walletId, bounded = true) { cells ->
             transactionBuilder.planTransfer(recipients, cells)
+        }
+    }
+
+    /**
+     * The DAO deposit's cell selection, fee and change, planned over the same
+     * spendable set [buildReserveAndSend] selects from, without signing,
+     * reserving or broadcasting anything. Throws what the build would throw
+     * (insufficient balance, dust change), so a caller can refuse before it
+     * asks for a prompt.
+     */
+    @Throws(Throwable::class)
+    suspend fun previewDaoDeposit(
+        ctx: SendContext,
+        fromAddress: String,
+        amountShannons: Long,
+    ): TransferPlan {
+        val senderNetwork = ctx.network
+        val walletId = ctx.walletId
+        return quote(fromAddress, senderNetwork, walletId, bounded = true) { cells ->
+            transactionBuilder.planDaoDeposit(amountShannons, cells, ctx.activeScript)
         }
     }
 
@@ -540,7 +577,7 @@ class SendPipeline(
                 "Malformed output capacity '${output.capacity}' in transaction"
             }
             require(capacity >= TransactionBuilder.MIN_CELL_CAPACITY) {
-                "Output capacity ${capacity / 100_000_000.0} CKB is below minimum 61 CKB"
+                "Output capacity $capacity shannons is below the minimum ${TransactionBuilder.MIN_CELL_CAPACITY} shannons (61 CKB)"
             }
         }
 
@@ -1008,7 +1045,8 @@ class SendPipeline(
         // snapshot rather than reading the active wallet live. It already
         // requires observed-empty untyped cells at that source lock.
         val senderScript = requireNotNull(AddressUtils.parseAddress(fromAddress)) { "Invalid sender address" }
-        // Holds change only under sendMutex, which the caller holds, so this check cannot race.
+        // Holds change under sendMutex, which the caller holds, or by releaseHeldInputs under sessionMutex, which
+        // this read takes. A release only makes a stale walk more conservative, so this check cannot offer a held input.
         if (sessionMutex.withLock { generationOf(walletId, network) } != walk.holdGeneration) throw StaleWalkException()
         val liveCells = walk.cells
         val pending = pendingBroadcasts.getActive(walletId, network)

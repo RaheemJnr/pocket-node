@@ -1,5 +1,5 @@
 import XCTest
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 @testable import PocketNode
 
 /// Found in device-smoke-test review: `SendService.availableShannons`

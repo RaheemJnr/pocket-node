@@ -1,7 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Backs the QR scanner screen: drives ``QrScanning``, runs every decoded
 /// payload through the shared core's address extraction and validation, and
@@ -142,7 +142,7 @@ final class QrScannerViewModel: ObservableObject {
     private func startScanning() async {
         guard scanTask == nil else { return }
         guard let stream = await scanner.start() else {
-            errorMessage = scanner.configurationError ?? "Camera could not be configured"
+            errorMessage = scanner.configurationError ?? ScannerCopy.cameraNotConfigured
             return
         }
         // `onDisappear` may have cancelled `authTask` (whose body awaited
@@ -180,18 +180,20 @@ final class QrScannerViewModel: ObservableObject {
         }
 
         guard let address = QrUriParserKt.extractCkbAddress(raw: payload) else {
-            reject(payload, message: "No CKB address in this code")
+            reject(payload, message: ScannerCopy.noAddress)
             return
         }
         guard AddressUtils.shared.isValid(address: address) else {
-            reject(payload, message: "Not a valid CKB address")
+            reject(payload, message: ScannerCopy.invalidAddress)
             return
         }
         let selectedNetwork = preferences.getSelectedNetwork()
         let scannedNetwork = AddressUtils.shared.getNetwork(address: address)
         guard scannedNetwork == selectedNetwork else {
-            let scannedName = scannedNetwork.map(Self.displayName) ?? "a different network"
-            reject(payload, message: "This is a \(scannedName) address but the wallet is on \(Self.displayName(selectedNetwork))")
+            let selectedName = Self.displayName(selectedNetwork)
+            let message = scannedNetwork.map { ScannerCopy.wrongNetwork(scanned: Self.displayName($0), selected: selectedName) }
+                ?? ScannerCopy.unknownNetwork(selected: selectedName)
+            reject(payload, message: message)
             return
         }
 
@@ -222,6 +224,6 @@ final class QrScannerViewModel: ObservableObject {
     }
 
     private static func displayName(_ network: NetworkType) -> String {
-        network == .mainnet ? "mainnet" : "testnet"
+        network == .mainnet ? ScannerCopy.mainnet : ScannerCopy.testnet
     }
 }

@@ -13,6 +13,9 @@ import UIKit
 struct BackupView: View {
     let viewModel: BackupViewModel
     var onFinished: () -> Void
+    /// Opens the recovery phrase of the wallet an account comes from. Nil
+    /// hides the link.
+    var onOpenParent: ((String) -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -53,12 +56,17 @@ struct BackupView: View {
 
     private var gateStep: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text("Back up your wallet")
+            Text(BackupCopy.title)
                 .font(.title2.weight(.semibold))
 
-            Text("Your recovery phrase is the only way to restore this wallet on another device. Anyone who has it can spend your funds, so keep it private and never share it.")
+            Text(BackupCopy.intro)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+
+            Text(SettingsCopy.passcodeRemovalWarning)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("backup.passcodeWarning")
 
             if let error = viewModel.errorMessage {
                 Text(error)
@@ -76,7 +84,7 @@ struct BackupView: View {
                     if viewModel.isRevealing {
                         ProgressView()
                     } else {
-                        Text("Reveal recovery phrase")
+                        Text(BackupCopy.reveal)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -99,18 +107,37 @@ struct BackupView: View {
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
 
-            Text("No recovery phrase")
-                .font(.title2.weight(.semibold))
+            switch viewModel.noPhraseReason {
+            case .rawKey:
+                Text(BackupCopy.noPhraseTitle)
+                    .font(.title2.weight(.semibold))
 
-            Text("This wallet was imported from a private key and has no recovery phrase.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                Text(BackupCopy.noPhraseBody)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            case .account(let parentId, let parentName):
+                Text(WalletsCopy.backedUpByParent(parentName))
+                    .font(.title2.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("backup.noPhrase.parent")
+
+                if let onOpenParent {
+                    Button(WalletsCopy.openParentBackup) { onOpenParent(parentId) }
+                        .accessibilityIdentifier("backup.noPhrase.openParent")
+                }
+            case .orphanAccount:
+                Text(WalletsCopy.orphanAccount)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("backup.noPhrase.orphan")
+            }
 
             Spacer(minLength: 0)
 
             Button(action: onFinished) {
-                Text("Done")
+                Text(CommonCopy.done)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -125,7 +152,7 @@ struct BackupView: View {
     private var displayStep: some View {
         VStack(spacing: 16) {
             Label(
-                "Write these \(viewModel.words.count) words down in order. Never share them with anyone.",
+                BackupCopy.writeDown(viewModel.words.count),
                 systemImage: "exclamationmark.triangle.fill"
             )
             .font(.subheadline)
@@ -140,7 +167,7 @@ struct BackupView: View {
             Button {
                 viewModel.advanceToVerify()
             } label: {
-                Text("I have written it down")
+                Text(BackupCopy.writtenDown)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -156,7 +183,7 @@ struct BackupView: View {
         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
             ForEach(Array(viewModel.words.enumerated()), id: \.offset) { index, word in
                 HStack(spacing: 6) {
-                    Text("\(index + 1).")
+                    Text(verbatim: "\(index + 1).")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(width: 22, alignment: .trailing)
@@ -176,7 +203,7 @@ struct BackupView: View {
 
     private var verifyStep: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Select the correct word for each position to verify your backup.")
+            Text(BackupCopy.verifyIntro)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -198,7 +225,7 @@ struct BackupView: View {
             Button {
                 viewModel.submitVerify()
             } label: {
-                Text("Verify")
+                Text(BackupCopy.verify)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -213,7 +240,7 @@ struct BackupView: View {
 
     private func verifyPrompt(_ prompt: BackupQuiz.Prompt) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Word #\(prompt.position + 1)")
+            Text(BackupCopy.wordNumber(prompt.position + 1))
                 .font(.headline)
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
@@ -243,10 +270,10 @@ struct BackupView: View {
                 .font(.system(size: 64))
                 .foregroundStyle(.green)
 
-            Text("Backup verified")
+            Text(BackupCopy.verifiedTitle)
                 .font(.title2.weight(.semibold))
 
-            Text("Your recovery phrase is confirmed. Keep it somewhere safe and offline.")
+            Text(BackupCopy.verifiedBody)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -254,7 +281,7 @@ struct BackupView: View {
             Spacer(minLength: 0)
 
             Button(action: onFinished) {
-                Text("Done")
+                Text(CommonCopy.done)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)

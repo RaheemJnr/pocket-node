@@ -53,7 +53,7 @@ final class SendUITests: XCTestCase {
 
     /// A character that is not part of a number never lingers on screen.
     ///
-    /// `sanitizeAmount` refuses the whole entry rather than stripping the bad
+    /// `parseCkbAmount` refuses the whole entry rather than stripping the bad
     /// character out of it, so the model keeps the last good value. Without the
     /// mirror the "x" would sit in a field in front of an amount that never
     /// contained it.
@@ -86,6 +86,29 @@ final class SendUITests: XCTestCase {
             "no failure dialog for an amount under the minimum"
         )
         M3UITest.assertLabel("sendFailure.message", equals: "Minimum transfer is 61 CKB", in: app)
+    }
+
+    /// A refused form is not a failed transaction, and the keyboard goes away
+    /// when Review is tapped so the message is not half covered.
+    func testAnInvalidAddressIsRefusedWithAValidationTitleAndTheKeyboardHides() throws {
+        let app = M3UITest.launchToSend(self)
+
+        M3UITest.type("not-an-address", into: app.textFields["send.recipient"])
+        M3UITest.assertLabel("send.addressState", equals: "Invalid address format", in: app)
+        M3UITest.type("100", into: app.textFields["send.amount"])
+        XCTAssertTrue(app.keyboards.firstMatch.exists, "the keyboard is up before Review")
+
+        let submit = app.buttons["send.submit"].firstMatch
+        if !submit.isHittable { app.swipeUp() }
+        submit.tap()
+
+        XCTAssertTrue(
+            app.staticTexts["sendFailure.title"].firstMatch.waitForExistence(timeout: 15),
+            "no message for an invalid address"
+        )
+        M3UITest.assertLabel("sendFailure.title", equals: "Check the address", in: app)
+        XCTAssertFalse(app.staticTexts["Transaction Failed"].exists)
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "the keyboard should be hidden after Review")
     }
 
     /// What a well-formed send does on a wallet with nothing in it.

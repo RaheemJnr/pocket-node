@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -28,8 +28,16 @@ final class UserDefaultsPreferencesTests: XCTestCase {
 
     // MARK: - Defaults (fresh suite, nothing ever written)
 
-    func testDefaultSelectedNetworkIsMainnet() {
+    func testDefaultSelectedNetworkIsTestnetForBeta() {
+        XCTAssertEqual(BetaDefaults.defaultNetwork, .testnet)
+        XCTAssertEqual(prefs.getSelectedNetwork(), .testnet)
+        XCTAssertEqual(prefs.selectedNetworkReader().read(), "TESTNET")
+    }
+
+    func testSavedNetworkWinsOverBetaDefault() {
+        prefs.setSelectedNetwork(network: .mainnet)
         XCTAssertEqual(prefs.getSelectedNetwork(), .mainnet)
+        XCTAssertEqual(prefs.selectedNetworkReader().read(), "MAINNET")
     }
 
     func testDefaultSyncModeIsNewWallet() {

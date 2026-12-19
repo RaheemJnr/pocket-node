@@ -59,6 +59,39 @@ final class AuthScreenshotTests: XCTestCase {
         save(image, named: "513-lock")
     }
 
+    func testLockViewWithForgotPinRenders() async throws {
+        let auth = makeAuth(biometrics: StubBiometrics(availability: .unavailable))
+        try await auth.setPin("123456")
+        auth.handleScenePhase(.background)
+
+        let image = render(LockView(auth: auth, onForgotPin: {}))
+
+        save(image, named: "82-lock-forgot-pin")
+    }
+
+    func testForgotPinViewRendersLightAndDark() async throws {
+        let auth = makeAuth(biometrics: StubBiometrics(availability: .unavailable))
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.rjnr.pocketnode.tests.auth.screenshots-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let walletStore = WalletStore(directory: directory)
+        let reset = LocalWalletReset(
+            walletStore: walletStore,
+            walletKeyStore: WalletKeyStore(keychain: keychain, wrappers: TestKeyWrappers()),
+            keyKeychain: keychain,
+            pinKeychain: keychain,
+            preferences: UserDefaultsPreferences(defaults: defaults),
+            auth: auth,
+            data: FakeWalletDataEraser(keychain: keychain),
+            writeLock: WalletWriteLock(),
+            clearMemory: {}
+        )
+        let model = ForgotPinViewModel(reset: reset, onFinished: { _ in })
+
+        save(render(ForgotPinView(model: model, onClose: {})), named: "82-forgot-pin-light")
+        save(render(ForgotPinView(model: model, onClose: {}).preferredColorScheme(.dark)), named: "82-forgot-pin-dark")
+    }
+
     func testPinSetupViewRenders() async throws {
         let auth = makeAuth(biometrics: StubBiometrics(availability: .faceID))
 

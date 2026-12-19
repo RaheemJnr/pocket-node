@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.data.crypto.KeyMaterial
 import com.rjnr.pocketnode.data.crypto.WalletKeyBundle
@@ -47,13 +48,13 @@ class WalletKeyWriter @Inject constructor(private val coordinator: WalletVaultCo
         bundle: WalletKeyBundle,
         walletType: String,
         mnemonicBackedUp: Boolean,
-        promptTitle: String = "Secure wallet",
-        promptSubtitle: String = "Protect this wallet with your wallet passphrase.",
+        promptTitle: String = activity.getString(R.string.add_wallet_secure_wallet),
+        promptSubtitle: String = activity.getString(R.string.wallet_key_writer_protect_this_wallet_with_your),
     ): Result = when (val result = coordinator.persistCreation(activity, walletId,
         KeyMaterial(bundle.privateKeyHex, bundle.mnemonic, if (bundle.mnemonic == null) "raw_key" else walletType, mnemonicBackedUp))) {
         is VaultAccessResult.Success -> Result.Success
         VaultAccessResult.Cancelled -> Result.Cancelled
-        else -> Result.WriteFailed(IllegalStateException("Wallet protection could not be completed."))
+        else -> Result.WriteFailed(IllegalStateException(activity.getString(R.string.wallet_key_writer_wallet_protection_could_not_be)))
     }
 
     /** Kept as a fail-closed compatibility boundary; creation requires a foreground Activity. */

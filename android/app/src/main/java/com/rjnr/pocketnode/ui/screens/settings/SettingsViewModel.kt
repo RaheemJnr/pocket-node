@@ -8,6 +8,7 @@ import com.rjnr.pocketnode.core.prefs.ThemeMode
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.auth.PinManager
 import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
+import com.rjnr.pocketnode.data.events.EventNotifier
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.data.update.UpdateRepository
 import com.rjnr.pocketnode.data.update.UpdateServiceDisabledException
@@ -50,6 +51,7 @@ class SettingsViewModel @Inject constructor(
     private val seedPhraseAuthorizer: SeedPhraseAuthorizer,
     private val keyMaterialDao: KeyMaterialDao,
     private val restoreHintExporter: RestoreHintExporter,
+    private val eventNotifier: EventNotifier,
 ) : ViewModel() {
 
     // Founder-only easter egg: tap the Version row 7 times (dev-options style)
@@ -66,7 +68,7 @@ class SettingsViewModel @Inject constructor(
             versionTapCount = 0
             walletPrefs.setBulkSendUnlocked(true)
             _uiState.update {
-                it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Bulk airdrop unlocked 🎁"))
+                it.copy(error = UiMessage.Resource(R.string.settings_bulk_airdrop_unlocked))
             }
         }
     }
@@ -90,6 +92,10 @@ class SettingsViewModel @Inject constructor(
         val currentNetwork: NetworkType = NetworkType.MAINNET,
         val themeMode: ThemeMode = ThemeMode.SYSTEM,
         val isBackgroundSyncEnabled: Boolean = true,
+        // Wallet event notifications: the user's switch, and what (if anything) keeps
+        // the system from showing them, so the row can point at Android settings.
+        val eventNotificationsEnabled: Boolean = false,
+        val eventNotificationsSystemBlock: EventNotifier.SystemBlock = EventNotifier.SystemBlock.NONE,
         // Network services (#531): user-controlled switches for the two
         // outbound HTTP calls the app makes on its own.
         val isPriceServiceEnabled: Boolean = true,
@@ -168,6 +174,12 @@ class SettingsViewModel @Inject constructor(
                 currentNetwork = repository.currentNetwork,
                 themeMode = walletPrefs.getThemeMode(),
                 isBackgroundSyncEnabled = walletPrefs.isBackgroundSyncEnabled(),
+                eventNotificationsEnabled = walletPrefs.isEventNotificationsEnabled(),
+                eventNotificationsSystemBlock = if (walletPrefs.isEventNotificationsEnabled()) {
+                    eventNotifier.systemBlock()
+                } else {
+                    EventNotifier.SystemBlock.NONE
+                },
                 isPriceServiceEnabled = walletPrefs.isPriceServiceEnabled(),
                 isUpdateServiceEnabled = walletPrefs.isUpdateServiceEnabled()
             )
@@ -231,24 +243,24 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             com.rjnr.pocketnode.data.vault.VaultOperationSession.run(activity) owned@ {
                 val walletId = walletRepository.activeWalletIdSnapshot()?.takeIf { it.isNotEmpty() }
-                    ?: run { emitScanFailed("No wallet selected"); return@owned }
+                    ?: run { emitScanFailed(activity.getString(R.string.settings_no_wallet_selected)); return@owned }
                 val result: Result<Int> =
                     when (val seed = seedPhraseAuthorizer.authorize(
                         activity,
                         walletId,
-                        "Authenticate to scan",
-                        "Verify your identity to scan for funds on other addresses",
+                        activity.getString(R.string.settings_authenticate_to_scan),
+                        activity.getString(R.string.settings_verify_your_identity_to_scan),
                     )) {
                         is SeedPhraseAuthorizer.SeedResult.Words -> {
                             if (walletRepository.activeWalletIdSnapshot() != walletId) {
-                                emitScanFailed("Active wallet changed. Try again.")
+                                emitScanFailed(activity.getString(R.string.settings_active_wallet_changed_try_again))
                                 return@owned
                             }
                             repository.runGapLimitScan(seed.words)
                         }
                         SeedPhraseAuthorizer.SeedResult.Cancelled -> return@owned
                         SeedPhraseAuthorizer.SeedResult.KeyInvalidated -> {
-                            emitScanFailed("Biometric changed. Re-import this wallet from its recovery phrase.")
+                            emitScanFailed(activity.getString(R.string.settings_biometric_changed_reimport_this_wallet))
                             return@owned
                         }
                         is SeedPhraseAuthorizer.SeedResult.Failed -> {
@@ -413,6 +425,81 @@ class SettingsViewModel @Inject constructor(
             repository.startBackgroundSync()
         } else {
             repository.stopBackgroundSync()
+        }
+    }
+
+    /**
+     * The "Wallet notifications" switch. Turning it off clears what is shown and answers false.
+     * Turning it on answers true when the screen must first ask for POST_NOTIFICATIONS (Android
+     * 13+); nothing is saved until [onEventNotificationsPermissionResult] reports a grant. It
+     * never touches Background Sync: with that off, the screen only says the checks need it.
+     */
+    fun onEventNotificationsSwitch(on: Boolean): Boolean {
+        if (!on) {
+            walletPrefs.setEventNotificationsEnabled(false)
+            eventNotifier.cancelAll()
+            _uiState.update {
+                it.copy(
+                    eventNotificationsEnabled = false,
+                    eventNotificationsSystemBlock = EventNotifier.SystemBlock.NONE,
+                )
+            }
+            return false
+        }
+        if (eventNotifier.needsPostPermission()) return true
+        enableEventNotifications()
+        return false
+    }
+
+    /**
+     * The answer to the POST_NOTIFICATIONS request. [canAskAgain] is false when the system will
+     * not show the dialog again. That only means "denied for good" when the user had been asked
+     * before: a first dialog dismissed without a choice also reads as "cannot ask again", and the
+     * dialog will still show next time. A denial writes nothing: the saved choice stays as it was.
+     */
+    fun onEventNotificationsPermissionResult(granted: Boolean, canAskAgain: Boolean) {
+        if (granted) {
+            enableEventNotifications()
+            return
+        }
+        val askedBefore = walletPrefs.hasAskedEventNotifications()
+        walletPrefs.markEventNotificationsAsked()
+        _uiState.update {
+            it.copy(
+                eventNotificationsEnabled = walletPrefs.isEventNotificationsEnabled(),
+                eventNotificationsSystemBlock = if (!canAskAgain && askedBefore) {
+                    EventNotifier.SystemBlock.APP_OFF
+                } else {
+                    EventNotifier.SystemBlock.NONE
+                },
+                error = UiMessage.Resource(R.string.event_notifications_denied),
+            )
+        }
+    }
+
+    private fun enableEventNotifications() {
+        walletPrefs.setEventNotificationsEnabled(true)
+        walletPrefs.markEventNotificationsAsked()
+        _uiState.update {
+            it.copy(
+                eventNotificationsEnabled = true,
+                eventNotificationsSystemBlock = eventNotifier.systemBlock(),
+            )
+        }
+    }
+
+    /** Re-read the system state, for the return from Android's notification settings. */
+    fun refreshEventNotifications() {
+        _uiState.update {
+            val enabled = walletPrefs.isEventNotificationsEnabled()
+            it.copy(
+                eventNotificationsEnabled = enabled,
+                eventNotificationsSystemBlock = if (enabled || it.eventNotificationsSystemBlock != EventNotifier.SystemBlock.NONE) {
+                    eventNotifier.systemBlock()
+                } else {
+                    EventNotifier.SystemBlock.NONE
+                },
+            )
         }
     }
 

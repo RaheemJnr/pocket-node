@@ -104,6 +104,7 @@ class SettingsViewModelRestoreHintTest {
         seedPhraseAuthorizer = mockk(relaxed = true),
         keyMaterialDao = mockk(relaxed = true),
         restoreHintExporter = exporter,
+        eventNotifier = mockk(relaxed = true),
     ).also { it.restoreHintIo = Dispatchers.Unconfined }
 
     @Test

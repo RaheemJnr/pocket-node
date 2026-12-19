@@ -14,7 +14,7 @@ struct QrScannerView: View {
 
     var body: some View {
         VStack(spacing: 20) {
-            Text("Scan a CKB address")
+            Text(ScannerCopy.title)
                 .font(.title2.weight(.semibold))
 
             content
@@ -95,13 +95,13 @@ struct QrScannerView: View {
 
     private var deniedCard: some View {
         VStack(spacing: 12) {
-            Text("Camera access is off")
+            Text(ScannerCopy.accessOffTitle)
                 .font(.subheadline.weight(.semibold))
-            Text("Turn on camera access in Settings to scan a QR code, or paste an address below.")
+            Text(ScannerCopy.accessOffBody)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Open Settings") {
+            Button(ScannerCopy.openSettings) {
                 openSettings()
             }
             .buttonStyle(.bordered)
@@ -115,9 +115,9 @@ struct QrScannerView: View {
 
     private var unavailableCard: some View {
         VStack(spacing: 8) {
-            Text("Camera not available")
+            Text(ScannerCopy.unavailableTitle)
                 .font(.subheadline.weight(.semibold))
-            Text("Paste an address below instead.")
+            Text(ScannerCopy.unavailableBody)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -129,13 +129,13 @@ struct QrScannerView: View {
 
     private var pasteFallback: some View {
         VStack(spacing: 8) {
-            TextField("Paste a CKB address", text: $pastedText)
+            TextField(ScannerCopy.pastePlaceholder, text: $pastedText)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .accessibilityIdentifier("scanner.pasteField")
 
-            Button("Use address") {
+            Button(ScannerCopy.useAddress) {
                 viewModel.submitPasted(pastedText)
             }
             .buttonStyle(.borderedProminent)

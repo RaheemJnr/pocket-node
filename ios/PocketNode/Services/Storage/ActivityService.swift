@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What ``ActivityViewModel`` needs from the history layer.
 ///

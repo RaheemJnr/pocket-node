@@ -1,7 +1,7 @@
 package com.rjnr.pocketnode.data.gateway
 
 import com.rjnr.pocketnode.core.log.NoopLogger
-import com.rjnr.pocketnode.data.database.entity.DaoCellEntity
+import com.rjnr.pocketnode.data.storage.DaoCellRow
 import com.rjnr.pocketnode.data.gateway.DaoUnlockShadowLightClientNative.MaxWithdrawCall
 import com.rjnr.pocketnode.data.gateway.models.CellInput
 import com.rjnr.pocketnode.data.gateway.models.CellOutput
@@ -153,7 +153,7 @@ class DaoDepositReaderCompensationTest {
     @Test fun `staged header lookup does not cache while default send lookup still does`() = runTest {
         val cache = mockk<DaoSyncManager>(relaxed = true)
         coEvery { cache.getCachedHeader(any()) } returns null
-        val lookup = spyk(DaoHeaderResolver(json, cache, NoopLogger))
+        val lookup = spyk(DaoHeaderResolver(json, cache, AndroidLightClientApi(JniLightClient()), NoopLogger))
         val expected = header(depositBlockHash, depositDao)
         coEvery { lookup.fetchHeaderWithRetry(depositBlockHash) } returns expected
         assertEquals(expected, lookup.getOrFetchHeader(depositBlockHash, NetworkType.TESTNET, cacheResult = false))
@@ -265,7 +265,7 @@ class DaoDepositReaderCompensationTest {
         withdrawBlockNumber: Long? = null,
         withdrawBlockHash: String? = null,
         compensation: Long = 0L,
-    ) = DaoCellEntity(
+    ) = DaoCellRow(
         txHash = depositTx,
         index = "0x0",
         capacity = capacity,

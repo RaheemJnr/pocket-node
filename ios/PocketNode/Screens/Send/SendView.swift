@@ -1,3 +1,4 @@
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The send form: who, how much, what it will cost.
@@ -5,7 +6,7 @@ import SwiftUI
 /// Deliberately the same shape as Android's `SendScreen`, down to the field
 /// order, the helper line and the wording of every message, so a user with
 /// both apps reads the same screen twice. What is NOT here is also deliberate:
-/// no bulk mode and no contact picker, neither of which iOS has yet.
+/// no bulk mode, which iOS does not have yet.
 ///
 /// Nothing on this screen builds or signs anything. The Send button opens
 /// ``SendReviewSheet``, and only its Confirm reaches a key.
@@ -28,14 +29,19 @@ struct SendView: View {
     /// What the amount field is showing, as opposed to what the model kept.
     ///
     /// The field is bound to this rather than straight to the view model
-    /// because a `Binding` whose setter sanitises cannot correct the field it
-    /// is bound to: SwiftUI pushes a new string down only when the binding's
-    /// value differs from the one it last rendered, and dropping a ninth
-    /// decimal gives back exactly the string the previous keystroke already
-    /// rendered. The extra character the user typed would then stay on screen
-    /// while the amount behind it was already truncated, which is a screen
-    /// saying one number and a send meaning another. See ``syncAmount(_:)``.
+    /// because a `Binding` whose setter refuses an edit cannot correct the
+    /// field it is bound to: SwiftUI pushes a new string down only when the
+    /// binding's value differs from the one it last rendered, and refusing a
+    /// ninth decimal gives back exactly the string the previous keystroke
+    /// already rendered. The extra character the user typed would then stay on
+    /// screen while the amount behind it was the previous one, which is a
+    /// screen saying one number and a send meaning another. See
+    /// ``syncAmount(_:)``.
     @State private var amountText = ""
+
+    /// The contact picker's model, built when the sheet is opened so it reads
+    /// the address book fresh each time.
+    @State private var pickerModel: ContactPickerModel?
 
     var body: some View {
         ScrollView {
@@ -52,29 +58,44 @@ struct SendView: View {
                 if model.hasWatchedTransaction, !model.showsStatusSheet {
                     reopenStatusRow
                 }
+                // While the status sheet is up the same offer sits inside it.
+                if !model.showsStatusSheet, let address = model.saveContactOffer {
+                    saveContactCard(address)
+                }
                 submitButton
             }
             .padding()
         }
         .background(theme.background)
-        .navigationTitle("Send CKB")
+        .navigationTitle(SendCopy.title)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $model.isScannerPresented) {
             NavigationStack {
                 QrScannerView(viewModel: makeScanner { model.acceptScanned(address: $0) })
-                    .navigationTitle("Scan")
+                    .navigationTitle(SendCopy.scanTitle)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { model.isScannerPresented = false }
+                            Button(CommonCopy.cancel) { model.isScannerPresented = false }
                         }
                     }
+            }
+        }
+        .sheet(isPresented: $model.isContactPickerPresented) {
+            if let pickerModel {
+                ContactPickerSheet(
+                    model: pickerModel,
+                    theme: theme,
+                    onPick: { model.pickContact($0) },
+                    onClose: { model.isContactPickerPresented = false }
+                )
             }
         }
         .sheet(isPresented: reviewBinding) {
             if let review = model.review {
                 SendReviewSheet(
                     review: review,
+                    locale: model.displayLocale,
                     theme: theme,
                     acknowledged: $model.sweepAcknowledged,
                     onConfirm: { Task { await model.confirm() } },
@@ -88,7 +109,8 @@ struct SendView: View {
                 network: model.network,
                 theme: theme,
                 onDismiss: { model.dismissStatus() },
-                onHide: { model.hideStatus() }
+                onHide: { model.hideStatus() },
+                saveOffer: model.saveContactOffer.map { AnyView(saveContactCard($0)) }
             )
             // A swipe on an in-flight sheet is a Hide, not a cancellation:
             // `statusBinding` routes it there. Only a settled sheet's swipe is
@@ -99,16 +121,41 @@ struct SendView: View {
             if let alert = model.alert {
                 SendFailureDialog(
                     alert: alert,
+                    locale: model.displayLocale,
                     theme: theme,
                     onDismiss: { model.dismissAlert() },
-                    onRetry: { Task { await model.retry() } }
+                    onRetry: { Task { await model.retry() } },
+                    onUseMaximum: { Task { await model.useMaximumFromAlert() } }
                 )
             }
+        }
+        .onChange(of: model.status.phase) { _, _ in
+            model.withdrawSaveContactOfferIfFailed()
         }
         .onChange(of: model.isFinished) { _, finished in
             if finished { onFinished() }
         }
         .onAppear(perform: prefillForTestingIfRequested)
+        // What can actually be spent, asked again whenever the balance or the
+        // send's phase moves: a send that has just been broadcast reserves
+        // coins long before the balance read notices.
+        .task(id: SpendableKey(balance: model.balanceShannons, phase: String(describing: model.status.phase))) {
+            // Debounced: a burst of balance and phase changes is one read, and
+            // the read never starts in front of a Review tap that has just
+            // been made (the tap cancels nothing, but it is not made to wait
+            // behind a walk that was only requested a moment ago).
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            await model.refreshSpendable()
+            // While the form says it is waiting for a send, look again every
+            // few seconds: a send that failed or was dropped changes neither
+            // the balance nor the phase, and its coins come back silently.
+            while model.isWaitingForPendingSend, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled else { return }
+                await model.refreshSpendable()
+            }
+        }
         // `children: .contain` first, or the identifier below is pushed down
         // onto every field and button inside and they all lose their own.
         .accessibilityElement(children: .contain)
@@ -119,10 +166,11 @@ struct SendView: View {
 
     private var availableRow: some View {
         HStack {
-            Text("Available")
+            Text(SendCopy.available)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
-            Text("\(model.availableText) CKB")
+            // i18n-allow: an amount and the CKB ticker
+            Text(verbatim: "\(model.availableText) CKB")
                 .fontWeight(.medium)
                 .monospacedDigit()
                 .accessibilityIdentifier("send.available")
@@ -134,16 +182,29 @@ struct SendView: View {
 
     private var recipientField: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recipient Address")
+            Text(SendCopy.recipientLabel)
                 .font(.footnote.weight(.medium))
 
             HStack(spacing: 8) {
-                TextField("Enter CKB Address", text: recipientBinding, axis: .vertical)
+                TextField(SendCopy.recipientPlaceholder, text: recipientBinding, axis: .vertical)
                     .lineLimit(1...3)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .disabled(model.isBusy)
                     .accessibilityIdentifier("send.recipient")
+
+                if model.hasContactBook {
+                    Button {
+                        pickerModel = model.makeContactPicker()
+                        model.isContactPickerPresented = true
+                    } label: {
+                        Image(systemName: "person.crop.circle")
+                            .imageScale(.large)
+                    }
+                    .disabled(model.isBusy)
+                    .accessibilityLabel(ContactsCopy.pickerButton)
+                    .accessibilityIdentifier("send.contactPicker")
+                }
 
                 Button {
                     model.isScannerPresented = true
@@ -151,7 +212,7 @@ struct SendView: View {
                     Image(systemName: "qrcode.viewfinder")
                         .imageScale(.large)
                 }
-                .accessibilityLabel("Scan")
+                .accessibilityLabel(SendCopy.scanTitle)
                 .accessibilityIdentifier("send.scan")
             }
             .padding(.horizontal, 16)
@@ -175,16 +236,16 @@ struct SendView: View {
 
     private var amountField: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Amount")
+            Text(SendCopy.amountLabel)
                 .font(.footnote.weight(.medium))
 
             HStack(spacing: 8) {
-                TextField("Enter Amount", text: $amountText)
+                TextField(SendCopy.amountPlaceholder, text: $amountText)
                     .keyboardType(.decimalPad)
                     .disabled(model.isBusy)
                     .accessibilityIdentifier("send.amount")
 
-                Button("MAX") {
+                Button(SendCopy.max) {
                     Task { await model.setMaxAmount() }
                 }
                 .font(.caption2.weight(.bold))
@@ -194,7 +255,8 @@ struct SendView: View {
                 .disabled(!model.isMaxEnabled)
                 .accessibilityIdentifier("send.max")
 
-                Text("CKB")
+                // i18n-allow: the CKB ticker
+                Text(verbatim: "CKB")
                     .font(.footnote)
                     .foregroundStyle(.tertiary)
             }
@@ -202,12 +264,23 @@ struct SendView: View {
             .padding(.vertical, 12)
             .background(theme.surface, in: RoundedRectangle(cornerRadius: 8))
 
-            Text("Min: 61 CKB · Max 8 decimal places")
+            if let error = model.amountErrorText {
+                Label {
+                    Text(error)
+                } icon: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.errorRed)
+                .accessibilityIdentifier("send.amountError")
+            }
+
+            Text(SendCopy.amountHint)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
-        // Typing: the model sanitises, and the field is corrected when it
-        // disagrees.
+        // Typing: the model parses, and the field is put back when the model
+        // refused the edit.
         .onChange(of: amountText) { _, typed in syncAmount(typed) }
         // Everything that sets the amount without a keystroke: MAX, the debug
         // drive hooks, and the clear a confirmed send does. `initial: true`
@@ -218,8 +291,9 @@ struct SendView: View {
         }
     }
 
-    /// Hands a keystroke to the model and corrects the field if the model kept
-    /// something else.
+    /// Hands a keystroke to the model and puts the field back if the model
+    /// refused it. An accepted edit is kept exactly as typed, so the two only
+    /// ever differ after a refusal.
     ///
     /// The correction is deferred by one main-actor turn rather than applied
     /// inline. SwiftUI is in the middle of processing the change that brought
@@ -228,8 +302,9 @@ struct SendView: View {
     /// a turn later it is an ordinary state change and the field redraws.
     ///
     /// It cannot loop: the deferred write puts `amountText` at exactly the
-    /// value the model kept, so the `onChange` it triggers hands the model a
-    /// string it answers with unchanged, and this returns early.
+    /// value the model kept, so the `onChange` it triggers hands the model the
+    /// string it already holds, which it ignores (keeping the refusal's
+    /// message up), and this returns early.
     @MainActor
     private func syncAmount(_ typed: String) {
         model.updateAmount(typed)
@@ -244,7 +319,7 @@ struct SendView: View {
 
     private var feeRow: some View {
         HStack {
-            Text("Estimated Fee")
+            Text(SendCopy.estimatedFee)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
             Text(model.estimatedFeeText)
@@ -264,7 +339,7 @@ struct SendView: View {
         } label: {
             HStack(spacing: 8) {
                 if !model.status.isSettled { ProgressView() }
-                Text(model.status.message.isEmpty ? "Transaction in progress" : model.status.message)
+                Text(model.status.displayMessage.isEmpty ? SendCopy.inProgress : model.status.displayMessage)
                     .font(.footnote)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
@@ -280,8 +355,23 @@ struct SendView: View {
         .accessibilityIdentifier("send.reopenStatus")
     }
 
+    private func saveContactCard(_ address: String) -> some View {
+        SaveContactCard(
+            address: address,
+            theme: theme,
+            onSave: { name in Task { await model.saveContactFromPrompt(name: name) } },
+            onDismiss: { model.dismissSaveContactPrompt() },
+            errorMessage: model.saveContactError
+        )
+    }
+
     private var submitButton: some View {
         Button {
+            // The form is done being edited: put the keyboard away so the
+            // review, or the message about the form, is not half covered.
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
+            )
             Task { await model.submit() }
         } label: {
             HStack(spacing: 8) {
@@ -289,7 +379,7 @@ struct SendView: View {
                     ProgressView()
                     Text(model.busyMessage)
                 } else {
-                    Text("Send CKB")
+                    Text(SendCopy.title)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 28)
@@ -336,6 +426,14 @@ struct SendView: View {
     private func prefillForTestingIfRequested() {
         #if DEBUG
         let environment = ProcessInfo.processInfo.environment
+        if isSeededTestWallet, environment["POCKETNODE_SKIP_ONBOARDING"] == "1",
+           environment["POCKETNODE_SEND_STATUS_FIXTURE"] == "1" {
+            model.showStatusForScreenshots(SendStatus(
+                phase: .confirmed, message: "", confirmations: 2,
+                txHash: "0x" + String(repeating: "ab", count: 32), line: .confirming
+            ))
+            return
+        }
         guard isSeededTestWallet,
               environment["POCKETNODE_SKIP_ONBOARDING"] == "1",
               let recipient = environment["POCKETNODE_SEND_RECIPIENT"],
@@ -356,8 +454,8 @@ struct SendView: View {
             for _ in 0..<120 where model.availableShannons == 0 {
                 try? await Task.sleep(for: .milliseconds(500))
             }
-            // The cached balance arrives before the node has a tip, so the
-            // first attempt can still be refused with "the wallet is still
+            // The balance shown can be the last known one, read before the node
+            // has a tip, so the first attempt can still be refused with "the wallet is still
             // starting up". Tapping Send again is what a user does about
             // that, and this does the same until the preview succeeds.
             for attempt in 0..<12 where model.review == nil {
@@ -428,6 +526,12 @@ struct SendView: View {
     }
 }
 
+/// What the Send screen re-reads the spendable amount on.
+private struct SpendableKey: Equatable, Hashable {
+    let balance: Int64
+    let phase: String
+}
+
 /// The one failure dialog: a refused form and a refused broadcast both land
 /// here, which is what Android does and for the same reason.
 ///
@@ -437,9 +541,12 @@ struct SendView: View {
 /// nobody can retype.
 struct SendFailureDialog: View {
     let alert: SendAlert
+    /// The device's number symbols, for an amount the failure names.
+    let locale: AmountLocale
     let theme: Theme
     let onDismiss: () -> Void
     let onRetry: () -> Void
+    var onUseMaximum: () -> Void = {}
 
     var body: some View {
         ZStack {
@@ -452,11 +559,11 @@ struct SendFailureDialog: View {
                     .font(.largeTitle)
                     .foregroundStyle(Theme.errorRed)
 
-                Text("Transaction Failed")
+                Text(alert.title)
                     .font(.headline)
                     .accessibilityIdentifier("sendFailure.title")
 
-                Text(alert.message)
+                Text(alert.message(in: locale))
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
@@ -465,6 +572,7 @@ struct SendFailureDialog: View {
                 if let detail = alert.truncatedDetail {
                     Text(detail)
                         .font(.caption.monospaced())
+                        .machineText()
                         .multilineTextAlignment(.center)
                         .foregroundStyle(.tertiary)
                         .accessibilityIdentifier("sendFailure.detail")
@@ -479,14 +587,21 @@ struct SendFailureDialog: View {
                         .background(theme.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
 
+                if alert.offersMaximum {
+                    Button(SendCopy.useMaximum, action: onUseMaximum)
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("sendFailure.useMax")
+                }
+
                 HStack(spacing: 12) {
                     if alert.canRetry {
-                        Button("Retry", action: onRetry)
+                        Button(CommonCopy.retry, action: onRetry)
                             .buttonStyle(.bordered)
                             .frame(maxWidth: .infinity)
                             .accessibilityIdentifier("sendFailure.retry")
                     }
-                    Button("OK", action: onDismiss)
+                    Button(CommonCopy.ok, action: onDismiss)
                         .buttonStyle(.borderedProminent)
                         .frame(maxWidth: .infinity)
                         .accessibilityIdentifier("sendFailure.ok")

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.ui.util.UiMessageText
 import com.rjnr.pocketnode.data.wallet.WalletKeyWriter
 import com.rjnr.pocketnode.ui.util.UiMessage
 import org.junit.Assert.*
@@ -43,7 +44,7 @@ class OnboardingViewModelTest {
         assertNotNull(msg)
         assertTrue(
             "KeyInvalidated should mention re-import",
-            (msg as UiMessage.Raw).text.contains("re-imported")
+            UiMessageText.resolve(msg!!).contains("re-imported")
         )
     }
 
@@ -55,8 +56,8 @@ class OnboardingViewModelTest {
             )
         )
         assertNotNull(msg)
-        assertTrue((msg as UiMessage.Raw).text.contains("Auth error"))
-        assertTrue(msg.text.contains("biometric not recognised"))
+        assertTrue(UiMessageText.resolve(msg!!).contains("Auth error"))
+        assertTrue(UiMessageText.resolve(msg).contains("biometric not recognised"))
     }
 
     @Test
@@ -67,8 +68,8 @@ class OnboardingViewModelTest {
             )
         )
         assertNotNull(msg)
-        assertTrue((msg as UiMessage.Raw).text.contains("Failed to save"))
-        assertTrue(msg.text.contains("disk full"))
+        assertTrue(UiMessageText.resolve(msg!!).contains("Failed to save"))
+        assertTrue(UiMessageText.resolve(msg).contains("disk full"))
     }
 
     @Test
@@ -77,6 +78,6 @@ class OnboardingViewModelTest {
             IllegalArgumentException("name already taken")
         )
         assertNotNull(msg)
-        assertEquals("name already taken", (msg as UiMessage.Raw).text)
+        assertEquals("name already taken", UiMessageText.resolve(msg!!))
     }
 }

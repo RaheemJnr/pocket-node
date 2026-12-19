@@ -1,117 +1,229 @@
 package com.rjnr.pocketnode.data.send
 
+import com.rjnr.pocketnode.data.transaction.AmountRefusalText
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The exact strings and the exact threshold, because both are user-facing
- * decisions rather than implementation detail.
+ * The classification and the exact threshold, because both are decisions
+ * rather than implementation detail.
  *
- * The error branches are ported from the app module's `SendErrorMessageTest`
- * and the sweep cases from `SendSweepWarningTest`, narrowed to the parts that
- * are now shared: the Android ViewModel tests still cover their own state
- * transitions, which stay on Android.
+ * The error inputs come from the app module's `SendErrorMessageTest` and the
+ * old English-returning mapper's tests; each platform pins the English its own
+ * key mapping produces. The sweep cases come from `SendSweepWarningTest`,
+ * narrowed to the parts that are shared.
  */
 class SendCopyTest {
 
     private val ckb = 100_000_000L
 
-    // ---- error mapping ----
+    // ---- error classification ----
 
-    @Test
-    fun cellFetchFailuresPointAtSyncRatherThanAtTheNetwork() {
-        assertEquals(
-            "Could not fetch your available funds. Please ensure your wallet is synced and try again.",
-            mapSendErrorMessage("Failed to get cells: timeout"),
-        )
-        assertEquals(
-            "Not enough funds available. Please wait for your wallet to fully sync.",
-            mapSendErrorMessage("No cells available for this address"),
-        )
-        assertEquals(
-            "Not enough funds available. Please wait for your wallet to fully sync.",
-            mapSendErrorMessage("Insufficient cells to cover 100 CKB"),
-        )
-    }
-
-    @Test
-    fun amountAndBuildFailuresNameTheCellModel() {
-        assertEquals(
-            "Insufficient balance for this transaction.",
-            mapSendErrorMessage("Insufficient balance: need 200, have 100"),
-        )
-        assertEquals(
-            "Minimum transfer amount is 61 CKB due to CKB's cell model.",
-            mapSendErrorMessage("Output capacity below minimum 61 CKB"),
-        )
-        assertTrue(
-            mapSendErrorMessage("Dust change refused: 3 CKB")
-                .startsWith("This exact amount would leave less than 61 CKB of change"),
-        )
-    }
-
-    /**
-     * The four branches the rejection-reason fix exists for. Before the bridge returned a reason
-     * these all collapsed into one "could not send" line, which sent users
-     * looking for a network problem that was not there.
-     */
-    @Test
-    fun broadcastRejectionsNameTheirRealCause() {
-        assertEquals(
-            "This send depends on a previous transaction that hasn't confirmed yet. " +
-                "Wait for it to confirm, or reopen the app and try again.",
-            mapSendErrorMessage("Broadcast rejected: Resolve failed Unknown(OutPoint(0xabc))"),
-        )
-        assertEquals(
-            "Some of the coins for this transaction were already spent. " +
-                "Reopen the app to refresh your balance, then try again.",
-            mapSendErrorMessage("Broadcast rejected: Resolve failed Dead(OutPoint(0xabc))"),
-        )
-        assertEquals(
-            "The wallet is still starting up. Please wait a moment and try again.",
-            mapSendErrorMessage("light client not ready"),
-        )
-        assertEquals(
-            "The network rejected this transaction. Reopen the app to refresh your wallet, then try again.",
-            mapSendErrorMessage("Broadcast rejected: script verification failed"),
-        )
-    }
-
-    @Test
-    fun anUnrecognisedRejectionStillSaysTheNetworkRefusedIt() {
-        assertEquals(
-            "The network rejected this transaction. Please reopen the app and try again.",
-            mapSendErrorMessage("Broadcast rejected: PoolRejectedRBF"),
-        )
-    }
-
-    @Test
-    fun aBareNullFromTheBridgeIsStillReportedAsASendFailure() {
-        assertEquals(
-            "Could not send the transaction. Please reopen the app and try again.",
-            mapSendErrorMessage("Send failed - native returned null"),
-        )
-    }
-
-    @Test
-    fun anythingUnrecognisedCarriesTheRawReasonThrough() {
-        assertEquals("Transaction failed: kaboom", mapSendErrorMessage("kaboom"))
-    }
-
-    /**
-     * Order is load-bearing: "Insufficient balance" also contains neither
-     * "sync" nor "json", but a message that matches two branches has to take
-     * the earlier one. This pins the one pair that genuinely overlaps.
-     */
-    @Test
-    fun theMostSpecificBranchWinsWhenTwoMatch() {
+    private val classified: List<Pair<String, SendErrorKey>> = listOf(
+        "Failed to get cells: timeout" to SendErrorKey.FETCH_CELLS_FAILED,
+        "FAILED TO GET CELLS" to SendErrorKey.FETCH_CELLS_FAILED,
+        "This wallet has too many coins to calculate the maximum. Enter an amount instead." to
+            SendErrorKey.WALLET_TOO_LARGE_FOR_MAX,
+        "No cells available for this address" to SendErrorKey.NO_CELLS_AVAILABLE,
+        "Insufficient cells to cover 100 CKB" to SendErrorKey.NO_CELLS_AVAILABLE,
+        "Insufficient balance: need 200, have 100" to SendErrorKey.INSUFFICIENT_BALANCE,
+        "Insufficient balance: have X, need Y" to SendErrorKey.INSUFFICIENT_BALANCE,
+        AmountRefusalText.withdrawFee(feeShannons = 1_000L, haveShannons = 0L) to SendErrorKey.FEE_SHORTFALL,
+        AmountRefusalText.recipientMinimum(6_100_000_000L) to SendErrorKey.RECIPIENT_MINIMUM,
+        "Output capacity below minimum 61 CKB" to SendErrorKey.BELOW_MINIMUM_CELL,
+        "Transfer amount must be at least 61 CKB (minimum cell capacity)" to SendErrorKey.BELOW_MINIMUM_CELL,
+        "Dust change refused: 3 CKB" to SendErrorKey.DUST_CHANGE,
+        "Dust change refused: ..." to SendErrorKey.DUST_CHANGE,
+        "Sweep refused: nothing worth moving" to SendErrorKey.SWEEP_REFUSED,
+        "Broadcast rejected: Resolve failed Unknown(OutPoint(0xabc))" to SendErrorKey.UNCONFIRMED_DEPENDENCY,
+        "Broadcast rejected: verification failed: Transaction(Resolve(Unknown([OutPoint(0xabc..0)])))" to
+            SendErrorKey.UNCONFIRMED_DEPENDENCY,
+        "Broadcast rejected: Resolve failed Dead(OutPoint(0xabc))" to SendErrorKey.INPUT_ALREADY_SPENT,
+        "Broadcast rejected: verification failed: Dead(OutPoint(0xabc..0))" to SendErrorKey.INPUT_ALREADY_SPENT,
+        "light client not ready" to SendErrorKey.NODE_NOT_READY,
+        "Broadcast rejected: light client not ready (storage not initialized)" to SendErrorKey.NODE_NOT_READY,
+        "Broadcast rejected: script verification failed" to SendErrorKey.VERIFICATION_FAILED,
+        "Broadcast rejected: PoolRejectedRBF" to SendErrorKey.BROADCAST_REJECTED,
+        "Send failed - native returned null" to SendErrorKey.SEND_FAILED,
         // Contains both "broadcast" and "sync"; the broadcast branch is first.
+        "broadcast failed while wallet was out of sync" to SendErrorKey.SEND_FAILED,
+        "Wallet is not synced yet" to SendErrorKey.NOT_SYNCED,
+        "still syncing" to SendErrorKey.NOT_SYNCED,
+        "Malformed json in the response" to SendErrorKey.INTERNAL_DATA_ERROR,
+        "could not parse" to SendErrorKey.INTERNAL_DATA_ERROR,
+        "serialization failed" to SendErrorKey.INTERNAL_DATA_ERROR,
+        "field missing" to SendErrorKey.INTERNAL_DATA_ERROR,
+        "kaboom" to SendErrorKey.OTHER,
+    )
+
+    @Test
+    fun everyBranchClassifiesToItsKeyAndCarriesTheRawText() {
+        classified.forEach { (raw, key) ->
+            assertEquals(key, classifySendError(raw).key, raw)
+            assertEquals(raw, classifySendError(raw).rawDetail, raw)
+        }
+    }
+
+    @Test
+    fun everyKeyIsReachable() {
         assertEquals(
-            "Could not send the transaction. Please reopen the app and try again.",
-            mapSendErrorMessage("broadcast failed while wallet was out of sync"),
+            SendErrorKey.entries.toSet(),
+            classified.map { it.second }.toSet(),
         )
+    }
+
+    @Test
+    fun aFailureWithNoMessageIsOtherWithNoDetail() {
+        assertEquals(ClassifiedSendError(SendErrorKey.OTHER, null), classifySendError(null))
+    }
+
+    // ---- amounts named by a refusal ----
+
+    /**
+     * The builder's own dust text names "the 61 CKB minimum", which the
+     * minimum-cell branch used to catch first. It is a dust refusal, and the
+     * change it names comes back as exact shannons, not as the machine text.
+     */
+    @Test
+    fun aBuilderDustRefusalIsDustChangeWithItsAmountInShannons() {
+        val raw = AmountRefusalText.dustChange(
+            operation = "send",
+            changeShannons = 6_012_300_000L,
+            rest = "of change below the 61 CKB minimum cell capacity, which would be silently absorbed.",
+        )
+        assertEquals(
+            ClassifiedSendError(SendErrorKey.DUST_CHANGE, raw, 6_012_300_000L),
+            classifySendError(raw),
+        )
+    }
+
+    @Test
+    fun aBuilderSweepRefusalIsSweepRefusedWithTheFundsFound() {
+        val raw = AmountRefusalText.sweep(totalShannons = 6_050_000_000L, minimumCkb = 61)
+        assertEquals(
+            ClassifiedSendError(SendErrorKey.SWEEP_REFUSED, raw, 6_050_000_000L),
+            classifySendError(raw),
+        )
+    }
+
+    @Test
+    fun everyDustOperationAndEveryAmountComesBackExactly() {
+        val amounts = listOf(1L, 99_999_999L, 6_012_300_000L, 6_099_999_999L, Long.MAX_VALUE)
+        for (operation in listOf("send", "DAO deposit", "DAO withdraw")) {
+            for (amount in amounts) {
+                val raw = AmountRefusalText.dustChange(operation, amount, "below the 61 CKB minimum.")
+                assertEquals(amount, classifySendError(raw).amountShannons, raw)
+            }
+        }
+        for (amount in amounts) {
+            assertEquals(amount, classifySendError(AmountRefusalText.sweep(amount, 61)).amountShannons)
+        }
+    }
+
+    /** A refusal wrapped by a caller still yields its amount. */
+    @Test
+    fun aWrappedRefusalStillYieldsItsAmount() {
+        val raw = "Deposit failed: " +
+            AmountRefusalText.dustChange("DAO deposit", 4_999_000_000L, "below the 61 CKB minimum.")
+        assertEquals(4_999_000_000L, classifySendError(raw).amountShannons)
+    }
+
+    @Test
+    fun aDustOrSweepTextWithoutAReadableAmountHasNone() {
+        assertNull(classifySendError("Dust change refused: 3 CKB").amountShannons)
+        assertNull(classifySendError("Dust change refused: this send would leave 3,5 CKB").amountShannons)
+        assertNull(classifySendError("Dust change refused: this send would leave 60.").amountShannons)
+        assertNull(classifySendError("Sweep refused: the funds found (").amountShannons)
+    }
+
+    @Test
+    fun onlyDustAndSweepCarryAnAmount() {
+        val raw = "Insufficient balance: have 6100000000, need at least 6200001000"
+        assertNull(classifySendError(raw).amountShannons)
+    }
+
+    /** Both builder wordings of an insufficient balance yield the have and need figures. */
+    @Test
+    fun anInsufficientBalanceNamesWhatTheWalletHasAndWhatTheSendNeeds() {
+        val send = classifySendError("Insufficient balance: have 6100000000, need at least 6200001000")
+        assertEquals(SendErrorKey.INSUFFICIENT_BALANCE, send.key)
+        assertEquals(6_100_000_000L, send.haveShannons)
+        assertEquals(6_200_001_000L, send.needShannons)
+        assertTrue(send.namesAnAmount)
+
+        val deposit = classifySendError("Insufficient balance. Need 45000100000, have 40000000000")
+        assertEquals(40_000_000_000L, deposit.haveShannons)
+        assertEquals(45_000_100_000L, deposit.needShannons)
+
+        val withdraw = classifySendError(AmountRefusalText.withdrawFee(feeShannons = 1_000L, haveShannons = 0L))
+        assertEquals("Insufficient balance to cover withdraw fee. Need 1000 shannons, have 0", withdraw.rawDetail)
+        // Its figures are the fee, so it is a fee shortfall, not an insufficient balance.
+        assertEquals(SendErrorKey.FEE_SHORTFALL, withdraw.key)
+        assertEquals(0L, withdraw.haveShannons)
+        assertEquals(1_000L, withdraw.needShannons)
+        assertNull(withdraw.shownDetail)
+    }
+
+    /** Without both integer figures the classification names neither, and the copy names no amount. */
+    @Test
+    fun anInsufficientBalanceWithoutBothFiguresNamesNoAmount() {
+        for (raw in listOf(
+            "Insufficient balance including transaction fee",
+            "Insufficient balance: have X, need Y",
+            "Insufficient balance: have 100",
+            "Insufficient balance: have 1.5, need 2",
+            "Insufficient balance: have 99999999999999999999, need 2",
+            "Insufficient balance for the requested amount",
+        )) {
+            val classified = classifySendError(raw)
+            assertEquals(SendErrorKey.INSUFFICIENT_BALANCE, classified.key, raw)
+            assertNull(classified.haveShannons, raw)
+            assertNull(classified.needShannons, raw)
+            assertFalse(classified.namesAnAmount, raw)
+        }
+    }
+
+    /**
+     * A DAO deposit whose fee outgrew the reservation reports a negative change. The reader
+     * does not take a signed amount, so the platforms fall back to the copy without one.
+     */
+    @Test
+    fun aNegativeDustChangeNamesNoAmount() {
+        val raw = AmountRefusalText.dustChange("DAO deposit", -50_000L, "below the 61 CKB minimum.")
+        assertTrue(raw.contains("leave -0.0005 CKB"), raw)
+        val classified = classifySendError(raw)
+        assertEquals(SendErrorKey.DUST_CHANGE, classified.key)
+        assertNull(classified.amountShannons)
+        assertFalse(classified.namesAnAmount)
+        assertNull(classified.shownDetail)
+    }
+
+    /**
+     * The raw line a screen may print never carries a machine amount: for
+     * the refusals that name one, the localized message replaces it.
+     */
+    @Test
+    fun theShownDetailDropsTheTextsThatCarryMachineAmounts() {
+        val dust = AmountRefusalText.dustChange("send", 6_012_300_000L, "below the 61 CKB minimum.")
+        assertNull(classifySendError(dust).shownDetail)
+        assertNull(classifySendError(AmountRefusalText.sweep(6_050_000_000L, 61)).shownDetail)
+        assertNull(classifySendError("Insufficient balance: have 6100000000, need at least 6200001000").shownDetail)
+        assertNull(
+            classifySendError("Output capacity 6000000000 shannons is below the minimum 6100000000 shannons (61 CKB)")
+                .shownDetail,
+        )
+        val other = "Broadcast rejected: PoolRejectedRBF"
+        assertEquals(other, classifySendError(other).shownDetail)
+        assertEquals("kaboom", classifySendError("kaboom").shownDetail)
+    }
+
+    /** "minimum" alone is not enough: the branch needs the number 61 as well. */
+    @Test
+    fun minimumWithoutTheCellSizeIsNotTheMinimumCellBranch() {
+        assertEquals(SendErrorKey.OTHER, classifySendError("below minimum fee rate").key)
     }
 
     // ---- sweep warning ----
@@ -200,18 +312,25 @@ class SendCopyTest {
         assertNull(sweepWarning(balanceShannons = 0L, amountShannons = 61 * ckb, feeShannons = 0L))
     }
 
-    @Test fun aReadTimeoutAndALostPageMapToUserCopyNotRawText() {
-        val timeout = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException().message!!)
-        assertTrue(timeout.contains("still syncing"), timeout)
-        assertTrue(!timeout.contains("Transaction failed"), timeout)
+    @Test fun aReadTimeoutAndALostPageClassifyAsSyncingAndFetchFailureNotRawText() {
+        val timeout = classifySendError(com.rjnr.pocketnode.data.gateway.SpendableReadTimeoutException().message!!)
+        assertEquals(SendErrorKey.NOT_SYNCED, timeout.key)
         for (what in listOf("cells", "transaction history", "cells (more than 5000)")) {
-            val lost = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.PartialLedgerReadException(what).message!!)
-            assertTrue(lost.contains("Could not fetch your available funds"), lost)
+            val lost = classifySendError(com.rjnr.pocketnode.data.gateway.PartialLedgerReadException(what).message!!)
+            assertEquals(SendErrorKey.FETCH_CELLS_FAILED, lost.key, what)
         }
     }
 
-    @Test fun aWalletTooLargeForMaxShowsTheEnterAnAmountCopy() {
-        val msg = mapSendErrorMessage(com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException().message!!)
-        assertTrue(msg.contains("Enter an amount instead"), msg)
+    @Test fun aWalletTooLargeForMaxShowsNoRawDetailBecauseTheRawTextIsAUserSentence() {
+        val raw = com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException().message!!
+        // A screen in another language shows its own translation; the English raw text under it
+        // would be the same advice twice.
+        assertNull(classifySendError(raw).shownDetail)
+        assertEquals(raw, classifySendError(raw).rawDetail)
+    }
+
+    @Test fun aWalletTooLargeForMaxClassifiesAsTheEnterAnAmountCause() {
+        val raw = com.rjnr.pocketnode.data.gateway.WalletTooLargeForMaxException().message!!
+        assertEquals(SendErrorKey.WALLET_TOO_LARGE_FOR_MAX, classifySendError(raw).key)
     }
 }

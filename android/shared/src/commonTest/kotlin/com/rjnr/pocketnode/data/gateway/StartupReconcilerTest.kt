@@ -5,7 +5,9 @@ import com.rjnr.pocketnode.data.gateway.models.TransactionStatusResponse
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -193,6 +195,103 @@ class StartupReconcilerTest {
         advanceUntilIdle()
         assertEquals(1, calls)
         assertEquals(emptyList(), transactions.statusWrites)
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.virtual() =
+        StartupReconciler(broadcasts, transactions, NoopLogger) { testScheduler.currentTime }
+
+    @Test
+    fun `readyGateRunsFirstPassWithoutFixedDelay`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        virtual().reconcile(WALLET, NETWORK, this, { WALLET to NETWORK }, readyGate = { true }, statusSource = committed())
+        runCurrent()
+        assertEquals(0L, testScheduler.currentTime)
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    @Test
+    fun `readyGateFalseFallsBackToFifteenSeconds`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        virtual().reconcile(WALLET, NETWORK, this, { WALLET to NETWORK }, readyGate = { false }, statusSource = committed())
+        runCurrent()
+        advanceTimeBy(14_999)
+        runCurrent()
+        assertTrue(transactions.statusWrites.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    @Test
+    fun `a gate that says false after sixty seconds does not add another fifteen`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        virtual().reconcile(WALLET, NETWORK, this, { WALLET to NETWORK },
+            readyGate = { kotlinx.coroutines.delay(60_000); false }, statusSource = committed())
+        runCurrent()
+        advanceTimeBy(59_999)
+        runCurrent()
+        assertTrue(transactions.statusWrites.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(60_000L, testScheduler.currentTime)
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    @Test
+    fun `a gate that never answers times out at ninety seconds and the pass runs then`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        virtual().reconcile(WALLET, NETWORK, this, { WALLET to NETWORK },
+            readyGate = { kotlinx.coroutines.awaitCancellation() }, statusSource = committed())
+        runCurrent()
+        advanceTimeBy(89_999)
+        runCurrent()
+        assertTrue(transactions.statusWrites.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    @Test
+    fun `a gate that cancels itself with an inner timeout counts as false`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        virtual().reconcile(WALLET, NETWORK, this, { WALLET to NETWORK },
+            readyGate = { kotlinx.coroutines.withTimeout(1_000) { kotlinx.coroutines.awaitCancellation() } },
+            statusSource = committed())
+        runCurrent()
+        advanceTimeBy(14_999)
+        runCurrent()
+        assertTrue(transactions.statusWrites.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    @Test
+    fun `reconcileOnceStopsAtDeadline`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        val finished = virtual().reconcileOnce(
+            WALLET, NETWORK, { kotlinx.coroutines.delay(60_000); committed().fetch(it) }, 3_000L,
+        )
+        assertEquals(false, finished)
+        assertEquals(3_000L, testScheduler.currentTime)
+        assertTrue(transactions.statusWrites.isEmpty())
+    }
+
+    @Test
+    fun `reconcileOnce settles a committed orphan and reports finished`() = runTest {
+        transactions.orphanPending[WALLET to NETWORK] = listOf(HASH)
+        val finished = virtual().reconcileOnce(WALLET, NETWORK, committed(), 30_000L)
+        assertEquals(true, finished)
+        assertEquals(listOf(HASH to "CONFIRMED"), transactions.statusWrites)
+    }
+
+    private fun committed() = TransactionStatusSource {
+        Result.success(
+            TransactionStatusResponse(
+                txHash = it, status = "committed", confirmations = 3,
+                blockHash = "0xfb27201670e48f65b93b58c4cac7348c54554ad831ed5c1b386c9bd3c24fa911",
+            )
+        )
     }
 
     private companion object {

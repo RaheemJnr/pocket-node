@@ -27,7 +27,7 @@ final class WalletRestoreTests: XCTestCase {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(service)-\(UUID().uuidString)")
         walletStore = WalletStore(directory: directory)
-        creator = WalletCreator(keyStore: keyStore, walletStore: walletStore, now: { 1_700_000_000_000 })
+        creator = WalletCreator(keyStore: keyStore, walletStore: walletStore, now: { 1_700_000_000_000 }, newWalletID: { TestWallet.id })
     }
 
     override func tearDown() async throws {
@@ -106,21 +106,21 @@ final class WalletRestoreTests: XCTestCase {
         let record = try await restoredMnemonicWallet()
 
         XCTAssertTrue(walletStore.hasWallet, "the metadata came back with the backup")
-        let envelope = await keyStore.envelopePresence
+        let envelope = await keyStore.anyEnvelopePresence
         XCTAssertEqual(envelope, .absent)
-        let needing = await creator.walletNeedingRestore()
+        let needing = await creator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertEqual(needing, record)
     }
 
     func testAWalletWithItsKeysDoesNotNeedRestore() async throws {
         _ = try await creator.importMnemonic(words: WalletCreatorTests.testPhrase, name: "Savings")
 
-        let needing = await creator.walletNeedingRestore()
+        let needing = await creator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(needing)
     }
 
     func testNoWalletAtAllDoesNotNeedRestore() async {
-        let needing = await creator.walletNeedingRestore()
+        let needing = await creator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(needing)
     }
 
@@ -130,11 +130,11 @@ final class WalletRestoreTests: XCTestCase {
         let record = try await creator.importMnemonic(words: WalletCreatorTests.testPhrase, name: "Savings").record
         let unreadable = UnreadableKeyValueStore(service: service)
         let lockedKeyStore = WalletKeyStore(keychain: unreadable, wrapper: wrapper)
-        let lockedCreator = WalletCreator(keyStore: lockedKeyStore, walletStore: walletStore)
+        let lockedCreator = WalletCreator(keyStore: lockedKeyStore, walletStore: walletStore, newWalletID: { TestWallet.id })
 
-        let envelope = await lockedKeyStore.envelopePresence
+        let envelope = await lockedKeyStore.anyEnvelopePresence
         XCTAssertEqual(envelope, .unknown)
-        let needing = await lockedCreator.walletNeedingRestore()
+        let needing = await lockedCreator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(needing)
         XCTAssertNotNil(record)
     }
@@ -156,13 +156,34 @@ final class WalletRestoreTests: XCTestCase {
         XCTAssertTrue(restored.record.mnemonicBackedUp, "the user just typed the phrase in")
         XCTAssertEqual(walletStore.load(), restored.record)
 
-        let envelope = await keyStore.envelopePresence
+        let envelope = await keyStore.anyEnvelopePresence
         XCTAssertEqual(envelope, .present)
-        let needing = await creator.walletNeedingRestore()
+        let needing = await creator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(needing)
-        let bundle = try await keyStore.load(reason: "test")
+        let bundle = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
         XCTAssertEqual(bundle.mnemonic, WalletCreatorTests.testPhrase.joined(separator: " "))
+    }
+
+    /// The restore rewrites the record to set the backup flag; the list's
+    /// own fields come across from the stored record untouched.
+    func testARestoreKeepsTheListFieldsOfTheRecord() async throws {
+        let created = try await restoredMnemonicWallet()
+        let stored = WalletRecord(
+            id: created.id, name: created.name, type: created.type, derivationPath: created.derivationPath,
+            mainnetAddress: created.mainnetAddress, testnetAddress: created.testnetAddress,
+            mnemonicBackedUp: false, createdAt: created.createdAt,
+            colorIndex: 3, lastActiveAt: 1_800_000_000_000
+        )
+        // The parent and account index are not set here: they decide which key
+        // a phrase derives, so a record carrying them is restored from its
+        // parent's phrase at that index (see `SubAccountTests`).
+        try walletStore.mutate { $0.records = [stored] }
+
+        let restored = try await creator.restoreMnemonic(words: WalletCreatorTests.testPhrase, replacing: stored)
+
+        XCTAssertEqual(restored.record, stored.with(mnemonicBackedUp: true))
+        XCTAssertEqual(walletStore.load(), stored.with(mnemonicBackedUp: true))
     }
 
     func testAPhraseForADifferentWalletIsRejectedAndNothingIsWritten() async throws {
@@ -176,7 +197,7 @@ final class WalletRestoreTests: XCTestCase {
         }
 
         XCTAssertEqual(walletStore.load(), record, "the record is untouched")
-        let envelope = await keyStore.envelopePresence
+        let envelope = await keyStore.anyEnvelopePresence
         XCTAssertEqual(envelope, .absent, "no keys were stored for the wrong wallet")
     }
 
@@ -211,7 +232,7 @@ final class WalletRestoreTests: XCTestCase {
 
         XCTAssertEqual(restored.record.id, record.id)
         XCTAssertEqual(restored.record.type, WalletCreator.typeRawKey)
-        let bundle = try await keyStore.load(reason: "test")
+        let bundle = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
         XCTAssertNil(bundle.mnemonic)
     }
@@ -282,12 +303,12 @@ final class WalletRestoreTests: XCTestCase {
 
         XCTAssertEqual(restored.record, record, "the record on disk is the one that stands")
         XCTAssertEqual(walletStore.load(), record)
-        let envelope = await keyStore.envelopePresence
+        let envelope = await keyStore.anyEnvelopePresence
         XCTAssertEqual(envelope, .present, "the keys stay")
         XCTAssertTrue(wrapper.hasKey, "with their wrapping key")
-        let bundle = try await keyStore.load(reason: "test")
+        let bundle = try await keyStore.load(for: TestWallet.id, reason: "test")
         XCTAssertEqual(bundle.privateKeyHex, WalletCreatorTests.testPrivateKeyHex)
-        let needing = await creator.walletNeedingRestore()
+        let needing = await creator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(needing, "the wallet is whole")
     }
 
@@ -354,14 +375,15 @@ final class WalletRestoreTests: XCTestCase {
         let unreadable = UnreadableKeyValueStore(service: service)
         let lockedCreator = WalletCreator(
             keyStore: WalletKeyStore(keychain: unreadable, wrapper: wrapper),
-            walletStore: walletStore
+            walletStore: walletStore,
+            newWalletID: { TestWallet.id }
         )
 
-        let before = await lockedCreator.walletNeedingRestore()
+        let before = await lockedCreator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertNil(before)
 
         unreadable.failReads(nil)
-        let after = await lockedCreator.walletNeedingRestore()
+        let after = await lockedCreator.walletNeedingRestore(id: TestWallet.id.rawValue)
         XCTAssertEqual(after, record)
     }
 

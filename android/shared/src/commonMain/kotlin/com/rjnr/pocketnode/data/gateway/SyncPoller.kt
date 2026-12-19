@@ -20,7 +20,10 @@ data class SyncProgress(
     val syncedToBlock: Long = 0L,
     val tipBlockNumber: Long = 0L,
     val percentage: Double = 0.0,
+    // English, for logs and the Android notification; a platform can word the
+    // estimate itself from [etaSeconds] (null while it is still being worked out).
     val etaDisplay: String = "",
+    val etaSeconds: Long? = null,
     val justReachedTip: Boolean = false,
     val firstCatchingUpAtMs: Long? = null
 )
@@ -50,6 +53,14 @@ interface SyncPollSource {
     /** Tip + per-script sync state for the active wallet. */
     suspend fun getAccountStatus(): Result<AccountStatusResponse>
 }
+
+/**
+ * A [SyncPollSource] failure meaning "this tick's reading no longer applies":
+ * the active wallet changed, or a registration landed, while it was being
+ * read. [SyncPoller] takes no sample and publishes nothing for it, and does
+ * not log it as an error. Android's repository never returns it.
+ */
+class StalePollException : Exception("Poll reading superseded by a wallet switch or a registration")
 
 /**
  * Centralized sync polling extracted from [GatewayRepository] (#460 part 2).
@@ -251,12 +262,17 @@ class SyncPoller(
                             tipBlockNumber = tipBlock,
                             percentage = info.percentage,
                             etaDisplay = info.etaDisplay,
+                            etaSeconds = info.etaSeconds,
                             justReachedTip = justReachedTip,
                             firstCatchingUpAtMs = firstCatchingUpAtMs
                         )
                     }
                     .onFailure { e ->
-                        logger.e(TAG, "Sync polling: failed to get account status", e)
+                        if (e is StalePollException) {
+                            logger.d(TAG, "Sync polling: skipped a superseded reading")
+                        } else {
+                            logger.e(TAG, "Sync polling: failed to get account status", e)
+                        }
                     }
     }
 

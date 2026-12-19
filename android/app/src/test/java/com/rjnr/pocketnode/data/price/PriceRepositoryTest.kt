@@ -103,4 +103,45 @@ class PriceRepositoryTest {
         assertTrue(result.isSuccess)
         assertEquals(0.00499, result.getOrThrow(), 0.00001)
     }
+
+    @Test
+    fun `serves a price cached under the pre-refactor keys when both providers fail`() = runTest {
+        context.getSharedPreferences("price_cache", Context.MODE_PRIVATE).edit()
+            .putFloat("ckb_usd_price", 0.0042f)
+            .putLong("ckb_usd_price_fetched_at", System.currentTimeMillis() - 60_000L)
+            .commit()
+        val (repository, requestCount) = repositoryWith(newWalletPreferences()) {
+            "<html>503</html>" to HttpStatusCode.ServiceUnavailable
+        }
+
+        val result = repository.getCkbUsdPrice()
+
+        assertEquals(2, requestCount())
+        assertEquals(0.0042, result.getOrThrow(), 0.00001)
+    }
+
+    @Test
+    fun `writes a live price to the pre-refactor cache keys`() = runTest {
+        val cachePrefs = context.getSharedPreferences("price_cache", Context.MODE_PRIVATE)
+        cachePrefs.edit().clear().commit()
+        val (repository, _) = repositoryWith(newWalletPreferences()) {
+            """{"nervos-network":{"usd":0.0051}}""" to HttpStatusCode.OK
+        }
+
+        repository.getCkbUsdPrice()
+
+        assertEquals(0.0051f, cachePrefs.getFloat("ckb_usd_price", -1f), 0.00001f)
+        assertTrue(cachePrefs.getLong("ckb_usd_price_fetched_at", 0L) > 0L)
+    }
+
+    @Test
+    fun `fails with the CoinGecko error when both providers fail and nothing is cached`() = runTest {
+        context.getSharedPreferences("price_cache", Context.MODE_PRIVATE).edit().clear().commit()
+        val (repository, _) = repositoryWith(newWalletPreferences()) { "{}" to HttpStatusCode.OK }
+
+        val result = repository.getCkbUsdPrice()
+
+        assertTrue(result.isFailure)
+        assertEquals("CKB price not found in CoinGecko response", result.exceptionOrNull()?.message)
+    }
 }

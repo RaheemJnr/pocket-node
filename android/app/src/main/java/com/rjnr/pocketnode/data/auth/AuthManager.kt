@@ -1,6 +1,7 @@
 package com.rjnr.pocketnode.data.auth
 
 import android.app.KeyguardManager
+import com.rjnr.pocketnode.R
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
@@ -208,7 +209,7 @@ class AuthManager @Inject constructor(
         cipher: Cipher,
         title: String,
         subtitle: String,
-        negativeButtonText: String = "Cancel",
+        negativeButtonText: String? = null,
         promptMode: CipherPromptMode = CipherPromptMode.DEFAULT,
     ): CipherAuthResult = suspendCancellableCoroutine { cont ->
         val allowed = allowedCipherAuthenticators(promptMode)
@@ -260,7 +261,7 @@ class AuthManager @Inject constructor(
         // framework throws IllegalArgumentException. The fallback button is
         // only meaningful for biometric-only prompts.
         if ((allowed and Authenticators.DEVICE_CREDENTIAL) == 0) {
-            builder.setNegativeButtonText(negativeButtonText)
+            builder.setNegativeButtonText(negativeButtonText ?: activity.getString(R.string.common_cancel))
         }
 
         try {

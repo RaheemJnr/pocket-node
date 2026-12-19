@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.update
 
+import com.rjnr.pocketnode.R
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -164,7 +165,7 @@ class UpdateDownloader @Inject constructor(
         // bytes to disk first.
         if (!isAllowedApkUrl(apkUrl)) {
             logger.e(TAG, "Refusing update download from disallowed URL host")
-            _state.value = DownloadState.Failed("Update download blocked: untrusted source.")
+            _state.value = DownloadState.Failed(context.getString(R.string.update_download_blocked_untrusted_source))
             return
         }
 
@@ -203,7 +204,7 @@ class UpdateDownloader @Inject constructor(
                 stat.availableBytes
             }.getOrDefault(Long.MAX_VALUE)
             if (free < sizeCap + 32L * 1024 * 1024) {
-                _state.value = DownloadState.Failed("Not enough free space to download the update.")
+                _state.value = DownloadState.Failed(context.getString(R.string.update_download_not_enough_space))
                 return@launch
             }
 
@@ -261,11 +262,11 @@ class UpdateDownloader @Inject constructor(
             } catch (e: HttpRequestTimeoutException) {
                 logger.w(TAG, "Download timed out", e)
                 if (apkFile.exists()) apkFile.delete()
-                _state.value = DownloadState.Failed("Download timed out. Tap retry.")
+                _state.value = DownloadState.Failed(context.getString(R.string.update_download_timed_out))
             } catch (e: Exception) {
                 logger.w(TAG, "Download failed", e)
                 if (apkFile.exists()) apkFile.delete()
-                _state.value = DownloadState.Failed(e.message ?: "Download failed")
+                _state.value = DownloadState.Failed(e.message ?: context.getString(R.string.update_download_failed))
             }
         }
         downloadJob = newJob
@@ -293,8 +294,7 @@ class UpdateDownloader @Inject constructor(
         if (verification != SignatureCheck.Ok) {
             logger.e(TAG, "APK signature verification failed: $verification")
             _state.value = DownloadState.Failed(
-                "Update file failed signature check. Re-download from pocket-node.com or " +
-                    "github.com/RaheemJnr/pocket-node/releases. (${verification.code})"
+                context.getString(R.string.update_download_signature_check_failed, verification.code)
             )
             return
         }
@@ -379,7 +379,7 @@ class UpdateDownloader @Inject constructor(
         val apkFile = apkFile()
         if (!apkFile.exists()) {
             logger.e(TAG, "APK file not found at ${apkFile.absolutePath}")
-            _state.value = DownloadState.Failed("APK file not found after download")
+            _state.value = DownloadState.Failed(context.getString(R.string.update_download_apk_not_found))
             return
         }
 

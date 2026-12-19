@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 @testable import PocketNode
 
@@ -16,6 +16,7 @@ final class FakeSyncStatusProvider: SyncStatusProviding {
     var lastError: String?
     var recovery: RecoveryPresentation?
     var balance: BalanceStatus
+    var activeWalletId: String?
 
     /// How many times ``refreshBalance()`` was called.
     private(set) var balanceRefreshCount = 0
@@ -41,7 +42,12 @@ final class FakeSyncStatusProvider: SyncStatusProviding {
         self.balance = balance
     }
 
+    /// Runs inside ``choose(mode:customBlockHeight:)``, before it answers:
+    /// lets a test look at its caller while the choice is in flight.
+    var duringChoose: (() -> Void)?
+
     func choose(mode: SyncMode, customBlockHeight: Int64?) async -> Bool {
+        duringChoose?()
         chosen.append((mode, customBlockHeight))
         guard acceptsChoice else { return false }
         self.mode = mode
@@ -55,5 +61,13 @@ final class FakeSyncStatusProvider: SyncStatusProviding {
 
     func refreshBalance() {
         balanceRefreshCount += 1
+    }
+
+    /// How many times a refresh was awaited, which is what a pull does.
+    private(set) var awaitedRefreshCount = 0
+
+    func refreshBalanceAndWait() async {
+        awaitedRefreshCount += 1
+        refreshBalance()
     }
 }

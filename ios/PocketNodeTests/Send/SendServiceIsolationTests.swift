@@ -1,5 +1,5 @@
 import XCTest
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 @testable import PocketNode
 
 /// The regression test for a crash that took the whole process down.
@@ -117,7 +117,11 @@ final class SendServiceIsolationTests: XCTestCase {
         preferences.setSelectedNetwork(network: .mainnet)
         XCTAssertFalse(offMainActor("network changed") { check().boolValue })
         preferences.setSelectedNetwork(network: .testnet)
-        try save("other-wallet")
+        // On the multi-wallet list a different wallet becomes active.
+        try store.beginAdd(WalletRecord(id: "other-wallet", name: "Other", type: "raw_key",
+            mainnetAddress: SendFixtures.mainnetAddress, testnetAddress: SendFixtures.testnetAddress, createdAt: 0))
+        try store.commitAdd(id: "other-wallet")
+        try store.setActive("other-wallet", now: 1)
         XCTAssertFalse(offMainActor("wallet replaced") { check().boolValue })
         try FileManager.default.removeItem(at: store.fileURL)
         XCTAssertFalse(offMainActor("wallet removed") { check().boolValue })

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.status
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -76,7 +77,7 @@ fun NodeStatusScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Status", "Logs")
+    val tabs = listOf(stringResource(R.string.node_status_status), stringResource(R.string.node_status_logs))
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -110,6 +111,7 @@ fun NodeStatusScreen(
                     uiState,
                     onCallRpc = { viewModel.callRpc(it) },
                     onClearErrors = { viewModel.clearErrorJournal() },
+                    errorDump = { viewModel.errorDump() },
                 )
                 1 -> LogsTab(
                     logs = uiState.logs,
@@ -125,6 +127,7 @@ fun StatusTab(
     uiState: NodeStatusUiState,
     onCallRpc: (String) -> Unit,
     onClearErrors: () -> Unit = {},
+    errorDump: () -> String = { "" },
 ) {
     var rpcMethod by remember { mutableStateOf("get_peers") }
     val clipboard = androidx.compose.ui.platform.LocalClipboard.current
@@ -144,7 +147,7 @@ fun StatusTab(
         if (uiState.appErrors.isNotEmpty()) {
             item {
                 StatusCard(
-                    title = "App errors",
+                    title = stringResource(R.string.node_status_app_errors),
                     icon = Icons.Rounded.AccountTree,
                     trailing = "${uiState.appErrors.size}"
                 ) {
@@ -154,6 +157,7 @@ fun StatusTab(
                         }
                         uiState.appErrors.take(5).forEach { e ->
                             Text(
+                                // i18n-allow: raw diagnostic log line: timestamp, tag and message are data
                                 text = "${rowFmt.format(java.util.Date(e.atMs))} [${e.tag}] ${e.message}",
                                 fontSize = 12.sp,
                                 fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
@@ -164,19 +168,17 @@ fun StatusTab(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             androidx.compose.material3.TextButton(onClick = {
-                                val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-                                val text = uiState.appErrors.joinToString("\n") { e ->
-                                    "[${fmt.format(java.util.Date(e.atMs))}] ${e.tag}: ${e.message}"
-                                }
+                                // Shared export format (newest first, local time), the same text iOS copies.
+                                val text = errorDump()
                                 copyScope.launch {
                                     clipboard.setClipEntry(
                                         androidx.compose.ui.platform.ClipEntry(
-                                            android.content.ClipData.newPlainText("App errors", text)
+                                            android.content.ClipData.newPlainText("pocket-node-errors", text)
                                         )
                                     )
                                 }
-                            }) { Text("Copy all") }
-                            androidx.compose.material3.TextButton(onClick = onClearErrors) { Text("Clear") }
+                            }) { Text(stringResource(R.string.node_status_copy_all)) }
+                            androidx.compose.material3.TextButton(onClick = onClearErrors) { Text(stringResource(R.string.node_status_clear)) }
                         }
                     }
                 }
@@ -185,28 +187,28 @@ fun StatusTab(
 
         // Tip Header card
         item {
-            StatusCard(title = "Tip Header", icon = Icons.Rounded.AccountTree) {
+            StatusCard(title = stringResource(R.string.node_status_tip_header), icon = Icons.Rounded.AccountTree) {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     Row(modifier = Modifier.fillMaxWidth()) {
                         InfoItem(
-                            "Block Number",
+                            stringResource(R.string.home_block_number),
                             tipHeader?.number ?: "--",
                             Modifier.weight(1f)
                         )
                         InfoItem(
-                            "Epoch",
+                            stringResource(R.string.node_status_epoch),
                             tipHeader?.epoch ?: "--",
                             Modifier.weight(1f)
                         )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     LongInfoItem(
-                        "Parent Hash",
+                        stringResource(R.string.node_status_parent_hash),
                         tipHeader?.parentHash ?: "--"
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     LongInfoItem(
-                        "Transactions Root",
+                        stringResource(R.string.node_status_transactions_root),
                         tipHeader?.transactionsRoot ?: "--"
                     )
 
@@ -226,7 +228,7 @@ fun StatusTab(
                                 shape = RoundedCornerShape(100.dp)
                             ) {
                                 Text(
-                                    "Synced",
+                                    stringResource(R.string.node_status_synced),
                                     modifier = Modifier.padding(
                                         horizontal = 10.dp,
                                         vertical = 2.dp
@@ -245,13 +247,13 @@ fun StatusTab(
         // Peers card
         item {
             StatusCard(
-                title = "Peers",
+                title = stringResource(R.string.node_status_peers),
                 icon = Icons.Rounded.Group,
-                trailing = "${peers.size} Connected"
+                trailing = pluralStringResource(R.plurals.node_status_peers_connected, peers.size, peers.size)
             ) {
                 if (peers.isEmpty()) {
                     Text(
-                        "No peers connected",
+                        stringResource(R.string.node_status_no_peers_connected),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 13.sp
                     )
@@ -271,8 +273,8 @@ fun StatusTab(
 
         // Database size card
         item {
-            StatusCard(title = "Storage", icon = Icons.Rounded.Storage) {
-                InfoItem("Database Size", formatBytes(uiState.dbSizeBytes))
+            StatusCard(title = stringResource(R.string.node_status_storage), icon = Icons.Rounded.Storage) {
+                InfoItem(stringResource(R.string.node_status_database_size), formatBytes(uiState.dbSizeBytes))
             }
         }
 
@@ -339,7 +341,7 @@ fun LogsTab(logs: List<String>, onClearLogs: () -> Unit) {
         ) {
             if (logs.isEmpty()) {
                 Text(
-                    "No logs yet...",
+                    stringResource(R.string.node_status_no_logs_yet),
                     color = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.5f),
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
@@ -506,7 +508,7 @@ fun PeerItem(id: String, version: String, duration: String) {
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "NODE ID",
+                    stringResource(R.string.node_status_node_id),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold
@@ -519,7 +521,7 @@ fun PeerItem(id: String, version: String, duration: String) {
                 )
             }
             Text(
-                "ACTIVE",
+                stringResource(R.string.node_status_active),
                 color = MaterialTheme.colorScheme.tertiary,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -534,7 +536,7 @@ fun PeerItem(id: String, version: String, duration: String) {
         Row(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "Version",
+                    stringResource(R.string.settings_version),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp
                 )
@@ -547,7 +549,7 @@ fun PeerItem(id: String, version: String, duration: String) {
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "Duration",
+                    stringResource(R.string.node_status_duration),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     fontSize = 11.sp
                 )
@@ -586,18 +588,20 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
 }
 
+@Composable
 private fun formatTimestampAgo(hexTimestamp: String): String {
-    val ms = hexTimestamp.removePrefix("0x").toLongOrNull(16) ?: return "Unknown"
+    val ms = hexTimestamp.removePrefix("0x").toLongOrNull(16) ?: return stringResource(R.string.node_status_unknown)
     val diffSeconds = (System.currentTimeMillis() - ms) / 1000
     return when {
-        diffSeconds < 0 -> "Just now"
-        diffSeconds < 60 -> "Updated ${diffSeconds}s ago"
-        diffSeconds < 3600 -> "Updated ${diffSeconds / 60}m ago"
-        diffSeconds < 86400 -> "Updated ${diffSeconds / 3600}h ago"
-        else -> "Updated ${diffSeconds / 86400}d ago"
+        diffSeconds < 0 -> stringResource(R.string.node_status_just_now)
+        diffSeconds < 60 -> stringResource(R.string.node_status_updated_s_ago, diffSeconds)
+        diffSeconds < 3600 -> stringResource(R.string.node_status_updated_m_ago, diffSeconds / 60)
+        diffSeconds < 86400 -> stringResource(R.string.node_status_updated_h_ago, diffSeconds / 3600)
+        else -> stringResource(R.string.node_status_updated_d_ago, diffSeconds / 86400)
     }
 }
 
+@Composable
 private fun formatDuration(hexMs: String): String {
     val ms = hexMs.removePrefix("0x").toLongOrNull(16) ?: return hexMs
     val seconds = ms / 1000
@@ -605,10 +609,10 @@ private fun formatDuration(hexMs: String): String {
     val hours = minutes / 60
     val days = hours / 24
     return when {
-        days > 0 -> "${days}d ${hours % 24}h"
-        hours > 0 -> "${hours}h ${minutes % 60}m"
-        minutes > 0 -> "${minutes}m ${seconds % 60}s"
-        else -> "${seconds}s"
+        days > 0 -> stringResource(R.string.duration_days_hours, days, hours % 24)
+        hours > 0 -> stringResource(R.string.duration_hours_minutes, hours, minutes % 60)
+        minutes > 0 -> stringResource(R.string.duration_minutes_seconds, minutes, seconds % 60)
+        else -> stringResource(R.string.duration_seconds, seconds)
     }
 }
 
@@ -655,7 +659,9 @@ fun StatusTabPreview() {
             nonce = "0x00"
         ),
         peers = listOf(
+            // i18n-allow: preview fixture peer id
             JniRemoteNode("0.203.0", "QmNszGNQjYA6iP472bNnNE...", "0x36EE80"),
+            // i18n-allow: preview fixture peer id
             JniRemoteNode("0.200.0", "QmZQK7KvwUcdVshRvmzP...", "0x1B7740")
         ),
         rpcResult = "",

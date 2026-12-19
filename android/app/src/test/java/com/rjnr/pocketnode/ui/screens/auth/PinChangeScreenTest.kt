@@ -74,10 +74,10 @@ class PinChangeScreenTest {
                 PinEntryScreen(PinMode.VERIFY, viewModel = verify, onPinComplete = { policy.onUnlocked(gate.session) })
             })
         }
-        rule.onNodeWithText("App lock").performClick()
+        rule.onNodeWithText("wallet_protection_settings_app_lock").performClick()
         rule.onNodeWithText("security_settings_change_pin").performClick()
         assertEquals("Existing PIN changes must never invoke setup", 0, setupCalls)
-        rule.onNodeWithText("Enter current PIN").assertExists()
+        rule.onNodeWithText("pin_change_enter_current_pin").assertExists()
         fun changePin(pin: String) {
             pin.forEach { rule.onNodeWithTag("pin-change-key-$it").performScrollTo().performClick() }
             rule.waitUntil(5_000) { shadowOf(Looper.getMainLooper()).idle(); !change.uiState.value.busy }
@@ -85,7 +85,7 @@ class PinChangeScreenTest {
         changePin("123456"); changePin("654321"); changePin("654321")
         assertTrue(change.uiState.value.needsUnlock)
         assertFalse(auth.hasSessionPin())
-        rule.onNodeWithText("Lock and unlock").performClick()
+        rule.onNodeWithText("pin_change_lock_and_unlock").performClick()
         assertTrue(gate.locked); assertFalse(process.unlocked)
         "123456".forEach { rule.onNodeWithTag("pin-keypad-$it").performClick() }
         rule.waitUntil(5_000) { shadowOf(Looper.getMainLooper()).idle(); !verify.uiState.value.isVerifying }

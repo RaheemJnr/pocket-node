@@ -201,7 +201,7 @@ class ReauthOverlayTest {
     }
 
     private fun assertLockedOnBiometricLevel() {
-        rule.onNodeWithText("Wallet is locked").assertExists()
+        rule.onNodeWithText("auth_wallet_is_locked").assertExists()
         rule.onNodeWithText("SECRET").assertDoesNotExist()
         assertTrue(gate.locked)
     }
@@ -257,7 +257,7 @@ class ReauthOverlayTest {
         setHost()
         lock()
         usePin()
-        rule.onNodeWithText("Wallet is locked").assertDoesNotExist()
+        rule.onNodeWithText("auth_wallet_is_locked").assertDoesNotExist()
 
         lock()
 
@@ -292,8 +292,8 @@ class ReauthOverlayTest {
         lock()
 
         usePin()
-        rule.onNodeWithText("Wallet is locked").assertDoesNotExist()
-        rule.onNodeWithText("Enter PIN").assertExists()
+        rule.onNodeWithText("auth_wallet_is_locked").assertDoesNotExist()
+        rule.onNodeWithText("pin_enter_pin").assertExists()
 
         enterPin()
         idleUntil { !gate.locked }
@@ -327,23 +327,23 @@ class ReauthOverlayTest {
         lock()
         usePin()
 
-        rule.onNodeWithText("Forgot PIN?").performClick()
+        rule.onNodeWithText("pin_entry_forgot_pin").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("forgot_pin_title").assertExists()
         rule.onNodeWithText("SECRET").assertDoesNotExist()
 
         // System back from Forgot PIN: PIN level, still locked.
         pressBack()
-        rule.onNodeWithText("Enter PIN").assertExists()
+        rule.onNodeWithText("pin_enter_pin").assertExists()
         rule.onNodeWithText("SECRET").assertDoesNotExist()
         assertTrue(gate.locked)
 
         // Forgot PIN's own back arrow does the same.
-        rule.onNodeWithText("Forgot PIN?").performClick()
+        rule.onNodeWithText("pin_entry_forgot_pin").performClick()
         rule.waitForIdle()
         rule.onNodeWithContentDescription("forgot_pin_back_cd").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("Enter PIN").assertExists()
+        rule.onNodeWithText("pin_enter_pin").assertExists()
         assertTrue(gate.locked)
 
         // Back from PIN reaches the biometric level; back again leaves the
@@ -364,8 +364,8 @@ class ReauthOverlayTest {
         lock()
         usePin()
 
-        rule.onNodeWithText("Wallet locked").assertExists()
-        rule.onNodeWithText("Reset & restore").performClick()
+        rule.onNodeWithText("pin_entry_wallet_locked").assertExists()
+        rule.onNodeWithText("pin_entry_reset_restore").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("forgot_pin_title").assertExists()
 

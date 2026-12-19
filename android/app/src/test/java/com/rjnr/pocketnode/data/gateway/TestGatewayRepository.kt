@@ -58,6 +58,7 @@ internal fun testGatewayRepository(
     nodeLifecycle = nodeLifecycle,
     syncEngine = syncEngine,
     startupReconciler = mockk(relaxed = true),
+    eventPassRunner = mockk(relaxed = true),
     logger = NoopLogger,
     recoveryLifetime = recoveryLifetime,
     upgradeRescan = upgradeRescan,

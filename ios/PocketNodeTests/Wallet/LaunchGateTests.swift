@@ -75,7 +75,7 @@ final class LaunchGateTests: XCTestCase {
     }
 
     private func importWallet() async throws {
-        let creator = WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore)
+        let creator = WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id })
         try await creator.importPrivateKey(hex: WalletCreatorTests.testPrivateKeyHex, name: "Key")
     }
 
@@ -117,7 +117,7 @@ final class LaunchGateTests: XCTestCase {
         let gate = makeGate(pinStore: refusing)
         XCTAssertEqual(gate.auth.state, .locked, "the launch cleanup failed")
         let model = OnboardingViewModel(
-            creator: WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore),
+            creator: WalletCreator(keyStore: WalletKeyStore(keychain: keyKeychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id }),
             prepareNewWallet: { await gate.prepareNewWallet() }
         )
         model.beginImport()
@@ -127,7 +127,7 @@ final class LaunchGateTests: XCTestCase {
         XCTAssertEqual(model.step, .importWallet)
         XCTAssertEqual(model.errorMessage, OnboardingViewModel.staleAppDataMessage)
         XCTAssertFalse(walletStore.hasWallet, "no wallet was created")
-        XCTAssertFalse(try keyKeychain.contains(account: WalletKeyAccount.envelope))
+        XCTAssertFalse(try keyKeychain.contains(account: WalletKeyAccount.envelope(for: TestWallet.id)))
 
         // The cleanup can succeed on a later try, and then the flow goes on.
         refusing.failDeletes(false)
@@ -444,7 +444,7 @@ final class LaunchGateTests: XCTestCase {
         XCTAssertTrue(before)
 
         try wrapper.deleteKey()
-        let health = await WalletKeyStore(keychain: keyKeychain, wrapper: wrapper).keyHealth
+        let health = await WalletKeyStore(keychain: keyKeychain, wrapper: wrapper).keyHealth(for: TestWallet.id)
         let after = await gate.maySync(pendingRestore: false)
 
         XCTAssertEqual(health, .invalidated)
@@ -612,7 +612,7 @@ final class LaunchGateTests: XCTestCase {
 
         XCTAssertTrue(walletStore.hasWallet)
         let destination = await gate.launchDestination
-        XCTAssertEqual(destination, .onboarding(.backup), "keys are there: resume, do not start over")
+        XCTAssertEqual(destination, .wallet, "keys are there: never start over, never a backup step with no wallet to read; the stand-in hands over to the rebuild")
     }
 
     func testAnUndecodableRecordWithAnUnreadableKeychainIsLeftInPlace() throws {
@@ -621,6 +621,66 @@ final class LaunchGateTests: XCTestCase {
         _ = makeGate(keyStore: UnreadableKeyValueStore(service: keyService))
 
         XCTAssertTrue(walletStore.hasWallet, "nothing is known about the keys, so nothing is moved")
+    }
+
+    /// A list whose active id names no wallet in it: read, but not a list
+    /// this build can use.
+    private func writeListWithAMissingActiveWallet() throws {
+        let record = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(
+                WalletRecord(id: TestWallet.id.rawValue, name: "A", type: "raw_key", mainnetAddress: "ckb1", testnetAddress: "ckt1", createdAt: 0)
+            )
+        ) as? [String: Any]
+        var doc = try XCTUnwrap(record)
+        doc["format"] = 2
+        doc["activeWalletId"] = "nobody"
+        doc["wallets"] = [try XCTUnwrap(record)]
+        try JSONSerialization.data(withJSONObject: doc).write(to: walletFile)
+    }
+
+    func testAnInvalidWalletListWithNoKeysIsSetAsideNotWaitedOn() async throws {
+        try writeListWithAMissingActiveWallet()
+        XCTAssertTrue(walletStore.hasUndecodableRecord, "undecodable, not unreadable")
+
+        let gate = makeGate()
+
+        XCTAssertFalse(walletStore.hasWallet, "set aside like any corrupt record")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("wallet.unreadable.json").path))
+        let destination = await gate.launchDestination
+        XCTAssertEqual(destination, .onboarding(.welcome))
+    }
+
+    /// A newer build's list whose record shape this build cannot decode is
+    /// not corrupt: with no keys it is still never moved aside, so the newer
+    /// build finds it intact after an upgrade.
+    func testANewerBuildsListThisBuildCannotReadIsNeverSetAside() async throws {
+        let record: [String: Any] = [
+            "id": "P", "name": "x", "type": "signer", "createdAt": 0, "mnemonicBackedUp": false, "mainnetAddress": "ckb1",
+        ]
+        var doc = record
+        doc["format"] = 3
+        doc["activeWalletId"] = "P"
+        doc["wallets"] = [record, ["id": "Q", "name": "y", "type": "signer", "createdAt": 0, "mnemonicBackedUp": false, "mainnetAddress": "ckb1"]]
+        let data = try JSONSerialization.data(withJSONObject: doc)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: walletFile)
+
+        _ = makeGate()
+
+        XCTAssertTrue(walletStore.hasWallet, "the newer build's wallet.json stays where it is")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("wallet.unreadable.json").path))
+        XCTAssertEqual(try Data(contentsOf: walletFile), data, "and is not rewritten")
+    }
+
+    func testAnInvalidWalletListWithKeysIsLeftInPlace() async throws {
+        try await importWallet()
+        try writeListWithAMissingActiveWallet()
+
+        let gate = makeGate()
+
+        XCTAssertTrue(walletStore.hasWallet)
+        let destination = await gate.launchDestination
+        XCTAssertEqual(destination, .wallet, "the same handling as any undecodable record with its keys")
     }
 
     // MARK: - Copy

@@ -1,5 +1,11 @@
 package com.rjnr.pocketnode.ui.screens.send
 
+import com.rjnr.pocketnode.data.send.classifySendError
+import com.rjnr.pocketnode.data.send.SendErrorKey
+import com.rjnr.pocketnode.ui.util.resolve
+import com.rjnr.pocketnode.ui.util.localizedName
+import com.rjnr.pocketnode.ui.util.UiMessage
+import androidx.compose.ui.res.pluralStringResource
 import com.rjnr.pocketnode.data.send.DestinationPolicy
 import com.rjnr.pocketnode.data.send.DestinationKind
 import android.content.Intent
@@ -87,6 +93,9 @@ import com.composables.icons.lucide.Users
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.format.formatCkbFixed
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.ui.util.addressFor
 import com.rjnr.pocketnode.ui.util.resolveString
 import com.composables.icons.lucide.X
@@ -100,7 +109,6 @@ import com.rjnr.pocketnode.ui.theme.SuccessGreen
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -125,17 +133,11 @@ fun SendScreen(
         }
     }
 
-    // Retry-failed-tx prefill (#115). One-shot — keyed on the inputs so it
-    // runs once per navigation. updateRecipient/updateAmount are the same
-    // ViewModel hooks the rest of the screen uses.
+    // Retry-failed-tx prefill. The ViewModel applies it once per navigation entry,
+    // so an Activity recreation (rotation, locale, theme) does not overwrite the
+    // user's later edits. Shannon-exact, in the device locale's separator.
     LaunchedEffect(prefillRecipient, prefillAmountShannons) {
-        prefillRecipient?.let { viewModel.updateRecipient(it) }
-        prefillAmountShannons?.let { shannons ->
-            val ckb = shannons / 100_000_000.0
-            // Locale.US — sanitizeAmount rejects comma decimals.
-            val text = String.format(Locale.US, "%.8f", ckb).trimEnd('0').trimEnd('.')
-            viewModel.updateAmount(text.ifEmpty { "0" })
-        }
+        viewModel.applyRetryPrefill(prefillRecipient, prefillAmountShannons)
     }
 
     val context = LocalContext.current
@@ -214,7 +216,7 @@ fun SendScreen(
     // Show error dialog with better UX
     if (uiState.error != null && uiState.transactionState != TransactionState.SENDING) {
         ErrorDialog(
-            errorMessage = uiState.error?.resolveString(context) ?: "An unknown error occurred",
+            errorMessage = uiState.error?.resolveString(context) ?: stringResource(R.string.send_an_unknown_error_occurred),
             errorDetail = uiState.errorDetail,
             onDismiss = { viewModel.clearError() },
             onRetry = if (uiState.transactionState == TransactionState.FAILED) {
@@ -298,13 +300,13 @@ fun SendScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SendScreenUI(
+internal fun SendScreenUI(
     onNavigateBack: () -> Unit,
     uiState: SendUiState,
     onNavigateToScanner: () -> Unit,
     acknowledgeBulkReconciliation: (String) -> Unit = {},
     onOpenContactPicker: () -> Unit = {},
-    onSuggestionPicked: (com.rjnr.pocketnode.data.database.entity.ContactEntity) -> Unit = {},
+    onSuggestionPicked: (com.rjnr.pocketnode.data.storage.ContactRow) -> Unit = {},
     updateSendMode: (SendMode) -> Unit,
     updateRecipient: (recipientAddress: String) -> Unit,
     updateBulkRecipients: (String) -> Unit,
@@ -321,7 +323,7 @@ private fun SendScreenUI(
                 ),
                 title = {
                     Text(
-                        "Send CKB",
+                        stringResource(R.string.send_send_ckb),
                     )
                 },
                 navigationIcon = {
@@ -354,13 +356,13 @@ private fun SendScreenUI(
             )
             {
                 Text(
-                    "Available",
+                    stringResource(R.string.send_available),
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     style = MaterialTheme.typography.titleMedium
                 )
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        "${formatCkbBalanceNeverUp(if (uiState.isBalanceLive) uiState.availableBalance else uiState.lastKnownBalance)} CKB",
+                        stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(if (uiState.isBalanceLive) uiState.availableBalance else uiState.lastKnownBalance, LocalAmountLocale.current)),
                         color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.Medium,
                         style = MaterialTheme.typography.labelLarge
@@ -411,7 +413,7 @@ private fun SendScreenUI(
                 if (uiState.sendMode == SendMode.BULK) {
                     stringResource(R.string.send_bulk_recipients_label)
                 } else {
-                    "Recipient Address"
+                    stringResource(R.string.send_recipient_address)
                 },
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
                 fontSize = 14.sp,
@@ -473,7 +475,7 @@ private fun SendScreenUI(
                         decorationBox = { innerTextField ->
                             if (uiState.recipientAddress.isEmpty()) {
                                 Text(
-                                    "Enter CKB Address",
+                                    stringResource(R.string.send_enter_ckb_address),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
                                     fontSize = 16.sp
                                 )
@@ -560,7 +562,7 @@ private fun SendScreenUI(
                         uiState.otherWallets.forEach { wallet ->
                             val address = wallet.addressFor(uiState.networkType)
                             DropdownMenuItem(
-                                text = { Text(wallet.name) },
+                                text = { Text(com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name)) },
                                 // Guard against wallet rows that haven't populated the address
                                 // for the current network yet (WalletEntity defaults to "").
                                 enabled = !uiState.isLoading && address.isNotBlank(),
@@ -596,11 +598,11 @@ private fun SendScreenUI(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 uiState.bulkInvalidEntries.forEach { reason ->
-                    Text(reason, style = MaterialTheme.typography.bodySmall, color = ColorInvalidRed)
+                    Text(reason.resolve(), style = MaterialTheme.typography.bodySmall, color = ColorInvalidRed)
                 }
                 val customCount = uiState.bulkValidRecipients.count { DestinationPolicy.assess(it, uiState.networkType).isCustom }
                 if (customCount > 0) {
-                    Text("$customCount custom recipients. ${DestinationPolicy.CUSTOM_GUIDANCE}",
+                    Text(pluralStringResource(R.plurals.send_custom_recipients, customCount, customCount, stringResource(R.string.send_address_custom_lock)),
                         style = MaterialTheme.typography.bodySmall, color = ColorWarnAmber)
                 }
                 if (uiState.bulkValidRecipients.isNotEmpty() && uiState.amountCkb.isNotBlank()) {
@@ -608,7 +610,7 @@ private fun SendScreenUI(
                     Text(
                         text = stringResource(
                             R.string.send_bulk_total_amount,
-                            String.format(Locale.US, "%,.2f", uiState.bulkTotalAmountShannons / 100_000_000.0)
+                            formatCkbBalance(uiState.bulkTotalAmountShannons, LocalAmountLocale.current)
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -619,28 +621,28 @@ private fun SendScreenUI(
                     var reconcile by remember(interrupted.id) { mutableStateOf(false) }
                     if (reconcile) AlertDialog(
                         onDismissRequest = { reconcile = false },
-                        title = { Text("Allow these recipients again?") },
-                        text = { Text("Confirm only after checking the submitted and uncertain batches on the original network. Clearing this record allows another payment to these recipients and may duplicate a payment already accepted. Navigation alone does not clear it.") },
-                        confirmButton = { TextButton(onClick = { acknowledgeBulkReconciliation(interrupted.id); reconcile = false }) { Text("I checked; allow repayment") } },
-                        dismissButton = { TextButton(onClick = { reconcile = false }) { Text("Keep blocked") } },
+                        title = { Text(stringResource(R.string.send_allow_these_recipients_again)) },
+                        text = { Text(stringResource(R.string.send_confirm_only_after_checking_the)) },
+                        confirmButton = { TextButton(onClick = { acknowledgeBulkReconciliation(interrupted.id); reconcile = false }) { Text(stringResource(R.string.send_i_checked_allow_repayment)) } },
+                        dismissButton = { TextButton(onClick = { reconcile = false }) { Text(stringResource(R.string.send_keep_blocked)) } },
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp)) {
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Interrupted send: ${interrupted.submittedRecipients.size} submitted, ${interrupted.uncertainRecipients.size} uncertain",
+                            Text(stringResource(R.string.send_interrupted_send_submitted_uncertain, interrupted.submittedRecipients.size, interrupted.uncertainRecipients.size),
                                 style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text("These recipients are excluded from retries. Check Activity and transaction status before sending to them again.",
+                            Text(stringResource(R.string.send_these_recipients_are_excluded_from),
                                 style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Hide batch details" else "Review batch details") }
+                            TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) stringResource(R.string.send_hide_batch_details) else stringResource(R.string.send_review_batch_details)) }
                             if (expanded) androidx.compose.foundation.text.selection.SelectionContainer {
                                 Text(buildString {
-                                    append("Wallet: ${interrupted.walletId}\nNetwork: ${interrupted.network.name}\nFrom: ${interrupted.fromAddress}\n")
-                                    append("Submitted transaction hashes:\n${interrupted.submittedTxHashes.joinToString("\n")}\n")
-                                    append("Submitted recipients:\n${interrupted.submittedRecipients.joinToString("\n")}\n")
-                                    append("Uncertain recipients (do not retry yet):\n${interrupted.uncertainRecipients.joinToString("\n")}")
+                                    append(stringResource(R.string.send_wallet_network_from, interrupted.walletId, interrupted.network.localizedName(), interrupted.fromAddress))
+                                    append(stringResource(R.string.send_submitted_transaction_hashes, interrupted.submittedTxHashes.joinToString("\n")))
+                                    append(stringResource(R.string.send_submitted_recipients, interrupted.submittedRecipients.joinToString("\n")))
+                                    append(stringResource(R.string.send_uncertain_recipients, interrupted.uncertainRecipients.joinToString("\n")))
                                 }, style = MaterialTheme.typography.bodySmall)
                             }
-                            if (expanded) TextButton(onClick = { reconcile = true }, enabled = !uiState.isLoading) { Text("Reconcile and allow recipients") }
+                            if (expanded) TextButton(onClick = { reconcile = true }, enabled = !uiState.isLoading) { Text(stringResource(R.string.send_reconcile_and_allow_recipients)) }
                         }
                     }
                 }
@@ -653,21 +655,22 @@ private fun SendScreenUI(
                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = if (uiState.isLoading) {
-                                    stringResource(
-                                        R.string.send_bulk_progress,
+                                    pluralStringResource(
+                                        R.plurals.send_bulk_progress,
+                                        uiState.bulkCompletedRecipients,
                                         uiState.bulkCurrentBatch.coerceAtLeast(1),
                                         uiState.bulkBatchCount.coerceAtLeast(1),
                                         uiState.bulkCompletedRecipients
                                     )
                                 } else {
-                                    uiState.statusMessage
+                                    uiState.statusMessage?.resolve().orEmpty()
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
                             )
                             uiState.bulkFailureMessage?.let {
                                 Text(
-                                    text = it,
+                                    text = it.resolve(),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error
                                 )
@@ -687,7 +690,7 @@ private fun SendScreenUI(
             Spacer(modifier = Modifier.height(32.dp))
             // Amount
             Text(
-                "Amount",
+                stringResource(R.string.send_review_amount),
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium
@@ -717,7 +720,7 @@ private fun SendScreenUI(
                     decorationBox = { innerTextField ->
                         if (uiState.amountCkb.isEmpty()) {
                             Text(
-                                "Enter Amount",
+                                stringResource(R.string.send_enter_amount),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
                             )
                         }
@@ -732,7 +735,7 @@ private fun SendScreenUI(
                     enabled = !uiState.isLoading && uiState.isBalanceLive && uiState.availableBalance > 0L && uiState.sendMode == SendMode.SINGLE,
                 ) {
                     Text(
-                        "MAX",
+                        stringResource(R.string.deposit_bottom_sheet_max),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         color = MaterialTheme.colorScheme.primary,
                         fontSize = 11.sp,
@@ -741,17 +744,26 @@ private fun SendScreenUI(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    "CKB",
+                    stringResource(R.string.deposit_bottom_sheet_ckb),
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
                     fontSize = 14.sp
                 )
             }
             Text(
-                "Min: 61 CKB · Max 8 decimal places",
+                stringResource(R.string.send_min_61_ckb_max_8),
                 modifier = Modifier.padding(top = 8.dp, start = 4.dp),
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
                 fontSize = 12.sp
             )
+            // Why the last amount edit was refused (the field kept the previous text).
+            uiState.amountInputError?.let { message ->
+                Text(
+                    message.resolve(),
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 12.sp
+                )
+            }
             Spacer(modifier = Modifier.height(12.dp))
 
             // Burn Warning
@@ -775,7 +787,7 @@ private fun SendScreenUI(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = uiState.burnWarning,
+                            text = uiState.burnWarning.resolve(),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
@@ -791,15 +803,17 @@ private fun SendScreenUI(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    "Estimated Fee",
+                    stringResource(R.string.send_estimated_fee),
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
                     fontSize = 14.sp
                 )
                 val feeText = if (uiState.estimatedFee > 0) {
-                    val feeCkb = uiState.estimatedFee / 100_000_000.0
-                    "~${String.format(Locale.US, "%.6f", feeCkb)} CKB"
+                    stringResource(
+                        R.string.send_estimated_fee_ckb,
+                        formatCkbFixed(uiState.estimatedFee, 6, LocalAmountLocale.current),
+                    )
                 } else {
-                    "~0 CKB"
+                    stringResource(R.string.send_0_ckb)
                 }
                 Text(
                     feeText,
@@ -832,7 +846,7 @@ private fun SendScreenUI(
                         color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(uiState.statusMessage.ifEmpty { "Sending..." })
+                    Text(uiState.statusMessage?.resolve() ?: stringResource(R.string.send_sending))
                 } else if (!uiState.isBalanceLive) {
                     Text(stringResource(R.string.send_balance_updating))
                 } else {
@@ -866,7 +880,7 @@ fun AddressValidationIndicator(
         DestinationKind.WRONG_NETWORK, DestinationKind.CUSTOM -> Lucide.TriangleAlert to ColorWarnAmber
         DestinationKind.RECOGNIZED -> Lucide.Check to MaterialTheme.colorScheme.primary
     }
-    val message = assessment.message
+    val message = com.rjnr.pocketnode.ui.util.destinationMessage(assessment, currentNetwork).resolve()
     // Validation
     Row(
         modifier = Modifier.padding(top = 8.dp, start = 4.dp),
@@ -915,7 +929,7 @@ fun ErrorDialog(
         },
         title = {
             Text(
-                text = "Transaction Failed",
+                text = stringResource(R.string.send_transaction_failed),
                 fontWeight = FontWeight.SemiBold
             )
         },
@@ -933,17 +947,22 @@ fun ErrorDialog(
                 // Raw failure reason, compact. The full copyable version lives
                 // in Node Status > App errors; this line lets a user relay the
                 // gist without leaving the dialog (Alex, Telegram 2026-07).
-                if (!errorDetail.isNullOrBlank() && errorDetail != errorMessage) {
+                // A refusal that names an amount does so in machine format
+                // ("60.123" reads as sixty thousand in es-ES): the classifier
+                // withholds that line, and the message above carries the
+                // amount in the user's locale instead.
+                val shownDetail = classifySendError(errorDetail).shownDetail
+                if (!shownDetail.isNullOrBlank() && shownDetail != errorMessage) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = errorDetail.take(200),
+                        text = shownDetail.take(200),
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                     )
                     Text(
-                        text = "Full details: Settings › Node Status › App errors",
+                        text = stringResource(R.string.send_full_details_settings_node_status),
                         style = MaterialTheme.typography.labelSmall,
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
@@ -951,7 +970,8 @@ fun ErrorDialog(
                 }
 
                 // Show helpful tips for common errors
-                if (errorMessage.contains("Insufficient", ignoreCase = true)) {
+                val errorKey = classifySendError(errorDetail).key
+                if (errorKey == SendErrorKey.INSUFFICIENT_BALANCE) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
                         colors = CardDefaults.cardColors(
@@ -970,7 +990,7 @@ fun ErrorDialog(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Make sure you have enough CKB to cover the amount plus network fees.",
+                                text = stringResource(R.string.send_make_sure_you_have_enough),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
@@ -978,11 +998,7 @@ fun ErrorDialog(
                     }
                 }
 
-                if (errorMessage.contains(
-                        "Minimum",
-                        ignoreCase = true
-                    ) || errorMessage.contains("61", ignoreCase = true)
-                ) {
+                if (errorKey == SendErrorKey.BELOW_MINIMUM_CELL || errorKey == SendErrorKey.DUST_CHANGE) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Card(
                         colors = CardDefaults.cardColors(
@@ -1001,7 +1017,7 @@ fun ErrorDialog(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "CKB requires a minimum of 61 CKB per transaction output.",
+                                text = stringResource(R.string.send_ckb_requires_a_minimum_of),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
@@ -1029,7 +1045,7 @@ fun ErrorDialog(
 fun TransactionStatusDialog(
     txHash: String,
     transactionState: TransactionState,
-    statusMessage: String,
+    statusMessage: UiMessage?,
     confirmations: Int,
     networkType: NetworkType = NetworkType.MAINNET,
     onRetryStatus: () -> Unit = {},
@@ -1066,7 +1082,7 @@ fun TransactionStatusDialog(
                 }
 
                 isTimedOut -> {
-                    Icon(imageVector = Lucide.Clock, contentDescription = "Not confirmed yet",
+                    Icon(imageVector = Lucide.Clock, contentDescription = stringResource(R.string.send_not_confirmed_yet),
                         modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 isFailed -> {
@@ -1098,13 +1114,13 @@ fun TransactionStatusDialog(
         title = {
             Text(
                 text = when (transactionState) {
-                    TransactionState.CONFIRMED -> "Transaction Confirmed!"
-                    TransactionState.FAILED -> "Transaction Failed"
-                    TransactionState.TIMED_OUT -> "Not Confirmed Yet"
-                    TransactionState.SENDING -> "Sending..."
-                    TransactionState.PENDING -> "Waiting for Confirmation"
-                    TransactionState.PROPOSED -> "Processing..."
-                    else -> "Transaction Submitted"
+                    TransactionState.CONFIRMED -> stringResource(R.string.send_transaction_confirmed)
+                    TransactionState.FAILED -> stringResource(R.string.send_transaction_failed)
+                    TransactionState.TIMED_OUT -> stringResource(R.string.send_not_confirmed_yet_2)
+                    TransactionState.SENDING -> stringResource(R.string.send_sending)
+                    TransactionState.PENDING -> stringResource(R.string.send_waiting_for_confirmation)
+                    TransactionState.PROPOSED -> stringResource(R.string.send_processing)
+                    else -> stringResource(R.string.send_transaction_submitted)
                 },
                 fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center
@@ -1118,7 +1134,7 @@ fun TransactionStatusDialog(
             ) {
                 // Status message
                 Text(
-                    text = statusMessage,
+                    text = statusMessage?.resolve().orEmpty(),
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1147,7 +1163,7 @@ fun TransactionStatusDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Transaction Hash",
+                                text = stringResource(R.string.send_transaction_hash),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1165,7 +1181,7 @@ fun TransactionStatusDialog(
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                             ) {
                                 Text(
-                                    text = "View on Explorer",
+                                    text = stringResource(R.string.send_view_on_explorer),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -1188,7 +1204,7 @@ fun TransactionStatusDialog(
                         shape = RoundedCornerShape(20.dp)
                     ) {
                         Text(
-                            text = "✓ $confirmations confirmation${if (confirmations > 1) "s" else ""}",
+                            text = pluralStringResource(R.plurals.send_confirmations_badge, confirmations, confirmations),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
                             color = SuccessGreen,
@@ -1209,7 +1225,7 @@ fun TransactionStatusDialog(
                     Text(stringResource(R.string.send_done))
                 }
             } else if (isTimedOut) {
-                Button(onClick = onRetryStatus) { Text("Check status again") }
+                Button(onClick = onRetryStatus) { Text(stringResource(R.string.send_check_status_again)) }
             } else if (isFailed) {
                 Button(onClick = onDismiss) {
                     Text(stringResource(R.string.send_close))
@@ -1238,11 +1254,11 @@ fun StatusSteps(
     currentState: TransactionState
 ) {
     val steps = listOf(
-        "Submitted" to (currentState != TransactionState.SENDING),
-        "Pending" to (currentState == TransactionState.PENDING ||
+        stringResource(R.string.tx_detail_submitted) to (currentState != TransactionState.SENDING),
+        stringResource(R.string.tx_status_pending) to (currentState == TransactionState.PENDING ||
                 currentState == TransactionState.PROPOSED ||
                 currentState == TransactionState.CONFIRMED),
-        "Confirmed" to (currentState == TransactionState.CONFIRMED)
+        stringResource(R.string.tx_status_confirmed) to (currentState == TransactionState.CONFIRMED)
     )
 
     Row(
@@ -1270,6 +1286,7 @@ fun StatusSteps(
                     } else {
                         MaterialTheme.colorScheme.outlineVariant
                     },
+                    // i18n-allow: animation label, not shown
                     label = "lineColor"
                 )
 
@@ -1295,6 +1312,7 @@ fun StatusStep(
     isComplete: Boolean,
     isCurrent: Boolean
 ) {
+    // i18n-allow: animation label, not shown
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val alpha by infiniteTransition.animateFloat(
         initialValue = 1f,
@@ -1303,6 +1321,7 @@ fun StatusStep(
             animation = tween(800),
             repeatMode = RepeatMode.Reverse
         ),
+        // i18n-allow: animation label, not shown
         label = "alpha"
     )
 

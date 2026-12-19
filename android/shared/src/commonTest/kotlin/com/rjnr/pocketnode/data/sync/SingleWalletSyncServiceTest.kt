@@ -2,6 +2,7 @@ package com.rjnr.pocketnode.data.sync
 
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
+import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.FakeClock
 import com.rjnr.pocketnode.data.gateway.FakeLightClientApi
 import com.rjnr.pocketnode.data.gateway.LightClientFixtures
@@ -15,10 +16,14 @@ import com.rjnr.pocketnode.data.gateway.models.getCheckpoint
 import com.rjnr.pocketnode.data.gateway.models.toFromBlock
 import com.rjnr.pocketnode.data.storage.EmptySubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
+import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
+import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
 import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
-import com.rjnr.pocketnode.data.storage.InMemoryWalletRegistry
+import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
+import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.wallet.AddressUtils
+import com.rjnr.pocketnode.data.wallet.SubAccountReconciler
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -71,7 +76,7 @@ class SingleWalletSyncServiceTest {
     private val fake = FakeLightClientApi()
     private val preferences = FakeSyncPreferences()
     private val progressStore = FakeSyncProgressStore()
-    private val registry = InMemoryWalletRegistry()
+    private val registry = SyncWalletDirectory()
     private val clock = FakeClock()
 
     private val engine = SyncEngine(fake, preferences, json, NoopLogger, clock)
@@ -96,7 +101,10 @@ class SingleWalletSyncServiceTest {
      * dispatcher so the loop runs on the test scheduler's virtual clock instead
      * of a real background thread.
      */
-    private fun makeService(scopeContext: CoroutineDispatcher = Dispatchers.Default) =
+    private fun makeService(
+        scopeContext: CoroutineDispatcher = Dispatchers.Default,
+        reconciler: SubAccountReconciler? = null,
+    ) =
         SingleWalletSyncService(
             coordinator = coordinator,
             // Its own engine, reading the node on the same dispatcher the loop
@@ -105,11 +113,12 @@ class SingleWalletSyncServiceTest {
             // and the assertions would race the poll.
             engine = SyncEngine(fake, preferences, json, NoopLogger, clock, scopeContext),
             syncProgressStore = progressStore,
-            walletRegistry = registry,
+            directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,
             clock = clock,
             scopeContext = scopeContext,
+            reconciler = reconciler,
         )
 
     @AfterTest
@@ -119,12 +128,11 @@ class SingleWalletSyncServiceTest {
 
     /** Point [target] at the test wallet. Defaults to the shared instance. */
     private fun activate(target: SingleWalletSyncService = service) {
-        target.setWallet(
-            wallet = ActiveWallet(address, scriptArgs),
-            walletId = walletId,
+        target.setWallets(
+            wallets = listOf(WalletRecord(walletId, mainnetAddress = "", testnetAddress = address, lastActiveAt = 0L)),
+            activeWallet = ActiveWallet(address, scriptArgs),
+            activeWalletId = walletId,
             network = network,
-            mainnetAddress = "",
-            testnetAddress = address,
         )
     }
 
@@ -152,7 +160,7 @@ class SingleWalletSyncServiceTest {
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
         activate()
-        return service.registerWallet(mode, customBlockHeight) { true }
+        return service.registerWallet(mode, customBlockHeight, walletId) { true }
     }
 
     @Test
@@ -226,7 +234,7 @@ class SingleWalletSyncServiceTest {
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
         activate()
-        runCatching { service.registerWallet(SyncMode.RECENT, null) { true } }
+        runCatching { service.registerWallet(SyncMode.RECENT, null, walletId) { true } }
 
         // The set landed and the write after it failed: the row holds what the
         // light client really runs from, not the request.
@@ -279,7 +287,7 @@ class SingleWalletSyncServiceTest {
         fake.enqueueFlag("setScripts", false)
         activate()
 
-        assertFalse(service.registerWallet(SyncMode.RECENT, null) { true })
+        assertFalse(service.registerWallet(SyncMode.RECENT, null, walletId) { true })
 
         assertTrue(progressStore.rows.isEmpty(), "no sync_progress row for a refused registration")
         assertNull(preferences.getSyncModeOrNull(walletId = walletId))
@@ -291,7 +299,7 @@ class SingleWalletSyncServiceTest {
     fun `a node that is not ready is not asked to register`() = runTest {
         activate()
 
-        assertFalse(service.registerWallet(SyncMode.RECENT, null) { false })
+        assertFalse(service.registerWallet(SyncMode.RECENT, null, walletId) { false })
 
         assertTrue(fake.callsTo("setScripts").isEmpty())
         assertTrue(progressStore.rows.isEmpty())
@@ -299,7 +307,7 @@ class SingleWalletSyncServiceTest {
 
     @Test
     fun `with no wallet there is nothing to register`() = runTest {
-        assertFalse(service.registerWallet(SyncMode.RECENT, null) { true })
+        assertFalse(service.registerWallet(SyncMode.RECENT, null, walletId) { true })
 
         assertTrue(fake.callsTo("setScripts").isEmpty())
     }
@@ -325,6 +333,8 @@ class SingleWalletSyncServiceTest {
             localSavedBlockNumber = 5_000L,
             updatedAt = clock.now,
         )
+        // Only a wallet with a stored mode re-registers, as on a real launch.
+        preferences.setSyncMode(SyncMode.RECENT, walletId = walletId)
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
         activate()
@@ -366,7 +376,7 @@ class SingleWalletSyncServiceTest {
         assertEquals(tip - 200_000L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
         fake.calls.clear()
-        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null) { true })
+        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
 
         val row = progressStore.rows[walletId to network.name]
         assertEquals(0L, row?.lightStartBlockNumber, "the new mode's start block")
@@ -385,6 +395,10 @@ class SingleWalletSyncServiceTest {
         // RECENT on mainnet with no tip yet: `toFromBlock` answers
         // checkpoint - 200k, which is not zero, so drive the clamp with CUSTOM
         // and no height, the one combination that really resolves to 0.
+        // The registration waits a bounded time for a tip that never comes;
+        // a clock that moves on every read lets that wait run out.
+        var ticking = clock.now
+        val tickingClock = Clock { ticking.also { ticking += 100L } }
         val mainnetService = SingleWalletSyncService(
             coordinator = SyncCoordinator(
                 walletRegistry = registry,
@@ -395,26 +409,25 @@ class SingleWalletSyncServiceTest {
                 syncPreferences = preferences,
                 json = json,
                 logger = NoopLogger,
-                clock = clock,
+                clock = tickingClock,
             ),
             engine = engine,
             syncProgressStore = progressStore,
-            walletRegistry = registry,
+            directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,
             clock = clock,
         )
-        mainnetService.setWallet(
-            wallet = ActiveWallet(address, scriptArgs),
-            walletId = walletId,
+        mainnetService.setWallets(
+            wallets = listOf(WalletRecord(walletId, mainnetAddress = address, testnetAddress = "", lastActiveAt = 0L)),
+            activeWallet = ActiveWallet(address, scriptArgs),
+            activeWalletId = walletId,
             network = NetworkType.MAINNET,
-            mainnetAddress = address,
-            testnetAddress = "",
         )
         fake.enqueueFlag("setScripts", true)
         // No tip header scripted: the node is up but has not heard from peers.
 
-        assertTrue(mainnetService.registerWallet(SyncMode.CUSTOM, null) { true })
+        assertTrue(mainnetService.registerWallet(SyncMode.CUSTOM, null, walletId) { true })
 
         val checkpoint = getCheckpoint(NetworkType.MAINNET)
         assertEquals(18_300_000L, checkpoint, "the mainnet checkpoint this test is pinned to")
@@ -468,6 +481,8 @@ class SingleWalletSyncServiceTest {
         fake.enqueue("getScripts", scriptsAt(900L))
         val polling = makeService(StandardTestDispatcher(testScheduler))
         activate(polling)
+        // The poll writes progress for the scripts this process registered.
+        registerFromSavedProgress(polling)
         polling.startPolling()
         advanceTimeBy(10)
         polling.stopPolling()
@@ -490,10 +505,10 @@ class SingleWalletSyncServiceTest {
         val staleBlock = tip - 100_000L
 
         fake.enqueueFlag("setScripts", true)
-        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null) { true })
+        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
         assertEquals(0L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
-        service.recordProgress(staleBlock, epochDuringPoll)
+        service.recordProgress(statusesAt(staleBlock), epochDuringPoll)
 
         assertEquals(
             0L,
@@ -503,7 +518,7 @@ class SingleWalletSyncServiceTest {
 
         // And the guard is what stopped it: the same block on the current
         // epoch is written.
-        service.recordProgress(staleBlock, service.registrationEpoch)
+        service.recordProgress(statusesAt(staleBlock), service.registrationEpoch)
         assertEquals(staleBlock, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
     }
 
@@ -521,11 +536,115 @@ class SingleWalletSyncServiceTest {
         fake.enqueue("getScripts", scriptsAt(400L))
         val polling = makeService(StandardTestDispatcher(testScheduler))
         activate(polling)
+        registerFromSavedProgress(polling)
         polling.startPolling()
         advanceTimeBy(10)
         polling.stopPolling()
 
         assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+        polling.close()
+    }
+
+    // MARK: - Discovery reconciler
+
+    private fun pendingCandidate() = SubAccountCandidateRecord(
+        parentWalletId = walletId,
+        derivationPath = "m/44'/309'/1'/0/0",
+        accountIndex = 1,
+        scriptArgs = scriptArgs,
+        registeredFromBlock = 500L,
+    )
+
+    @Test
+    fun `scriptCursor answers the live scan cursor of a registered script or null`() = runTest {
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", scriptsAt(120_000L))
+        assertEquals(120_000L, service.scriptCursor(scriptArgs))
+        assertEquals(120_000L, service.scriptCursor(scriptArgs.uppercase().replace("0X", "0x")), "case-insensitive")
+        assertNull(service.scriptCursor("0x" + "99".repeat(20)), "not registered")
+    }
+
+    @Test
+    fun `without a reconciler the poll leaves discovery alone`() = runTest {
+        val candidates = FakeSubAccountCandidateStore(listOf(pendingCandidate()))
+        var asked = 0
+        // Built but never handed to the service: the default is no reconciler.
+        SubAccountReconciler(candidates, NoopLogger, { asked++; true }, clock)
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", scriptsAt(900L))
+        val polling = makeService(StandardTestDispatcher(testScheduler))
+        activate(polling)
+        registerFromSavedProgress(polling)
+        polling.startPolling()
+        advanceTimeBy(60_000)
+        polling.stopPolling()
+
+        assertEquals(0, asked)
+        assertEquals(SubAccountCandidateRecord.STATE_PENDING, candidates.candidates.values.single().state)
+        polling.close()
+    }
+
+    @Test
+    fun `a poll hands the reconciler the scanned heights and it resolves a found candidate`() = runTest {
+        val candidates = FakeSubAccountCandidateStore(listOf(pendingCandidate()))
+        val reconciler = SubAccountReconciler(candidates, NoopLogger, { true }, clock)
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", scriptsAt(900L))
+        val polling = makeService(StandardTestDispatcher(testScheduler), reconciler)
+        activate(polling)
+        registerFromSavedProgress(polling)
+        polling.startPolling()
+        advanceTimeBy(10)
+        polling.stopPolling()
+
+        assertEquals(SubAccountCandidateRecord.STATE_FOUND, candidates.candidates.values.single().state)
+        polling.close()
+    }
+
+    @Test
+    fun `the reconciler runs at most once per 30 seconds however often the poll ticks`() = runTest {
+        val candidates = FakeSubAccountCandidateStore(listOf(pendingCandidate()))
+        var asked = 0
+        // Indeterminate, so the candidate stays PENDING and is asked about again.
+        val reconciler = SubAccountReconciler(candidates, NoopLogger, { asked++; null }, clock)
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", scriptsAt(900L))
+        val polling = makeService(StandardTestDispatcher(testScheduler), reconciler)
+        activate(polling)
+        registerFromSavedProgress(polling)
+        polling.startPolling()
+        advanceTimeBy(60_000)
+        assertEquals(1, asked, "several ticks, one pass: the clock never moved")
+
+        clock.advance(SubAccountReconciler.RUN_INTERVAL_MS)
+        advanceTimeBy(60_000)
+        assertEquals(2, asked, "the next pass runs once the interval has passed")
+        polling.stopPolling()
+        polling.close()
+    }
+
+    @Test
+    fun `a failing reconciler never breaks the poll`() = runTest {
+        val candidates = FakeSubAccountCandidateStore(listOf(pendingCandidate()))
+        val reconciler = SubAccountReconciler(candidates, NoopLogger, { error("probe blew up") }, clock)
+        progressStore.rows[walletId to network.name] = SyncProgressRecord(
+            walletId = walletId,
+            network = network.name,
+            lightStartBlockNumber = 500L,
+            localSavedBlockNumber = 500L,
+            updatedAt = 1L,
+        )
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", scriptsAt(900L))
+        val polling = makeService(StandardTestDispatcher(testScheduler), reconciler)
+        activate(polling)
+        registerFromSavedProgress(polling)
+        polling.startPolling()
+        advanceTimeBy(60_000)
+        polling.stopPolling()
+
+        assertEquals(900L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "progress still written")
+        assertTrue(fake.callsTo("getTipHeader").size > 1, "and the loop kept polling after the failure")
         polling.close()
     }
 
@@ -550,6 +669,174 @@ class SingleWalletSyncServiceTest {
     fun `the tip flow starts at zero`() {
         assertEquals(0L, service.tipFlow.value)
     }
+
+    // MARK: - clearWallets (the iOS erase)
+
+    @Test
+    fun `clearWallets stops the poll and forgets the wallet and drops a tick read before it`() = runTest {
+        val polling = makeService(StandardTestDispatcher(testScheduler))
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        fake.enqueue("getScripts", LightClientFixtures.GET_SCRIPTS)
+        activate(polling)
+        registerFromSavedProgress(polling)
+        assertTrue(polling.isRegistered.value)
+        polling.startPolling()
+        advanceTimeBy(10)
+        val epochBefore = polling.registrationEpoch
+
+        fake.enqueueFlag("setScripts", true)
+        polling.clearWallets { true }
+        val callsAtClear = fake.callsTo("getTipHeader").size
+        advanceTimeBy(60_000)
+
+        assertEquals(callsAtClear, fake.callsTo("getTipHeader").size, "no polls after the erase")
+        assertNull(polling.activeWalletAndNetworkOrNull(), "the active slot is gone")
+        assertTrue(polling.registrationEpoch > epochBefore, "the epoch moved")
+        assertTrue(registry.current().wallets.isEmpty(), "the directory is empty")
+        assertFalse(polling.isRegistered.value)
+
+        // A tick read before the erase lands after it: nothing is written.
+        progressStore.rows.clear()
+        polling.recordProgress(statusesAt(900L), epochBefore)
+        assertTrue(progressStore.rows.isEmpty(), "a stale tick writes no row for an erased wallet")
+
+        // The next list is a first activation.
+        assertEquals(
+            SetWalletsResult.ACTIVE_CHANGED,
+            polling.setWallets(
+                wallets = listOf(WalletRecord(walletId, mainnetAddress = "", testnetAddress = address, lastActiveAt = 0L)),
+                activeWallet = ActiveWallet(address, scriptArgs),
+                activeWalletId = walletId,
+                network = network,
+            ),
+        )
+        polling.close()
+    }
+
+    @Test
+    fun `clearWallets hands the light client one empty set when the node is ready`() = runTest {
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        activate()
+        registerFromSavedProgress(service)
+        val before = fake.callsTo("setScripts").size
+
+        fake.enqueueFlag("setScripts", true)
+        service.clearWallets { true }
+
+        val calls = fake.callsTo("setScripts").drop(before)
+        assertEquals(1, calls.size, "exactly one set")
+        assertEquals("[]", calls.single().args[0])
+        assertEquals(SyncCoordinator.CMD_SET_SCRIPTS_ALL, calls.single().args[1])
+        assertNull(coordinator.getWalletIdForScript(scriptArgs), "the args map is cleared")
+        assertNull(coordinator.registeredActiveWalletId)
+    }
+
+    // MARK: - settleScriptClear (the erase's pending script clear)
+
+    /** Registers the test wallet from saved progress, the way a launch does. */
+    private suspend fun registerTheWallet() {
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        activate()
+        registerFromSavedProgress(service)
+    }
+
+    private fun emptySetsSince(count: Int) =
+        fake.callsTo("setScripts").drop(count).filter { it.args[0] == "[]" && it.args[1] == SyncCoordinator.CMD_SET_SCRIPTS_ALL }
+
+    @Test
+    fun `an erase while the node is down clears the scripts once the node is ready`() = runTest {
+        registerTheWallet()
+        val before = fake.callsTo("setScripts").size
+
+        assertFalse(service.clearWallets { false }, "nothing landed on a node that is down")
+        assertEquals(before, fake.callsTo("setScripts").size)
+
+        // Still down: nothing sent, still pending.
+        assertEquals(ScriptClearOutcome.PENDING, service.settleScriptClear { false })
+        assertTrue(emptySetsSince(before).isEmpty())
+
+        // The node is ready, no wallet: one empty set, and it is clean once it landed.
+        fake.enqueueFlag("setScripts", true)
+        assertEquals(ScriptClearOutcome.CLEARED, service.settleScriptClear { true })
+        assertEquals(1, emptySetsSince(before).size)
+    }
+
+    @Test
+    fun `an empty set the light client refuses stays pending`() = runTest {
+        fake.enqueueFlag("setScripts", false)
+        assertEquals(ScriptClearOutcome.PENDING, service.settleScriptClear { true })
+        assertEquals(1, emptySetsSince(0).size, "it was tried")
+    }
+
+    /** A new wallet made before the node was ready, with no sync mode yet: nothing would register a set, so the empty one goes. */
+    @Test
+    fun `a new wallet with no sync mode yet still gets the stale set emptied`() = runTest {
+        registerTheWallet()
+        service.clearWallets { false }
+        val before = fake.callsTo("setScripts").size
+        preferences.setSyncMode(SyncMode.RECENT, walletId = walletId) // the erased wallet's mode...
+        val freshId = "wallet-new"
+        service.setWallets(
+            wallets = listOf(WalletRecord(freshId, mainnetAddress = "", testnetAddress = address, lastActiveAt = 0L)),
+            activeWallet = ActiveWallet(address, scriptArgs),
+            activeWalletId = freshId,
+            network = network,
+        )
+
+        fake.enqueueFlag("setScripts", true)
+        assertEquals(ScriptClearOutcome.CLEARED, service.settleScriptClear { true })
+        assertEquals(1, emptySetsSince(before).size)
+    }
+
+    /** A new wallet with a sync mode: its own CMD_SET_SCRIPTS_ALL replaces the set, and no empty set is sent. */
+    @Test
+    fun `a new wallet with a sync mode clears the stale set by registering`() = runTest {
+        registerTheWallet()
+        service.clearWallets { false }
+        val before = fake.callsTo("setScripts").size
+        activate()
+
+        assertEquals(ScriptClearOutcome.PENDING, service.settleScriptClear { true }, "not until its registration lands")
+        assertTrue(emptySetsSince(before).isEmpty(), "no empty set beside a wallet about to register")
+
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        registerFromSavedProgress(service)
+        assertEquals(ScriptClearOutcome.CLEARED, service.settleScriptClear { true })
+        val sets = fake.callsTo("setScripts").drop(before)
+        assertEquals(1, sets.size, "the one replacing set")
+        assertEquals(SyncCoordinator.CMD_SET_SCRIPTS_ALL, sets.single().args[1])
+    }
+
+    @Test
+    fun `clearWallets sends nothing to a node that is not ready but still forgets the registration`() = runTest {
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        activate()
+        registerFromSavedProgress(service)
+        val before = fake.callsTo("setScripts").size
+
+        service.clearWallets { false }
+
+        assertEquals(before, fake.callsTo("setScripts").size, "no set on a node that is not ready")
+        assertNull(coordinator.getWalletIdForScript(scriptArgs))
+        assertNull(coordinator.registeredActiveWalletId)
+        assertNull(service.activeWalletAndNetworkOrNull())
+    }
+
+    /**
+     * Register [target] from its saved row, the way a later launch does, so
+     * the coordinator knows whose script is whose. Runs on the real default
+     * dispatcher, outside the test scheduler the poll runs on.
+     */
+    private suspend fun registerFromSavedProgress(target: SingleWalletSyncService) {
+        preferences.setSyncMode(SyncMode.RECENT, walletId = walletId)
+        fake.enqueueFlag("setScripts", true)
+        target.reregisterFromSavedProgress { true }
+        assertEquals(walletId, coordinator.getWalletIdForScript(scriptArgs))
+    }
+
+    /** The light client's script list with this wallet's lock at [block]. */
+    private fun statusesAt(block: Long): List<JniScriptStatus> =
+        json.decodeFromString(scriptsAt(block))
 
     /** `getScripts` answering that this wallet's lock has scanned to [block]. */
     private fun scriptsAt(block: Long): String =

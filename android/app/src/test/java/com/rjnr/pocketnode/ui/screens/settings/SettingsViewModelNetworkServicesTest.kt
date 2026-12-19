@@ -125,6 +125,7 @@ class SettingsViewModelNetworkServicesTest {
         seedPhraseAuthorizer = mockk<SeedPhraseAuthorizer>(relaxed = true),
         keyMaterialDao = mockk<KeyMaterialDao>(relaxed = true),
         restoreHintExporter = mockk(relaxed = true),
+        eventNotifier = mockk(relaxed = true),
     )
 
     @Test
@@ -139,9 +140,9 @@ class SettingsViewModelNetworkServicesTest {
             SeedPhraseAuthorizer.SeedResult.Words(listOf("abandon"))
         }
         val vm = SettingsViewModel(repository, walletPrefs, mockk(relaxed = true), walletRepository,
-            noUpdateAvailableRepository(), authorizer, keys, mockk(relaxed = true))
+            noUpdateAvailableRepository(), authorizer, keys, mockk(relaxed = true), mockk(relaxed = true))
         runCurrent(); vm.runGapLimitScan(com.rjnr.pocketnode.data.wallet.ForegroundTestHost().activity); runCurrent()
-        assertTrue(vm.uiState.value.error.toString().contains("wallet changed", ignoreCase = true))
+        assertTrue(vm.uiState.value.error.toString().contains("wallet_changed", ignoreCase = true))
     }
 
     @Test
@@ -152,7 +153,7 @@ class SettingsViewModelNetworkServicesTest {
         coEvery { authorizer.authorize(any(), "wallet", any(), any()) } returns
         SeedPhraseAuthorizer.SeedResult.Failed("Recovery phrase unavailable for this wallet")
         val vm = SettingsViewModel(repository, walletPrefs, mockk(relaxed = true), walletRepository,
-            noUpdateAvailableRepository(), authorizer, keys, mockk(relaxed = true))
+            noUpdateAvailableRepository(), authorizer, keys, mockk(relaxed = true), mockk(relaxed = true))
         runCurrent()
         vm.runGapLimitScan(com.rjnr.pocketnode.data.wallet.ForegroundTestHost().activity)
         runCurrent()
@@ -271,7 +272,7 @@ class SettingsViewModelNetworkServicesTest {
             try { kotlinx.coroutines.awaitCancellation() } finally { cancelled = true }
         }
         val vm = SettingsViewModel(repository, walletPrefs, mockk(relaxed = true), walletRepository,
-            noUpdateAvailableRepository(), authorizer, mockk(relaxed = true), mockk(relaxed = true))
+            noUpdateAvailableRepository(), authorizer, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true))
         runCurrent(); vm.runGapLimitScan(host.activity); runCurrent(); assertTrue(entered)
         host.stopResume(); runCurrent()
         try { assertTrue(cancelled) }

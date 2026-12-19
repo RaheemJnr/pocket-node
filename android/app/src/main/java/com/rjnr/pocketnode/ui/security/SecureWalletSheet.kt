@@ -31,7 +31,7 @@ internal class SecureWalletSheet(
     title: String,
     message: String,
     positiveLabel: String,
-    negativeLabel: String? = "Cancel",
+    negativeLabel: String? = host.getString(R.string.common_cancel),
 ) : Dialog(host) {
     private val dark = when ((host as? WalletSheetThemeOwner)?.walletSheetThemeMode ?: ThemeMode.SYSTEM) {
         ThemeMode.DARK -> true
@@ -136,7 +136,7 @@ internal class SecureWalletSheet(
     fun credential(label: String, maximum: Int, numeric: Boolean = false): EditText {
         val field = EditText(host).apply {
             id = View.generateViewId()
-            hint = if (numeric) "Enter six-digit PIN" else label
+            hint = if (numeric) host.getString(R.string.secure_wallet_sheet_enter_sixdigit_pin) else label
             inputType = if (numeric) InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
                 else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -157,7 +157,7 @@ internal class SecureWalletSheet(
         val row = LinearLayout(host).apply { gravity = Gravity.CENTER_VERTICAL; background = shape(surface, 12f, outline) }
         row.addView(field, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(ImageButton(host).apply {
-            contentDescription = "Show $label"
+            contentDescription = host.getString(R.string.secure_wallet_sheet_show_field, label)
             setImageResource(R.drawable.ic_wallet_visibility)
             imageTintList = android.content.res.ColorStateList.valueOf(muted)
             background = ColorDrawable(Color.TRANSPARENT)
@@ -167,7 +167,7 @@ internal class SecureWalletSheet(
                 val reveal = field.transformationMethod != null
                 field.transformationMethod = if (reveal) null else PasswordTransformationMethod.getInstance()
                 field.setSelection(minOf(selection, field.length()))
-                contentDescription = "${if (reveal) "Hide" else "Show"} $label"
+                contentDescription = host.getString(if (reveal) R.string.secure_wallet_sheet_hide_field else R.string.secure_wallet_sheet_show_field, label)
             }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         content.addView(row, fullWidth())

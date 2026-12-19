@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.crypto.toHexStringNoPrefix
 import com.rjnr.pocketnode.core.log.Logger
@@ -138,7 +139,7 @@ class RecoveredKeyRestorer @Inject constructor(
                     if (!WalletSecretValidator(mnemonicManager).validate(previous, wallet) ||
                         previous.privateKey != normalized.privateKey ||
                         previous.mnemonic != null && normalized.mnemonic != null && previous.mnemonic != normalized.mnemonic)
-                        return Outcome.Failed("The existing recovery capabilities do not match. Nothing was replaced.")
+                        return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_the_existing_recovery_capabilities_do))
                     if (normalized.mnemonic == null && previous.mnemonic != null) normalized = previous
                     // The newer V3 vault can contain a richer seed than its archived raw source.
                     if (archivedV2 != null && normalized.mnemonic == null && !confirmSpendingOnly(activity)) return Outcome.Cancelled
@@ -147,13 +148,13 @@ class RecoveredKeyRestorer @Inject constructor(
                 WalletKeyReader.MaterialResult.KeyInvalidated -> {
                     if (normalized.mnemonic == null) {
                         if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
-                    } else if (prompt.choose(activity, "Replace inaccessible legacy protection?",
-                        "The old device key is permanently unavailable. This verified recovery phrase restores its matching wallet and derived accounts, but cannot prove that the inaccessible old source had no different recovery phrase or accounts. Continue only if you accept losing those inaccessible capabilities. Surviving old-PIN backups still require authentication and remain preserved.",
-                        "Use verified recovery phrase", "Cancel") != true) return Outcome.Cancelled
+                    } else if (prompt.choose(activity, activity.getString(R.string.recovered_key_restorer_replace_inaccessible_legacy_protection),
+                        activity.getString(R.string.recovered_key_restorer_the_old_device_key_is),
+                        activity.getString(R.string.recovered_key_restorer_use_verified_recovery_phrase), activity.getString(R.string.recovered_key_restorer_cancel)) != true) return Outcome.Cancelled
                     acknowledgment = LegacySourceAcknowledgment(wallet, classifiedV2, capturedVault, replacementSource)
                 }
                 WalletKeyReader.MaterialResult.Cancelled -> return Outcome.Cancelled
-                else -> return Outcome.Failed("Existing source authentication needs a retry. Nothing was replaced.")
+                else -> return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_source_authentication_needs_a))
             }
         }
         if (classifiedV2 == null && normalized.mnemonic == null && capturedSource != null &&
@@ -171,16 +172,16 @@ class RecoveredKeyRestorer @Inject constructor(
                             VaultFailureKind.INVALIDATED_DEVICE_KEY,
                             VaultFailureKind.NO_DEVICE_WRAP,
                             VaultFailureKind.NO_DEVICE_LOCK,
-                        )) return Outcome.Failed("Existing wallet authentication needs a retry; nothing was replaced.")
-                        when (prompt.choose(activity, "Preserve existing recovery phrase",
-                            "The device route is unavailable. Your independent wallet passphrase may still recover the seed. External-key-only recovery cannot restore an inaccessible seed or other accounts.",
-                            "Use wallet passphrase", "Recover spending only")) {
-                            true -> return when (coordinator.read(activity, walletId, "Recover existing seed", "Enter its wallet passphrase",
+                        )) return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_wallet_authentication_needs_a))
+                        when (prompt.choose(activity, activity.getString(R.string.recovered_key_restorer_preserve_existing_recovery_phrase),
+                            activity.getString(R.string.recovered_key_restorer_the_device_route_is_unavailable),
+                            activity.getString(R.string.recovery_use_wallet_passphrase), activity.getString(R.string.recovered_key_restorer_recover_spending_only))) {
+                            true -> return when (coordinator.read(activity, walletId, activity.getString(R.string.recovered_key_restorer_recover_existing_seed), activity.getString(R.string.recovered_key_restorer_enter_its_wallet_passphrase),
                                 VaultReadPreference.PASSPHRASE)) {
                                 is VaultAccessResult.Success -> { recoveryState.removeUnverified(walletId); Outcome.Restored }
                                 VaultAccessResult.Cancelled -> Outcome.Cancelled
                                 VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
-                                else -> Outcome.Failed("Passphrase authentication or cleanup did not complete. Nothing was replaced.")
+                                else -> Outcome.Failed(activity.getString(R.string.recovered_key_restorer_passphrase_authentication_or_cleanup_did))
                             }
                             false -> if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
                             null -> return Outcome.Cancelled
@@ -191,13 +192,13 @@ class RecoveredKeyRestorer @Inject constructor(
                         // Coordinator activation compares this exact source again transactionally.
                         if (capturedSource.kdfVersion != 3 || capturedSource.encryptedPrivateKey.isNotEmpty() ||
                             capturedSource.encryptedMnemonic != null || capturedSource.iv.isNotEmpty())
-                            return Outcome.Failed("Existing source is not an empty wallet marker.")
+                            return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_source_is_not_an))
                         if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
                     }
                     VaultAccessResult.CleanupRequired -> return Outcome.CleanupRequired
                 }
-            } else when (val existing = keyReader.readKeyMaterial(activity, walletId, "Preserve recovery phrase",
-                "Authenticate existing wallet keys before private-key-only recovery.")) {
+            } else when (val existing = keyReader.readKeyMaterial(activity, walletId, activity.getString(R.string.recovered_key_restorer_preserve_recovery_phrase),
+                activity.getString(R.string.recovered_key_restorer_authenticate_existing_wallet_keys_before))) {
                 is WalletKeyReader.MaterialResult.Success -> {
                     try {
                         // The reader validates both addresses and completes verified protection/cleanup.
@@ -207,11 +208,11 @@ class RecoveredKeyRestorer @Inject constructor(
                 }
                 WalletKeyReader.MaterialResult.Cancelled -> return Outcome.Cancelled
                 WalletKeyReader.MaterialResult.KeyInvalidated -> {
-                    if (capturedSource.kdfVersion != 2) return Outcome.Failed("The existing source could not be classified safely; nothing was replaced.")
+                    if (capturedSource.kdfVersion != 2) return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_the_existing_source_could_not))
                     if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
                     acknowledgment = LegacySourceAcknowledgment(wallet, capturedSource, null)
                 }
-                else -> return Outcome.Failed("Existing seed authentication did not complete. Retry or resolve legacy backup cleanup; nothing was replaced.")
+                else -> return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_seed_authentication_did_not))
             }
         }
         return when (acknowledgment?.let { coordinator.recoverWithAcknowledgedSource(activity, walletId, normalized, it) }
@@ -224,14 +225,14 @@ class RecoveredKeyRestorer @Inject constructor(
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired ->
                 Outcome.CleanupRequired
-            else -> Outcome.Failed("Wallet authentication or verification failed")
+            else -> Outcome.Failed(activity.getString(R.string.recovered_key_restorer_wallet_authentication_or_verification_failed))
         }
     }
 
     private suspend fun confirmSpendingOnly(activity: FragmentActivity): Boolean = prompt.choose(activity,
-        "Recover spending only?",
-        "This private key restores spending for this wallet only. It does not restore an inaccessible recovery phrase or other accounts. Any readable seed is retained; surviving backups still require verified cleanup.",
-        "Recover spending only", "Cancel") == true
+        activity.getString(R.string.recovered_key_restorer_recover_spending_only_2),
+        activity.getString(R.string.recovered_key_restorer_this_private_key_restores_spending),
+        activity.getString(R.string.recovered_key_restorer_recover_spending_only), activity.getString(R.string.recovered_key_restorer_cancel)) == true
 
     /** Native old-PIN prompt and all decrypted backup material stay inside the foreground operation. */
     suspend fun restoreLegacyBackup(activity: FragmentActivity, walletId: String): Outcome = restoreLegacySources(activity, walletId, false)
@@ -250,7 +251,7 @@ class RecoveredKeyRestorer @Inject constructor(
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
-            else -> Outcome.Failed(if (resume) "Legacy source authentication or cleanup did not complete. Sources remain preserved; retry authentication." else "No matching backup authenticated. Keep this wallet read-only and retry the old app PIN or external recovery secret.")
+            else -> Outcome.Failed(if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup) else activity.getString(R.string.recovered_key_restorer_no_matching_backup_authenticated_keep))
         }
     }
 
@@ -298,7 +299,7 @@ class RecoveredKeyRestorer @Inject constructor(
             val outcomes = linkedMapOf<String, Outcome>()
             for (wallet in listOf(target) + missing.filter { it.walletId != targetId }) {
                 if (activity.isFinishing || activity.isDestroyed) {
-                    outcomes[wallet.walletId] = Outcome.Failed("screen closed")
+                    outcomes[wallet.walletId] = Outcome.Failed(activity.getString(R.string.recovered_key_restorer_screen_closed))
                     break
                 }
                 val key = keyAtPath(seed, wallet)
