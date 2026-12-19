@@ -18,7 +18,7 @@ import com.rjnr.pocketnode.data.gateway.models.DaoCellStatus
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.gateway.models.DaoDeposit
-import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
 import com.rjnr.pocketnode.core.format.formatCkbFixed
 import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import java.text.SimpleDateFormat
@@ -56,7 +56,7 @@ fun DaoDepositCard(
             if (deposit.compensation > 0) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = stringResource(R.string.common_ckb_amount_gain, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)),
+                        text = stringResource(R.string.common_ckb_amount_gain, formatCkbBalanceNeverUp(deposit.compensation, LocalAmountLocale.current)),
                         style = MaterialTheme.typography.bodySmall,
                         color = DaoGreen
                     )
