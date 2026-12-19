@@ -237,6 +237,7 @@ pub trait LightClientStorage: StorageBackend {
                         previous_cursors.get(&key).copied(),
                         registration_floor,
                         ss.block_number,
+                        &registration,
                         removed,
                     );
                     self.stage_scoped_registration(
@@ -312,6 +313,7 @@ pub trait LightClientStorage: StorageBackend {
                         previous_cursors.get(&key).copied(),
                         registration_floor,
                         ss.block_number,
+                        &registration,
                         removed,
                     );
                     self.stage_scoped_registration(
@@ -709,17 +711,9 @@ pub trait LightClientStorage: StorageBackend {
         let mut removed = false;
         if let Some(first) = status.block_number.checked_add(1) {
             let highest = self.rollback_script_to_block(status, first, batch);
-            if highest.is_some() {
-                // Rows above the new start are gone: the sync record may not
-                // claim them any more.
-                removed = true;
-                self.stage_sync_data_removed(
-                    batch,
-                    &script_suffix(&status.script, &status.script_type),
-                    status.block_number,
-                    "rows deleted by a rewind",
-                );
-            }
+            // Rows above the new start are gone: the caller lowers the sync
+            // record in this batch (see stage_sync_register / stage_sync_cursor).
+            removed = highest.is_some();
             if highest.is_some() || indexing_frontier.is_some() {
                 // Preserve corrupt metadata so availability stays fail-closed.
                 if previous.is_some() && parsed.is_none() {
@@ -881,15 +875,15 @@ pub trait LightClientStorage: StorageBackend {
             status.block_number = status.block_number.min(rewind_to);
             let removed =
                 self.rewind_after_registration(&mut status, &mut batch, Some(indexing_frontier));
-            if !removed {
-                self.stage_sync_progress(
-                    &mut batch,
-                    &script_suffix(&status.script, &status.script_type),
-                    Some(previous),
-                    status.block_number,
-                    "matched work discarded",
-                );
-            }
+            self.stage_sync_cursor(
+                &mut batch,
+                &script_suffix(&status.script, &status.script_type),
+                Some(previous),
+                status.block_number,
+                removed.then_some(status.block_number),
+                None,
+                "matched work discarded",
+            );
             filtered = filtered.min(status.block_number);
             let cursor_key = [
                 Key::Meta(FILTER_SCRIPTS_KEY).into_vec(),
@@ -1652,6 +1646,10 @@ pub trait LightClientStorage: StorageBackend {
     /// N.B. The specified block will be removed.
     fn rollback_to_block(&self, to_number: BlockNumber) {
         let scripts = self.get_filter_scripts();
+        let registered: HashSet<Vec<u8>> = scripts
+            .iter()
+            .map(|ss| script_suffix(&ss.script, &ss.script_type))
+            .collect();
         let mut batch = self.batch();
         // Blocks from `to_number` up are no longer canonical: the sync record
         // drops to `to_number - 1`. A scoped store does it in
@@ -1666,10 +1664,20 @@ pub trait LightClientStorage: StorageBackend {
             {
                 self.rollback_script_to_block(&ss, to_number, &mut batch);
                 if !scoped_store {
-                    self.stage_sync_data_removed(
+                    // The legacy lane leaves the cursor at `to_number`; the
+                    // record follows that convention so progress can resume.
+                    let cursor = if ss.block_number >= to_number {
+                        to_number
+                    } else {
+                        ss.block_number
+                    };
+                    self.stage_sync_cursor(
                         &mut batch,
                         &script_suffix(&ss.script, &ss.script_type),
-                        to_number.saturating_sub(1),
+                        Some(ss.block_number),
+                        cursor,
+                        Some(to_number),
+                        None,
                         "reorg rollback",
                     );
                 }
@@ -1692,7 +1700,6 @@ pub trait LightClientStorage: StorageBackend {
         // A dormant script's coverage cannot claim blocks the fork removed: lower
         // its record so a later registration rewinds over the fork.
         let dormant_prefix = Key::Meta("HISTORY_DORMANT_V1").into_vec();
-        let dormant_prefix_len = dormant_prefix.len();
         let starts = dormant_prefix.clone();
         let lowered = to_number.saturating_sub(1);
         for kv in self.collect_iterator(
@@ -1710,11 +1717,28 @@ pub trait LightClientStorage: StorageBackend {
                 .unwrap_or(u64::MAX);
             if recorded > lowered {
                 batch.put(&kv.key, &lowered.to_be_bytes());
-                self.stage_sync_data_removed(
+            }
+        }
+
+        // Every unregistered script's record (dormant, with or without rows)
+        // loses the blocks the fork removed.
+        let lowered_unregistered = to_number.saturating_sub(1);
+        let record_prefix = Key::Meta(super::sync_record::SYNC_RECORD).into_vec();
+        let record_starts = record_prefix.clone();
+        for kv in self.collect_iterator(
+            IteratorStart::From(record_prefix.clone()),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&record_starts)),
+            Box::new(|_key, _value| Some(Vec::new())),
+            usize::MAX,
+        ) {
+            let suffix = &kv.key[record_prefix.len()..];
+            if !registered.contains(suffix) {
+                self.stage_sync_unregistered_removed(
                     &mut batch,
-                    &kv.key[dormant_prefix_len..],
-                    lowered,
-                    "reorg rollback (dormant)",
+                    suffix,
+                    lowered_unregistered,
+                    "reorg rollback (unregistered)",
                 );
             }
         }

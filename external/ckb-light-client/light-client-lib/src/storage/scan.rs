@@ -145,7 +145,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             }
             self.finish_scoped_genesis()?;
             self.scan_states()?;
-            self.backfill_sync_records()?;
+            self.backfill_sync_records();
             return Ok(());
         }
         let epoch = rand::random();
@@ -221,16 +221,25 @@ pub(crate) trait ScanStorage: LightClientStorage {
             // migration has none to give (unseeded, or a genesis restart). An
             // existing record drops to what the rollback above kept.
             if self.sync_record_by_suffix(&suffix).is_some() {
-                if removed {
-                    self.stage_sync_data_removed(
-                        &mut batch,
-                        &suffix,
-                        through,
-                        "rows deleted by the format-3 migration",
-                    );
-                }
+                self.stage_sync_cursor(
+                    &mut batch,
+                    &suffix,
+                    Some(cursor),
+                    through,
+                    removed.then_some(through),
+                    Some(&registration),
+                    "rows deleted by the format-3 migration",
+                );
             } else if coverage.is_some() && !unseeded {
-                self.stage_sync_register(&mut batch, &suffix, Some(cursor), floor, through, false);
+                self.stage_sync_register(
+                    &mut batch,
+                    &suffix,
+                    Some(cursor),
+                    floor,
+                    through,
+                    &registration,
+                    false,
+                );
             }
             batch.put(&key("HISTORY_REGISTRATION_V1", &suffix), &registration);
             batch.put(&key("HISTORY_SEGMENT_V1", &suffix), &registration);
@@ -267,7 +276,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
         batch.commit()?;
         self.finish_scoped_genesis()?;
         self.scan_states()?;
-        self.backfill_sync_records()?;
+        self.backfill_sync_records();
         Ok(())
     }
 
@@ -415,30 +424,25 @@ pub(crate) trait ScanStorage: LightClientStorage {
         let epoch = rand::random();
         let through = removed_from.saturating_sub(1);
         for mut state in states {
+            let previous = state.settled;
             state.epoch = epoch;
             state.pending = None;
             state.settled = state.settled.min(through);
             // Blocks from `removed_from` up are no longer canonical.
             if state.floor <= state.settled {
-                self.stage_sync_data_removed(
+                self.stage_sync_cursor(
                     batch,
                     &state.identity.suffix,
-                    through,
+                    Some(previous),
+                    state.settled,
+                    Some(through),
+                    None,
                     "reorg rollback",
                 );
             }
             if state.floor > state.settled {
                 state.floor = 0;
                 state.settled = 0;
-                // Restart from genesis: every row from block 1 is deleted below.
-                // The record matches the old keys.
-                self.stage_sync_reset(
-                    batch,
-                    &state.identity.suffix,
-                    0,
-                    0,
-                    "reorg rollback below the floor",
-                );
                 let script =
                     Script::from_slice(&state.identity.suffix[..state.identity.suffix.len() - 1])
                         .map_err(|_| invalid())?;
@@ -462,6 +466,15 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 batch.put(
                     &key("HISTORY_REGISTRATION_V1", &state.identity.suffix),
                     &state.identity.registration,
+                );
+                // Restart from genesis: every row from block 1 was deleted
+                // above. The record matches the old keys.
+                self.stage_sync_reset(
+                    batch,
+                    &state.identity.suffix,
+                    (0, 0),
+                    &state.identity.registration,
+                    "reorg rollback below the floor",
                 );
                 batch.put(
                     &key("HISTORY_SEGMENT_V1", &state.identity.suffix),
@@ -700,14 +713,15 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 &mut batch,
             )
             .is_some();
-        if removed {
-            self.stage_sync_data_removed(
-                &mut batch,
-                &identity.suffix,
-                state.settled,
-                "unsettled range invalidated",
-            );
-        }
+        self.stage_sync_cursor(
+            &mut batch,
+            &identity.suffix,
+            Some(state.settled),
+            state.settled,
+            removed.then_some(state.settled),
+            None,
+            "unsettled range invalidated",
+        );
         state.pending = None;
         batch.put(
             &key(SCAN_STATE, &identity.suffix),

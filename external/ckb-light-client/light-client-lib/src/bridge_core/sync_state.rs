@@ -12,7 +12,7 @@
 //!   `{ script, script_type, floor, synced_to, tip, ready_for_send, legacy_cursor, legacy_floor }`.
 //!   Block numbers are hex strings, as in `get_scripts`. `floor`/`synced_to`
 //!   are null when the script has no record (unseeded, or never registered).
-//! - `divergences`: per-process counts of `data_removed`, `rewind_kept` and
+//! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 //!   `registration_gap` (see `storage::sync_record`), as plain integers.
 use super::error::BridgeError;
 use crate::protocols::Peers;
@@ -31,7 +31,7 @@ use std::sync::Arc;
 pub(crate) fn parse_params(
     params: Option<&Value>,
 ) -> Result<Option<(packed::Script, storage::ScriptType)>, String> {
-    let Some(params) = params else {
+    let Some(params) = params.filter(|p| !p.is_null()) else {
         return Ok(None);
     };
     let list = params.as_array().ok_or("params must be an array")?;
@@ -60,37 +60,51 @@ fn u64_at(raw: Option<Vec<u8>>, range: std::ops::Range<usize>) -> Option<u64> {
     raw.and_then(|r| r.get(range)?.try_into().ok().map(u64::from_be_bytes))
 }
 
-/// The existing send rule (`history::cells_ready`, SCOPED_FILTER_LAG), for the
-/// script's own cell prefix. False when the node or chain state is not ready.
+/// The existing send rule (`history::cells_ready`, SCOPED_FILTER_LAG), for
+/// each script's own cell prefix, under one lock acquisition for all of them.
+/// `Some(false)` when the node is not running or a script is not ready;
+/// `None` (unknown) for every script when the locks could not be taken.
 fn ready_for_send(
     storage: &Storage,
     peers: Option<&Arc<Peers>>,
-    script: &packed::Script,
-    kind: &storage::ScriptType,
-) -> bool {
+    scripts: &[(packed::Script, storage::ScriptType)],
+) -> Vec<Option<bool>> {
     let Some(peers) = peers else {
-        return false;
+        return vec![Some(false); scripts.len()];
     };
-    let prefix = [
-        vec![match kind {
-            storage::ScriptType::Lock => KeyPrefix::CellLockScript as u8,
-            storage::ScriptType::Type => KeyPrefix::CellTypeScript as u8,
-        }],
-        storage::extract_raw_data(script),
-    ]
-    .concat();
-    super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-        super::history::cells_ready(storage, &prefix, chain).map(|_| ())
-    })
-    .is_ok()
+    let prefixes: Vec<Vec<u8>> = scripts
+        .iter()
+        .map(|(script, kind)| {
+            [
+                vec![match kind {
+                    storage::ScriptType::Lock => KeyPrefix::CellLockScript as u8,
+                    storage::ScriptType::Type => KeyPrefix::CellTypeScript as u8,
+                }],
+                storage::extract_raw_data(script),
+            ]
+            .concat()
+        })
+        .collect();
+    let mut ready = Vec::new();
+    let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
+        ready = prefixes
+            .iter()
+            .map(|prefix| Some(super::history::cells_ready(storage, prefix, chain).is_ok()))
+            .collect();
+        Ok(())
+    });
+    match acquired {
+        Ok(_guard) => ready,
+        Err(_) => vec![None; scripts.len()],
+    }
 }
 
 fn entry(
     storage: &Storage,
-    peers: Option<&Arc<Peers>>,
     script: packed::Script,
     kind: storage::ScriptType,
     tip: u64,
+    ready: Option<bool>,
 ) -> Value {
     let suffix = script_suffix(&script, &kind);
     let read = |name: &str| {
@@ -106,7 +120,6 @@ fn entry(
     // the old keys): what FILTER_SCRIPTS and HISTORY_REGISTRATION_V1 say.
     let legacy_cursor = u64_at(read("FILTER_SCRIPTS"), 0..8);
     let legacy_floor = u64_at(read("HISTORY_REGISTRATION_V1"), 0..8);
-    let ready = ready_for_send(storage, peers, &script, &kind);
     let hex = |n: Option<u64>| n.map(Uint64::from);
     json!({
         "script": JsonScript::from(script),
@@ -114,8 +127,8 @@ fn entry(
             storage::ScriptType::Lock => ScriptType::Lock,
             storage::ScriptType::Type => ScriptType::Type,
         },
-        "floor": hex(record.map(|r| r.floor)),
-        "synced_to": hex(record.map(|r| r.synced_to)),
+        "floor": hex(record.as_ref().map(|r| r.floor)),
+        "synced_to": hex(record.as_ref().map(|r| r.synced_to)),
         "tip": Uint64::from(tip),
         "ready_for_send": ready,
         "legacy_cursor": hex(legacy_cursor),
@@ -142,10 +155,12 @@ pub(crate) fn sync_state(
         .into_iter()
         .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
         .collect();
+    let ready = ready_for_send(storage, peers, &scripts);
     json!({
         "scripts": scripts
             .into_iter()
-            .map(|(script, kind)| entry(storage, peers, script, kind, tip))
+            .zip(ready)
+            .map(|((script, kind), ready)| entry(storage, script, kind, tip, ready))
             .collect::<Vec<_>>(),
         "divergences": divergences,
     })
@@ -196,7 +211,15 @@ mod tests {
         let divergences = all["divergences"].as_object().unwrap();
         let mut kinds: Vec<_> = divergences.keys().cloned().collect();
         kinds.sort();
-        assert_eq!(kinds, ["data_removed", "registration_gap", "rewind_kept"]);
+        assert_eq!(
+            kinds,
+            [
+                "data_removed",
+                "registration_gap",
+                "rewind_kept",
+                "stale_rebuilt"
+            ]
+        );
         assert!(divergences.values().all(Value::is_u64));
         let list = all["scripts"].as_array().unwrap();
         assert_eq!(list.len(), 1);
@@ -251,5 +274,9 @@ mod tests {
             ("get_sync_state".to_owned(), None)
         );
         assert!(parse_params(Some(&json!({}))).is_err());
+        assert!(parse_params(Some(&Value::Null)).unwrap().is_none());
+        let (_, null_params) =
+            split_request(r#"{"method":"get_sync_state","params":null}"#).unwrap();
+        assert!(parse_params(null_params.as_ref()).unwrap().is_none());
     }
 }

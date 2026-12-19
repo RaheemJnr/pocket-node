@@ -2,8 +2,7 @@
 use super::{format_2_store, has_cell};
 use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
 use crate::storage::sync_record::{
-    script_suffix, sync_divergences, sync_record_key, Divergence, SyncRecord, SyncRecordStorage,
-    SYNC_RECORD,
+    script_suffix, sync_divergences, sync_record_key, Divergence, SyncRecordStorage, SYNC_RECORD,
 };
 use crate::storage::{
     BatchWriter, IteratorDirection, IteratorStart, Key, LightClientStorage, ScriptStatus,
@@ -115,11 +114,12 @@ fn add_cell(store: &Storage, script: &Script, number: u64) {
     );
 }
 
-fn counts() -> [u64; 3] {
+fn counts() -> [u64; 4] {
     [
         sync_divergences(Divergence::DataRemoved),
         sync_divergences(Divergence::RewindKept),
         sync_divergences(Divergence::RegistrationGap),
+        sync_divergences(Divergence::StaleRebuilt),
     ]
 }
 
@@ -137,14 +137,17 @@ fn reorg_lowers_synced_to_and_a_rewind_without_deletion_keeps_it() {
     store.rollback_to_block(30);
     assert_eq!(cursor(&store, &lock), Some(29));
     assert_eq!(record(&store, &lock), Some((10, 29)));
-    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
 
     // A registration below the cursor that deletes nothing (no rows above
     // block 5): the filtered blocks are still covered, the record stays.
     store.update_filter_scripts(vec![status(&lock, 5)], SetScriptsCommand::Partial);
     assert_eq!(cursor(&store, &lock), Some(5));
     assert_eq!(record(&store, &lock), Some((10, 29)));
-    assert_eq!(counts(), [before[0] + 1, before[1] + 1, before[2]]);
+    assert_eq!(
+        counts(),
+        [before[0] + 1, before[1] + 1, before[2], before[3]]
+    );
 
     // Refiltering below synced_to is progress, not another divergence.
     advance(&store, &lock, 20);
@@ -152,7 +155,10 @@ fn reorg_lowers_synced_to_and_a_rewind_without_deletion_keeps_it() {
     advance(&store, &lock, 60);
     assert_eq!(record(&store, &lock), Some((10, 60)));
     assert_eq!(cursor(&store, &lock), Some(60));
-    assert_eq!(counts(), [before[0] + 1, before[1] + 1, before[2]]);
+    assert_eq!(
+        counts(),
+        [before[0] + 1, before[1] + 1, before[2], before[3]]
+    );
 }
 
 #[test]
@@ -171,7 +177,7 @@ fn a_rewind_that_deletes_rows_lowers_the_record() {
         "rewind deleted the row at 150"
     );
     assert_eq!(record(&store, &lock), Some((100, 120)));
-    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
 
     // Below the floor: nothing covered remains; the record matches the old keys.
     store.update_filter_scripts(vec![status(&lock, 50)], SetScriptsCommand::Partial);
@@ -180,7 +186,7 @@ fn a_rewind_that_deletes_rows_lowers_the_record() {
     let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
     let state = store.scan_state(&id).unwrap().unwrap();
     assert_eq!((state.floor, state.settled), (50, 50));
-    assert_eq!(counts(), [before[0] + 2, before[1], before[2]]);
+    assert_eq!(counts(), [before[0] + 2, before[1], before[2], before[3]]);
 }
 
 #[test]
@@ -199,7 +205,7 @@ fn scoped_rollback_to_genesis_resets_the_record_to_the_old_keys() {
     assert_eq!(cursor(&store, &lock), Some(0));
     assert_eq!(record(&store, &lock), Some((0, 0)));
     assert!(!has_cell(&store, &lock, 150));
-    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
 }
 
 #[test]
@@ -214,11 +220,14 @@ fn legacy_lane_progress_and_rollback_follow_the_same_rule() {
     store.update_min_filtered_block_number(100);
     let before = counts();
     store.rollback_to_block(60);
-    // The legacy lane leaves its cursor at the removed block; the record
-    // claims only what is left.
+    // The legacy lane leaves its cursor at the rollback block; the record
+    // follows the same convention, so progress resumes from there.
     assert_eq!(cursor(&store, &lock), Some(60));
-    assert_eq!(record(&store, &lock), Some((10, 59)));
-    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
+    assert_eq!(record(&store, &lock), Some((10, 60)));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
+    store.update_block_number(80);
+    assert_eq!(cursor(&store, &lock), Some(80));
+    assert_eq!(record(&store, &lock), Some((10, 80)));
 }
 
 #[test]
@@ -233,13 +242,14 @@ fn registration_keeps_an_existing_record_and_seeds_a_missing_one() {
     store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Partial);
     assert_eq!(record(&store, &lock), Some((100, 200)));
     assert_eq!(counts(), before);
+    // A gap above the record, with no rows at all: nothing to misdescribe,
+    // so the record restarts from the registration.
     store.update_filter_scripts(vec![status(&lock, 900)], SetScriptsCommand::Partial);
     assert_eq!(cursor(&store, &lock), Some(900));
-    assert_eq!(record(&store, &lock), Some((100, 200)));
-    assert_eq!(counts(), [before[0], before[1], before[2] + 1]);
-    // 201..900 were never filtered: progress above the gap does not move it.
+    assert_eq!(record(&store, &lock), Some((900, 900)));
+    assert_eq!(counts(), [before[0], before[1], before[2] + 1, before[3]]);
     advance(&store, &lock, 950);
-    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert_eq!(record(&store, &lock), Some((900, 950)));
 
     // A script with no record is seeded from its registration.
     let other = script(4);
@@ -332,7 +342,7 @@ fn backfill_format_3_store_and_second_open_is_a_no_op() {
     assert_eq!(record(&store, &unseeded), None, "the app seeds unseeded");
     let first = all_records(&store);
     store.prepare_scoped_scans().unwrap();
-    assert_eq!(store.backfill_sync_records().unwrap(), 0);
+    assert_eq!(store.backfill_sync_records(), 0);
     assert_eq!(all_records(&store), first);
 
     // Registering the unseeded script seeds its record.
@@ -402,11 +412,231 @@ fn unreadable_record_reads_as_none_and_is_reseeded_on_open() {
     StorageBackend::put(&store, key, vec![9, 9]).unwrap();
     assert_eq!(store.sync_record(&lock, &ScriptType::Lock), None);
     store.prepare_scoped_scans().unwrap();
-    assert_eq!(
-        store.sync_record(&lock, &ScriptType::Lock),
-        Some(SyncRecord {
-            floor: 100,
-            synced_to: 100
-        })
+    assert_eq!(record(&store, &lock), Some((100, 100)));
+}
+
+/// A gap above the record keeps it when the script still has rows (here only
+/// history: its cell was spent, so the scanned-point clamp does not apply).
+#[test]
+fn registration_gap_with_history_rows_keeps_the_record() {
+    let lock = script(16);
+    let other = script(17);
+    let (store, _dir) = scoped_store("sync-gap-rows", &lock, 100);
+    let funding = TransactionBuilder::default()
+        .output(
+            CellOutput::new_builder()
+                .capacity(1000u64)
+                .lock(lock.clone())
+                .build(),
+        )
+        .output_data(vec![0u8].pack())
+        .build();
+    let spend = TransactionBuilder::default()
+        .input(ckb_types::packed::CellInput::new(
+            ckb_types::packed::OutPoint::new(funding.hash(), 0),
+            0,
+        ))
+        .output(
+            CellOutput::new_builder()
+                .capacity(900u64)
+                .lock(other.clone())
+                .build(),
+        )
+        .output_data(vec![0u8].pack())
+        .build();
+    for (number, tx) in [(150u64, funding), (160, spend)] {
+        store.filter_block(
+            BlockBuilder::default()
+                .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
+                .number(number)
+                .transaction(tx)
+                .build()
+                .data(),
+        );
+    }
+    assert!(!has_cell(&store, &lock, 150), "spent");
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    let before = counts();
+    store.update_filter_scripts(vec![status(&lock, 900)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(900));
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert_eq!(counts(), [before[0], before[1], before[2] + 1, before[3]]);
+    // 201..900 were never filtered: progress above the gap does not move it.
+    advance(&store, &lock, 950);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+}
+
+/// B1: a reorg lowers every unregistered script's record, including one with
+/// no rows (so no HISTORY_DORMANT_V1 key).
+#[test]
+fn reorg_lowers_an_unregistered_record_without_rows() {
+    let lock = script(18);
+    let (store, _dir) = scoped_store("sync-unregistered-reorg", &lock, 100);
+    advance(&store, &lock, 200);
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
+    assert_eq!(cursor(&store, &lock), None);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    let before = counts();
+    store.rollback_to_block(150);
+    assert_eq!(record(&store, &lock), Some((100, 149)));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
+}
+
+/// B2: a downgraded build moves the old keys (here a rollback to 120 that
+/// deletes the row at 150) without touching SYNC_V1. The next open sees the
+/// anchor no longer matches and rebuilds the record from the old keys.
+#[test]
+fn downgrade_round_trip_rebuilds_a_stale_record() {
+    use crate::storage::scan::{ScanState, SCAN_STATE};
+    let lock = script(19);
+    let (store, _dir) = scoped_store("sync-downgrade", &lock, 100);
+    add_cell(&store, &lock, 150);
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    // An open with matching anchors changes nothing.
+    let before = counts();
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(counts(), before);
+
+    // What a build without the record does: old keys only.
+    let suffix = script_suffix(&lock, &ScriptType::Lock);
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.settled = 120;
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
+        &serde_json::to_vec(&state).unwrap(),
     );
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix.clone()].concat(),
+        &120u64.to_be_bytes(),
+    );
+    batch.delete(&Key::CellLockScript(&lock, 150, 0, 0).into_vec());
+    batch.commit().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 200)), "stale until open");
+
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 120)));
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+    // Rebuilt with a fresh anchor: the next open is a no-op.
+    let rebuilt = all_records(&store);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(all_records(&store), rebuilt);
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+
+    // A downgraded re-registration writes a new registration nonce: also stale.
+    let mut registration = StorageBackend::get(
+        &store,
+        [
+            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
+            suffix.clone(),
+        ]
+        .concat(),
+    )
+    .unwrap()
+    .unwrap();
+    registration[23] ^= 1;
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.identity.registration = registration.clone();
+    let mut batch = StorageBackend::batch(&store);
+    for name in ["HISTORY_REGISTRATION_V1", "HISTORY_SEGMENT_V1"] {
+        batch.put(
+            &[Key::Meta(name).into_vec(), suffix.clone()].concat(),
+            &registration,
+        );
+    }
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    batch.commit().unwrap();
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 120)));
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 2]);
+}
+
+/// S1: backfill is best effort. A failed commit or a read error leaves
+/// startup (`prepare_scoped_scans`) unaffected and writes nothing.
+#[test]
+fn backfill_errors_never_fail_startup() {
+    use crate::storage::{FilterMapFn, KVPair, TakeWhileFn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct Faulty {
+        inner: Storage,
+        fail_commit: Arc<AtomicBool>,
+        fail_record_reads: bool,
+    }
+    struct FaultyBatch {
+        inner: <Storage as StorageBackend>::Batch,
+        fail: bool,
+    }
+    impl BatchWriter for FaultyBatch {
+        fn put(&mut self, key: &[u8], value: &[u8]) {
+            self.inner.put(key, value);
+        }
+        fn delete(&mut self, key: &[u8]) {
+            self.inner.delete(key);
+        }
+        fn commit(self) -> crate::error::Result<()> {
+            if self.fail {
+                return Err(crate::error::Error::runtime("injected commit failure"));
+            }
+            self.inner.commit()
+        }
+    }
+    impl StorageBackend for Faulty {
+        type Batch = FaultyBatch;
+        fn get(&self, key: Vec<u8>) -> crate::error::Result<Option<Vec<u8>>> {
+            if self.fail_record_reads && key.starts_with(&Key::Meta(SYNC_RECORD).into_vec()) {
+                return Err(crate::error::Error::runtime("injected read failure"));
+            }
+            StorageBackend::get(&self.inner, key)
+        }
+        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> crate::error::Result<()> {
+            StorageBackend::put(&self.inner, key, value)
+        }
+        fn delete(&self, key: &[u8]) -> crate::error::Result<()> {
+            StorageBackend::delete(&self.inner, key)
+        }
+        fn batch(&self) -> Self::Batch {
+            FaultyBatch {
+                inner: StorageBackend::batch(&self.inner),
+                fail: self.fail_commit.load(Ordering::SeqCst),
+            }
+        }
+        fn collect_iterator(
+            &self,
+            start: IteratorStart,
+            direction: IteratorDirection,
+            take: TakeWhileFn,
+            map: FilterMapFn,
+            limit: usize,
+        ) -> Vec<KVPair> {
+            StorageBackend::collect_iterator(&self.inner, start, direction, take, map, limit)
+        }
+    }
+    impl LightClientStorage for Faulty {}
+
+    for fail_record_reads in [false, true] {
+        let lock = script(20);
+        let (store, dir) = scoped_store("sync-backfill-faulty", &lock, 100);
+        drop_records(&store);
+        let faulty = Faulty {
+            inner: store,
+            fail_commit: Arc::new(AtomicBool::new(!fail_record_reads)),
+            fail_record_reads,
+        };
+        assert!(faulty.prepare_scoped_scans().is_ok());
+        assert_eq!(faulty.backfill_sync_records(), 0);
+        drop(faulty);
+        let store = Storage::new(dir.path().join("store.db"));
+        assert_eq!(record(&store, &lock), None);
+        // A healthy open later writes it.
+        store.prepare_scoped_scans().unwrap();
+        assert_eq!(record(&store, &lock), Some((100, 100)));
+    }
 }
