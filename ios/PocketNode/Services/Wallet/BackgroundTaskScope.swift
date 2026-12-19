@@ -5,7 +5,7 @@ import UIKit
 /// it runs. The task is ended on every exit, including the expiry handler.
 @MainActor
 enum BackgroundTaskScope {
-    static func run<T>(name: String, _ body: () async -> T) async -> T {
+    static func run<T>(name: String, _ body: @MainActor () async -> T) async -> T {
         var identifier = UIBackgroundTaskIdentifier.invalid
         identifier = UIApplication.shared.beginBackgroundTask(withName: name) {
             // Expired: end it rather than be terminated. The tombstone is
