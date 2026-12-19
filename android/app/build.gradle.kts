@@ -96,12 +96,9 @@ android {
             // (SIGSEGV in Node::uncast). The JVM writes its crash report and
             // compiler replay file to the working directory by default, which
             // is lost when a throwaway checkout is deleted. Keep them in the
-            // Gradle user home so the method being compiled can be found.
+            // Gradle user home so the method being compiled can be found. CI
+            // uploads this folder when a run fails.
             val jvmCrashDir = gradle.gradleUserHomeDir.resolve("pocket-node-jvm-crashes")
-            test.jvmArgs(
-                "-XX:ErrorFile=$jvmCrashDir/hs_err_pid%p.log",
-                "-XX:ReplayDataFile=$jvmCrashDir/replay_pid%p.log",
-            )
             // MockK uses ByteBuddy. On JDK 21+ self-attach is restricted (JEP 451)
             // and once one MockK test runs in a fork the second one fails with
             // "Could not initialize class io.mockk.impl.JvmMockKGateway".
@@ -110,6 +107,15 @@ android {
             test.doFirst {
                 // The JVM does not create missing folders for these files.
                 jvmCrashDir.mkdirs()
+                // A process id can repeat across runs and the JVM overwrites a
+                // report with the same name, so prefix each run's files with its
+                // start time. Added here, not at configuration, so the changing
+                // name is not a task input and test results still cache.
+                val run = System.currentTimeMillis()
+                test.jvmArgs(
+                    "-XX:ErrorFile=$jvmCrashDir/hs_err_${run}_pid%p.log",
+                    "-XX:ReplayDataFile=$jvmCrashDir/replay_${run}_pid%p.log",
+                )
                 val agentJar = configurations["byteBuddyAgent"]
                     .resolvedConfiguration.resolvedArtifacts
                     .map { it.file }
