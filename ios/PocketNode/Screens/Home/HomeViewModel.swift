@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Backs the wallet shell's first screen: which wallet is active, its address
 /// on the selected network, and whether the backup nag belongs on screen.

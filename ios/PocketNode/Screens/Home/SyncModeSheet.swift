@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The four sync modes as the user meets them, and the explainer above them.

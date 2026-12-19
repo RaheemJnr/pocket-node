@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode

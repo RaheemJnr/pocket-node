@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 import UIKit
 import XCTest

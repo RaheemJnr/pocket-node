@@ -1,5 +1,5 @@
 import SwiftUI
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What happened to the transaction, from the moment the user confirms until
 /// it commits or fails.

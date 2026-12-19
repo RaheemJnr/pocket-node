@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Every word the Send screen, its review sheet, its status sheet and its
 /// failure dialog show that is not an address, an amount or a reason from

@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The deposit amount form, Android's `DepositBottomSheet` with two changes:

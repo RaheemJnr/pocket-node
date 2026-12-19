@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Every word the activity list and the transaction detail sheet put on screen,
 /// and the two format helpers that are not the shared core's job.

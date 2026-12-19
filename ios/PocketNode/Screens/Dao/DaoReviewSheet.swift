@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The last stop before a DAO operation's prompt, the same shape as

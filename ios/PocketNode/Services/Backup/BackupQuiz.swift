@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Pure generator for the backup verification quiz: 3 distinct word
 /// positions, each with 4 shuffled choices (the correct word plus 3 distinct

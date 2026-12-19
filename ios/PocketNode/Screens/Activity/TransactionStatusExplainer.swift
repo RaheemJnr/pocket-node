@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// In-sheet explanation of what a transaction's current state means and what

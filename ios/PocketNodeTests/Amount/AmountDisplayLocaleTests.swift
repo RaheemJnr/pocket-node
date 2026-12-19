@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode

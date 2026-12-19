@@ -1,5 +1,5 @@
 import XCTest
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 @testable import PocketNode
 
 /// The regression test for a crash that took the whole process down.

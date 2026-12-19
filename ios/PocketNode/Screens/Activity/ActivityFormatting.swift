@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The four formatters the activity list needs that the shared core cannot
 /// supply: three of them are calendar-relative, and `commonMain` has no

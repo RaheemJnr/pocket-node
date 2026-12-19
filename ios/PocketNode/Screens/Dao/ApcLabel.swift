@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The APC figure with a tap-to-explain sheet, Android's `ApcLabel`: the

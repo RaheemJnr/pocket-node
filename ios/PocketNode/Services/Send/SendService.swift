@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Where a send has got to, as a Swift value.
 ///

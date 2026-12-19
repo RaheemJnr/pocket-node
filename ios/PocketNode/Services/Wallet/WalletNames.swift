@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The rules for a wallet's name, in one place so rename, add and adopt can
 /// never disagree.

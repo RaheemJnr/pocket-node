@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Kotlin types that are safe to hand across an isolation boundary.
 ///

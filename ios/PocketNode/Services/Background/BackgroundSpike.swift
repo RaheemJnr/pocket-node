@@ -1,7 +1,7 @@
 #if DEBUG
 import BackgroundTasks
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import UIKit
 
 /// One reading of the node, taken by the sampler.

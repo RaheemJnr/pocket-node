@@ -1,5 +1,5 @@
 import SwiftUI
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The last stop before a broadcast (#490).
 ///

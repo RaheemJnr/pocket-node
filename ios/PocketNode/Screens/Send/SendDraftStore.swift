@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The typed Send form, held in memory so it survives the app lock.
 ///

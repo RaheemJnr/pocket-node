@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Why a PIN operation could not be carried out. A wrong PIN is not an error,
 /// it is `verify` returning false.

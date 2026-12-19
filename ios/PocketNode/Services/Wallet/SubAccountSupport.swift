@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What a sub-account needs from the sync layer and the discovery store when
 /// it is created, kept apart from ``WalletCreator`` so the creator holds no

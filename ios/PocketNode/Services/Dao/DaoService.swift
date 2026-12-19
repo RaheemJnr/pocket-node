@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import UIKit
 
 /// A failed DAO operation, tagged with the wallet it was for so a switch to

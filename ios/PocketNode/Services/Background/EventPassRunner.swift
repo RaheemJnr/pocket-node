@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What the background event code reads from the preferences. A protocol so a
 /// test can flip the switch without a `UserDefaults` suite; ``UserDefaultsPreferences``

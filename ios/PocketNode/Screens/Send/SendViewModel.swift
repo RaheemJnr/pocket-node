@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What the inline line under the recipient field says.
 ///

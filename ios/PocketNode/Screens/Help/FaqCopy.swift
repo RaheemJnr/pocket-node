@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import Foundation
 
 /// The words of the FAQ. The entries, their order and their anchors come from

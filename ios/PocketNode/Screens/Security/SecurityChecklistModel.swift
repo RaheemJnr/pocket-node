@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// What the security checklist says about the active wallet, from the shared
 /// `SecurityChecklist` rules so both apps agree on what "secure" means.

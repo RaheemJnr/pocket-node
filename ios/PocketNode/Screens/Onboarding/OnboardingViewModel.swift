@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Drives the first-run flow: welcome, then create or import, then the backup
 /// step, then the PIN.

@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Every word the Node Status screen shows that is not a value read from the light client.
 enum NodeStatusCopy {

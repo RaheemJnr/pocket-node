@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Backs the Receive screen: the active wallet's address for the currently
 /// selected network, and whether to nudge the user to back up an

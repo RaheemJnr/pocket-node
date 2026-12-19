@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The sync numbers the UI draws, as a Swift value.
 ///

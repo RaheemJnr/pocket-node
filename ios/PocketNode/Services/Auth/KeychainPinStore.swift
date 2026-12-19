@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Bridging between Kotlin's `ByteArray` and Swift's `Data`/`[UInt8]`.
 ///

@@ -1,7 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Backs the QR scanner screen: drives ``QrScanning``, runs every decoded
 /// payload through the shared core's address extraction and validation, and

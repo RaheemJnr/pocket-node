@@ -1,6 +1,6 @@
 #if DEBUG
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// A canned DAO feed for the UI tests and screenshots, swapped in by
 /// `POCKETNODE_DAO_FIXTURE=1` beside the seeded test wallet only.

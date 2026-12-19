@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Who one DAO call is for, captured once before anything is read or signed.
 struct DaoWalletSnapshot: Equatable, Sendable {

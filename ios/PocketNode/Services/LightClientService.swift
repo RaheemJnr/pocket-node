@@ -1,7 +1,7 @@
 import CkbLightClient
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Lifecycle state reported by the Rust light client.
 enum NodeStatus: UInt8 {

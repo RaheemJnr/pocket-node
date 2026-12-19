@@ -1,7 +1,7 @@
 import BackgroundTasks
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import UIKit
 @preconcurrency import UserNotifications
 

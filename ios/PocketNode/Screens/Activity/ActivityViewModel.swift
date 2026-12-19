@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// One row as the list draws it: the transaction, plus whether a date header
 /// belongs above it and what that header says.

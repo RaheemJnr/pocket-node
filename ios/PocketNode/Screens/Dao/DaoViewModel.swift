@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Waits between polls. A protocol so a test can answer at once and record
 /// what it was asked for.

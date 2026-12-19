@@ -1,6 +1,6 @@
 import Foundation
 import os
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Something that happened on chain that the user should be told about, as a
 /// Swift value. A mirror of the Kotlin `ChainEvent` rather than a reference to

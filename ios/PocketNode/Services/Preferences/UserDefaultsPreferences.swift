@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// `UserDefaults`-backed implementation of every `core.prefs` domain from the
 /// shared KMP module (`android/shared/.../core/prefs/{Sync,Ui,Network,AppState}Preferences.kt`).

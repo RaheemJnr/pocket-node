@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 // The restore hint file (#559) on iOS: a thin layer over the shared
 // `com.rjnr.pocketnode.data.restorehint` code (`RestoreHintCodec`,

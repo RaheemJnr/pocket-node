@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The address book's Kotlin types, declared safe to cross an isolation
 /// boundary on the same terms as `SharedSendable.swift`: Swift 6 treats every

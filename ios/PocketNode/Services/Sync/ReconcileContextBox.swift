@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Which wallet and network the sync layer is on, readable from any thread.
 ///
