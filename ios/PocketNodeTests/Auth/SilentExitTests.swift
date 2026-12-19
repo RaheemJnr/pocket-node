@@ -20,7 +20,7 @@ private final class SpyContext: LAContext, @unchecked Sendable {
 
 final class WrapperCancelClassificationTests: XCTestCase {
     private func laError(_ code: LAError.Code) -> CFError {
-        NSError(domain: LAError.errorDomain, code: code.rawValue) as CFError
+        CFErrorCreate(nil, LAError.errorDomain as CFString, code.rawValue, nil)
     }
 
     func testTheUsersOwnCancelStaysACancel() {
@@ -36,7 +36,7 @@ final class WrapperCancelClassificationTests: XCTestCase {
     }
 
     func testTheKeychainsUserCanceledStaysACancel() {
-        let error = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecUserCanceled)) as CFError
+        let error: CFError = CFErrorCreate(nil, NSOSStatusErrorDomain as CFString, Int(errSecUserCanceled), nil)
         XCTAssertEqual(SecureEnclaveKeyWrapper.classify(error), .authenticationCancelled)
     }
 
@@ -92,6 +92,7 @@ final class InterruptedUnlockMessageTests: XCTestCase {
 
 /// The shield covers `.background` and capture always; only `.inactive` stands
 /// down for the app's own prompt.
+@MainActor
 final class PrivacyShieldCoverageTests: XCTestCase {
     func testBackgroundIsCoveredEvenWhileAPromptIsUp() {
         XCTAssertTrue(PrivacyShield.isCovering(captured: false, phase: .background, standsDown: true))
