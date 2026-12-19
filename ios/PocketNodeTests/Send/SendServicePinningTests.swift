@@ -315,7 +315,9 @@ final class SendServicePinningTests: XCTestCase {
         let reviewB = try review(wallet: "w2")
         let taskB = Task { @MainActor in await self.send.sendReviewed(reviewB, isCurrent: { true }) }
         await waitUntil { finishB.value != nil }
-        try await Task.sleep(for: .milliseconds(100))
+        // The status reaches `send.status` through the poller's flow, a hop
+        // after the broadcast is entered; wait for it, not a fixed pause.
+        await waitUntil { self.send.status.phase == .sending && self.send.status.walletId == "w2" }
         XCTAssertEqual(send.status.phase, .sending, "B's send is in flight")
 
         finishA.value?.resume()
@@ -353,7 +355,7 @@ final class SendServicePinningTests: XCTestCase {
         let second = try review(wallet: "w1")
         let secondTask = Task { @MainActor in await self.send.sendReviewed(second, isCurrent: { true }) }
         await waitUntil { finishSecond.value != nil }
-        try await Task.sleep(for: .milliseconds(100))
+        await waitUntil { self.send.status.phase == .sending }
 
         finishFirst.value?.resume()
         _ = await firstTask.value
@@ -409,9 +411,10 @@ final class SendServicePinningTests: XCTestCase {
     // MARK: - Helpers
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async {
-        for _ in 0..<200 {
+        for _ in 0..<1000 {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(10))
         }
+        XCTFail("the condition never became true within 10 seconds")
     }
 }

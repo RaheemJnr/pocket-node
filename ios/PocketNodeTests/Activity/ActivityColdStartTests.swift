@@ -86,8 +86,10 @@ final class ActivityColdStartTests: XCTestCase {
         let model = ActivityViewModel(source: source, amountLocale: .enUS, retryDelay: .milliseconds(2))
 
         model.onAppear()
-        // One walk plus at most `maxAutoRetries` more, however long we wait.
-        try? await Task.sleep(for: .milliseconds(400))
+        // One walk plus at most `maxAutoRetries` more. Wait for the last of
+        // them, then give a walk past the ceiling time to show itself.
+        await waitFor { source.refreshCount >= ActivityViewModel.maxAutoRetries + 1 }
+        try? await Task.sleep(for: .milliseconds(100))
         await settle()
 
         XCTAssertEqual(
