@@ -8,6 +8,9 @@ import com.rjnr.pocketnode.data.gateway.models.JniPagination
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
 import com.rjnr.pocketnode.data.gateway.models.OutPoint
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -246,5 +249,24 @@ class TransactionWalkTest {
         assertEquals(3, result.pagesWalked)
         assertTrue(result.complete)
         assertEquals(spentOutpointsOf(items), spentOutpointsOf(folded))
+    }
+
+    @Test
+    fun `a cancelled walk stops before the next page`() = runTest {
+        val items = (0 until 500).map { interaction("0x$it", "input", 1) }
+        val pages = items.chunked(100).mapIndexed { i, p -> page(p, "c$i") }
+        var fetched = 0
+        val walk = async {
+            walkAllPages(100, 50) { c ->
+                fetched++
+                // A blocking native read returns its page even when the caller was
+                // cancelled meanwhile; the walk must not ask for another one.
+                if (fetched == 2) currentCoroutineContext().cancel()
+                pages.getOrNull(c?.removePrefix("c")?.toInt()?.plus(1) ?: 0)
+            }
+        }
+        walk.join()
+        assertTrue(walk.isCancelled)
+        assertEquals(2, fetched)
     }
 }
