@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -95,14 +95,14 @@ jobs:
       - name: Android setup
         uses: ./.github/actions/android-setup
 
-      - name: Run unit tests (shard ${{ matrix.shard }} of 3)
+      - name: Run unit tests (shard ${{ matrix.shard }} of 4)
         working-directory: android
         env:
           # Full matrix (all app variants) only on the nightly schedule.
           APP_TESTS: ${{ github.event_name == 'schedule' && 'test' || 'testDebugUnitTest' }}
         run: |
           run_tests() {
-            ./gradlew "$APP_TESTS" -PtestShardIndex=${{ matrix.shard }} -PtestShardCount=3 -x cargoBuild 2>&1 | tee test-run.log
+            ./gradlew "$APP_TESTS" -PtestShardIndex=${{ matrix.shard }} -PtestShardCount=4 -x cargoBuild 2>&1 | tee test-run.log
             return "${PIPESTATUS[0]}"
           }
           if ! run_tests; then

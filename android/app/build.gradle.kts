@@ -11,9 +11,12 @@ plugins {
 
 // Test sharding for CI: -PtestShardIndex=i -PtestShardCount=n runs only the test classes whose
 // stable hash falls in shard i. Absent = no sharding. Inner classes (Foo$Bar) hash with Foo.
+// The salt was picked so the 4 CI shards carry similar load (a few classes with real-cost Argon2
+// tests dominate); change it only to rebalance, any value still covers every class exactly once.
+val TEST_SHARD_SALT = 142
 fun testShardOf(classFilePath: String, shardCount: Int): Int {
     val topLevel = classFilePath.removeSuffix(".class").substringBefore('$')
-    val crc = CRC32().apply { update(topLevel.toByteArray(Charsets.UTF_8)) }
+    val crc = CRC32().apply { update("$TEST_SHARD_SALT:$topLevel".toByteArray(Charsets.UTF_8)) }
     return (crc.value % shardCount).toInt()
 }
 val testShardCount = (project.findProperty("testShardCount") as String?)?.toInt()
