@@ -18611,6 +18611,35 @@
         }
       }
     },
+    "security.passcode_removal_warning" : {
+      "comment" : "Warning on the backup step, the import screen and Settings Security: turning off the device passcode makes iOS delete the wallet key stored on this iPhone. Keep 'recovery phrase' consistent with the rest of the app. Machine translation, needs native review.",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If you turn off this iPhone's passcode, iOS deletes the wallet key on this iPhone. Keep your recovery phrase safe: it is how you restore the wallet."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Si desactivas el código de este iPhone, iOS elimina la clave de la billetera en este iPhone. Guarda bien tu frase de recuperación: es lo que permite restaurar la billetera."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Если вы отключите код-пароль этого iPhone, iOS удалит ключ кошелька на этом iPhone. Храните фразу восстановления в надёжном месте: с её помощью кошелёк можно восстановить."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果你关闭这台 iPhone 的锁屏密码，iOS 会删除这台 iPhone 上的钱包密钥。请妥善保管你的恢复短语：它是恢复钱包的方式。"
+          }
+        }
+      }
+    },
     "send.address.custom_lock" : {
       "comment" : "Send screen and review sheet: the address uses a lock script the wallet does not know",
       "extractionState" : "extracted_with_value",

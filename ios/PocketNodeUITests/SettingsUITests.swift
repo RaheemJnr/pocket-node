@@ -41,6 +41,7 @@ final class SettingsUITests: XCTestCase {
             let text = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", header)).firstMatch
             reveal(text, in: app)
         }
+        reveal(app.staticTexts["settings.passcodeWarning"].firstMatch, in: app)
         for id in [
             "settings.securityChecklist", "settings.backup", "settings.wallets", "settings.addressBook", "settings.restoreHint",
             "settings.syncOptions", "settings.nodeStatus", "settings.faq",

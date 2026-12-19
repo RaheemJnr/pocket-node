@@ -756,6 +756,7 @@
   "settings.section_security": "Seguridad",
   "settings.section_wallet": "Billetera",
   "settings.security_footer": "Tu frase de recuperación solo se muestra después de que confirmes que eres tú.",
+  "security.passcode_removal_warning": "Si desactivas el código de este iPhone, iOS elimina la clave de la billetera en este iPhone. Guarda bien tu frase de recuperación: es lo que permite restaurar la billetera.",
   "settings.title": "Ajustes",
   "settings.unlock_with": "Desbloquear con %@",
   "sync.custom_body": "Elige esta opción si sabes aproximadamente cuándo fue tu primera transacción de CKB. Ingresarás un número de bloque. Te ayudaremos a encontrarlo en el explorador.",

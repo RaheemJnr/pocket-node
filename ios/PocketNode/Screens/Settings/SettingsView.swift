@@ -241,6 +241,8 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(SettingsCopy.securityFooter)
                     Text(SettingsCopy.securityPinFooter)
+                    Text(SettingsCopy.passcodeRemovalWarning)
+                        .accessibilityIdentifier("settings.passcodeWarning")
                 }
             }
         case .wallet:

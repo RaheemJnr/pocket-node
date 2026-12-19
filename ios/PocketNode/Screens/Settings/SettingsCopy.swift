@@ -14,6 +14,9 @@ enum SettingsCopy {
     static var securityPinFooter: String {
         String(localized: "settings.security_pin_footer", defaultValue: "Pocket Node always asks for a PIN. Forgot it? Use Forgot PIN on the lock screen.", comment: "Settings security section footer, second line")
     }
+    static var passcodeRemovalWarning: String {
+        String(localized: "security.passcode_removal_warning", defaultValue: "If you turn off this iPhone's passcode, iOS deletes the wallet key on this iPhone. Keep your recovery phrase safe: it is how you restore the wallet.", comment: "Warning on the backup step, the import screen and Settings Security: turning off the device passcode makes iOS delete the wallet key stored on this iPhone. Keep 'recovery phrase' consistent with the rest of the app. Machine translation, needs native review.")
+    }
     static var changePin: String {
         String(localized: "settings.change_pin", defaultValue: "Change PIN", comment: "Settings row that opens Change PIN")
     }

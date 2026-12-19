@@ -738,6 +738,7 @@
   "settings.section_security": "安全",
   "settings.section_wallet": "钱包",
   "settings.security_footer": "只有在确认是您本人后才会显示助记词。",
+  "security.passcode_removal_warning": "如果你关闭这台 iPhone 的锁屏密码，iOS 会删除这台 iPhone 上的钱包密钥。请妥善保管你的恢复短语：它是恢复钱包的方式。",
   "settings.title": "设置",
   "settings.unlock_with": "使用 %@ 解锁",
   "sync.custom_body": "如果您大致知道自己第一笔 CKB 交易的时间，请选择此项。您需要输入一个区块号。我们会帮您从区块浏览器中找到它。",

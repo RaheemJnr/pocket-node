@@ -101,6 +101,11 @@ struct ImportWalletView: View {
                         .accessibilityIdentifier("import.reinstallHint")
                 }
 
+                Text(SettingsCopy.passcodeRemovalWarning)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("import.passcodeWarning")
+
                 Button(action: submit) {
                     if model.isBusy {
                         ProgressView().frame(maxWidth: .infinity)

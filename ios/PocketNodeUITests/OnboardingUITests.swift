@@ -66,6 +66,7 @@ final class OnboardingUITests: XCTestCase {
         // Backup: reveal is exempt from the PIN gate this once, but the tap
         // is still required to move past it.
         XCTAssertTrue(app.buttons["backup.reveal"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["backup.passcodeWarning"].exists, "the passcode warning shows on the backup step")
         app.buttons["backup.reveal"].firstMatch.tap()
 
         // Read the 12 generated words back off the grid before writing
@@ -149,6 +150,7 @@ final class OnboardingUITests: XCTestCase {
         // a system control this test cannot drive, so each word goes in by
         // typing into its own field.
         XCTAssertTrue(app.textFields["import.word.0"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["import.passcodeWarning"].exists, "the passcode warning shows on the import screen")
         for (index, word) in Self.testPhrase.enumerated() {
             let field = app.textFields["import.word.\(index)"]
             field.tap()

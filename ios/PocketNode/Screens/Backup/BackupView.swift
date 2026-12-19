@@ -63,6 +63,11 @@ struct BackupView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
+            Text(SettingsCopy.passcodeRemovalWarning)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("backup.passcodeWarning")
+
             if let error = viewModel.errorMessage {
                 Text(error)
                     .font(.footnote)
