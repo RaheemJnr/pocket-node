@@ -415,13 +415,11 @@ fn unreadable_record_reads_as_none_and_is_reseeded_on_open() {
     assert_eq!(record(&store, &lock), Some((100, 100)));
 }
 
-/// A gap above the record keeps it when the script still has rows (here only
-/// history: its cell was spent, so the scanned-point clamp does not apply).
-#[test]
-fn registration_gap_with_history_rows_keeps_the_record() {
-    let lock = script(16);
+/// A scoped store where `lock` (registered at 100) keeps only history rows:
+/// funded at 150, spent at 160, settled through 200.
+fn history_only_store(name: &str, lock: &Script) -> (Storage, tempfile::TempDir) {
     let other = script(17);
-    let (store, _dir) = scoped_store("sync-gap-rows", &lock, 100);
+    let (store, dir) = scoped_store(name, lock, 100);
     let funding = TransactionBuilder::default()
         .output(
             CellOutput::new_builder()
@@ -454,9 +452,18 @@ fn registration_gap_with_history_rows_keeps_the_record() {
                 .data(),
         );
     }
-    assert!(!has_cell(&store, &lock, 150), "spent");
-    advance(&store, &lock, 200);
-    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert!(!has_cell(&store, lock, 150), "spent");
+    advance(&store, lock, 200);
+    assert_eq!(record(&store, lock), Some((100, 200)));
+    (store, dir)
+}
+
+/// A gap above the record keeps it when the script still has rows (here only
+/// history: its cell was spent, so the scanned-point clamp does not apply).
+#[test]
+fn registration_gap_with_history_rows_keeps_the_record() {
+    let lock = script(16);
+    let (store, _dir) = history_only_store("sync-gap-rows", &lock);
     let before = counts();
     store.update_filter_scripts(vec![status(&lock, 900)], SetScriptsCommand::Partial);
     assert_eq!(cursor(&store, &lock), Some(900));
@@ -464,6 +471,22 @@ fn registration_gap_with_history_rows_keeps_the_record() {
     assert_eq!(counts(), [before[0], before[1], before[2] + 1, before[3]]);
     // 201..900 were never filtered: progress above the gap does not move it.
     advance(&store, &lock, 950);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+}
+
+/// A registration exactly one above the record leaves that block unfiltered
+/// (the next range starts at registration + 1): progress must not claim it.
+/// Only the legacy reorg rollback may resume one above the record.
+#[test]
+fn registration_one_above_the_record_is_not_contiguous() {
+    let lock = script(18);
+    let (store, _dir) = history_only_store("sync-gap-one", &lock);
+    let before = counts();
+    store.update_filter_scripts(vec![status(&lock, 201)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(201));
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert_eq!(counts(), [before[0], before[1], before[2] + 1, before[3]]);
+    advance(&store, &lock, 300);
     assert_eq!(record(&store, &lock), Some((100, 200)));
 }
 

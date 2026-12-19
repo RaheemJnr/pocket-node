@@ -112,6 +112,11 @@ pub struct SyncRecord {
     pub floor: u64,
     pub synced_to: u64,
     pub anchor: Anchor,
+    /// Set only by the legacy reorg rollback, which leaves the old cursor one
+    /// above `synced_to` (on the removed fork block). The next progress write
+    /// may then start from `synced_to + 1`. Every other write clears it, so a
+    /// registration one above the record never counts as contiguous.
+    pub resume_gap: bool,
 }
 
 impl SyncRecord {
@@ -121,7 +126,8 @@ impl SyncRecord {
             vec![VERSION],
             self.floor.to_be_bytes().to_vec(),
             self.synced_to.to_be_bytes().to_vec(),
-            vec![u8::from(self.anchor.cursor.is_some())],
+            // Bit 0: anchor cursor present. Bit 1: `resume_gap`.
+            vec![u8::from(self.anchor.cursor.is_some()) | (u8::from(self.resume_gap) << 1)],
             self.anchor.cursor.unwrap_or(0).to_be_bytes().to_vec(),
             vec![registration.len().min(255) as u8],
             registration[..registration.len().min(255)].to_vec(),
@@ -130,7 +136,7 @@ impl SyncRecord {
     }
 
     fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 27 || raw[0] != VERSION || raw[17] > 1 {
+        if raw.len() < 27 || raw[0] != VERSION || raw[17] > 3 {
             return None;
         }
         let floor = u64::from_be_bytes(raw[1..9].try_into().ok()?);
@@ -144,9 +150,10 @@ impl SyncRecord {
             floor,
             synced_to,
             anchor: Anchor {
-                cursor: (raw[17] == 1).then_some(cursor),
+                cursor: (raw[17] & 1 == 1).then_some(cursor),
                 registration: (length > 0).then(|| raw[27..].to_vec()),
             },
+            resume_gap: raw[17] & 2 == 2,
         })
     }
 }
@@ -292,13 +299,25 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         &self,
         batch: &mut Self::Batch,
         suffix: &[u8],
+        values: (u64, u64),
+        anchor: Anchor,
+    ) {
+        self.put_sync_record_gap(batch, suffix, values, anchor, false);
+    }
+
+    fn put_sync_record_gap(
+        &self,
+        batch: &mut Self::Batch,
+        suffix: &[u8],
         (floor, synced_to): (u64, u64),
         anchor: Anchor,
+        resume_gap: bool,
     ) {
         let record = SyncRecord {
             floor,
             synced_to,
             anchor,
+            resume_gap,
         };
         batch.put(&sync_record_key(suffix), &record.encode());
     }
@@ -379,7 +398,8 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// so the record drops to at most it. Otherwise `synced_to` moves forward
     /// only, and only over a contiguous range (the old cursor was at most one
     /// above `synced_to` before this write: the legacy rollback leaves its
-    /// cursor on the removed fork block); a lower cursor that deleted nothing
+    /// cursor on the removed fork block, marked `resume_gap`; a registration one
+    /// above the record is not); a lower cursor that deleted nothing
     /// keeps the record and is counted. `registration`: the value the batch
     /// writes, or `None` when it keeps the committed one. A script without a
     /// record (unseeded, or not yet backfilled) gets none here.
@@ -406,14 +426,24 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             },
         };
         let mut values = (record.floor, record.synced_to);
+        let mut resume_gap = false;
         match kept_through {
             Some(kept) if kept < record.synced_to => {
                 values = lowered(&record, kept);
+                resume_gap = cursor == kept.saturating_add(1);
                 diverged(Divergence::DataRemoved, suffix, reason, cursor, &record);
             }
-            Some(_) => {}
+            Some(kept) => {
+                // Nothing to lower, but the old cursor may still sit one above
+                // the record on the removed block: progress may resume from it.
+                resume_gap = cursor == kept.saturating_add(1) && kept == record.synced_to;
+            }
             None if cursor > record.synced_to => {
-                if previous_cursor.is_some_and(|p| p <= record.synced_to.saturating_add(1)) {
+                let contiguous = previous_cursor.is_some_and(|p| {
+                    p <= record.synced_to
+                        || (record.resume_gap && p == record.synced_to.saturating_add(1))
+                });
+                if contiguous {
                     values.1 = cursor;
                 }
             }
@@ -422,7 +452,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             }
             None => {}
         }
-        self.put_sync_record(
+        self.put_sync_record_gap(
             batch,
             suffix,
             values,
@@ -430,6 +460,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 cursor: Some(cursor),
                 registration,
             },
+            resume_gap,
         );
     }
 
