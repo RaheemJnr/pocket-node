@@ -1,7 +1,7 @@
 import Foundation
 import PocketNodeCore
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// What the system says about notifications, and the two things the opt-in
 /// asks of it. A protocol so a test never shows a real permission prompt.

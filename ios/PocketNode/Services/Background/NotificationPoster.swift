@@ -1,5 +1,5 @@
 import Foundation
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// One notification, as the system is asked to show it.
 struct PostedNotification: Equatable, Sendable {

@@ -232,7 +232,7 @@ fun ActivityScreen(
                 pagingItems.loadState.refresh is LoadState.Error && pagingItems.itemCount == 0 -> {
                     ErrorState(
                         message = uiState.loadError?.resolveString(context)
-                            ?: context.getString(com.rjnr.pocketnode.R.string.vm_error_load_transactions_failed),
+                            ?: stringResource(R.string.vm_error_load_transactions_failed),
                         onRetry = { viewModel.refreshCache() }
                     )
                 }

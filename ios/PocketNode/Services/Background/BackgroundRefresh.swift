@@ -3,7 +3,7 @@ import Foundation
 import os
 import PocketNodeCore
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// The node, as a background handler sees it. Deliberately has no way to take
 /// the node down: a node stopped in the background stays stopped for the rest
