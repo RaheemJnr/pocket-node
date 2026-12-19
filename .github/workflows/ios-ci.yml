@@ -88,9 +88,10 @@ jobs:
       # :shared:* tasks do not configure :app (verified locally: running them
       # without app/google-services.json succeeds — no dummy file needed here,
       # unlike android-ci.yml's `./gradlew test` which does compile :app).
-      - name: Run shared KMP tests (iOS simulator + Android host)
+      # :shared:testAndroidHostTest already runs in Android CI's `build` job.
+      - name: Run shared KMP tests (iOS simulator)
         working-directory: android
-        run: ./gradlew :shared:iosSimulatorArm64Test :shared:testAndroidHostTest --no-daemon
+        run: ./gradlew :shared:iosSimulatorArm64Test --no-daemon
 
       - name: Build CKB light client for iOS (xcframework)
         working-directory: external/ckb-light-client
