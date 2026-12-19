@@ -1,6 +1,6 @@
 import Foundation
 import Observation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 // The restore hint file (#559) on iOS: a thin layer over the shared
 // `com.rjnr.pocketnode.data.restorehint` code (`RestoreHintCodec`,
@@ -12,32 +12,75 @@ import PocketNodeCore
 
 /// What the user reads. Mirrors Android's `restore_hint_*` strings.
 enum RestoreHintCopy {
-    static let exportTitle = "Export restore hint"
-    static let exportExplainer = "A small file that helps a new phone restore this wallet faster. It holds no keys or addresses."
-    static let exportSaved = "Restore hint saved"
-    static let exportFailed = "Could not export the restore hint. Try again."
-    static let exportNotSaved = "The restore hint was not saved. Try again."
-    static let exportNoTip = "The node has not synced a block yet. Try again in a moment."
+    static var exportTitle: String {
+        String(localized: "restore_hint.export_title", defaultValue: "Export restore hint", comment: "Restore hint: export title")
+    }
+    static var exportExplainer: String {
+        String(localized: "restore_hint.export_explainer", defaultValue: "A small file that helps a new phone restore this wallet faster. It holds no keys or addresses.", comment: "Restore hint: export explainer")
+    }
+    static var exportSaved: String {
+        String(localized: "restore_hint.export_saved", defaultValue: "Restore hint saved", comment: "Restore hint: export saved")
+    }
+    static var exportFailed: String {
+        String(localized: "restore_hint.export_failed", defaultValue: "Could not export the restore hint. Try again.", comment: "Restore hint: export failed")
+    }
+    static var exportNotSaved: String {
+        String(localized: "restore_hint.export_not_saved", defaultValue: "The restore hint was not saved. Try again.", comment: "Restore hint: export not saved")
+    }
+    static var exportNoTip: String {
+        String(localized: "restore_hint.export_no_tip", defaultValue: "The node has not synced a block yet. Try again in a moment.", comment: "Restore hint: export no tip")
+    }
 
-    static let useFile = "Use a restore hint file"
-    static let pickFirst = "Optional. Add the file from your old phone before you enter your phrase or key."
-    static let fileAdded = "Restore hint file added"
-    static let remove = "Remove"
-    static let readyTitle = "Restore hint"
-    static let startRestore = "Start restore"
+    /// A sub-account has no recovery phrase of its own to seal a file with.
+    /// `parent` is the wallet it comes from, when that wallet is still listed.
+    static func exportSubAccount(parent: String?) -> String {
+        guard let parent else {
+            return String(localized: "restore_hint.export_sub_account_unknown_parent", defaultValue: "This account comes from another wallet's recovery phrase. Export the restore hint from that wallet instead.", comment: "Restore hint export refused for a sub-account whose parent wallet is no longer listed")
+        }
+        return String(localized: "restore_hint.export_sub_account", defaultValue: "This account comes from \(parent)'s recovery phrase. Export the restore hint from \(parent) instead.", comment: "Restore hint export refused for a sub-account. Both arguments are the parent wallet's name")
+    }
 
-    static let notThisWallet = "This file does not belong to this recovery phrase."
-    static let otherNetwork = "This file is for the other network."
-    static let unreadable = "This file could not be read."
+    static var useFile: String {
+        String(localized: "restore_hint.use_file", defaultValue: "Use a restore hint file", comment: "Restore hint: use file")
+    }
+    static var pickFirst: String {
+        String(localized: "restore_hint.pick_first", defaultValue: "Optional. Add the file from your old phone before you enter your phrase or key.", comment: "Restore hint: pick first")
+    }
+    static var fileAdded: String {
+        String(localized: "restore_hint.file_added", defaultValue: "Restore hint file added", comment: "Restore hint: file added")
+    }
+    static var remove: String {
+        String(localized: "restore_hint.remove", defaultValue: "Remove", comment: "Restore hint: remove")
+    }
+    static var readyTitle: String {
+        String(localized: "restore_hint.ready_title", defaultValue: "Restore hint", comment: "Restore hint: ready title")
+    }
+    static var startRestore: String {
+        String(localized: "restore_hint.start_restore", defaultValue: "Start restore", comment: "Restore hint: start restore")
+    }
+
+    static var notThisWallet: String {
+        String(localized: "restore_hint.not_this_wallet", defaultValue: "This file does not belong to this recovery phrase.", comment: "Restore hint: not this wallet")
+    }
+    static var otherNetwork: String {
+        String(localized: "restore_hint.other_network", defaultValue: "This file is for the other network.", comment: "Restore hint: other network")
+    }
+    static var unreadable: String {
+        String(localized: "restore_hint.unreadable", defaultValue: "This file could not be read.", comment: "Restore hint: unreadable")
+    }
 
     /// "Restore will start at block N (the old phone synced from block M)."
     /// with the device's digit grouping.
     static func ready(startBlock: Int64, sourceCoverageStart: Int64) -> String {
-        "Restore will start at block \(startBlock.formatted()) (the old phone synced from block \(sourceCoverageStart.formatted()))."
+        let start = startBlock.formatted()
+        let source = sourceCoverageStart.formatted()
+        return String(localized: "restore_hint.ready", defaultValue: "Restore will start at block \(start) (the old phone synced from block \(source)).", comment: "Restore hint accepted. Both arguments are already formatted block numbers")
     }
 
     /// The reason `Face ID` and the PIN challenge show for an export.
-    static let authReason = "Export restore hint"
+    static var authReason: String {
+        String(localized: "restore_hint.auth_reason", defaultValue: "Export restore hint", comment: "Restore hint: auth reason. The reason `Face ID` and the PIN challenge show for an export.")
+    }
 }
 
 /// Why a hint file was not used. Nothing from a rejected file is applied.

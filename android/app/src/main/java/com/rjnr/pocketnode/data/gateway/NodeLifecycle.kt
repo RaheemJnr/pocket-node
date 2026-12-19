@@ -88,6 +88,9 @@ class NodeLifecycle @Inject constructor(
         _nodeReady.value = false
     }
 
+    /** True once node init has succeeded in this process. A cheap peek; [awaitNodeReady] waits. */
+    val isNodeReady: Boolean get() = _nodeReady.value == true
+
     /**
      * Suspends until the node is ready. Returns true if init succeeded, false if it failed.
      */

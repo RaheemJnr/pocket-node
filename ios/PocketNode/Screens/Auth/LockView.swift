@@ -12,6 +12,8 @@ import SwiftUI
 /// can be rendered against a throwaway Keychain in a test.
 struct LockView: View {
     let auth: AuthService
+    /// Opens Forgot PIN. Nil hides the link.
+    var onForgotPin: (() -> Void)? = nil
 
     /// Direct instead of `auth.pin` so the observation is on the service whose
     /// properties this view actually reads.
@@ -43,7 +45,7 @@ struct LockView: View {
                 permanentLock
             case .pad:
                 PinEntryView(
-                    title: "Enter PIN",
+                    title: AuthCopy.enterPin,
                     subtitle: nil,
                     footnote: footnote,
                     error: errorMessage,
@@ -59,12 +61,16 @@ struct LockView: View {
                         Task { await auth.unlockWithBiometrics() }
                     } label: {
                         Label(
-                            "Unlock with \(auth.biometricAvailability.displayName)",
+                            SettingsCopy.unlockWith(auth.biometricAvailability.displayName),
                             systemImage: auth.biometricAvailability.symbolName
                         )
                     }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("lock.biometric")
+                }
+
+                if didAttemptLoad {
+                    forgotPinLink(prominent: pin.remainingAttempts <= 2)
                 }
             }
 
@@ -105,12 +111,13 @@ struct LockView: View {
             Image(systemName: "lock.fill")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
-                .accessibilityLabel("Locked")
+                .accessibilityLabel(AuthCopy.locked)
 
-            Text("Pocket Node")
+            // i18n-allow: the app's name is a brand
+            Text(verbatim: "Pocket Node")
                 .font(.title.weight(.semibold))
 
-            Text("Wallet is locked")
+            Text(AuthCopy.walletLocked)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -120,6 +127,14 @@ struct LockView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
+
+            if let notice = auth.lockNotice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("lock.notice")
+            }
         }
     }
 
@@ -127,13 +142,13 @@ struct LockView: View {
     private var loading: some View {
         ProgressView()
             .padding(.top, 16)
-            .accessibilityLabel("Loading")
+            .accessibilityLabel(CommonCopy.loading)
             .accessibilityIdentifier("lock.loading")
     }
 
-    /// Reached after 10 cumulative failures. There is no timer to wait out and
-    /// no reset button here: recovery is reinstalling and restoring from the
-    /// recovery phrase, which onboarding (#515) owns.
+    /// Reached after 10 cumulative failures. There is no timer to wait out:
+    /// the way back is Forgot PIN, which erases this iPhone's wallets so they
+    /// can be restored from their recovery phrases.
     private var permanentLock: some View {
         VStack(spacing: 16) {
             Text(AuthCopy.permanentLockTitle)
@@ -143,9 +158,33 @@ struct LockView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+
+            forgotPinLink(prominent: true)
         }
         .padding(.top, 16)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lock.permanent")
+    }
+
+    /// "Forgot PIN?": a plain link, or a bordered button that says what it
+    /// does once few attempts are left and on the permanent lock.
+    @ViewBuilder
+    private func forgotPinLink(prominent: Bool) -> some View {
+        if let onForgotPin {
+            if prominent {
+                Button(action: onForgotPin) {
+                    Text(AuthCopy.forgotPinProminent)
+                        .multilineTextAlignment(.center)
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .accessibilityIdentifier("lock.forgotPin")
+            } else {
+                Button(AuthCopy.forgotPinLink, action: onForgotPin)
+                    .font(.footnote)
+                    .accessibilityIdentifier("lock.forgotPin")
+            }
+        }
     }
 
     /// The neutral status line under the dots: the countdown while locked out,

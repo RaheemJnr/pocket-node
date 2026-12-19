@@ -1,12 +1,16 @@
 package com.rjnr.pocketnode.data.sync
 
+import com.rjnr.pocketnode.R
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.ServiceCompat
 import com.rjnr.pocketnode.core.log.Logger
+import com.rjnr.pocketnode.data.events.EventPassRunner
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
+import com.rjnr.pocketnode.ui.util.resolveString
+import com.rjnr.pocketnode.ui.util.syncNotificationText
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,10 +26,14 @@ class SyncForegroundService : Service() {
 
     @Inject lateinit var gatewayRepository: GatewayRepository
     @Inject lateinit var syncNotificationManager: SyncNotificationManager
+    @Inject lateinit var eventPassRunner: EventPassRunner
     @Inject lateinit var logger: Logger
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var observeJob: Job? = null
+
+    @Volatile
+    private var lastEventPassMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -66,7 +74,7 @@ class SyncForegroundService : Service() {
     }
 
     private fun startAsForeground() {
-        val notification = syncNotificationManager.buildSyncingNotification(0, "Starting...")
+        val notification = syncNotificationManager.buildSyncingNotification(0, getString(R.string.sync_notification_starting))
         ServiceCompat.startForeground(
             this,
             SyncNotificationManager.NOTIFICATION_ID,
@@ -88,7 +96,7 @@ class SyncForegroundService : Service() {
                     val notification = if (progress.isSyncing) {
                         syncNotificationManager.buildSyncingNotification(
                             progress.percentage.toInt(),
-                            progress.etaDisplay
+                            syncNotificationText(progress).resolveString(this@SyncForegroundService)
                         )
                     } else {
                         syncNotificationManager.buildSyncedNotification()
@@ -97,6 +105,31 @@ class SyncForegroundService : Service() {
                 } catch (e: Throwable) {
                     logger.w(TAG, "notification update failed; continuing", e)
                 }
+                if (!progress.isSyncing) maybeRunEventPass()
+            }
+        }
+    }
+
+    /**
+     * While the node is caught up, look for received CKB and ready DAO unlocks, at most once every
+     * [EVENT_PASS_INTERVAL_MS]. The pass runs beside the progress collector so a new sync reading
+     * never cancels it, and it does nothing while wallet notifications are off.
+     */
+    private fun maybeRunEventPass() {
+        val now = System.currentTimeMillis()
+        if (now - lastEventPassMs < EVENT_PASS_INTERVAL_MS) return
+        lastEventPassMs = now
+        serviceScope.launch {
+            try {
+                eventPassRunner.runPass(
+                    deadlineEpochMs = now + EVENT_PASS_BUDGET_MS,
+                    reason = "service",
+                    appInForeground = eventPassRunner::isAppInForeground,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logger.w(TAG, "event pass failed; continuing", e)
             }
         }
     }
@@ -138,5 +171,7 @@ class SyncForegroundService : Service() {
 
     companion object {
         private const val TAG = "SyncForegroundService"
+        private const val EVENT_PASS_INTERVAL_MS = 2L * 60L * 1000L
+        private const val EVENT_PASS_BUDGET_MS = 60L * 1000L
     }
 }

@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.data.auth.AuthManager
@@ -22,7 +24,7 @@ data class PinUiState(
     val mode: PinMode = PinMode.VERIFY,
     val enteredDigits: String = "",
     val isError: Boolean = false,
-    val errorMessage: String? = null,
+    val errorMessage: UiMessage? = null,
     val isLockedOut: Boolean = false,
     val lockoutRemainingSeconds: Int = 0,
     val remainingAttempts: Int = PinManager.MAX_ATTEMPTS,
@@ -41,8 +43,8 @@ data class PinUiState(
      * device). Used to block further keypad input while a verify is in flight.
      */
     val isVerifying: Boolean = false,
-    val title: String = "Enter PIN",
-    val subtitle: String? = null
+    val title: UiMessage = UiMessage.Resource(R.string.pin_enter_pin),
+    val subtitle: UiMessage? = null
 )
 
 @HiltViewModel
@@ -73,9 +75,9 @@ class PinViewModel @Inject constructor(
 
     fun setMode(mode: PinMode) {
         val (title, subtitle) = when (mode) {
-            PinMode.SETUP -> "Create PIN" to "Choose a 6-digit PIN"
-            PinMode.CONFIRM -> "Confirm PIN" to "Re-enter your PIN"
-            PinMode.VERIFY -> "Enter PIN" to null
+            PinMode.SETUP -> UiMessage.Resource(R.string.initial_pin_setup_create_pin) to UiMessage.Resource(R.string.pin_choose_a_6digit_pin)
+            PinMode.CONFIRM -> UiMessage.Resource(R.string.pin_confirm_pin) to UiMessage.Resource(R.string.pin_reenter_your_pin)
+            PinMode.VERIFY -> UiMessage.Resource(R.string.pin_enter_pin) to null
         }
         _uiState.update {
             it.copy(
@@ -134,7 +136,7 @@ class PinViewModel @Inject constructor(
 
             PinMode.CONFIRM -> {
                 if (pin != setupPin) {
-                    showError("PINs don't match. Try again.")
+                    showError(UiMessage.Resource(R.string.pin_pins_dont_match_try_again))
                     return
                 }
                 _uiState.update { it.copy(isVerifying = true) }
@@ -148,7 +150,7 @@ class PinViewModel @Inject constructor(
                     } catch (_: IllegalStateException) {
                         setupPin = null
                         _uiState.update { it.copy(isVerifying = false, pinComplete = false) }
-                        showError("PIN setup is unavailable. Unlock your wallet or finish resetting it first.")
+                        showError(UiMessage.Resource(R.string.pin_pin_setup_is_unavailable_unlock))
                         return@launch
                     }
                     if (lockSession != ReauthLockEvents.locks.value || !publishSession(pin, authGeneration)) {
@@ -165,7 +167,7 @@ class PinViewModel @Inject constructor(
 
             PinMode.VERIFY -> {
                 if (pinManager.hasUnconfirmedChange()) {
-                    showError("PIN storage could not be confirmed. Restart the app before trying to unlock.")
+                    showError(UiMessage.Resource(R.string.pin_pin_storage_could_not_be))
                     return
                 }
                 _uiState.update { it.copy(isVerifying = true) }
@@ -211,7 +213,7 @@ class PinViewModel @Inject constructor(
                         _uiState.update {
                             it.copy(
                                 isError = true,
-                                errorMessage = "Wrong PIN. $remaining attempts remaining.",
+                                errorMessage = UiMessage.Plural(R.plurals.pin_wrong_pin_attempts_remaining, remaining),
                                 enteredDigits = "",
                                 remainingAttempts = remaining,
                                 showRecoveryDialog = it.showRecoveryDialog || outOfAttempts
@@ -231,7 +233,7 @@ class PinViewModel @Inject constructor(
         finally { chars.fill('\u0000') }
     }
 
-    private fun showError(message: String) {
+    private fun showError(message: UiMessage) {
         _uiState.update { it.copy(isError = true, errorMessage = message, enteredDigits = "") }
         viewModelScope.launch {
             delay(500)

@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Backs the Receive screen: the active wallet's address for the currently
 /// selected network, and whether to nudge the user to back up an
@@ -8,7 +8,7 @@ import PocketNodeCore
 @Observable
 final class ReceiveViewModel {
     private(set) var address: String = ""
-    private(set) var selectedNetwork: NetworkType = .mainnet
+    private(set) var selectedNetwork: NetworkType = BetaDefaults.defaultNetwork
     private(set) var showBackupPrompt = false
     private(set) var backupPromptMessage = ReceiveViewModel.backupNeededMessage
 
@@ -44,7 +44,7 @@ final class ReceiveViewModel {
     /// The heading shown above the address, e.g. "CKB Testnet Address",
     /// mirroring Android's `ReceiveScreen` network label.
     var networkHeading: String {
-        selectedNetwork == .mainnet ? "CKB Mainnet Address" : "CKB Testnet Address"
+        selectedNetwork == .mainnet ? ReceiveCopy.mainnetHeading : ReceiveCopy.testnetHeading
     }
 
     /// Re-reads the wallet record and the selected network. Call on
@@ -64,7 +64,7 @@ final class ReceiveViewModel {
         // Only a mnemonic wallet has a phrase to back up or a PIN gate worth
         // nudging toward; a raw-key wallet has nothing this prompt could send
         // it to. Matches Android's `!hasMnemonicBackup || !hasPinOrBiometrics`.
-        guard !promptDismissed, record.type == "mnemonic" else {
+        guard !promptDismissed, record.hasOwnPhrase else {
             showBackupPrompt = false
             return
         }
@@ -95,8 +95,6 @@ final class ReceiveViewModel {
         network == .mainnet ? record.mainnetAddress : record.testnetAddress
     }
 
-    static let backupNeededMessage =
-        "You haven't backed up your recovery phrase yet. If you lose this device, your funds will be unrecoverable."
-    static let pinNeededMessage =
-        "You haven't set a PIN to protect this wallet yet. Set one so your funds are safe if you lose this device."
+    static var backupNeededMessage: String { ReceiveCopy.backupNeeded }
+    static var pinNeededMessage: String { ReceiveCopy.pinNeeded }
 }

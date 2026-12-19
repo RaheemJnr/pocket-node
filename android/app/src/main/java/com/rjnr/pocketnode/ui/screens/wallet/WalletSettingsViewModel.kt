@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
 import com.rjnr.pocketnode.core.prefs.AppStatePreferences
@@ -29,7 +31,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 import javax.inject.Inject
 
 private const val TAG = "WalletSettingsVM"
@@ -143,13 +144,10 @@ class WalletSettingsViewModel @Inject constructor(
             if (subAccounts.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
-                        error = if (subAccounts.size == 1)
-                            com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_delete_sub_accounts_first_one)
-                        else
-                            com.rjnr.pocketnode.ui.util.UiMessage.Resource(
-                                com.rjnr.pocketnode.R.string.vm_error_delete_sub_accounts_first_other,
-                                listOf(subAccounts.size),
-                            ),
+                        error = com.rjnr.pocketnode.ui.util.UiMessage.Plural(
+                            com.rjnr.pocketnode.R.plurals.vm_error_delete_sub_accounts_first,
+                            subAccounts.size,
+                        ),
                     )
                 }
                 return@launch
@@ -159,10 +157,7 @@ class WalletSettingsViewModel @Inject constructor(
             val network = networkPreferences.getSelectedNetwork().name
             val daoDeposits = daoCellDao.getActiveByWalletAndNetwork(walletId, network)
             val hasDaoDeposits = daoDeposits.isNotEmpty()
-            val daoAmount = if (hasDaoDeposits) {
-                val totalShannons = daoDeposits.sumOf { it.capacity }
-                com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp(totalShannons)
-            } else ""
+            val daoShannons = daoDeposits.sumOf { it.capacity }
 
             // Check for pending transactions
             val pendingTxs = transactionDao.getPendingByWallet(walletId, network)
@@ -172,7 +167,7 @@ class WalletSettingsViewModel @Inject constructor(
                 it.copy(
                     showDeleteConfirm = true,
                     hasDaoDeposits = hasDaoDeposits,
-                    daoDepositAmount = daoAmount,
+                    daoDepositShannons = daoShannons,
                     pendingTxCount = pendingTxCount
                 )
             }
@@ -278,7 +273,7 @@ class WalletSettingsViewModel @Inject constructor(
     /** Compatibility callbacks fail closed: an app PIN and an Activity-free call never read material. */
     fun onPinVerified() = Unit
     fun loadSensitiveData() {
-        _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Authenticate in the foreground to view recovery material.")) }
+        _uiState.update { it.copy(error = UiMessage.Resource(R.string.wallet_settings_authenticate_in_the_foreground_to)) }
     }
 
     fun loadSensitiveData(activity: FragmentActivity) {
@@ -303,8 +298,8 @@ class WalletSettingsViewModel @Inject constructor(
                 when (val readResult = walletKeyReader.readKeyMaterial(
                     activity = activity,
                     walletId = walletId,
-                    promptTitle = "Authenticate to add account",
-                    promptSubtitle = "Verify your identity to derive a new sub-account",
+                    promptTitle = activity.getString(R.string.wallet_settings_authenticate_to_add_account),
+                    promptSubtitle = activity.getString(R.string.wallet_settings_verify_your_identity_to_derive),
                 )) {
                     is WalletKeyReader.MaterialResult.Cancelled,
                     is WalletKeyReader.MaterialResult.AuthError ->
@@ -336,8 +331,8 @@ class WalletSettingsViewModel @Inject constructor(
                                     bundle = bundle,
                                     walletType = KeyManager.WALLET_TYPE_MNEMONIC,
                                     mnemonicBackedUp = false,
-                                    promptTitle = "Secure new sub-account",
-                                    promptSubtitle = "Encrypt the new account's keys.",
+                                    promptTitle = activity.getString(R.string.add_wallet_secure_new_subaccount),
+                                    promptSubtitle = activity.getString(R.string.wallet_settings_encrypt_the_new_accounts_keys),
                                 )
                             }
                         }
@@ -379,7 +374,8 @@ data class WalletSettingsUiState(
     val isBackedUp: Boolean = false,
     val showDeleteConfirm: Boolean = false,
     val hasDaoDeposits: Boolean = false,
-    val daoDepositAmount: String = "",
+    /** Total of the wallet's active DAO deposits in shannons; the screen formats it. */
+    val daoDepositShannons: Long = 0L,
     val pendingTxCount: Int = 0,
     val deleted: Boolean = false,
     val cleanupPending: Boolean = false,

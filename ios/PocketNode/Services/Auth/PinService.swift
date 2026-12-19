@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Why a PIN operation could not be carried out. A wrong PIN is not an error,
 /// it is `verify` returning false.
@@ -11,6 +11,43 @@ enum PinServiceError: Error, Equatable {
     /// a user who believes they set a PIN and did not is worse off than one who
     /// sees the failure.
     case storeUnavailable(OSStatus)
+}
+
+/// How a ``PinService/changePin(current:new:beforeWrite:)`` ended.
+///
+/// Every case says which PIN the store holds afterwards, because that is the
+/// only thing a caller can act on: ``notChanged`` is the old one, ``changed``
+/// is the new one, ``uncertain`` is "could not read it back, treat either as
+/// possible". No case means "no PIN": a change never deletes one.
+enum PinChangeOutcome: Equatable, Sendable {
+    /// The new PIN is stored and the failure counter is clear.
+    case changed
+    /// The current PIN did not match. The attempt was counted, so the lockout
+    /// schedule has moved on; the caller reads it from ``PinService``.
+    case wrongCurrent
+    /// A lockout is running, or the PIN is permanently locked. Nothing was
+    /// checked and no attempt was spent.
+    case lockedOut
+    /// The caller's gate said no after the current PIN matched (the app locked
+    /// mid-flow). Nothing was written.
+    case aborted
+    /// The Keychain refused the write and the old PIN is still what is stored.
+    case notChanged
+    /// The Keychain refused a write and what is stored could not be read back.
+    /// Either the old or the new PIN may be the one that works.
+    case uncertain
+    /// The store could not record the attempt, so the current PIN was not
+    /// checked. No attempt was spent.
+    case storeUnavailable
+    /// Not exactly ``PinService/pinLength`` ASCII digits.
+    case invalidFormat
+}
+
+/// What ``PinPolicyActor/replacePin(digits:)`` left in the store.
+enum PinReplaceOutcome: Equatable, Sendable {
+    case changed
+    case notChanged
+    case uncertain
 }
 
 /// The Argon2id cost, as a `Sendable` Swift value.
@@ -123,13 +160,15 @@ actor PinPolicyActor {
         { KotlinLong(longLong: clock()) }
     }
 
-    /// Returns false when the policy refused and wrote nothing: a hash is stored but its
-    /// salt is unreadable. Nothing needs cleaning up after that.
+    /// - Returns: false when the policy refused and wrote nothing: a hash is
+    ///   stored and its salt cannot be read, and minting a salt there would
+    ///   orphan the hash. Nothing needs cleaning up after that.
+    /// - Throws: ``PinServiceError/storeUnavailable(_:)`` for a refused write.
     func setPin(digits: [UInt8]) throws -> Bool {
         let bytes = KotlinByteArray.from(digits)
         defer { bytes.zeroOut() }
         store.clearFailure()
-        let stored = policy.setPin(pinBytes: bytes)
+        let stored = policy.setPin(pinBytes: bytes, allowMint: true)
         if let failure = store.takeFailure() {
             throw PinServiceError.storeUnavailable(failure.status)
         }
@@ -182,7 +221,7 @@ actor PinPolicyActor {
         let bytes = KotlinByteArray.from(digits)
         defer { bytes.zeroOut() }
         store.clearFailure()
-        let matched = policy.verify(pinBytes: bytes)
+        let result = policy.verifyResult(pinBytes: bytes)
 
         if let failure = store.takeFailure() {
             // The probe passed and a real write still failed, so the attempt
@@ -190,7 +229,12 @@ actor PinPolicyActor {
             // even for a PIN that matched.
             throw PinServiceError.storeUnavailable(failure.status)
         }
-        return matched
+        // A salt that read as missing beside a stored hash: nothing was
+        // compared and nothing was written, so no attempt was spent. Retryable.
+        if result == PinVerifyResult.storeUnreadable {
+            throw PinServiceError.storeUnavailable(errSecInteractionNotAllowed)
+        }
+        return result == PinVerifyResult.match
     }
 
     /// Clears the PIN.
@@ -204,6 +248,67 @@ actor PinPolicyActor {
         if let failure = store.takeFailure() {
             throw PinServiceError.storeUnavailable(failure.status)
         }
+    }
+
+    /// Replaces the stored PIN with `digits` without ever clearing it.
+    ///
+    /// The caller has already verified the current PIN. Unlike ``setPin(digits:)``
+    /// followed by the cleanup `PinService.setPin` does on a failure, nothing
+    /// here deletes a field: a refused write leaves whatever was stored, and
+    /// the result says which PIN that is by reading the hash back.
+    ///
+    /// Why that is safe is the write order in `KeychainPinStore.apply`: the
+    /// salt is reused (the policy only mints one when none is stored), the KDF
+    /// version is rewritten to the value it already has, the failure fields
+    /// are rewritten to the clear state the verify just left them in, and the
+    /// hash is written last. Any prefix of those writes therefore leaves the
+    /// old hash with its own salt and version, which still verifies the old
+    /// PIN. Only the final write moves to the new PIN, and it is an in-place
+    /// update, never a delete followed by an add.
+    ///
+    /// Nothing is written unless the old hash and the other fields a hash
+    /// depends on read back cleanly first: a salt that read as missing would
+    /// be replaced by the policy, and that would strand the old PIN.
+    func replacePin(digits: [UInt8]) -> PinReplaceOutcome {
+        store.clearFailure()
+        let before = store.getPinHash()
+        let saltBefore = store.getSalt()?.data
+        guard store.takeFailure() == nil, before != nil, saltBefore != nil, store.probeCriticalReads() == nil else {
+            return .notChanged
+        }
+
+        let bytes = KotlinByteArray.from(digits)
+        defer { bytes.zeroOut() }
+        store.clearFailure()
+        // `allowMint: false`: a PIN is known to be stored, so this call never
+        // creates a salt, however a read of the hash or salt turns out.
+        let stored = policy.setPin(pinBytes: bytes, allowMint: false)
+        let failed = store.takeFailure() != nil
+        // The policy refuses, writing nothing, when the salt read as missing.
+        if !stored { return .notChanged }
+
+        // The salt is the other half of the hash. It is never rewritten here,
+        // so a salt that differs now was minted behind our back: report that
+        // as unconfirmable rather than trusting the hash alone.
+        let saltAfter = store.getSalt()?.data
+        if store.takeFailure() != nil || saltAfter != saltBefore { return .uncertain }
+
+        // The new PIN has to verify against what is stored now, or the hash and
+        // salt are not a pair anyone knows. Read-only: no attempt is counted.
+        func newPinIsStored() -> Bool {
+            store.clearFailure()
+            let matches = policy.matchesStored(pinBytes: bytes)?.boolValue ?? false
+            return matches && store.takeFailure() == nil
+        }
+        guard failed else { return newPinIsStored() ? .changed : .uncertain }
+
+        // A write was refused. The hash is the only field that decides which
+        // PIN works, so its read-back is the answer. A refused write that
+        // still landed is a change; one that did not is an unchanged PIN.
+        let after = store.getPinHash()
+        guard store.takeFailure() == nil, let after else { return .uncertain }
+        if after == before { return .notChanged }
+        return newPinIsStored() ? .changed : .uncertain
     }
 
     func snapshot() -> PinState {
@@ -312,27 +417,87 @@ final class PinService {
     /// A refused write is not left half applied. The hash is the last field
     /// written (see `KeychainPinStore.apply`), so a failure means either
     /// nothing landed or a hash landed beside a field that did not, such as its
-    /// salt. Both are cleaned up by removing the PIN outright; if that cleanup
-    /// is refused too, the refreshed ``pinPresence`` still reports the hash
-    /// that is really there, so the app locks rather than believing it has no
-    /// PIN.
+    /// salt. Both are cleaned up by removing the PIN outright, unless a PIN was
+    /// definitely stored before the call (presence `.present`) or the policy
+    /// refused and wrote nothing: then the stored PIN is left alone. An
+    /// unreadable presence does not count as a stored PIN, because a first-time
+    /// set that half landed must still be cleaned up. If the cleanup is refused
+    /// too, the refreshed ``pinPresence`` still reports the hash that is really
+    /// there, so the app locks rather than believing it has no PIN.
     func setPin(_ pin: String) async throws {
         guard var digits = Self.asciiDigits(pin) else { throw PinServiceError.invalidFormat }
         defer { Self.zero(&digits) }
+        await refresh()
+        // A PIN that was definitely stored is never removed by this cleanup. An
+        // unreadable presence does not count: a first-time set that half
+        // landed (a hash beside a refused salt) must still be cleaned up.
+        let hadPin = pinPresence == .present
         let stored: Bool
         do {
             stored = try await policy.setPin(digits: digits)
         } catch {
             // Best effort: if this is refused too the hash is still there, and
             // the refresh below is what reports that honestly.
-            try? await policy.removePin()
+            if !hadPin { try? await policy.removePin() }
             await refresh()
             throw error
         }
         await refresh()
-        // The policy refused and wrote nothing (a hash is stored and its salt cannot be
-        // read): there is nothing to clean up, and the stored PIN stays.
+        // The policy refused and wrote nothing (a hash is stored and its salt
+        // cannot be read): there is nothing to clean up, and the PIN stays.
         guard stored else { throw PinServiceError.storeUnavailable(errSecInteractionNotAllowed) }
+    }
+
+    /// Replaces the PIN: verifies `current`, then stores `new`.
+    ///
+    /// Not built on ``setPin(_:)``, whose cleanup removes the PIN when a write
+    /// is refused. Here a Keychain hiccup can only leave the old PIN, the new
+    /// one, or a state the caller is told is uncertain (see
+    /// ``PinChangeOutcome``); the PIN is never deleted, so the app can never
+    /// fall back to "no PIN" and onboarding.
+    ///
+    /// A wrong `current` is a failed attempt like any other: it is counted and
+    /// can start or extend a lockout. While a lockout runs nothing is checked.
+    ///
+    /// - Parameter beforeWrite: asked once the current PIN has matched and
+    ///   before anything is written. Returning false abandons the change with
+    ///   ``PinChangeOutcome/aborted``. The auth layer uses it to drop a change
+    ///   whose session was locked while the KDF ran.
+    func changePin(
+        current: String,
+        new: String,
+        beforeWrite: @MainActor () -> Bool = { true }
+    ) async -> PinChangeOutcome {
+        guard var currentDigits = Self.asciiDigits(current), var newDigits = Self.asciiDigits(new) else {
+            return .invalidFormat
+        }
+        defer {
+            Self.zero(&currentDigits)
+            Self.zero(&newDigits)
+        }
+
+        await refresh()
+        guard hasLoadedState, pinPresence == .present else { return .storeUnavailable }
+        if isPermanentlyLocked || isLockedOut { return .lockedOut }
+
+        let matched: Bool
+        do {
+            matched = try await policy.verify(digits: currentDigits)
+        } catch {
+            await refresh()
+            return .storeUnavailable
+        }
+        await refresh()
+        guard matched else { return .wrongCurrent }
+        guard beforeWrite() else { return .aborted }
+
+        let result = await policy.replacePin(digits: newDigits)
+        await refresh()
+        switch result {
+        case .changed: return .changed
+        case .notChanged: return .notChanged
+        case .uncertain: return .uncertain
+        }
     }
 
     /// True if `pin` matches. A mismatch records a failure and may start the

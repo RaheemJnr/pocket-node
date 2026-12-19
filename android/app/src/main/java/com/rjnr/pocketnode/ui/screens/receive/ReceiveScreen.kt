@@ -78,6 +78,8 @@ fun ReceiveScreen(
     val clipboardManager = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
     val context = LocalContext.current
+    val addressCopiedMessage = stringResource(R.string.home_address_copied_to_clipboard)
+    val shareChooserTitle = stringResource(R.string.receive_share_ckb_address)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val currentNetwotk = uiState.currentNetwork
@@ -86,13 +88,13 @@ fun ReceiveScreen(
     var expanded by remember { mutableStateOf(false) }
 
     val networkLabel = if (currentNetwotk == NetworkType.MAINNET) {
-        "CKB Mainnet Address"
+        stringResource(R.string.receive_ckb_mainnet_address)
     } else {
-        "CKB Testnet Address"
+        stringResource(R.string.receive_ckb_testnet_address)
     }
 
     val displayAddress = when {
-        uiState.address.isBlank() -> "Loading..."
+        uiState.address.isBlank() -> stringResource(R.string.receive_loading)
         expanded -> uiState.address
         uiState.address.length > 16 ->
             "${uiState.address.take(10)}...${uiState.address.takeLast(6)}"
@@ -166,7 +168,7 @@ fun ReceiveScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     QrCodeImage(
-                        content = uiState.address,
+                        content = receiveQrPayload(uiState.address),
                         modifier = Modifier.size(240.dp)
                     )
                 }
@@ -199,7 +201,7 @@ fun ReceiveScreen(
                 Icon(
                     imageVector = if (expanded) Lucide.ChevronUp
                     else Lucide.ChevronDown,
-                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    contentDescription = if (expanded) stringResource(R.string.account_selector_collapse_cd) else stringResource(R.string.account_selector_expand_cd),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
                 )
@@ -212,7 +214,7 @@ fun ReceiveScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.Confirm) // #304
                         clipboardManager.setText(AnnotatedString(uiState.address))
                         scope.launch {
-                            snackbarHostState.showSnackbar("Address copied to clipboard")
+                            snackbarHostState.showSnackbar(addressCopiedMessage)
                         }
                     }
                 },
@@ -229,7 +231,7 @@ fun ReceiveScreen(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    "Copy Address",
+                    stringResource(R.string.receive_copy_address),
                     color = Color.Black,
                     style = MaterialTheme.typography.labelLarge
                 )
@@ -244,7 +246,7 @@ fun ReceiveScreen(
                             putExtra(Intent.EXTRA_TEXT, uiState.address)
                         }
                         context.startActivity(
-                            Intent.createChooser(intent, "Share CKB Address")
+                            Intent.createChooser(intent, shareChooserTitle)
                         )
                     }
                 },
@@ -258,14 +260,14 @@ fun ReceiveScreen(
                 Icon(Lucide.Share2, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    "Share",
+                    stringResource(R.string.receive_share),
                     style = MaterialTheme.typography.labelLarge
                 )
             }
 
             // Caption
             Text(
-                text = "Share this address to receive CKB tokens",
+                text = stringResource(R.string.receive_share_this_address_to_receive),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -275,6 +277,17 @@ fun ReceiveScreen(
         }
     }
 }
+
+/**
+ * The receive QR payload: the bare address and nothing else. No amount, no URI scheme, so no
+ * locale-formatted number can ever be scanned as a different value. A future amount request
+ * must use the machine format (`formatCkbMachine` / `ckbToShannons`), never a display string.
+ */
+internal fun receiveQrPayload(address: String): String = address
+
+/** Encodes [content] as the receive screen's QR matrix (512 px, ZXing defaults). */
+internal fun encodeReceiveQr(content: String): com.google.zxing.common.BitMatrix =
+    QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 512, 512)
 
 @Composable
 private fun QrCodeImage(content: String, modifier: Modifier = Modifier) {
@@ -287,7 +300,7 @@ private fun QrCodeImage(content: String, modifier: Modifier = Modifier) {
         }
         bitmap = withContext(Dispatchers.Default) {
             runCatching {
-                val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, 512, 512)
+                val matrix = encodeReceiveQr(content)
                 val w = matrix.width
                 val h = matrix.height
                 val pixels = IntArray(w * h) { i ->

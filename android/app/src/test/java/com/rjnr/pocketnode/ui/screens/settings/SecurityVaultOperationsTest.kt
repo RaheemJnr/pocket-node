@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.settings
 
+import com.rjnr.pocketnode.ui.util.UiMessageText
 import com.rjnr.pocketnode.data.wallet.*
 import com.rjnr.pocketnode.data.vault.*
 import org.junit.Assert.*
@@ -15,11 +16,11 @@ class SecurityVaultOperationsTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); f.phrase(); assertTrue(f.coordinator.recoverExisting(f.activity, "a", f.material) is VaultAccessResult.Success)
             val operations = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao())
-            f.phrase(null); assertTrue(operations.change(f.activity).message.contains("Cancelled"))
+            f.phrase(null); assertTrue(UiMessageText.resolve(operations.change(f.activity).message!!).contains("Cancelled"))
             assertTrue(f.store.verifyPassphrase(f.pass.toCharArray()))
             f.phrase(); f.phrase("new independent wallet passphrase")
             val result = operations.change(f.activity)
-            assertEquals("Passphrase updated", result.wallets.single().message)
+            assertEquals("Passphrase updated", UiMessageText.resolve(result.wallets.single().message!!))
             assertFalse(f.store.verifyPassphrase(f.pass.toCharArray()))
             assertTrue(f.store.verifyPassphrase("new independent wallet passphrase".toCharArray()))
         }
@@ -29,7 +30,7 @@ class SecurityVaultOperationsTest {
             f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)
             val original = f.store.get("a")
             val result = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao()).reset(f.activity, null)
-            assertTrue(result.message.contains("Cancelled")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
+            assertTrue(UiMessageText.resolve(result.message!!).contains("Cancelled")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
         }
     }
     @Test fun `explicit device enrollment without device lock preserves phrase access`() = walletOperationTest {
@@ -38,7 +39,7 @@ class SecurityVaultOperationsTest {
             val before = f.store.get("a")
             f.phrase()
             val result = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao()).enroll(f.activity, "a", VaultDevicePromptMode.CREDENTIAL_ONLY)
-            assertTrue(result.message.contains("did not complete")); assertArrayEquals(WalletEnvelopeCodec.encode(before!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
+            assertTrue(UiMessageText.resolve(result.message!!).contains("did not complete")); assertArrayEquals(WalletEnvelopeCodec.encode(before!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
             f.phrase(); assertTrue(f.coordinator.read(f.activity, "a", "Unlock", "Phrase", VaultReadPreference.PASSPHRASE) is VaultAccessResult.Success)
         }
     }
@@ -61,12 +62,12 @@ class SecurityVaultOperationsTest {
             val operations = SecurityVaultOperations(coordinator, f.store, f.db.walletDao())
             f.choices += true; f.phrase("a replacement independent phrase")
             val result = operations.reset(f.activity, null)
-            assertEquals("Passphrase updated", result.wallets.first { it.walletId == "a" }.message)
-            assertTrue(result.wallets.first { it.walletId == "b" }.message.contains("Not reset"))
+            assertEquals("Passphrase updated", UiMessageText.resolve(result.wallets.first { it.walletId == "a" }.message!!))
+            assertTrue(UiMessageText.resolve(result.wallets.first { it.walletId == "b" }.message!!).contains("Not reset"))
             assertArrayEquals(originalB, WalletEnvelopeCodec.encode(f.store.get("b")!!))
-            assertTrue(operations.walletNames().first { it.walletId == "b" }.message.contains("Previous passphrase"))
+            assertTrue(UiMessageText.resolve(operations.walletNames().first { it.walletId == "b" }.message!!).contains("Previous passphrase"))
             f.phrase("a replacement independent phrase"); f.phrase("yet another independent phrase")
-            assertTrue(operations.change(f.activity).message.contains("recover those wallets first"))
+            assertTrue(UiMessageText.resolve(operations.change(f.activity).message!!).contains("recover those wallets first"))
             assertArrayEquals(originalB, WalletEnvelopeCodec.encode(f.store.get("b")!!))
         }
     }
@@ -91,7 +92,7 @@ class SecurityVaultOperationsTest {
             f.db.walletVaultDao().updateProfile(row.copy(envelope = byteArrayOf(1)))
             val status = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao()).walletNames()
             assertEquals("a", status.single().walletId)
-            assertTrue(status.single().message.contains("unavailable"))
+            assertTrue(UiMessageText.resolve(status.single().message!!).contains("unavailable"))
         }
     }
 

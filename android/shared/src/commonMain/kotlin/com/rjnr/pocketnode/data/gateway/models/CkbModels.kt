@@ -1,7 +1,9 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import com.rjnr.pocketnode.core.format.AmountLocale
+import com.rjnr.pocketnode.core.format.formatCkbTrimmed
 import com.rjnr.pocketnode.core.format.formatFixedPoint
-import com.rjnr.pocketnode.core.format.shannonsToCkbString
+import com.rjnr.pocketnode.core.format.localized
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -126,26 +128,30 @@ data class TransactionRecord(
     // null because the sender paid the fee, not us.
     @SerialName("fee_shannons") val feeShannons: Long? = null
 ) {
-    /**
-     * Get balance change as CKB amount (from shannons)
-     */
-    fun balanceChangeAsCkb(): Double = balanceChangeShannons() / 100_000_000.0
-
     /** The raw signed shannon amount. Amounts are formatted from this, never from a Double. */
     private fun balanceChangeShannons(): Long =
         balanceChange.removePrefix("0x").toLongOrNull(16) ?: 0L
 
     /**
-     * Get formatted amount string with sign
+     * The signed amount with its "CKB" suffix in [locale]: 2 decimals from 1 CKB, 4 from
+     * 0.0001 CKB, 8 below that, with the locale's separators and digits and the whole part
+     * grouped, e.g. "+1,000.00 CKB" in en-US.
      */
-    fun formattedAmount(): String {
+    fun formattedAmount(locale: AmountLocale): String =
+        signedAmount(localized(fixedAmount(), locale, group = true))
+
+    /** Machine form of the amount at its display precision: 2, 4 or 8 decimals. */
+    private fun fixedAmount(): String {
         val shannons = balanceChangeShannons()
         // Thresholds are the exact shannon equivalents of the 1 CKB / 0.0001 CKB cutoffs.
-        val formattedValue = when {
+        return when {
             shannons >= 100_000_000L -> formatFixedPoint(shannons, SHANNON_SCALE_DIGITS, 2)
             shannons >= 10_000L -> formatFixedPoint(shannons, SHANNON_SCALE_DIGITS, 4)
             else -> formatFixedPoint(shannons, SHANNON_SCALE_DIGITS, 8)
         }
+    }
+
+    private fun signedAmount(formattedValue: String): String {
         return when (direction) {
             "in", "dao_unlock" -> "+$formattedValue CKB"
             "out", "dao_deposit" -> "-$formattedValue CKB"
@@ -188,12 +194,13 @@ data class TransactionRecord(
     }
 
     /**
-     * The network fee as a CKB string (8 decimals, trailing zeros trimmed),
-     * or null when [feeShannons] is not known yet. Callers render null as
-     * "Pending" for the rows [paysNetworkFee] keeps — which already excludes
-     * the one direction ("dao_unlock") whose fee can never arrive later.
+     * The network fee as a CKB string in [locale] (8 decimals, trailing zeros trimmed, through
+     * the one #497 fee formatter, [formatCkbTrimmed]), or null when [feeShannons] is not known
+     * yet. Callers render null as "Pending" for the rows [paysNetworkFee] keeps, which already
+     * excludes the one direction ("dao_unlock") whose fee can never arrive later.
      */
-    fun formattedFee(): String? = feeShannons?.let { "${shannonsToCkbString(it)} CKB" }
+    fun formattedFee(locale: AmountLocale): String? =
+        feeShannons?.let { "${formatCkbTrimmed(it, locale)} CKB" }
 
     fun isIncoming(): Boolean = direction == "in"
     fun isOutgoing(): Boolean = direction == "out"
@@ -280,5 +287,6 @@ enum class NetworkType(val hrp: String) {
     MAINNET("ckb")
 }
 
+/** English, for logs. Screens use the platform resources (Android `localizedName`, iOS ScannerCopy). */
 val NetworkType.displayName: String
     get() = name.lowercase().replaceFirstChar { it.uppercase() }

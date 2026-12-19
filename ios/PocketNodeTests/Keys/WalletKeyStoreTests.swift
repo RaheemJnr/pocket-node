@@ -48,8 +48,8 @@ final class WalletKeyStoreTests: XCTestCase {
                 + "abandon abandon abandon abandon abandon about"
         )
 
-        try await store.store(bundle)
-        let loaded = try await store.load(reason: "Unlock your wallet")
+        try await store.store(bundle, for: TestWallet.id)
+        let loaded = try await store.load(for: TestWallet.id, reason: "Unlock your wallet")
 
         XCTAssertEqual(loaded, bundle)
     }
@@ -57,8 +57,8 @@ final class WalletKeyStoreTests: XCTestCase {
     func testStoreThenLoadRoundTripsBundleWithoutMnemonic() async throws {
         let bundle = WalletKeyBundle(privateKeyHex: "00112233445566778899aabbccddeeff")
 
-        try await store.store(bundle)
-        let loaded = try await store.load(reason: "Unlock your wallet")
+        try await store.store(bundle, for: TestWallet.id)
+        let loaded = try await store.load(for: TestWallet.id, reason: "Unlock your wallet")
 
         XCTAssertEqual(loaded, bundle)
         XCTAssertNil(loaded.mnemonic)
@@ -90,29 +90,29 @@ final class WalletKeyStoreTests: XCTestCase {
     // MARK: - Presence
 
     func testHasWalletFlipsWithStoreAndDelete() async throws {
-        var has = await store.hasWallet
+        var has = await store.hasAnyWallet
         XCTAssertFalse(has)
 
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
-        has = await store.hasWallet
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
+        has = await store.hasAnyWallet
         XCTAssertTrue(has)
 
-        try await store.delete()
-        has = await store.hasWallet
+        try await store.delete(walletID: TestWallet.id)
+        has = await store.hasAnyWallet
         XCTAssertFalse(has)
     }
 
     func testDeleteLeavesNoKeychainItems() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb", mnemonic: "one two"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb", mnemonic: "one two"), for: TestWallet.id)
 
-        try await store.delete()
+        try await store.delete(walletID: TestWallet.id)
 
-        XCTAssertNil(try keychain.get(account: WalletKeyAccount.envelope))
+        XCTAssertNil(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         XCTAssertFalse(wrapper.hasKey)
     }
 
     func testLoadWithoutAStoredWalletFailsClosed() async {
-        await assertThrows(.notFound) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.notFound) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     // MARK: - Integrity
@@ -120,70 +120,70 @@ final class WalletKeyStoreTests: XCTestCase {
     /// A single flipped byte anywhere in the envelope has to fail: in the
     /// ciphertext the GCM tag catches it, in the header the parser does.
     func testTamperedCiphertextFailsAsCorrupt() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb", mnemonic: "one two"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb", mnemonic: "one two"), for: TestWallet.id)
 
-        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         envelope[envelope.count - 1] ^= 0x01
-        try keychain.set(envelope, account: WalletKeyAccount.envelope)
+        try keychain.set(envelope, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        await assertThrows(.corrupt) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.corrupt) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     func testTruncatedEnvelopeFailsAsCorrupt() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
 
-        let envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
-        try keychain.set(envelope.prefix(envelope.count / 2), account: WalletKeyAccount.envelope)
+        let envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
+        try keychain.set(envelope.prefix(envelope.count / 2), account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        await assertThrows(.corrupt) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.corrupt) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     /// A length field pointing past the end of the buffer must be rejected
     /// before it is used to slice it.
     func testOversizedWrappedKeyLengthFailsAsCorrupt() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
 
-        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         envelope.replaceSubrange(1..<5, with: [0x00, 0x00, 0xFF, 0xFF])
-        try keychain.set(envelope, account: WalletKeyAccount.envelope)
+        try keychain.set(envelope, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        await assertThrows(.corrupt) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.corrupt) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     func testZeroWrappedKeyLengthFailsAsCorrupt() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
 
-        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         envelope.replaceSubrange(1..<5, with: [0x00, 0x00, 0x00, 0x00])
-        try keychain.set(envelope, account: WalletKeyAccount.envelope)
+        try keychain.set(envelope, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        await assertThrows(.corrupt) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.corrupt) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     /// An envelope from a future layout must be refused, not guessed at.
     func testUnknownEnvelopeVersionFailsAsCorrupt() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
 
-        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        var envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         // 0x01 and 0x02 (with the wrapping key's label, #557) are known.
         envelope[0] = 0x03
-        try keychain.set(envelope, account: WalletKeyAccount.envelope)
+        try keychain.set(envelope, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        await assertThrows(.corrupt) { _ = try await self.store.load(reason: "Unlock your wallet") }
+        await assertThrows(.corrupt) { _ = try await self.store.load(for: TestWallet.id, reason: "Unlock your wallet") }
     }
 
     /// A data key from a different wrapping key must not open the bundle: the
     /// GCM tag check is what fails closed here, not a length or format check.
     func testEnvelopeFromAnotherWalletFailsClosed() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
-        let foreign = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
+        let foreign = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
 
-        try await store.delete()
-        try await store.store(WalletKeyBundle(privateKeyHex: "ccdd"))
-        try keychain.set(foreign, account: WalletKeyAccount.envelope)
+        try await store.delete(walletID: TestWallet.id)
+        try await store.store(WalletKeyBundle(privateKeyHex: "ccdd"), for: TestWallet.id)
+        try keychain.set(foreign, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
         do {
-            _ = try await store.load(reason: "Unlock your wallet")
+            _ = try await store.load(for: TestWallet.id, reason: "Unlock your wallet")
             XCTFail("a foreign envelope must not open")
         } catch let error as WalletKeyStoreError {
             // Which way it fails depends on the Enclave: the wrapped key belongs
@@ -194,15 +194,23 @@ final class WalletKeyStoreTests: XCTestCase {
         }
     }
 
-    func testSecondStoreReplacesTheFirst() async throws {
+    /// A slot holds one wallet: storing into an occupied one is refused and
+    /// the first wallet stays exactly as it was. (Before per-wallet keys a
+    /// second store replaced the first; nothing relies on that any more.)
+    func testSecondStoreIntoAnOccupiedSlotIsRefused() async throws {
         let first = WalletKeyBundle(privateKeyHex: "aabb", mnemonic: "one two")
         let second = WalletKeyBundle(privateKeyHex: "ccdd")
 
-        try await store.store(first)
-        try await store.store(second)
-        let loaded = try await store.load(reason: "Unlock your wallet")
+        try await store.store(first, for: TestWallet.id)
+        do {
+            try await store.store(second, for: TestWallet.id)
+            XCTFail("an occupied slot must refuse")
+        } catch let error as WalletKeyStoreError {
+            XCTAssertEqual(error, .slotOccupied)
+        }
+        let loaded = try await store.load(for: TestWallet.id, reason: "Unlock your wallet")
 
-        XCTAssertEqual(loaded, second)
+        XCTAssertEqual(loaded, first)
     }
 
     /// Every write uses a fresh data key and nonce, so storing the same bundle
@@ -210,21 +218,22 @@ final class WalletKeyStoreTests: XCTestCase {
     func testEachStoreUsesFreshRandomness() async throws {
         let bundle = WalletKeyBundle(privateKeyHex: "aabb")
 
-        try await store.store(bundle)
-        let first = try keychain.get(account: WalletKeyAccount.envelope)
+        try await store.store(bundle, for: TestWallet.id)
+        let first = try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id))
 
-        try await store.store(bundle)
+        try await store.delete(walletID: TestWallet.id)
+        try await store.store(bundle, for: TestWallet.id)
 
-        XCTAssertNotEqual(try keychain.get(account: WalletKeyAccount.envelope), first)
+        XCTAssertNotEqual(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)), first)
     }
 
     /// Nothing recognisable may sit in the Keychain in the clear.
     func testStoredEnvelopeDoesNotContainThePlaintext() async throws {
         let bundle = WalletKeyBundle(privateKeyHex: "deadbeef", mnemonic: "one two")
 
-        try await store.store(bundle)
+        try await store.store(bundle, for: TestWallet.id)
 
-        let envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope))
+        let envelope = try XCTUnwrap(try keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
         XCTAssertNil(envelope.range(of: Data("deadbeef".utf8)))
         XCTAssertNil(envelope.range(of: Data("privateKeyHex".utf8)))
     }
@@ -235,15 +244,17 @@ final class WalletKeyStoreTests: XCTestCase {
     /// the device and one that does not, so they are asserted on the real item
     /// rather than trusted from the write path.
     func testEnvelopeItemIsDeviceOnlyAndNotSynchronizable() async throws {
-        // Twice, so the attributes asserted are the ones left by SecItemUpdate
-        // (the path every store after the first takes) and not only by the add.
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
-        try await store.store(WalletKeyBundle(privateKeyHex: "ccdd"))
+        // Written twice, so the attributes asserted are the ones left by
+        // SecItemUpdate (the path every rewrite of a stored envelope takes:
+        // rebind, retire, replace) and not only by the add.
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
+        let stored = try XCTUnwrap(keychain.get(account: WalletKeyAccount.envelope(for: TestWallet.id)))
+        try keychain.set(stored, account: WalletKeyAccount.envelope(for: TestWallet.id))
 
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: WalletKeyAccount.envelope,
+            kSecAttrAccount as String: WalletKeyAccount.envelope(for: TestWallet.id),
             kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -267,17 +278,20 @@ final class WalletKeyStoreTests: XCTestCase {
     func testIsHardwareBackedIsFalseOnTheSimulator() async throws {
         try XCTSkipUnless(isSimulator, "Hardware backing is asserted by WalletKeyStoreDeviceTests")
 
-        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "aabb"), for: TestWallet.id)
 
         XCTAssertFalse(wrapper.isHardwareBacked)
     }
 
     func testDiagnosticsReportsItemPresenceWithoutKeyMaterial() async throws {
-        try await store.store(WalletKeyBundle(privateKeyHex: "deadbeef"))
+        try await store.store(WalletKeyBundle(privateKeyHex: "deadbeef"), for: TestWallet.id)
 
-        let report = await store.diagnostics()
+        let report = await store.diagnostics(for: TestWallet.id)
 
-        XCTAssertTrue(report.contains("envelope present: true"))
+        XCTAssertTrue(report.contains("route: E"))
+        XCTAssertTrue(report.contains("tag kind: perWallet"))
+        XCTAssertTrue(report.contains("E ids: [w1]"))
+        XCTAssertTrue(report.contains("L present: false"))
         XCTAssertTrue(report.contains("wrappingKey present: true"))
         XCTAssertFalse(report.contains("deadbeef"))
     }

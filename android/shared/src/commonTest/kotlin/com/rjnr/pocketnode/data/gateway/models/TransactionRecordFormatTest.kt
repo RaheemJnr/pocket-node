@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import com.rjnr.pocketnode.core.format.EN_US_AMOUNTS
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -36,42 +37,42 @@ class TransactionRecordFormatTest {
     @Test
     fun roundsHalfUpAtTheTwoDecimalCutoff() {
         // 61.005 CKB and 12.345 CKB: the exact-decimal HALF_UP answers.
-        assertEquals("+61.01 CKB", record(hex(6_100_500_000L)).formattedAmount())
-        assertEquals("+12.35 CKB", record(hex(1_234_500_000L)).formattedAmount())
+        assertEquals("+61.01 CKB", record(hex(6_100_500_000L)).formattedAmount(EN_US_AMOUNTS))
+        assertEquals("+12.35 CKB", record(hex(1_234_500_000L)).formattedAmount(EN_US_AMOUNTS))
     }
 
     @Test
     fun usesTwoDecimalsAtOrAboveOneCkb() {
-        assertEquals("+1.00 CKB", record(hex(100_000_000L)).formattedAmount())
-        assertEquals("+100.00 CKB", record(hex(10_000_000_000L)).formattedAmount())
+        assertEquals("+1.00 CKB", record(hex(100_000_000L)).formattedAmount(EN_US_AMOUNTS))
+        assertEquals("+100.00 CKB", record(hex(10_000_000_000L)).formattedAmount(EN_US_AMOUNTS))
     }
 
     @Test
     fun usesFourDecimalsBetweenAHundredMicroCkbAndOneCkb() {
-        assertEquals("+0.0001 CKB", record(hex(10_000L)).formattedAmount())
-        assertEquals("-0.0005 CKB", record(hex(50_000L), direction = "out").formattedAmount())
+        assertEquals("+0.0001 CKB", record(hex(10_000L)).formattedAmount(EN_US_AMOUNTS))
+        assertEquals("-0.0005 CKB", record(hex(50_000L), direction = "out").formattedAmount(EN_US_AMOUNTS))
     }
 
     @Test
     fun usesEightDecimalsBelowTheFourDecimalCutoff() {
-        assertEquals("+0.00000001 CKB", record(hex(1L)).formattedAmount())
-        assertEquals("+0.00001000 CKB", record(hex(1_000L)).formattedAmount())
-        assertEquals("+0.00000000 CKB", record("0x0").formattedAmount())
+        assertEquals("+0.00000001 CKB", record(hex(1L)).formattedAmount(EN_US_AMOUNTS))
+        assertEquals("+0.00001000 CKB", record(hex(1_000L)).formattedAmount(EN_US_AMOUNTS))
+        assertEquals("+0.00000000 CKB", record("0x0").formattedAmount(EN_US_AMOUNTS))
     }
 
     @Test
     fun signsByDirection() {
         val amount = hex(100_000_000_000L)
-        assertEquals("+1000.00 CKB", record(amount, direction = "in").formattedAmount())
-        assertEquals("-1000.00 CKB", record(amount, direction = "out").formattedAmount())
-        assertEquals("1000.00 CKB", record(amount, direction = "self").formattedAmount())
-        assertEquals("-1000.00 CKB", record(amount, direction = "dao_deposit").formattedAmount())
-        assertEquals("+1000.00 CKB", record(amount, direction = "dao_unlock").formattedAmount())
+        assertEquals("+1,000.00 CKB", record(amount, direction = "in").formattedAmount(EN_US_AMOUNTS))
+        assertEquals("-1,000.00 CKB", record(amount, direction = "out").formattedAmount(EN_US_AMOUNTS))
+        assertEquals("1,000.00 CKB", record(amount, direction = "self").formattedAmount(EN_US_AMOUNTS))
+        assertEquals("-1,000.00 CKB", record(amount, direction = "dao_deposit").formattedAmount(EN_US_AMOUNTS))
+        assertEquals("+1,000.00 CKB", record(amount, direction = "dao_unlock").formattedAmount(EN_US_AMOUNTS))
     }
 
     @Test
     fun formatsAnUnparseableAmountAsZero() {
-        assertEquals("+0.00000000 CKB", record("not-hex").formattedAmount())
+        assertEquals("+0.00000000 CKB", record("not-hex").formattedAmount(EN_US_AMOUNTS))
     }
 
     // --- compactConfirmations ---

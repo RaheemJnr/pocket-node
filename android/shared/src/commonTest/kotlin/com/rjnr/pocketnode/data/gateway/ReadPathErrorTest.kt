@@ -9,8 +9,8 @@ import kotlin.test.assertTrue
  * blame the network (the Alex-report mistake).
  *
  * The third assertion this class used to carry — that the not-ready wording
- * routes to the "still starting up" user copy — needs `mapSendErrorMessage`,
- * which is Compose-side app code, so it stays behind in the app module as
+ * routes to the "still starting up" user copy, needs the app's string mapping for the key,
+ * which is app code, so it stays behind in the app module as
  * `ReadPathErrorRoutingTest`.
  */
 class ReadPathErrorTest {

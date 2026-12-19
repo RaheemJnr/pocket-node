@@ -165,7 +165,7 @@ fun AddWalletScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (selectedMode == 0) "Add Wallet" else "New Wallet") },
+                title = { Text(if (selectedMode == 0) stringResource(R.string.wallet_manager_add_cd) else stringResource(R.string.add_wallet_new_wallet)) },
                 navigationIcon = {
                     IconButton(onClick = {
                         if (selectedMode == 0) onNavigateBack() else selectedMode = 0
@@ -192,26 +192,26 @@ fun AddWalletScreen(
             when (selectedMode) {
                 0 -> {
                     OptionCard(
-                        title = "New Wallet",
-                        description = "Generate a new mnemonic seed phrase",
+                        title = stringResource(R.string.add_wallet_new_wallet),
+                        description = stringResource(R.string.add_wallet_generate_a_new_mnemonic_seed),
                         icon = { Icon(Lucide.Plus, contentDescription = null, modifier = Modifier.size(24.dp)) },
                         onClick = { selectedMode = 1 }
                     )
                     OptionCard(
-                        title = "Import Mnemonic",
-                        description = "Restore from a 12/24-word seed phrase",
+                        title = stringResource(R.string.add_wallet_import_mnemonic),
+                        description = stringResource(R.string.add_wallet_restore_from_a_1224word_seed),
                         icon = { Icon(Lucide.Wallet, contentDescription = null, modifier = Modifier.size(24.dp)) },
                         onClick = { selectedMode = 2 }
                     )
                     OptionCard(
-                        title = "Import Private Key",
-                        description = "Import a raw private key (hex)",
+                        title = stringResource(R.string.mnemonic_import_private_key_title),
+                        description = stringResource(R.string.add_wallet_import_a_raw_private_key),
                         icon = { Icon(Lucide.Key, contentDescription = null, modifier = Modifier.size(24.dp)) },
                         onClick = { selectedMode = 3 }
                     )
                     OptionCard(
-                        title = "HD Sub-Account",
-                        description = "Derive a new account from an existing wallet",
+                        title = stringResource(R.string.add_wallet_hd_subaccount),
+                        description = stringResource(R.string.add_wallet_derive_a_new_account_from),
                         icon = { Icon(Lucide.Users, contentDescription = null, modifier = Modifier.size(24.dp)) },
                         onClick = { selectedMode = 4 }
                     )
@@ -312,7 +312,7 @@ private fun ImportMnemonicForm(
     )
     Spacer(Modifier.height(12.dp))
 
-    Text("Enter or paste your recovery phrase in the protected native window.")
+    Text(stringResource(R.string.add_wallet_enter_or_paste_your_recovery))
     Spacer(Modifier.height(16.dp))
     Button(
         onClick = { viewModel.importMnemonic(activity) },
@@ -351,7 +351,7 @@ private fun ImportKeyForm(
         onRemove = { viewModel.removeRestoreHintFile() },
     )
     Spacer(Modifier.height(8.dp))
-    Text("Enter or paste your private key in the protected native window.")
+    Text(stringResource(R.string.add_wallet_enter_or_paste_your_private))
     Spacer(Modifier.height(16.dp))
     Button(
         onClick = { viewModel.importRawKey(activity) },
@@ -390,7 +390,7 @@ private fun SubAccountForm(
         modifier = Modifier.fillMaxWidth()
     ) {
         OutlinedTextField(
-            value = selectedParent?.name ?: "",
+            value = selectedParent?.name?.let { com.rjnr.pocketnode.ui.util.walletDisplayName(it) } ?: "",
             onValueChange = {},
             readOnly = true,
             label = { Text(stringResource(R.string.add_wallet_parent_label)) },
@@ -413,7 +413,7 @@ private fun SubAccountForm(
             } else {
                 uiState.parentWallets.forEach { wallet ->
                     DropdownMenuItem(
-                        text = { Text(wallet.name) },
+                        text = { Text(com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name)) },
                         onClick = {
                             viewModel.selectParent(wallet.walletId)
                             dropdownExpanded = false

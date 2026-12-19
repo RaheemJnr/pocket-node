@@ -117,7 +117,7 @@ class InitialPinSetupRestorationTest {
         }
         rule.onNodeWithTag("pin-intro-continue").performClick()
         enterPin()
-        rule.onNodeWithText("Confirm PIN").assertExists()
+        rule.onNodeWithText("pin_confirm_pin").assertExists()
         enterPin()
         assertTrue(started.await(5, TimeUnit.SECONDS))
     }
@@ -154,7 +154,7 @@ class InitialPinSetupRestorationTest {
         stop()
         start()
         completeSetup()
-        rule.onNodeWithText("Forgot PIN?").performClick()
+        rule.onNodeWithText("pin_entry_forgot_pin").performClick()
         rule.onNodeWithText("Reset confirmation destination").assertExists()
         assertEquals(Screen.ForgotPin.route, nav.currentDestination?.route)
         assertEquals(0, completions)
@@ -173,7 +173,7 @@ class InitialPinSetupRestorationTest {
         stop()
         completeSetup()
         start()
-        rule.onNodeWithText("Wallet is locked").assertExists()
+        rule.onNodeWithText("auth_wallet_is_locked").assertExists()
         rule.onNodeWithTag("auth-use-pin").performClick()
         enterPin()
         waitUntil { !gate.locked }
@@ -186,7 +186,7 @@ class InitialPinSetupRestorationTest {
         start()
         assertFalse(gate.locked)
         completeSetup()
-        rule.onNodeWithText("Enter PIN").assertExists()
+        rule.onNodeWithText("pin_enter_pin").assertExists()
         enterPin()
         assertFinished()
     }

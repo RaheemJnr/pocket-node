@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// Kotlin types that are safe to hand across an isolation boundary.
 ///
@@ -112,12 +112,56 @@ extension KotlinByteArray: @retroactive @unchecked Sendable {}
 ///   initializer. They have no mutable state of their own.
 /// - `SyncProgressRecord` is a Kotlin `data class` with `val` properties only.
 extension RoomKmpSyncProgressStore: @retroactive @unchecked Sendable {}
+/// The Nervos DAO screen, on the same terms.
+///
+/// - `DaoFeed` holds only `val` collaborators and one `Mutex`; everything it
+///   changes lives in Room, and its operations run behind that mutex.
+/// - `DaoTarget`, `DaoFeedSnapshot`, `PendingDepositView` and `DaoConflict`
+///   are plain classes with `val` properties only. `DaoDeposit`, `OutPoint`
+///   and `EpochInfo` are `data class`es with `val` properties only.
+/// - `DaoCellStatus`, `CyclePhase` and `ClaimFate` are enum constants.
+extension DaoFeed: @retroactive @unchecked Sendable {}
+extension DaoTarget: @retroactive @unchecked Sendable {}
+extension DaoFeedSnapshot: @retroactive @unchecked Sendable {}
+extension PendingDepositView: @retroactive @unchecked Sendable {}
+extension DaoConflict: @retroactive @unchecked Sendable {}
+extension DaoDeposit: @retroactive @unchecked Sendable {}
+extension OutPoint: @retroactive @unchecked Sendable {}
+extension EpochInfo: @retroactive @unchecked Sendable {}
+extension DaoCellStatus: @retroactive @unchecked Sendable {}
+extension CyclePhase: @retroactive @unchecked Sendable {}
+extension ClaimFate: @retroactive @unchecked Sendable {}
 extension RoomKmpTransactionStore: @retroactive @unchecked Sendable {}
 extension SyncProgressRecord: @retroactive @unchecked Sendable {}
+/// The Forgot PIN erase of the local database, on the same terms.
+///
+/// - `LocalWalletDataEraser` holds one `val`, the database, and its one call
+///   runs DELETE statements through a Room DAO on Room's own query context.
+///   It has no mutable state, and `SyncService` builds it, uses it and drops
+///   it inside one main-actor function.
+extension LocalWalletDataEraser: @retroactive @unchecked Sendable {}
+
+/// The remove sheet's two reads (Nervos DAO capacity, transactions still
+/// confirming) go through these stores. Each is a pure passthrough to a Room
+/// DAO with no mutable state of its own, and its rows are immutable data
+/// classes.
+extension RoomKmpDaoCellStore: @retroactive @unchecked Sendable {}
+extension RoomKmpPendingBroadcastStore: @retroactive @unchecked Sendable {}
+extension DaoCellRow: @retroactive @unchecked Sendable {}
 
 /// ReviewedTransfer owns defensive recipient copies and otherwise immutable values.
 extension ReviewedTransfer: @retroactive @unchecked Sendable {}
 
+/// Sub-account discovery's candidate writes and reads.
+///
+/// - `RoomKmpSubAccountCandidateStore` is a passthrough to one Room DAO (whose
+///   queries run on Room's own query context) with no mutable state of its
+///   own; `SyncService` also builds one over the other network's database,
+///   uses it and closes that database inside one main-actor function.
+/// - `SubAccountCandidateRecord` is a Kotlin `data class` with `val`
+///   properties only.
+extension RoomKmpSubAccountCandidateStore: @retroactive @unchecked Sendable {}
+extension SubAccountCandidateRecord: @retroactive @unchecked Sendable {}
 /// The history recovery panel's model, on the same terms.
 ///
 /// - `RecoveryPresentation` and `RecoveryHint` are Kotlin `data class`es with

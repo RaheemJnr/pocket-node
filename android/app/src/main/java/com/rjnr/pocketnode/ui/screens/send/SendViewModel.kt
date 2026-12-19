@@ -1,7 +1,9 @@
 package com.rjnr.pocketnode.ui.screens.send
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.ui.util.inSentence
+import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.send.DestinationPolicy
-import com.rjnr.pocketnode.data.send.SendStatusPoller
 import com.rjnr.pocketnode.data.send.hasSendInclusionFor
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
@@ -10,8 +12,9 @@ import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.data.auth.AuthManager
 import com.rjnr.pocketnode.data.auth.PinManager
 import com.rjnr.pocketnode.data.contacts.ContactRepository
+import com.rjnr.pocketnode.data.contacts.addResult
 import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
-import com.rjnr.pocketnode.data.database.entity.ContactEntity
+import com.rjnr.pocketnode.data.storage.ContactRow
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.CellCountStage
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
@@ -26,17 +29,27 @@ import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.WalletKeyReader
 import com.rjnr.pocketnode.data.wallet.WalletRepository
-import com.rjnr.pocketnode.core.format.ckbToShannons
-import com.rjnr.pocketnode.util.sanitizeAmount
+import com.rjnr.pocketnode.core.format.AmountLocale
+import com.rjnr.pocketnode.core.format.formatCkbForInput
+import com.rjnr.pocketnode.core.format.formatCkbTrimmed
+import com.rjnr.pocketnode.core.locale.AmountLocaleSource
+import com.rjnr.pocketnode.ui.util.AmountFieldEdit
+import com.rjnr.pocketnode.ui.util.amountFieldShannons
+import com.rjnr.pocketnode.ui.util.editAmountField
+import com.rjnr.pocketnode.ui.util.rerenderAmountField
+import com.rjnr.pocketnode.ui.util.toUiMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
-import java.math.BigDecimal
 import com.rjnr.pocketnode.data.auth.AuthMethod
 import javax.inject.Inject
+import com.rjnr.pocketnode.ui.util.sendErrorMessage
+import com.rjnr.pocketnode.data.send.SendErrorKey
+import com.rjnr.pocketnode.data.send.classifySendError
+import com.rjnr.pocketnode.ui.util.toUiMessage
 
 enum class TransactionState {
     IDLE,           // No transaction in progress
@@ -55,7 +68,7 @@ enum class SendMode {
 
 private data class BulkParseResult(
     val validAddresses: List<String>,
-    val invalidEntries: List<String>,
+    val invalidEntries: List<UiMessage>,
     val duplicateCount: Int,
 )
 
@@ -131,16 +144,19 @@ data class SendUiState(
     val recipientAddress: String = "",
     val bulkRecipientsText: String = "",
     val bulkValidRecipients: List<String> = emptyList(),
-    val bulkInvalidEntries: List<String> = emptyList(),
+    val bulkInvalidEntries: List<UiMessage> = emptyList(),
     val bulkDuplicateCount: Int = 0,
     val bulkBatchCount: Int = 0,
     val bulkTotalAmountShannons: Long = 0L,
     val bulkCurrentBatch: Int = 0,
     val bulkCompletedRecipients: Int = 0,
     val bulkSubmittedTxHashes: List<String> = emptyList(),
-    val bulkFailureMessage: String? = null,
+    val bulkFailureMessage: UiMessage? = null,
     val interruptedBulkSends: List<InterruptedBulkSend> = emptyList(),
+    /** Exactly what the user typed, in the device locale; parsed with [SendViewModel]'s amount locale. */
     val amountCkb: String = "",
+    /** Why the last amount edit was refused; shown under the field until the next accepted edit. */
+    val amountInputError: UiMessage? = null,
     val isLoading: Boolean = false,
     val error: com.rjnr.pocketnode.ui.util.UiMessage? = null,
     /**
@@ -164,8 +180,8 @@ data class SendUiState(
     val networkType: NetworkType = NetworkType.MAINNET,
     val transactionState: TransactionState = TransactionState.IDLE,
     val confirmations: Int = 0,
-    val statusMessage: String = "",
-    val burnWarning: String? = null,
+    val statusMessage: UiMessage? = null,
+    val burnWarning: UiMessage? = null,
     val requiresAuth: Boolean = false,
     val authMethod: AuthMethod? = null,
     val otherWallets: List<WalletEntity> = emptyList(),
@@ -174,9 +190,9 @@ data class SendUiState(
      * Populated 200ms after the user stops typing. Empty when the
      * field is blank or the user has tapped a suggestion. (#196)
      */
-    val recipientSuggestions: List<ContactEntity> = emptyList(),
+    val recipientSuggestions: List<ContactRow> = emptyList(),
     /** Contact whose address exactly matches the typed recipient. */
-    val matchedContact: ContactEntity? = null,
+    val matchedContact: ContactRow? = null,
     /**
      * Non-null when broadcast succeeded for an address that is NOT in
      * the user's address book. UI shows a SaveContactDialog with this
@@ -213,12 +229,20 @@ class SendViewModel @Inject constructor(
     private val contactRepository: ContactRepository,
     private val errorJournal: com.rjnr.pocketnode.data.diagnostics.ErrorJournal,
     private val uiPreferences: com.rjnr.pocketnode.core.prefs.UiPreferences,
+    private val amountLocaleSource: AmountLocaleSource,
     private val logger: Logger,
     private val bulkQuarantineStore: BulkSendQuarantineStore,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SendUiState())
     val uiState: StateFlow<SendUiState> = _uiState.asStateFlow()
+
+    /**
+     * The symbols [SendUiState.amountCkb] is typed and parsed with. Changed only by
+     * [onAmountLocaleChanged], together with the text, so the text is never read
+     * under a locale it was not written for.
+     */
+    private var amountLocale: AmountLocale = amountLocaleSource.locale.value
 
     private var pollingJob: Job? = null
     private var pollingGeneration = 0
@@ -351,7 +375,7 @@ class SendViewModel @Inject constructor(
     fun saveContactPromptSubmit(name: String, notes: String?) {
         val addr = _uiState.value.saveContactPromptAddress ?: return
         viewModelScope.launch {
-            contactRepository.add(
+            contactRepository.addResult(
                 name = name,
                 address = addr,
                 notes = notes?.ifBlank { null },
@@ -378,11 +402,15 @@ class SendViewModel @Inject constructor(
         try { _uiState.update { it.copy(interruptedBulkSends = bulkQuarantineStore.load()) } }
         catch (_: Exception) {
             bulkHistoryUnavailable = true
-            _uiState.update { it.copy(bulkFailureMessage = "Bulk send history is unreadable. Bulk sending is blocked until the history can be recovered and reconciled.") }
+            _uiState.update { it.copy(bulkFailureMessage = UiMessage.Resource(R.string.send_bulk_send_history_is_unreadable)) }
         }
         // Bulk-airdrop easter egg is unlocked from Settings > Version (7 taps);
         // the Send screen just reads the persisted flag to show/hide the toggle.
         _uiState.update { it.copy(bulkUnlocked = uiPreferences.isBulkSendUnlocked()) }
+
+        viewModelScope.launch {
+            amountLocaleSource.locale.collect { onAmountLocaleChanged(it) }
+        }
 
         viewModelScope.launch {
             // #638: Home may paint a saved balance. Send shows it as the last
@@ -464,7 +492,8 @@ class SendViewModel @Inject constructor(
                     pollingJob?.cancel()
                     _uiState.update { it.copy(networkType = network, reviewRequest = null,
                         isLoading = false, transactionState = TransactionState.IDLE,
-                        statusMessage = "Network changed. Check the original network for pending transactions before retrying.").refreshBulkPreview() }
+                        amountInputError = null,
+                        statusMessage = UiMessage.Resource(R.string.send_network_changed_check_the_original)).refreshBulkPreview() }
                 }
                 refreshBulkCellCount()
             }
@@ -510,6 +539,7 @@ class SendViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 sendMode = mode,
+                amountInputError = null,
                 error = null,
                 burnWarning = if (mode == SendMode.BULK) null else it.burnWarning,
                 estimatedFee = if (mode == SendMode.BULK) it.estimatedFee else it.estimatedFee,
@@ -540,7 +570,7 @@ class SendViewModel @Inject constructor(
      * Fills the recipient field and clears suggestions so the dropdown
      * dismisses.
      */
-    fun selectContact(contact: ContactEntity) {
+    fun selectContact(contact: ContactRow) {
         invalidateDraft()
         suggestionsJob?.cancel()
         _uiState.update {
@@ -564,7 +594,7 @@ class SendViewModel @Inject constructor(
      * nothing for new wallets / new contacts (bug: empty picker even
      * when contacts exist).
      */
-    suspend fun recentContacts(): List<ContactEntity> {
+    suspend fun recentContacts(): List<ContactRow> {
         val recent = contactRepository.recentlyUsed()
         val all = contactRepository.listAll()
         if (recent.isEmpty()) return all
@@ -573,19 +603,31 @@ class SendViewModel @Inject constructor(
     }
 
     /** Snapshot of contacts matching [query] for the picker sheet search. */
-    suspend fun searchContacts(query: String): List<ContactEntity> =
+    suspend fun searchContacts(query: String): List<ContactRow> =
         if (query.isBlank()) recentContacts() else contactRepository.search(query)
 
+    /**
+     * One edit of the amount field. An accepted edit keeps [amount] exactly as typed; a
+     * refused one keeps the previous text and says why until the next accepted edit.
+     * The value is only ever read with [amountLocale]'s decimal separator, never guessed.
+     */
     fun updateAmount(amount: String) {
-        val sanitized = sanitizeAmount(amount) ?: return // Reject the whole edit.
+        val locale = amountLocale
+        val amountShannons = when (val edit = editAmountField(amount, locale)) {
+            is AmountFieldEdit.Rejected -> {
+                _uiState.update { it.copy(amountInputError = edit.error.toUiMessage(locale)) }
+                return
+            }
+            is AmountFieldEdit.Accepted -> edit.shannons ?: 0L
+        }
         invalidateDraft()
         warningJob?.cancel()
-        val amountShannons = ckbToShannons(sanitized) ?: 0L
 
         if (_uiState.value.sendMode == SendMode.BULK) {
             _uiState.update {
                 it.copy(
-                    amountCkb = sanitized,
+                    amountCkb = amount,
+                    amountInputError = null,
                     error = null,
                     burnWarning = null,
                 ).refreshBulkPreview(amountShannonsOverride = amountShannons)
@@ -602,22 +644,13 @@ class SendViewModel @Inject constructor(
         val potentialChange = balance - amountShannons - estimatedFee
         val minCapacity = 61_00000000L
 
-        val warning = if (potentialChange in 1 until minCapacity) {
-            // Strip trailing zeros so "50.0000" reads as "50", "50.5" stays
-            // "50.5", and a precise dust amount like "60.99999500" reads
-            // as "60.999995". Matches typical wallet UX for amounts.
-            val lostCkb = java.math.BigDecimal(potentialChange)
-                .divide(java.math.BigDecimal(100_000_000))
-                .stripTrailingZeros()
-                .toPlainString()
-            "Heads up: this would leave $lostCkb CKB change, below the 61 CKB minimum cell size. " +
-                "The send will be refused — adjust the amount so the change is 0 or at least 61 CKB."
-        } else {
-            null
-        }
+        burnWarningShannons = potentialChange.takeIf { it in 1 until minCapacity }
+        val warning = burnWarningShannons?.let { dustWarning(it, amountLocale) }
 
-        _uiState.update { it.copy(amountCkb = sanitized, error = null, burnWarning = warning, estimatedFee = estimatedFee) }
-        if (warning != null) verifyDustWarning(sanitized, amountShannons)
+        _uiState.update {
+            it.copy(amountCkb = amount, amountInputError = null, error = null, burnWarning = warning, estimatedFee = estimatedFee)
+        }
+        if (warning != null) verifyDustWarning(amount, amountShannons)
     }
 
     /**
@@ -646,6 +679,61 @@ class SendViewModel @Inject constructor(
         }
     }
 
+    /**
+     * The retry-failed-send prefill, applied once per Send screen entry. This ViewModel is
+     * scoped to the navigation entry and outlives Activity recreation (rotation, a locale or
+     * theme change), where the screen asks again; applying it again would overwrite the
+     * user's later recipient and amount edits.
+     */
+    fun applyRetryPrefill(recipient: String?, amountShannons: Long?) {
+        if (retryPrefillApplied || (recipient == null && amountShannons == null)) return
+        retryPrefillApplied = true
+        recipient?.let { updateRecipient(it) }
+        amountShannons?.let { prefillAmount(it) }
+    }
+
+    private var retryPrefillApplied = false
+
+    /**
+     * Fills the amount with [shannons] written for the device locale (retry of a failed
+     * send). Integer-exact: no floating point between the stored shannons and the text.
+     */
+    fun prefillAmount(shannons: Long) {
+        if (shannons < 0L) return
+        updateAmount(formatCkbForInput(shannons, amountLocale))
+    }
+
+    /** The change left below the 61 CKB cell minimum by the current draft, or null. */
+    private var burnWarningShannons: Long? = null
+
+    /**
+     * Trimmed so "50.0000" reads as "50" and a precise dust amount like "60.99999500" reads
+     * as "60.999995", in the device locale (a dust amount is below 61 CKB, so never grouped).
+     */
+    private fun dustWarning(shannons: Long, locale: AmountLocale): UiMessage =
+        UiMessage.Resource(R.string.send_heads_up_this_would_leave, listOf(formatCkbTrimmed(shannons, locale)))
+
+    /**
+     * The device locale changed under an open draft: the same value is written out again
+     * in the new symbols, the parse locale moves with it, and a shown dust warning is
+     * rewritten in the new symbols.
+     */
+    private fun onAmountLocaleChanged(locale: AmountLocale) {
+        val previous = amountLocale
+        if (locale == previous) return
+        val text = _uiState.value.amountCkb
+        val lastShannons = amountFieldShannons(text, previous)
+        amountLocale = locale
+        val rerendered = rerenderAmountField(text, lastShannons, locale)
+        _uiState.update {
+            it.copy(
+                amountCkb = rerendered ?: it.amountCkb,
+                amountInputError = null,
+                burnWarning = if (it.burnWarning == null) null else burnWarningShannons?.let { dust -> dustWarning(dust, locale) },
+            )
+        }
+    }
+
     fun setMaxAmount() {
         if (!_uiState.value.isBalanceLive) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.send_balance_updating)) }
@@ -662,23 +750,19 @@ class SendViewModel @Inject constructor(
             // reservations as the send, one shared bounded walk. A displayed/cached balance
             // cannot replace a failed cell-data read.
             val result = runCatching {
-                repository.maxSendable(requireNotNull(address) { "Wallet not initialized" }, recipient)
+                repository.maxSendable(address ?: throw WalletNotInitializedException(), recipient)
             }
             coroutineContext.ensureActive()
             if (generation != request || walletPreferencesActiveId() != walletId ||
                 repository.currentNetwork != network || repository.getCurrentAddress() != address) return@launch
             val maxShannons = result.getOrElse { error ->
                 if (error is kotlinx.coroutines.CancellationException) throw error
-                _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(mapSendErrorMessage(error.message ?: "Could not resolve spendable cells"))) }
+                _uiState.update { it.copy(error = maxFailureMessage(error), amountInputError = null) }
                 return@launch
             }
-            // BigDecimal, not Double: shannon precision is lost above ~90M CKB.
-            // toPlainString always uses '.' regardless of device locale, which
-            // sanitizeAmount requires.
-            val formatted = BigDecimal(maxShannons)
-                .movePointLeft(8)
-                .stripTrailingZeros()
-                .toPlainString()
+            // Integer-exact, in the device locale's decimal separator and digits, no
+            // grouping: always parses back to maxShannons under amountLocale.
+            val formatted = formatCkbForInput(maxShannons, amountLocale)
             if (generation == request && walletPreferencesActiveId() == walletId &&
                 repository.currentNetwork == network && repository.getCurrentAddress() == address) updateAmount(formatted)
         }
@@ -742,7 +826,7 @@ class SendViewModel @Inject constructor(
         val batches = recipients.chunked(BULK_BATCH_SIZE)
         fun current() = generation == request && walletPreferencesActiveId() == walletId &&
             repository.currentNetwork == network && repository.getCurrentAddress() == from
-        _uiState.update { it.copy(isLoading = true, statusMessage = "Preparing transaction...") }
+        _uiState.update { it.copy(isLoading = true, statusMessage = UiMessage.Resource(R.string.send_preparing_transaction)) }
         try {
             val fees = if (state.sendMode == SendMode.BULK) repository.previewBatches(from, batches)
                 else listOf(repository.previewTransfer(from, recipients).feeShannons)
@@ -762,9 +846,9 @@ class SendViewModel @Inject constructor(
                 estimatedFee = totalFee, error = null) }
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (e: Exception) {
-            if (current()) _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(mapSendErrorMessage(e.message)), errorDetail = e.message) }
+            if (current()) _uiState.update { it.copy(error = sendErrorMessage(e.message), errorDetail = e.message) }
         } finally {
-            if (current()) _uiState.update { it.copy(isLoading = false, statusMessage = "") }
+            if (current()) _uiState.update { it.copy(isLoading = false, statusMessage = null) }
         }
     }
 
@@ -822,7 +906,7 @@ class SendViewModel @Inject constructor(
             catch (cancelled: kotlinx.coroutines.CancellationException) {
                 _uiState.update { it.copy(isLoading = false, error = null, errorDetail = null,
                     transactionState = TransactionState.IDLE,
-                    statusMessage = it.bulkFailureMessage ?: "Operation stopped. Check wallet activity for pending transactions before retrying.") }
+                    statusMessage = it.bulkFailureMessage ?: UiMessage.Resource(R.string.send_operation_stopped_check_wallet_activity)) }
                 throw cancelled
             }
         }
@@ -861,14 +945,14 @@ class SendViewModel @Inject constructor(
         }
         val destination = DestinationPolicy.assess(state.recipientAddress, state.networkType)
         if (!destination.canSend) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(destination.message)) }
+            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.destinationMessage(destination, state.networkType)) }
             return false
         }
         if (state.amountCkb.isBlank()) {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_enter_amount)) }
             return false
         }
-        val amountShannons = ckbToShannons(state.amountCkb) ?: run {
+        val amountShannons = parseAmountShannons(state.amountCkb) ?: run {
             _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_invalid_amount)) }
             return false
         }
@@ -890,12 +974,12 @@ class SendViewModel @Inject constructor(
             return false
         }
         if (bulkHistoryUnavailable) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Bulk send history must be recovered before sending.")) }
+            _uiState.update { it.copy(error = UiMessage.Resource(R.string.send_bulk_send_history_must_be)) }
             return false
         }
         val state = _uiState.value.refreshBulkPreview()
         if (state.bulkRecipientsText.isBlank()) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("Paste at least one recipient address.")) }
+            _uiState.update { it.copy(error = UiMessage.Resource(R.string.send_paste_at_least_one_recipient)) }
             return false
         }
         if (state.amountCkb.isBlank()) {
@@ -912,7 +996,7 @@ class SendViewModel @Inject constructor(
             return false
         }
         if (state.bulkValidRecipients.isEmpty()) {
-            _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Raw("No valid ${state.networkType.name.lowercase()} recipient addresses found.")) }
+            _uiState.update { it.copy(error = UiMessage.Resource(R.string.send_no_valid_recipient_addresses_found, listOf(state.networkType.inSentence()))) }
             return false
         }
         val estimatedTotal = state.bulkTotalAmountShannons + state.estimatedFee
@@ -931,8 +1015,8 @@ class SendViewModel @Inject constructor(
         when (val readResult = walletKeyReader.readPrivateKey(
             activity = activity,
             walletId = walletId,
-            promptTitle = "Authenticate to Send",
-            promptSubtitle = "Verify your identity to send CKB",
+            promptTitle = activity.getString(R.string.send_auth_biometric_title),
+            promptSubtitle = activity.getString(R.string.send_auth_biometric_subtitle),
         )) {
             is WalletKeyReader.Result.Cancelled -> {
                 _uiState.update { it.copy(error = null, isLoading = false) }
@@ -980,11 +1064,11 @@ class SendViewModel @Inject constructor(
                 isLoading = true,
                 error = null,
                 transactionState = TransactionState.SENDING,
-                statusMessage = "Building transaction..."
+                statusMessage = UiMessage.Resource(R.string.send_building_transaction)
             )
         }
         try {
-            _uiState.update { it.copy(statusMessage = "Broadcasting transaction...") }
+            _uiState.update { it.copy(statusMessage = UiMessage.Resource(R.string.send_broadcasting_transaction)) }
             val recipient = intent.recipients.single().address
             val txHash = repository.sendReviewed(intent, privateKey,
                 isCurrent = { isCurrent(intent) }, onSigned = { privateKey.fill(0) })
@@ -994,8 +1078,9 @@ class SendViewModel @Inject constructor(
                     txHash = txHash,
                     recipientAddress = "",
                     amountCkb = "",
+                    amountInputError = null,
                     transactionState = TransactionState.PENDING,
-                    statusMessage = "Transaction submitted. Waiting for confirmation..."
+                    statusMessage = UiMessage.Resource(R.string.send_status_submitted)
                 )
             }
             // #197: bump useCount for saved contacts, queue save-prompt for new addresses.
@@ -1008,10 +1093,10 @@ class SendViewModel @Inject constructor(
             _uiState.update {
                 it.copy(
                     isLoading = false,
-                    error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(parseErrorMessage(e)),
+                    error = parseErrorMessage(e),
                     errorDetail = e.message,
                     transactionState = TransactionState.FAILED,
-                    statusMessage = "Transaction failed"
+                    statusMessage = UiMessage.Resource(R.string.send_transaction_failed_2)
                 )
             }
         } finally {
@@ -1038,7 +1123,7 @@ class SendViewModel @Inject constructor(
                 error = null,
                 txHash = null,
                 transactionState = TransactionState.SENDING,
-                statusMessage = "Broadcasting batch 1 of ${batches.size}...",
+                statusMessage = UiMessage.Resource(R.string.send_broadcasting_batch_1_of, listOf(batches.size)),
                 bulkCurrentBatch = 0,
                 bulkCompletedRecipients = 0,
                 bulkSubmittedTxHashes = emptyList(),
@@ -1066,7 +1151,7 @@ class SendViewModel @Inject constructor(
                 entered = next
                 _uiState.update {
                     it.copy(
-                        statusMessage = "Broadcasting batch ${index + 1} of ${batches.size}...",
+                        statusMessage = UiMessage.Resource(R.string.send_broadcasting_batch_of, listOf(index + 1, batches.size)),
                         bulkCurrentBatch = index + 1,
                     )
                 }
@@ -1085,7 +1170,7 @@ class SendViewModel @Inject constructor(
                         bulkCurrentBatch = index + 1,
                         bulkCompletedRecipients = it.bulkCompletedRecipients + batch.size,
                         bulkSubmittedTxHashes = it.bulkSubmittedTxHashes + txHash,
-                        statusMessage = "Submitted batch ${index + 1} of ${batches.size}.",
+                        statusMessage = UiMessage.Resource(R.string.send_submitted_batch_of, listOf(index + 1, batches.size)),
                     )
                 }
             }
@@ -1102,9 +1187,10 @@ class SendViewModel @Inject constructor(
                     bulkBatchCount = 0,
                     bulkTotalAmountShannons = 0L,
                     amountCkb = "",
+                    amountInputError = null,
                     estimatedFee = 0L,
                     transactionState = TransactionState.PENDING,
-                    statusMessage = "Bulk send submitted for ${recipients.size} recipients across ${batches.size} transactions.",
+                    statusMessage = UiMessage.Plural(R.plurals.send_bulk_send_submitted_for_recipients, recipients.size, listOf(recipients.size, batches.size)),
                 )
             }
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -1117,7 +1203,7 @@ class SendViewModel @Inject constructor(
                     isLoading = false,
                     bulkRecipientsText = remaining.joinToString("\n"),
                     interruptedBulkSends = state.interruptedBulkSends + listOfNotNull(record),
-                    bulkFailureMessage = "Bulk send interrupted. Only ${remaining.size} recipients from batches that never started remain. Check interrupted batch details before sending any excluded recipient again.",
+                    bulkFailureMessage = UiMessage.Plural(R.plurals.send_bulk_send_interrupted_only_recipients, remaining.size),
                 ).refreshBulkPreview()
             }
             throw cancelled
@@ -1130,15 +1216,15 @@ class SendViewModel @Inject constructor(
                 interruptedBulkSends = state.interruptedBulkSends + listOfNotNull(durableRecord),
                 bulkRecipientsText = recipients.drop(durableRecord?.let { it.submittedRecipients.size + it.uncertainRecipients.size } ?: 0).joinToString("\n") { it.address },
                 transactionState = TransactionState.IDLE,
-                bulkFailureMessage = "Bulk send stopped. Reconcile recorded batches; bulk sending is blocked until history is reloaded.",
-                statusMessage = "Check transaction status before retrying.").refreshBulkPreview() }
+                bulkFailureMessage = UiMessage.Resource(R.string.send_bulk_send_stopped_reconcile_recorded),
+                statusMessage = UiMessage.Resource(R.string.send_check_transaction_status_before_retrying)).refreshBulkPreview() }
         }
     }
 
     /**
      * Parse technical error messages into user-friendly descriptions
      */
-    private fun parseErrorMessage(e: Exception): String = mapSendErrorMessage(e.message)
+    private fun parseErrorMessage(e: Exception): com.rjnr.pocketnode.ui.util.UiMessage = sendErrorMessage(e.message)
 
     /** Resume only status reads for a retained hash; never sign or broadcast again. */
     fun retryStatusCheck() {
@@ -1159,7 +1245,7 @@ class SendViewModel @Inject constructor(
         val watch = StatusWatch(txHash, address, walletId, network)
         statusWatch = watch
         _uiState.update { it.copy(transactionState = TransactionState.PENDING, confirmations = 0,
-            statusMessage = SendStatusPoller.SUBMITTED) }
+            statusMessage = UiMessage.Resource(R.string.send_status_submitted)) }
         pollingJob = viewModelScope.launch {
             var attempts = 0
             val previousBalance = _uiState.value.balanceForMath()
@@ -1184,21 +1270,21 @@ class SendViewModel @Inject constructor(
                 if (status == null || status.txHash != txHash) continue
                 if (status.status == "rejected") {
                     _uiState.update { it.copy(transactionState = TransactionState.FAILED,
-                        confirmations = 0, statusMessage = SendStatusPoller.REJECTED) }
+                        confirmations = 0, statusMessage = UiMessage.Resource(R.string.send_status_rejected)) }
                     return@launch
                 }
                 updateTransactionStatus(status, txHash)
                 if (status.hasSendInclusionFor(txHash) && (status.confirmations ?: 0) >= REQUIRED_CONFIRMATIONS) {
                     pollForBalanceUpdate(address, previousBalance, ::current)
                     if (!current()) return@launch
-                    _uiState.update { it.copy(statusMessage = "Fully confirmed with ${status.confirmations} confirmations ✓") }
+                    _uiState.update { it.copy(statusMessage = UiMessage.Plural(R.plurals.send_status_fully_confirmed, status.confirmations ?: 0)) }
                     return@launch
                 }
             }
             if (!current()) return@launch
             if (_uiState.value.transactionState != TransactionState.CONFIRMED) {
                 _uiState.update { it.copy(transactionState = TransactionState.TIMED_OUT,
-                    confirmations = 0, statusMessage = SendStatusPoller.TIMED_OUT) }
+                    confirmations = 0, statusMessage = UiMessage.Resource(R.string.send_status_timed_out)) }
             }
         }
     }
@@ -1258,17 +1344,15 @@ class SendViewModel @Inject constructor(
         val confirmations = if (newState == TransactionState.CONFIRMED) status.confirmations ?: 0 else 0
 
         val message = when (newState) {
-            TransactionState.PENDING -> if (status.isUnknown()) SendStatusPoller.AWAITING_NETWORK else SendStatusPoller.PENDING
-            TransactionState.PROPOSED -> "Transaction in proposal stage..."
+            TransactionState.PENDING -> UiMessage.Resource(if (status.isUnknown()) R.string.send_status_awaiting_network else R.string.send_status_pending)
+            TransactionState.PROPOSED -> UiMessage.Resource(R.string.send_transaction_in_proposal_stage)
             TransactionState.CONFIRMED -> when {
                 confirmations >= REQUIRED_CONFIRMATIONS ->
-                    "Fully confirmed with $confirmations confirmations ✓"
-                confirmations == 1 ->
-                    "1 confirmation (waiting for ${REQUIRED_CONFIRMATIONS - 1} more)..."
+                    UiMessage.Plural(R.plurals.send_status_fully_confirmed, confirmations)
                 else ->
-                    "$confirmations confirmations (waiting for ${REQUIRED_CONFIRMATIONS - confirmations} more)..."
+                    UiMessage.Plural(R.plurals.send_status_confirmations_waiting, confirmations, listOf(confirmations, REQUIRED_CONFIRMATIONS - confirmations))
             }
-            else -> "Processing..."
+            else -> UiMessage.Resource(R.string.send_status_processing)
         }
 
         _uiState.update {
@@ -1289,7 +1373,7 @@ class SendViewModel @Inject constructor(
                 txHash = null,
                 transactionState = TransactionState.IDLE,
                 confirmations = 0,
-                statusMessage = ""
+                statusMessage = null
             )
         }
     }
@@ -1321,7 +1405,7 @@ class SendViewModel @Inject constructor(
                 error = null).refreshBulkPreview() }
         } catch (_: Exception) {
             bulkHistoryUnavailable = true
-            _uiState.update { it.copy(bulkFailureMessage = "Reconciliation could not be saved. Recipients remain blocked.") }
+            _uiState.update { it.copy(bulkFailureMessage = UiMessage.Resource(R.string.send_reconciliation_could_not_be_saved)) }
         }
     }
 
@@ -1341,7 +1425,7 @@ class SendViewModel @Inject constructor(
         val blocked = raw.validAddresses.count { it in excluded }
         val parsed = raw.copy(validAddresses = raw.validAddresses.filterNot { it in excluded },
             invalidEntries = raw.invalidEntries + if (blocked == 0) emptyList() else
-                listOf("$blocked recipients excluded from an interrupted send. Review its submitted and uncertain batches first."))
+                listOf(UiMessage.Plural(R.plurals.send_recipients_excluded_from_interrupted, blocked)))
         val batchCount = if (parsed.validAddresses.isEmpty()) 0 else (parsed.validAddresses.size + BULK_BATCH_SIZE - 1) / BULK_BATCH_SIZE
         // Item 3: estimate each batch's input count from the wallet's average
         // cell size (balance / cell count) instead of assuming 1. A fragmented
@@ -1376,15 +1460,15 @@ class SendViewModel @Inject constructor(
 
     private fun parseBulkRecipients(text: String, network: NetworkType): BulkParseResult {
         val unique = LinkedHashSet<String>()
-        val invalid = mutableListOf<String>()
+        val invalid = mutableListOf<UiMessage>()
         var duplicates = 0
         text.lineSequence().forEachIndexed { index, rawLine ->
             val line = rawLine.trim()
             if (line.isBlank()) return@forEachIndexed
             when {
-                !AddressUtils.isValid(line) -> invalid += "Line ${index + 1}: invalid address"
-                AddressUtils.getNetwork(line) != network -> invalid += "Line ${index + 1}: wrong network"
-                !DestinationPolicy.assess(line, network).canSend -> invalid += "Line ${index + 1}: ${DestinationPolicy.assess(line, network).message}"
+                !AddressUtils.isValid(line) -> invalid += UiMessage.Resource(R.string.send_line_invalid_address, listOf(index + 1))
+                AddressUtils.getNetwork(line) != network -> invalid += UiMessage.Resource(R.string.send_line_wrong_network, listOf(index + 1))
+                !DestinationPolicy.assess(line, network).canSend -> invalid += UiMessage.Resource(R.string.send_line, listOf(index + 1, com.rjnr.pocketnode.ui.util.destinationMessage(DestinationPolicy.assess(line, network), network)))
                 !unique.add(line) -> duplicates++
             }
         }
@@ -1395,66 +1479,21 @@ class SendViewModel @Inject constructor(
         )
     }
 
-    private fun parseAmountShannons(amount: String): Long? = ckbToShannons(amount)
+    private fun parseAmountShannons(amount: String): Long? = amountFieldShannons(amount, amountLocale)
 }
 
-/**
- * Maps a raw send/broadcast error to a user-facing message. Pure + top-level
- * for testability. Order matters: the most specific, actionable causes come
- * first. The Rust JNI now returns the real rejection reason (via the
- * "Broadcast rejected: ..." exception), so we no longer blame the network for
- * what are actually local verification failures (Alex report).
- */
-internal fun mapSendErrorMessage(raw: String?): String {
-    val message = raw ?: "Unknown error"
-    return when {
-        message.contains("too many coins to calculate the maximum", ignoreCase = true) ->
-            "This wallet has too many coins to calculate the maximum. Enter an amount instead."
-        // Cell/UTXO fetch
-        message.contains("Failed to get cells", ignoreCase = true) ->
-            "Could not fetch your available funds. Please ensure your wallet is synced and try again."
-        message.contains("No cells available", ignoreCase = true) ||
-            message.contains("Insufficient cells", ignoreCase = true) ->
-            "Not enough funds available. Please wait for your wallet to fully sync."
 
-        // Amount/build
-        message.contains("Insufficient balance", ignoreCase = true) ->
-            "Insufficient balance for this transaction."
-        message.contains("minimum", ignoreCase = true) && message.contains("61", ignoreCase = true) ->
-            "Minimum transfer amount is 61 CKB due to CKB's cell model."
-        message.contains("Dust change refused", ignoreCase = true) ->
-            "This exact amount would leave less than 61 CKB of change, which CKB cannot store as a separate output and the protocol would silently absorb into the transaction fee. Try sending a slightly different amount, or send your full balance minus the fee."
 
-        // Broadcast rejected with a real reason (from the JNI). Specific,
-        // actionable causes first.
-        message.contains("Unknown(", ignoreCase = true) ->
-            "This send depends on a previous transaction that hasn't confirmed yet. Wait for it to confirm, or reopen the app and try again."
-        message.contains("Dead(", ignoreCase = true) ->
-            "Some of the coins for this transaction were already spent. Reopen the app to refresh your balance, then try again."
-        message.contains("light client not ready", ignoreCase = true) ->
-            "The wallet is still starting up. Please wait a moment and try again."
-        message.contains("verification failed", ignoreCase = true) ->
-            "The network rejected this transaction. Reopen the app to refresh your wallet, then try again."
-        // Any other broadcast rejection: surface a concise reason instead of a
-        // network message, since these are usually deterministic and local.
-        message.contains("Broadcast rejected", ignoreCase = true) ->
-            "The network rejected this transaction. Please reopen the app and try again."
-        message.contains("Send failed", ignoreCase = true) ||
-            message.contains("broadcast", ignoreCase = true) ->
-            "Could not send the transaction. Please reopen the app and try again."
+/** The wallet has no usable address yet; shown as a localized message, never as exception text. */
+internal class WalletNotInitializedException : IllegalStateException("wallet not initialized")
 
-        // Sync
-        message.contains("not synced", ignoreCase = true) ||
-            message.contains("sync", ignoreCase = true) ->
-            "Wallet is still syncing. Please wait for sync to complete before sending."
-
-        // Data/parsing (likely a bug)
-        message.contains("json", ignoreCase = true) ||
-            message.contains("parse", ignoreCase = true) ||
-            message.contains("serial", ignoreCase = true) ||
-            message.contains("missing", ignoreCase = true) ->
-            "Internal error processing transaction data. Please try again or restart the app."
-
-        else -> "Transaction failed: $message"
+/** What the MAX button shows when computing the spendable amount failed. */
+internal fun maxFailureMessage(error: Throwable): UiMessage = when {
+    error is WalletNotInitializedException -> UiMessage.Resource(R.string.vm_error_wallet_not_initialized)
+    error.message == null -> UiMessage.Resource(R.string.send_could_not_resolve_spendable_cells)
+    // Every other failure reads through the shared classifier (a cold start reads as "still starting
+    // up", a lost page as "could not fetch your funds"); the raw text only when nothing matches.
+    else -> classifySendError(error.message).let {
+        if (it.key == SendErrorKey.OTHER) UiMessage.Raw(error.message!!) else it.toUiMessage()
     }
 }

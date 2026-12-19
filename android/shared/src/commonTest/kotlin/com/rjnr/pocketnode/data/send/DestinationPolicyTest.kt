@@ -58,6 +58,32 @@ class DestinationPolicyTest {
         }
     }
 
+    /**
+     * The recipient-minimum refusal carries the exact minimum, which the classifier reads
+     * back as shannons for the platforms to format in the user's locale. The old text named
+     * it in whole CKB, rounded down, in ASCII digits, and reached both screens raw.
+     */
+    @Test fun recipientMinimumRefusalCarriesTheExactMinimumAsShannons() {
+        val acp22 = Script("0x3419a1c09eb2567f6552ee7a8ecffd64155cffe0f1796e6e61ec088d740c1356", "type", "0x" + "bb".repeat(22))
+        val address = AddressUtils.encode(acp22, NetworkType.TESTNET)
+        val minimum = DestinationPolicy.minimumCapacity(address)
+        assertEquals(63L * 100_000_000L, minimum)
+        val refusal = assertFailsWith<IllegalArgumentException> {
+            builder.planTransfer(listOf(RecipientOutput(address, minimum - 1)), cells)
+        }
+        val classified = classifySendError(refusal.message)
+        assertEquals(SendErrorKey.RECIPIENT_MINIMUM, classified.key)
+        assertEquals(minimum, classified.amountShannons)
+        assertTrue(classified.namesAnAmount)
+        assertNull(classified.shownDetail)
+        // The refusal is matched before the minimum-cell branch even when it names 61.
+        val at61 = classifySendError(AmountRefusalText.recipientMinimum(61L * 100_000_000L))
+        assertEquals(SendErrorKey.RECIPIENT_MINIMUM, at61.key)
+        assertEquals(61L * 100_000_000L, at61.amountShannons)
+        // A fractional minimum (none exists today) would still read back exactly.
+        assertEquals(6_150_000_001L, classifySendError(AmountRefusalText.recipientMinimum(6_150_000_001L)).amountShannons)
+    }
+
     @Test fun recognizedFormsAndNetworkSpecificAcpUseAuthoritativeCombinations() {
         val multisig = "0x5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8"
         val acp = mapOf(NetworkType.MAINNET to "0xd369597ff47f29fbc0d47d2e3775370d1250b85140c670e4718af712983a2354",
@@ -73,11 +99,13 @@ class DestinationPolicyTest {
                     val assessment = DestinationPolicy.assess(address, network)
                     assertEquals(if (hashType == "type" && length in lengths) DestinationKind.RECOGNIZED else DestinationKind.KNOWN_INVALID, assessment.kind)
                     assertEquals(hashType == "type" && length in lengths, assessment.canSend)
+                    assertEquals(if (assessment.kind == DestinationKind.KNOWN_INVALID) KnownInvalidReason.LOCK_PARAMETERS else null, assessment.invalidReason)
                 }
             }
             val otherNetwork = if (network == NetworkType.TESTNET) NetworkType.MAINNET else NetworkType.TESTNET
             val foreignAcp = AddressUtils.encode(sender.copy(codeHash = acp.getValue(otherNetwork)), network)
             assertEquals(DestinationKind.KNOWN_INVALID, DestinationPolicy.assess(foreignAcp, network).kind)
+            assertEquals(KnownInvalidReason.OTHER_NETWORK_LOCK, DestinationPolicy.assess(foreignAcp, network).invalidReason)
             val otherAddress = AddressUtils.encode(sender, otherNetwork)
             assertEquals(DestinationKind.WRONG_NETWORK, DestinationPolicy.assess(otherAddress, network).kind)
         }

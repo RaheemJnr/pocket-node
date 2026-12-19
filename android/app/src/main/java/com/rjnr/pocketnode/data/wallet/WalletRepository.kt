@@ -47,6 +47,8 @@ class WalletRepository @Inject constructor(
     private val walletPreferences: WalletPreferences,
     private val logger: Logger,
     private val recoveryLifetime: com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime,
+    private val eventCleanup: com.rjnr.pocketnode.data.events.WalletEventCleanup =
+        com.rjnr.pocketnode.data.events.WalletEventCleanup.None,
     private val scriptCursorProbe: ScriptCursorProbe = ScriptCursorProbe { emptyMap() },
 ) {
     /** Operation-owned proposed metadata; only new UUID creation paths issue this context. */
@@ -605,6 +607,10 @@ class WalletRepository @Inject constructor(
             appDatabase.walletPendingCleanupDao().insert(
                 com.rjnr.pocketnode.data.database.entity.WalletPendingCleanupEntity(walletId, keepBackupFile)
             )
+            // Retire the wallet's event watch first, in this transaction, so no pass can scan the
+            // wallet or announce anything for it from here on, even while its script is still
+            // registered. The rows themselves are deleted below.
+            eventCleanup.retire(walletId)
             // Store lock order is mutex then Room; use DAOs in this existing transaction.
             appDatabase.walletVaultDao().deleteVault(walletId)
             appDatabase.walletVaultDao().deleteLegacy(walletId)
@@ -635,6 +641,16 @@ class WalletRepository @Inject constructor(
             subAccountCandidateDao.deleteForParent(walletId)
             // Its send records (pending, broadcast and failed) go with it.
             appDatabase.pendingBroadcastDao().deleteForWallet(walletId)
+            // The wallet's event claims go. Its watch rows stay, retired by the call above: a retired
+            // row is a tombstone, so a seed built from a wallet list read before this removal can
+            // never create a live row for it again.
+            appDatabase.eventDao().deleteClaimsForWallet(walletId)
+        }
+        // Notifications already shown for the removed wallet go with it.
+        try {
+            eventCleanup.cancelNotifications(walletId)
+        } catch (failure: Exception) {
+            logger.w(TAG, "Clearing a removed wallet's notifications failed (${failure.javaClass.simpleName})")
         }
         val cleanupComplete = retryWalletCleanup(walletId)
         // #538 review: a deleted wallet's gap-limit sweep markers must not
@@ -754,6 +770,13 @@ class WalletRepository @Inject constructor(
             for (table in RESET_TABLES) appDatabase.openHelper.writableDatabase.execSQL("DELETE FROM $table")
         }
         appStatePreferences.clearActiveWalletId()
+        // A reset also ends wallet notifications: off again, and nothing left in the shade.
+        try {
+            walletPreferences.resetEventNotifications()
+            eventCleanup.cancelAllNotifications()
+        } catch (failure: Exception) {
+            logger.w(TAG, "Resetting wallet notifications failed (${failure.javaClass.simpleName})")
+        }
         verifyResetEmpty()
     }
 
@@ -774,7 +797,8 @@ class WalletRepository @Inject constructor(
         const val RESTORE_MARK_ATTEMPTS = 3
         val SECRET_TABLES = listOf("wallets", "key_material", "wallet_vault", "wallet_vault_legacy", "wallet_passphrase_profile")
         val RESET_TABLES = SECRET_TABLES + listOf("wallet_pending_cleanup", "history_archive", "dao_history_archive", "history_recovery_jobs", "history_script_recovery_jobs", "history_recovery_epochs", "transactions", "balance_cache", "dao_cells", "pending_dao_withdraws",
-            "pending_dao_unlocks", "dao_recovery_guards", "dao_recovery_retry_budget", "sync_progress", "sub_account_candidates", "pending_broadcasts")
+            "pending_dao_unlocks", "dao_recovery_guards", "dao_recovery_retry_budget", "sync_progress", "sub_account_candidates", "pending_broadcasts",
+            "event_watch", "event_claims")
     }
 
 }

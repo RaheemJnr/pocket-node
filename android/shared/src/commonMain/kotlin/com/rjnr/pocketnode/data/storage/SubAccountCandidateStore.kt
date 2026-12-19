@@ -30,11 +30,12 @@ data class SubAccountCandidateRecord(
 }
 
 /**
- * The `sub_account_candidates` reads and writes the registration path performs,
- * narrowed to the two it needs.
+ * The `sub_account_candidates` reads and writes the registration path and the
+ * discovery reconciler perform, narrowed to the ones they need.
  *
  * Android binds it to `SubAccountCandidateDao` through
- * `RoomSubAccountCandidateStore`.
+ * `RoomSubAccountCandidateStore`; iOS binds it to the shared database's DAO
+ * through `RoomKmpSubAccountCandidateStore`.
  */
 interface SubAccountCandidateStore {
 
@@ -66,4 +67,20 @@ interface SubAccountCandidateStore {
      * change leg.
      */
     suspend fun allScriptArgs(): List<String>
+
+    /**
+     * Record [candidates] as new slots, stamped [createdAt]. IGNORE on the
+     * (parent, path) key: a re-import of the same parent must not clobber a
+     * FOUND or RESTORED state.
+     */
+    suspend fun insertAll(candidates: List<SubAccountCandidateRecord>, createdAt: Long)
+
+    /** Every candidate in [state], across all parents. */
+    suspend fun getByState(state: String): List<SubAccountCandidateRecord>
+
+    /**
+     * Move the candidate at ([parentId], [derivationPath]) to [state]. Does
+     * nothing when there is no such row.
+     */
+    suspend fun updateState(parentId: String, derivationPath: String, state: String)
 }

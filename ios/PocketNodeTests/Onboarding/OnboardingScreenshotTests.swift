@@ -32,7 +32,8 @@ final class OnboardingScreenshotTests: XCTestCase {
         model = OnboardingViewModel(
             creator: WalletCreator(
                 keyStore: WalletKeyStore(keychain: keychain, wrapper: wrapper),
-                walletStore: walletStore
+                walletStore: walletStore,
+                newWalletID: { TestWallet.id }
             )
         )
     }
@@ -62,6 +63,26 @@ final class OnboardingScreenshotTests: XCTestCase {
         model.beginImport()
 
         save(render(flow()), named: "515-onboarding-import-phrase")
+    }
+
+    /// The restore for a broken active wallet with another one listed: the
+    /// "Restoring" line and "Use a different wallet".
+    func testRestoreWithAnotherWalletOffersTheSwitch() {
+        let record = WalletRecord(
+            id: "A1", name: "Savings", type: WalletCreator.typeMnemonic, derivationPath: WalletCreator.derivationPath,
+            mainnetAddress: WalletCreatorTests.testMainnetAddress, testnetAddress: WalletCreatorTests.testTestnetAddress,
+            createdAt: 1
+        )
+        let restore = OnboardingViewModel(
+            creator: WalletCreator(keyStore: WalletKeyStore(keychain: keychain, wrapper: wrapper), walletStore: walletStore),
+            restoring: record,
+            hasPin: { true }
+        )
+        restore.offerSwitch(to: [.init(id: "B2", name: "Spending")], listedWalletCount: 2) { _ in .refused }
+        XCTAssertEqual(restore.restoringLine, "Restoring \"Savings\"")
+        XCTAssertEqual(restore.otherWallets.map(\.name), ["Spending"])
+
+        save(render(NavigationStack { ImportWalletView(model: restore) }), named: "82-restore-use-a-different-wallet")
     }
 
     func testImportPrivateKeyRenders() {
@@ -100,6 +121,7 @@ final class OnboardingScreenshotTests: XCTestCase {
                             )
                         )
                     ),
+                    walletID: TestWallet.id,
                     walletStore: walletStore!,
                     auth: StubAuthGate(),
                     isOnboarding: true,

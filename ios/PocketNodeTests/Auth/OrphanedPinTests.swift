@@ -100,7 +100,7 @@ final class OrphanedPinTests: XCTestCase {
     func testAPinInFrontOfAKeyEnvelopeIsUntouched() async throws {
         try await storeOldPin()
         try await WalletKeyStore(keychain: keyKeychain, wrapper: wrapper)
-            .store(WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex, mnemonic: nil))
+            .store(WalletKeyBundle(privateKeyHex: WalletCreatorTests.testPrivateKeyHex, mnemonic: nil), for: TestWallet.id)
 
         XCTAssertFalse(removeIfOrphaned())
         XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
@@ -112,6 +112,46 @@ final class OrphanedPinTests: XCTestCase {
         try await storeOldPin()
 
         XCTAssertFalse(removeIfOrphaned(keyStore: UnreadableKeyValueStore(service: keyService)))
+        XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
+    }
+
+    // MARK: - Per-wallet and migrated wallets
+
+    /// A wallet migrated off the legacy envelope (only its adopted envelope
+    /// left) is a wallet: its PIN must never be deleted.
+    func testAPinInFrontOfAMigratedWalletIsUntouched() async throws {
+        try await storeOldPin()
+        try keyKeychain.set(Data([0x02, 0x01]), account: WalletKeyAccount.adopted(for: TestWallet.id))
+
+        XCTAssertFalse(removeIfOrphaned())
+        XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
+    }
+
+    func testAPinInFrontOfAPerWalletEnvelopeIsUntouched() async throws {
+        try await storeOldPin()
+        try keyKeychain.set(Data([0x02, 0x01]), account: WalletKeyAccount.envelope(for: TestWallet.other))
+
+        XCTAssertFalse(removeIfOrphaned())
+        XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
+    }
+
+    /// An envelope account this build cannot parse still counts.
+    func testAPinInFrontOfAMalformedEnvelopeAccountIsUntouched() async throws {
+        try await storeOldPin()
+        try keyKeychain.set(Data([0x02, 0x01]), account: "wallet.envelope.from.a.later.build")
+
+        XCTAssertFalse(removeIfOrphaned())
+        XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
+    }
+
+    /// Only the inventory refusing (the per-account reads work) is still no
+    /// proof of absence.
+    func testARefusedInventoryLeavesThePinAlone() async throws {
+        try await storeOldPin()
+        let refusing = FailingKeyValueStore(service: keyService)
+        refusing.failAccounts(errSecInteractionNotAllowed)
+
+        XCTAssertFalse(removeIfOrphaned(keyStore: refusing))
         XCTAssertEqual(KeychainPinStore.pinPresence(keychain: pinKeychain), .present)
     }
 

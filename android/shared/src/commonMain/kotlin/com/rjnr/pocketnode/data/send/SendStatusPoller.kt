@@ -53,6 +53,17 @@ enum class SendState {
 }
 
 /**
+ * Which status line a [SendProgress] carries. [CONFIRMING] and
+ * [FULLY_CONFIRMED] take their count from [SendProgress.confirmations]; the
+ * confirmations still awaited are [SendStatusPoller.REQUIRED_CONFIRMATIONS]
+ * minus that count.
+ */
+enum class SendStatusKey {
+    UNSET, BUILDING, BROADCASTING, FAILED, SUBMITTED, REJECTED, TIMED_OUT,
+    AWAITING_NETWORK, PENDING, PROPOSED, CONFIRMING, FULLY_CONFIRMED, PROCESSING,
+}
+
+/**
  * Everything the send status sheet draws, as one value.
  *
  * A single object rather than four flows so the sheet can never render a state
@@ -60,7 +71,10 @@ enum class SendState {
  */
 data class SendProgress(
     val state: SendState = SendState.IDLE,
+    /** English, for logs; a platform renders [statusKey] in its own language. */
     val statusMessage: String = "",
+    /** Which sentence [statusMessage] is, so a platform can word it itself. */
+    val statusKey: SendStatusKey = SendStatusKey.UNSET,
     val confirmations: Int = 0,
     /** Null until a broadcast has returned a hash. */
     val txHash: String? = null,
@@ -137,12 +151,12 @@ class SendStatusPoller(
      */
     fun markBuilding() {
         stop()
-        _state.value = SendProgress(state = SendState.SENDING, statusMessage = BUILDING)
+        _state.value = SendProgress(state = SendState.SENDING, statusMessage = BUILDING, statusKey = SendStatusKey.BUILDING)
     }
 
     fun markBroadcasting() {
         stop()
-        _state.value = _state.value.copy(state = SendState.SENDING, statusMessage = BROADCASTING)
+        _state.value = _state.value.copy(state = SendState.SENDING, statusMessage = BROADCASTING, statusKey = SendStatusKey.BROADCASTING)
     }
 
     /**
@@ -152,7 +166,7 @@ class SendStatusPoller(
      */
     fun markFailed() {
         stop()
-        _state.value = _state.value.copy(state = SendState.FAILED, statusMessage = FAILED)
+        _state.value = _state.value.copy(state = SendState.FAILED, statusMessage = FAILED, statusKey = SendStatusKey.FAILED)
     }
 
     // ========================================
@@ -173,6 +187,7 @@ class SendStatusPoller(
         _state.value = SendProgress(
             state = SendState.PENDING,
             statusMessage = SUBMITTED,
+            statusKey = SendStatusKey.SUBMITTED,
             confirmations = 0,
             txHash = txHash,
         )
@@ -217,6 +232,7 @@ class SendStatusPoller(
             if (status.status == "rejected") {
                 _state.value = _state.value.copy(
                     state = SendState.FAILED, confirmations = 0, statusMessage = REJECTED,
+                    statusKey = SendStatusKey.REJECTED,
                 )
                 finish(epoch, startedAt, attempts)
                 return
@@ -225,7 +241,10 @@ class SendStatusPoller(
             if (status.hasSendInclusionFor(txHash) && (status.confirmations ?: 0) >= REQUIRED_CONFIRMATIONS) {
                 awaitBalanceChange()
                 if (!isCurrent(epoch)) return
-                _state.value = _state.value.copy(statusMessage = fullyConfirmed(status.confirmations ?: 0))
+                _state.value = _state.value.copy(
+                    statusMessage = fullyConfirmed(status.confirmations ?: 0),
+                    statusKey = SendStatusKey.FULLY_CONFIRMED,
+                )
                 finish(epoch, startedAt, attempts)
                 return
             }
@@ -233,7 +252,10 @@ class SendStatusPoller(
 
         if (!isCurrent(epoch)) return
         if (_state.value.state != SendState.CONFIRMED) {
-            _state.value = _state.value.copy(state = SendState.TIMED_OUT, confirmations = 0, statusMessage = TIMED_OUT)
+            _state.value = _state.value.copy(
+                state = SendState.TIMED_OUT, confirmations = 0, statusMessage = TIMED_OUT,
+                statusKey = SendStatusKey.TIMED_OUT,
+            )
         }
         finish(epoch, startedAt, attempts)
     }
@@ -262,20 +284,28 @@ class SendStatusPoller(
             else -> SendState.PENDING
         }
         val confirmations = if (next == SendState.CONFIRMED) status.confirmations ?: 0 else 0
-        val message = when (next) {
-            SendState.PENDING -> if (status.isUnknown()) AWAITING_NETWORK else PENDING
-            SendState.PROPOSED -> PROPOSED
-            SendState.CONFIRMED -> when {
-                confirmations >= REQUIRED_CONFIRMATIONS -> fullyConfirmed(confirmations)
-                confirmations == 1 -> "1 confirmation (waiting for ${REQUIRED_CONFIRMATIONS - 1} more)..."
-                else -> "$confirmations confirmations (waiting for ${REQUIRED_CONFIRMATIONS - confirmations} more)..."
-            }
+        val key = when (next) {
+            SendState.PENDING -> if (status.isUnknown()) SendStatusKey.AWAITING_NETWORK else SendStatusKey.PENDING
+            SendState.PROPOSED -> SendStatusKey.PROPOSED
+            SendState.CONFIRMED ->
+                if (confirmations >= REQUIRED_CONFIRMATIONS) SendStatusKey.FULLY_CONFIRMED else SendStatusKey.CONFIRMING
+            else -> SendStatusKey.PROCESSING
+        }
+        val message = when (key) {
+            SendStatusKey.AWAITING_NETWORK -> AWAITING_NETWORK
+            SendStatusKey.PENDING -> PENDING
+            SendStatusKey.PROPOSED -> PROPOSED
+            SendStatusKey.FULLY_CONFIRMED -> fullyConfirmed(confirmations)
+            SendStatusKey.CONFIRMING ->
+                if (confirmations == 1) "1 confirmation (waiting for ${REQUIRED_CONFIRMATIONS - 1} more)..."
+                else "$confirmations confirmations (waiting for ${REQUIRED_CONFIRMATIONS - confirmations} more)..."
             else -> PROCESSING
         }
         _state.value = _state.value.copy(
             state = next,
             confirmations = confirmations,
             statusMessage = message,
+            statusKey = key,
         )
     }
 

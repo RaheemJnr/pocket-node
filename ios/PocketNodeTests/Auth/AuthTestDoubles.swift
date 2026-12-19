@@ -199,6 +199,11 @@ final class UnreadableKeyValueStore: KeyValueStoring, @unchecked Sendable {
     func deleteAll() throws {
         try real.deleteAll()
     }
+
+    func accounts() throws -> [String] {
+        if let currentStatus { throw KeychainError(status: currentStatus) }
+        return try real.accounts()
+    }
 }
 
 /// A store where reads fail for some accounts and work for others.
@@ -255,6 +260,10 @@ final class SelectiveReadKeyValueStore: KeyValueStoring, @unchecked Sendable {
     func deleteAll() throws {
         try real.deleteAll()
     }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
+    }
 }
 
 /// A store that records the order in which accounts are written, so the
@@ -309,6 +318,10 @@ final class RecordingKeyValueStore: KeyValueStoring, @unchecked Sendable {
 
     func deleteAll() throws {
         try real.deleteAll()
+    }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
     }
 }
 
@@ -372,6 +385,10 @@ final class ScriptedKeyValueStore: KeyValueStoring, @unchecked Sendable {
     func deleteAll() throws {
         if shouldFailDelete { throw KeychainError(status: errSecIO) }
         try real.deleteAll()
+    }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
     }
 }
 
@@ -453,4 +470,336 @@ final class HoldingKeyValueStore: KeyValueStoring, @unchecked Sendable {
     func deleteAll() throws {
         try real.deleteAll()
     }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
+    }
+}
+
+/// A store that refuses writes by position, so a PIN change can be cut off
+/// after any step of its write sequence.
+///
+/// Counting starts when ``arm(...)`` is called, so setting the PIN up first
+/// costs nothing. Sets and deletes both count; the write probe's scratch item
+/// is exempt, because a probe that failed would end `verify` before a single
+/// real write and test nothing about the ordering.
+final class PositionalFailureKeyValueStore: KeyValueStoring, @unchecked Sendable {
+    enum Rule {
+        /// Every write from the `index`th (0 based, counted after arming) on is
+        /// refused: the store dies part way through, as a crash would.
+        case failFrom(Int)
+        /// Only the `index`th write is refused; the rest land.
+        case failOnly(Int)
+    }
+
+    private let lock = NSLock()
+    private let real: KeychainStore
+    private var rule: Rule?
+    private var count = 0
+    private var _log: [String] = []
+
+    init(service: String) {
+        self.real = KeychainStore(service: service)
+    }
+
+    func arm(_ rule: Rule) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.rule = rule
+        count = 0
+        _log = []
+    }
+
+    /// The real writes seen since arming, as "set:account" / "delete:account".
+    var log: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _log
+    }
+
+    private func shouldRefuse(_ account: String, _ kind: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let rule, account != PinAccount.writeProbe else { return false }
+        let index = count
+        count += 1
+        _log.append("\(kind):\(account)")
+        switch rule {
+        case .failFrom(let from): return index >= from
+        case .failOnly(let only): return index == only
+        }
+    }
+
+    func set(_ data: Data, account: String) throws {
+        if shouldRefuse(account, "set") { throw KeychainError(status: errSecIO) }
+        try real.set(data, account: account)
+    }
+
+    func get(account: String) throws -> Data? {
+        try real.get(account: account)
+    }
+
+    func contains(account: String) throws -> Bool {
+        try real.contains(account: account)
+    }
+
+    func delete(account: String) throws {
+        if shouldRefuse(account, "delete") { throw KeychainError(status: errSecIO) }
+        try real.delete(account: account)
+    }
+
+    func deleteAll() throws {
+        try real.deleteAll()
+    }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
+    }
+}
+
+/// A store whose hash write is refused and which then stops answering reads
+/// of the hash, so a PIN change cannot tell what is stored afterwards.
+final class UnreadableAfterRefusedHashKeyValueStore: KeyValueStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let real: KeychainStore
+    private var armed = false
+    private var unreadable = false
+
+    init(service: String) {
+        self.real = KeychainStore(service: service)
+    }
+
+    func arm() {
+        lock.lock()
+        defer { lock.unlock() }
+        armed = true
+    }
+
+    private var isUnreadable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return unreadable
+    }
+
+    private func refuseIfArmed(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard armed, account == PinAccount.hash else { return false }
+        unreadable = true
+        return true
+    }
+
+    func set(_ data: Data, account: String) throws {
+        if refuseIfArmed(account) { throw KeychainError(status: errSecIO) }
+        try real.set(data, account: account)
+    }
+
+    func get(account: String) throws -> Data? {
+        if isUnreadable, account == PinAccount.hash { throw KeychainError(status: errSecInteractionNotAllowed) }
+        return try real.get(account: account)
+    }
+
+    func contains(account: String) throws -> Bool {
+        if isUnreadable, account == PinAccount.hash { throw KeychainError(status: errSecInteractionNotAllowed) }
+        return try real.contains(account: account)
+    }
+
+    func delete(account: String) throws {
+        try real.delete(account: account)
+    }
+
+    func deleteAll() throws {
+        try real.deleteAll()
+    }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
+    }
+}
+
+/// A store where exactly one read of the salt fails (the `n`th after arming),
+/// optionally with the hash or salt write refused as well.
+///
+/// The salt is read more than once by one operation (a probe, then the policy),
+/// so a transient failure can land on the read that matters even though the
+/// probe saw a clean store.
+final class SaltReadFlakyKeyValueStore: KeyValueStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let real: KeychainStore
+    private var failingRead: Int?
+    private var saltReads = 0
+    private var refused: Set<String> = []
+    private var failHashAfterSalt = false
+    private var hashReadPending = false
+
+    init(service: String) {
+        self.real = KeychainStore(service: service)
+    }
+
+    /// Fails the `n`th (1 based) salt read counted from now. With
+    /// `thenFailingHashRead`, the first hash read after that failed one fails
+    /// too: two transient failures in a row.
+    func failSaltRead(_ n: Int, refusingWritesTo accounts: Set<String> = [], thenFailingHashRead: Bool = false) {
+        lock.lock()
+        defer { lock.unlock() }
+        failingRead = n
+        saltReads = 0
+        refused = accounts
+        failHashAfterSalt = thenFailingHashRead
+        hashReadPending = false
+    }
+
+    private func hashReadShouldFail(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard account == PinAccount.hash, hashReadPending else { return false }
+        hashReadPending = false
+        return true
+    }
+
+    private func readShouldFail(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard account == PinAccount.salt, let failingRead else { return false }
+        saltReads += 1
+        let fails = saltReads == failingRead
+        if fails, failHashAfterSalt { hashReadPending = true }
+        return fails
+    }
+
+    private func writeShouldFail(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return refused.contains(account)
+    }
+
+    func set(_ data: Data, account: String) throws {
+        if writeShouldFail(account) { throw KeychainError(status: errSecIO) }
+        try real.set(data, account: account)
+    }
+
+    func get(account: String) throws -> Data? {
+        if readShouldFail(account) || hashReadShouldFail(account) {
+            throw KeychainError(status: errSecInteractionNotAllowed)
+        }
+        return try real.get(account: account)
+    }
+
+    func contains(account: String) throws -> Bool {
+        try real.contains(account: account)
+    }
+
+    func delete(account: String) throws {
+        try real.delete(account: account)
+    }
+
+    func deleteAll() throws {
+        try real.deleteAll()
+    }
+
+    func accounts() throws -> [String] {
+        try real.accounts()
+    }
+}
+
+/// A store that parks the next write to one account until released, so a test
+/// can act between a change's gate check and its first write.
+final class ParkOnWriteKeyValueStore: KeyValueStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let real: KeychainStore
+    private let gate = DispatchSemaphore(value: 0)
+    private var target: String?
+    private var _isParked = false
+
+    init(service: String) {
+        self.real = KeychainStore(service: service)
+    }
+
+    func parkNextWrite(to account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        target = account
+    }
+
+    var isParked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isParked
+    }
+
+    func release() {
+        gate.signal()
+    }
+
+    private func shouldPark(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard account == target else { return false }
+        target = nil
+        _isParked = true
+        return true
+    }
+
+    func set(_ data: Data, account: String) throws {
+        if shouldPark(account) { gate.wait() }
+        try real.set(data, account: account)
+    }
+
+    func get(account: String) throws -> Data? { try real.get(account: account) }
+    func contains(account: String) throws -> Bool { try real.contains(account: account) }
+    func delete(account: String) throws { try real.delete(account: account) }
+    func deleteAll() throws { try real.deleteAll() }
+    func accounts() throws -> [String] { try real.accounts() }
+}
+
+/// A store whose next presence check fails and whose chosen writes are
+/// refused: a first-time PIN set that reads as "unknown" and then loses its
+/// salt write.
+final class PresenceFlakyKeyValueStore: KeyValueStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let real: KeychainStore
+    private var failContains = false
+    private var refused: Set<String> = []
+
+    init(service: String) {
+        self.real = KeychainStore(service: service)
+    }
+
+    func arm(refusingWritesTo accounts: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        failContains = true
+        refused = accounts
+    }
+
+    private func takeContainsFailure() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { failContains = false }
+        return failContains
+    }
+
+    private func refuses(_ account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return refused.contains(account)
+    }
+
+    func set(_ data: Data, account: String) throws {
+        if refuses(account) { throw KeychainError(status: errSecIO) }
+        try real.set(data, account: account)
+    }
+
+    func get(account: String) throws -> Data? { try real.get(account: account) }
+
+    func contains(account: String) throws -> Bool {
+        if account == PinAccount.hash, takeContainsFailure() {
+            throw KeychainError(status: errSecInteractionNotAllowed)
+        }
+        return try real.contains(account: account)
+    }
+
+    func delete(account: String) throws { try real.delete(account: account) }
+    func deleteAll() throws { try real.deleteAll() }
+    func accounts() throws -> [String] { try real.accounts() }
 }

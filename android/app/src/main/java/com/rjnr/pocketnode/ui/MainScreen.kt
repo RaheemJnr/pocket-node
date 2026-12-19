@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
@@ -105,10 +106,10 @@ fun MainScreen(
                             icon = {
                                 Icon(
                                     imageVector = tabIcon(tab, selected),
-                                    contentDescription = tab.label
+                                    contentDescription = stringResource(tab.labelRes)
                                 )
                             },
-                            label = { Text(tab.label) }
+                            label = { Text(stringResource(tab.labelRes)) }
                         )
                     }
                 }

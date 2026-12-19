@@ -8,7 +8,7 @@ no CI step for any of this; it all runs by hand on a Mac with Xcode.
 1. `ios/scripts/archive.sh` regenerates the Xcode project with xcodegen and
    produces a Release `.xcarchive` at `ios/build/PocketNode.xcarchive`,
    code-signed automatically with whatever signing identity Xcode finds for
-   team `ARF4H4N5CV`.
+   team `8Y4Y46VA52`.
 2. `ios/scripts/export-testflight.sh` writes `ios/build/ExportOptions.plist`
    and exports an `.ipa` from that archive to `ios/build/export/`.
 3. `ios/scripts/upload-testflight.sh` uploads the `.ipa` to App Store Connect
@@ -26,7 +26,7 @@ These two things need to happen once (per Apple account / app) before step 2
 above can succeed. Nothing in this repo can do them:
 
 1. **Create a distribution certificate.** Xcode > Settings > Accounts, select
-   the `ARF4H4N5CV` team, "Manage Certificates", add an "Apple Distribution"
+   the `8Y4Y46VA52` team, "Manage Certificates", add an "Apple Distribution"
    certificate. Alternatively, running `archive.sh` or `export-testflight.sh`
    while signed into that account in Xcode with automatic signing can trigger
    Xcode to create it via `-allowProvisioningUpdates`, but it still needs the
@@ -85,7 +85,7 @@ All of this is under `ios/build/`, which is gitignored:
 ## Environment overrides
 
 - `DEVELOPMENT_TEAM` (both `archive.sh` and `export-testflight.sh`), default
-  `ARF4H4N5CV`.
+  `8Y4Y46VA52`.
 - `DERIVED_DATA` (`archive.sh` only), default `ios/build/DerivedData`.
 - `ASC_KEY_ID` and `ASC_ISSUER_ID` (`upload-testflight.sh` only, both
   required). Never commit these; the script exits with an explanation if

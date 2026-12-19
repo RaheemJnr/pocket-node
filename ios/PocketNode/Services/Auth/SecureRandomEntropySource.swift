@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import Security
 
 /// iOS implementation of the shared `core.crypto.EntropySource`.

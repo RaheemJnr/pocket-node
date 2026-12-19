@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.ViewModel
@@ -47,9 +49,9 @@ class OnboardingViewModel @Inject constructor(
     }
 
     /** Creates the first wallet with independent passphrase protection before reporting success. */
-    fun createNewWallet(activity: FragmentActivity, name: String = "My Wallet") {
+    fun createNewWallet(activity: FragmentActivity, name: String = activity.getString(R.string.onboarding_my_wallet)) {
         if (_uiState.value.isLoading) return
-        val trimmed = name.trim().ifBlank { "My Wallet" }
+        val trimmed = name.trim().ifBlank { activity.getString(R.string.onboarding_my_wallet) }
         viewModelScope.launch {
             try {
                 com.rjnr.pocketnode.data.vault.VaultOperationSession.run(activity) owned@ {
@@ -110,15 +112,11 @@ class OnboardingViewModel @Inject constructor(
             return when (val r = pex?.result) {
                 WalletKeyWriter.Result.Cancelled -> null
                 is WalletKeyWriter.Result.AuthError ->
-                    com.rjnr.pocketnode.ui.util.UiMessage.Raw("Auth error: ${r.message}")
+                    UiMessage.Resource(R.string.add_wallet_auth_error, listOf(r.message))
                 is WalletKeyWriter.Result.WriteFailed ->
-                    com.rjnr.pocketnode.ui.util.UiMessage.Raw(
-                        "Failed to save wallet: ${r.cause.message ?: "unknown error"}"
-                    )
+                    r.cause.message?.let { UiMessage.Resource(R.string.wallet_failed_to_save, listOf(it)) } ?: UiMessage.Resource(R.string.wallet_failed_to_save_unknown)
                 WalletKeyWriter.Result.KeyInvalidated ->
-                    com.rjnr.pocketnode.ui.util.UiMessage.Raw(
-                        "Wallet keys must be re-imported"
-                    )
+                    UiMessage.Resource(R.string.add_wallet_wallet_keys_must_be_reimported)
                 null -> error.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw)
                 else -> error.message?.let(com.rjnr.pocketnode.ui.util.UiMessage::Raw)
             }

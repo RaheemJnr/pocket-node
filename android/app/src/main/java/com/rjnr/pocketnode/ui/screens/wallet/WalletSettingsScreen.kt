@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -65,6 +66,8 @@ import com.rjnr.pocketnode.ui.screens.settings.SettingsDestinationGroup
 import com.rjnr.pocketnode.ui.screens.settings.SettingsDestinationRow
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalanceNeverUp
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.ui.util.addressFor
@@ -121,24 +124,22 @@ fun WalletSettingsScreen(
 
     // Delete confirmation dialog
     if (uiState.showDeleteConfirm) {
+        val daoWarning = daoLockedWarning(uiState.daoDepositShannons)
+        val pendingWarning = pluralStringResource(R.plurals.wallet_settings_pending_transactions_warning, uiState.pendingTxCount, uiState.pendingTxCount)
+        val confirmQuestion = stringResource(R.string.wallet_settings_are_you_absolutely_sure)
+        val permanentRemoval = stringResource(R.string.wallet_settings_this_will_permanently_remove_the)
         val warningText = buildString {
-            if (uiState.hasDaoDeposits) {
-                append("This wallet has ${uiState.daoDepositAmount} CKB locked in Nervos DAO. ")
-                append("Deleting without a backup means losing these funds forever. ")
+            val parts = buildList {
+                if (uiState.hasDaoDeposits) add(daoWarning)
+                if (uiState.pendingTxCount > 0) add(pendingWarning)
             }
-            if (uiState.pendingTxCount > 0) {
-                append("This wallet has ${uiState.pendingTxCount} pending transaction${if (uiState.pendingTxCount > 1) "s" else ""} that haven't confirmed yet. ")
-            }
-            if (uiState.hasDaoDeposits || uiState.pendingTxCount > 0) {
-                append("\n\nAre you absolutely sure?")
-            } else {
-                append("This will permanently remove the wallet and its keys. This cannot be undone.")
-            }
+            append(parts.joinToString(" "))
+            if (parts.isNotEmpty()) append(confirmQuestion) else append(permanentRemoval)
         }
 
         AlertDialog(
             onDismissRequest = { viewModel.cancelDelete() },
-            title = { Text(if (uiState.hasDaoDeposits) "Warning: Delete Wallet?" else "Delete Wallet?") },
+            title = { Text(if (uiState.hasDaoDeposits) stringResource(R.string.wallet_settings_warning_delete_wallet) else stringResource(R.string.wallet_settings_delete_wallet)) },
             text = {
                 Text(warningText)
             },
@@ -234,7 +235,7 @@ internal fun WalletSettingsContent(
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 32.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 when {
                     uiState.isEditing -> {
-                        Text("Wallet name", style = MaterialTheme.typography.headlineSmall)
+                        Text(stringResource(R.string.wallet_settings_wallet_name), style = MaterialTheme.typography.headlineSmall)
                         OutlinedTextField(value = uiState.editName, onValueChange = onEditName,
                             label = { Text(stringResource(R.string.wallet_settings_wallet_name_label)) },
                             singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -244,20 +245,20 @@ internal fun WalletSettingsContent(
                         }
                     }
                     sheet == "details" -> {
-                        Text("Wallet details", style = MaterialTheme.typography.headlineSmall)
-                        SettingsRow("Source", when {
-                            wallet.parentWalletId != null -> "Sub-Account"
-                            wallet.type == "mnemonic" -> "Seed Phrase"
-                            wallet.type == "raw_key" -> "Imported Key"
+                        Text(stringResource(R.string.wallet_settings_wallet_details), style = MaterialTheme.typography.headlineSmall)
+                        SettingsRow(stringResource(R.string.wallet_settings_source), when {
+                            wallet.parentWalletId != null -> stringResource(R.string.wallet_settings_subaccount)
+                            wallet.type == "mnemonic" -> stringResource(R.string.wallet_settings_seed_phrase)
+                            wallet.type == "raw_key" -> stringResource(R.string.wallet_settings_imported_key)
                             else -> wallet.type
                         })
-                        wallet.derivationPath?.let { SettingsRow("Derivation Path", it) }
-                        TextButton(onClick = { dismissThen {} }) { Text("Done") }
+                        wallet.derivationPath?.let { SettingsRow(stringResource(R.string.wallet_settings_derivation_path), it) }
+                        TextButton(onClick = { dismissThen {} }) { Text(stringResource(R.string.wallet_settings_done)) }
                     }
                     sheet == "guide" -> {
-                        Text("How wallet protection works", style = MaterialTheme.typography.headlineSmall)
+                        Text(stringResource(R.string.wallet_settings_how_wallet_protection_works), style = MaterialTheme.typography.headlineSmall)
                         com.rjnr.pocketnode.ui.security.WalletProtectionEducation(onOpenBackup = { dismissThen(onNavigateToBackup) })
-                        TextButton(onClick = { dismissThen {} }) { Text("Done") }
+                        TextButton(onClick = { dismissThen {} }) { Text(stringResource(R.string.wallet_settings_done)) }
                     }
                 }
             }
@@ -266,7 +267,7 @@ internal fun WalletSettingsContent(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (showAccounts) "Accounts" else stringResource(R.string.wallet_settings_title)) },
+                title = { Text(if (showAccounts) stringResource(R.string.wallet_settings_accounts) else stringResource(R.string.wallet_settings_title)) },
                 navigationIcon = {
                     IconButton(onClick = { if (showAccounts) showAccounts = false else onNavigateBack() }) {
                         Icon(Lucide.ArrowLeft, contentDescription = stringResource(R.string.common_back_cd))
@@ -288,41 +289,48 @@ internal fun WalletSettingsContent(
                         Text(stringResource(R.string.wallet_settings_add_account))
                     }
                     if (uiState.subAccounts.isEmpty()) {
-                        Text("No sub-accounts yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(stringResource(R.string.wallet_settings_no_subaccounts_yet), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     } else uiState.subAccounts.forEach { SubAccountRow(it, uiState.network) }
                 }
             } else {
                 Column(Modifier.fillMaxWidth().padding(vertical = 24.dp, horizontal = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    WalletAvatar(name = wallet.name, colorIndex = wallet.colorIndex, size = 64.dp)
+                    WalletAvatar(name = com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name), colorIndex = wallet.colorIndex, size = 64.dp)
                     Spacer(Modifier.height(12.dp))
-                    Text(wallet.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text(com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 }
                 SettingsDestinationGroup {
-                    SettingsDestinationRow(Lucide.Pencil, "Wallet name", wallet.name, onStartEditing)
-                    SettingsDestinationRow(Lucide.ShieldCheck, "Backup wallet", if (uiState.isBackedUp) "Completed" else "Pending", onNavigateToBackup)
-                    SettingsDestinationRow(Lucide.KeyRound, "View recovery material", "Authentication required", onRecovery)
+                    SettingsDestinationRow(Lucide.Pencil, stringResource(R.string.wallet_settings_wallet_name), com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name), onStartEditing)
+                    SettingsDestinationRow(Lucide.ShieldCheck, stringResource(R.string.wallet_settings_backup_wallet), if (uiState.isBackedUp) stringResource(R.string.wallet_settings_backup_completed) else stringResource(R.string.wallet_settings_backup_pending), onNavigateToBackup)
+                    SettingsDestinationRow(Lucide.KeyRound, stringResource(R.string.wallet_settings_view_recovery_material), stringResource(R.string.wallet_settings_authentication_required), onRecovery)
                 }
                 SettingsDestinationGroup {
-                    if (canAddAccounts) SettingsDestinationRow(Lucide.Users, "Accounts", "Manage or add accounts", { showAccounts = true })
-                    SettingsDestinationRow(Lucide.Info, "Wallet details", "Source and derivation path", { sheet = "details" })
+                    if (canAddAccounts) SettingsDestinationRow(Lucide.Users, stringResource(R.string.wallet_settings_accounts), stringResource(R.string.wallet_settings_manage_or_add_accounts), { showAccounts = true })
+                    SettingsDestinationRow(Lucide.Info, stringResource(R.string.wallet_settings_wallet_details), stringResource(R.string.wallet_settings_source_and_derivation_path), { sheet = "details" })
                 }
-                if (uiState.hasMnemonic == false) Text("This protected wallet has a private key but no recovery phrase. It cannot derive new accounts.",
+                if (uiState.hasMnemonic == false) Text(stringResource(R.string.wallet_settings_this_protected_wallet_has_a),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
                 Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = .08f))) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Keep an external backup", style = MaterialTheme.typography.titleSmall)
-                        Text("Your wallet passphrase protects this installation. Keep your recovery phrase or private key safe.", style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.wallet_settings_keep_an_external_backup), style = MaterialTheme.typography.titleSmall)
+                        Text(stringResource(R.string.wallet_settings_your_wallet_passphrase_protects_this), style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                TextButton(onClick = { sheet = "guide" }, modifier = Modifier.padding(horizontal = 16.dp)) { Text("How wallet protection works") }
+                TextButton(onClick = { sheet = "guide" }, modifier = Modifier.padding(horizontal = 16.dp)) { Text(stringResource(R.string.wallet_settings_how_wallet_protection_works)) }
                 TextButton(onClick = onRemove, modifier = Modifier.padding(horizontal = 16.dp)) {
-                    Text("Remove this wallet", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.wallet_settings_remove_this_wallet), color = MaterialTheme.colorScheme.error)
                 }
             }
         }
     }
 }
+
+/** The delete-wallet warning for a wallet with [daoDepositShannons] in Nervos DAO, in the device locale. */
+@Composable
+internal fun daoLockedWarning(daoDepositShannons: Long): String = stringResource(
+    R.string.wallet_settings_dao_locked_warning,
+    formatCkbBalanceNeverUp(daoDepositShannons, LocalAmountLocale.current),
+)
 
 @Composable
 private fun SettingsRow(label: String, value: String) {
@@ -341,14 +349,14 @@ private fun SubAccountRow(wallet: WalletEntity, network: NetworkType) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         WalletAvatar(
-            name = wallet.name,
+            name = com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name),
             colorIndex = wallet.colorIndex,
             size = 36.dp
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = wallet.name,
+                text = com.rjnr.pocketnode.ui.util.walletDisplayName(wallet.name),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium
             )

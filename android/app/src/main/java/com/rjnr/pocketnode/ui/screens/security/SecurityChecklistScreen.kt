@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.security
 
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -12,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.data.auth.SecurityCheck
+import com.rjnr.pocketnode.data.auth.SecurityChecklist
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -23,13 +26,14 @@ fun SecurityChecklistScreen(
     onBackupMnemonic: () -> Unit,
     onBack: () -> Unit
 ) {
-    // For raw-key wallets, only PIN matters (no mnemonic to back up)
-    val totalItems = if (isMnemonicWallet) 2 else 1
-    val completedItems = buildList {
-        if (hasPinOrBiometrics) add(true)
-        if (isMnemonicWallet && hasMnemonicBackup) add(true)
-    }
-    val completedCount = completedItems.size
+    // Shared rules: raw-key wallets only list the PIN (no mnemonic to back up).
+    val checklist = SecurityChecklist(
+        pinPresent = hasPinOrBiometrics,
+        isMnemonicWallet = isMnemonicWallet,
+        mnemonicBackedUp = hasMnemonicBackup,
+    )
+    val totalItems = checklist.totalCount
+    val completedCount = checklist.completedCount
 
     Scaffold(
         topBar = {
@@ -57,7 +61,7 @@ fun SecurityChecklistScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Text(
-                text = "$completedCount of $totalItems complete",
+                text = pluralStringResource(R.plurals.security_checklist_of_complete, totalItems, completedCount, totalItems),
                 style = MaterialTheme.typography.titleMedium,
                 color = if (completedCount == totalItems) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurfaceVariant
@@ -70,22 +74,23 @@ fun SecurityChecklistScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            SecurityChecklistItem(
-                title = "PIN or biometrics",
-                description = "Protects your wallet and enables encrypted backups",
-                isComplete = hasPinOrBiometrics,
-                onAction = onSetupPin,
-                actionLabel = if (hasPinOrBiometrics) "Done" else "Set up"
-            )
-
-            if (isMnemonicWallet) {
-                SecurityChecklistItem(
-                    title = "Recovery phrase",
-                    description = "Write down your 12 words so you can restore your wallet if this device is lost",
-                    isComplete = hasMnemonicBackup,
-                    onAction = onBackupMnemonic,
-                    actionLabel = if (hasMnemonicBackup) "Done" else "Back up"
-                )
+            checklist.items.forEach { item ->
+                when (item.check) {
+                    SecurityCheck.APP_PIN -> SecurityChecklistItem(
+                        title = stringResource(R.string.security_checklist_pin_or_biometrics),
+                        description = stringResource(R.string.security_checklist_protects_your_wallet_and_enables),
+                        isComplete = item.complete,
+                        onAction = onSetupPin,
+                        actionLabel = if (item.complete) stringResource(R.string.security_checklist_done) else stringResource(R.string.security_checklist_set_up)
+                    )
+                    SecurityCheck.RECOVERY_PHRASE -> SecurityChecklistItem(
+                        title = stringResource(R.string.security_checklist_recovery_phrase),
+                        description = stringResource(R.string.security_checklist_write_down_your_12_words),
+                        isComplete = item.complete,
+                        onAction = onBackupMnemonic,
+                        actionLabel = if (item.complete) stringResource(R.string.security_checklist_done) else stringResource(R.string.security_checklist_back_up)
+                    )
+                }
             }
         }
     }

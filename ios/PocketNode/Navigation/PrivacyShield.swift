@@ -16,6 +16,7 @@ import UIKit
 /// complementary thing: it marks content for SwiftUI's own redaction.
 struct PrivacyShield: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.shieldStandsDownForOwnPrompt) private var standsDownForOwnPrompt
 
     @State private var isCaptured = Self.screenIsCaptured
 
@@ -36,7 +37,21 @@ struct PrivacyShield: ViewModifier {
     }
 
     private var isHidden: Bool {
-        isCaptured || scenePhase != .active
+        Self.isCovering(captured: isCaptured, phase: scenePhase, standsDown: standsDownForOwnPrompt)
+    }
+
+    /// Whether the shield covers the app. Capture always covers, and so does
+    /// `.background` (the switcher snapshot), whatever the stand-down flag
+    /// says. Only `.inactive` stands down: the scene goes inactive under a
+    /// Face ID or passcode sheet the app itself raised, and covering the app
+    /// then only hides the user's own action.
+    static func isCovering(captured: Bool, phase: ScenePhase, standsDown: Bool) -> Bool {
+        if captured { return true }
+        switch phase {
+        case .active: return false
+        case .inactive: return !standsDown
+        default: return true
+        }
     }
 
     private var shield: some View {
@@ -48,7 +63,7 @@ struct PrivacyShield: ViewModifier {
                     .font(.system(size: 44))
                     .foregroundStyle(.secondary)
                 if isCaptured {
-                    Text("Hidden while the screen is being recorded or mirrored.")
+                    Text(RootCopy.hiddenWhileRecording)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -77,6 +92,20 @@ struct PrivacyShield: ViewModifier {
         return UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .contains { $0.screen.isCaptured }
+    }
+}
+
+private struct ShieldStandsDownKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// True while a biometric prompt the app itself raised is on screen, set
+    /// once at the root. The shield does not cover the `.inactive` phase that
+    /// prompt causes; it still covers `.background` and screen capture.
+    var shieldStandsDownForOwnPrompt: Bool {
+        get { self[ShieldStandsDownKey.self] }
+        set { self[ShieldStandsDownKey.self] = newValue }
     }
 }
 

@@ -55,7 +55,7 @@ struct PinEntryView: View {
             dots
                 .offset(x: shakeOffset)
                 .accessibilityElement()
-                .accessibilityLabel("\(digits.count) of \(length) digits entered")
+                .accessibilityLabel(AuthCopy.digitsEntered(digits.count, of: length))
                 .accessibilityIdentifier("pin.dots")
 
             status
@@ -85,7 +85,7 @@ struct PinEntryView: View {
         if isBusy {
             HStack(spacing: 8) {
                 ProgressView()
-                Text("Verifying...")
+                Text(AuthCopy.verifying)
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -103,7 +103,7 @@ struct PinEntryView: View {
         } else {
             // Holds the line's height so the pad does not jump when a message
             // appears or clears.
-            Text(" ").font(.footnote)
+            Text(verbatim: " ").font(.footnote)
         }
     }
 
@@ -132,7 +132,7 @@ struct PinEntryView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Delete")
+            .accessibilityLabel(AuthCopy.deleteDigit)
             .accessibilityIdentifier("pin.delete")
         default:
             Button {

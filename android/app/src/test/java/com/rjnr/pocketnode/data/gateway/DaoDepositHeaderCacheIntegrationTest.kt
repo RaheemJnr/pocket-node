@@ -213,8 +213,8 @@ class DaoDepositHeaderCacheIntegrationTest {
         adoptLocator()
         val realReader = reader
         val staged = spyk(reader)
-        coEvery { staged.list(any(), any(), any(), any()) } coAnswers {
-            val result = realReader.list(firstArg(), secondArg(), thirdArg(), arg(3))
+        coEvery { staged.scan(any(), any(), any(), any()) } coAnswers {
+            val result = realReader.scan(firstArg(), secondArg(), thirdArg(), arg(3))
             recoveryValid = false
             result
         }
@@ -231,8 +231,8 @@ class DaoDepositHeaderCacheIntegrationTest {
         val resume = kotlinx.coroutines.CompletableDeferred<Unit>()
         val realReader = reader
         val staged = spyk(reader)
-        coEvery { staged.list(any(), any(), any(), any()) } coAnswers {
-            val result = realReader.list(firstArg(), secondArg(), thirdArg(), arg(3))
+        coEvery { staged.scan(any(), any(), any(), any()) } coAnswers {
+            val result = realReader.scan(firstArg(), secondArg(), thirdArg(), arg(3))
             entered.complete(Unit); resume.await(); result
         }
         val oldGateway = DaoGateway(db, sync, staged, resolver, LightClientReadOnly(api, json, NoopLogger),
@@ -248,7 +248,8 @@ class DaoDepositHeaderCacheIntegrationTest {
     @Test fun `completed recovered alias stays terminal and outside window proof does not make position live`() = runTest {
         gateway.getDaoDeposits(ctx()).getOrThrow()
         adoptLocator()
-        native.cellsPage = null
+        // The cell is gone from a complete live read (an unreadable page throws in the shared reader).
+        native.cellsPage = json.encodeToString(JniPagination(emptyList<JniCell>(), null))
         val outside = gateway.getDaoDeposits(ctx()).getOrThrow().single()
         assertTrue(outside.outsideSyncWindow)
         assertNotNull(outside.recoveryReceiptId)

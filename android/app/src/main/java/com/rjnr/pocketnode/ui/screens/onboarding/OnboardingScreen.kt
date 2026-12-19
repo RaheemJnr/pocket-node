@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.onboarding
 
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
@@ -38,7 +40,8 @@ fun OnboardingScreen(
     // prompted for a name; this matches that surface so the two
     // wallet-creation entry points behave consistently (Telegram bug 3).
     var showNameDialog by remember { mutableStateOf(false) }
-    var pendingWalletName by remember { mutableStateOf("My Wallet") }
+    val defaultWalletName = stringResource(R.string.onboarding_my_wallet)
+    var pendingWalletName by remember { mutableStateOf(defaultWalletName) }
 
     // After wallet creation, navigate to backup screen (not Home)
     LaunchedEffect(uiState.isWalletCreated) {
@@ -79,7 +82,7 @@ fun OnboardingScreen(
             Spacer(modifier = Modifier.height(24.dp))
 
             Text(
-                text = "Welcome to Pocket Node",
+                text = stringResource(R.string.onboarding_welcome_to_pocket_node),
                 style = MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center
@@ -88,7 +91,7 @@ fun OnboardingScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Secure, private, and localized CKB management.",
+                text = stringResource(R.string.onboarding_secure_private_and_localized_ckb),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -104,8 +107,7 @@ fun OnboardingScreen(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text(
-                        "Your previous wallet data was corrupted during an app update and had to be reset. " +
-                            "If you have a backup, please import it using your recovery phrase.",
+                        stringResource(R.string.onboarding_your_previous_wallet_data_was),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(16.dp)
@@ -116,8 +118,8 @@ fun OnboardingScreen(
 
             // Options
             OnboardingOption(
-                title = "Create New Wallet",
-                description = "Generate a new wallet with a 12-word recovery phrase.",
+                title = stringResource(R.string.onboarding_create_new_wallet),
+                description = stringResource(R.string.onboarding_generate_a_new_wallet_with),
                 icon = Lucide.Plus,
                 onClick = { showNameDialog = true },
                 isLoading = uiState.isLoading,
@@ -127,8 +129,8 @@ fun OnboardingScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             OnboardingOption(
-                title = "Recover from Seed Phrase",
-                description = "Import wallet using your 12-word recovery phrase.",
+                title = stringResource(R.string.onboarding_recover_from_seed_phrase),
+                description = stringResource(R.string.onboarding_import_wallet_using_your_12word),
                 icon = Lucide.KeyRound,
                 onClick = onNavigateToImport,
                 isLoading = uiState.isLoading,
@@ -139,7 +141,7 @@ fun OnboardingScreen(
 
             // Footer
             Text(
-                text = "Your keys, your crypto. Data stays on your device.",
+                text = stringResource(R.string.onboarding_your_keys_your_crypto_data),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.outline,
                 textAlign = TextAlign.Center
@@ -150,11 +152,11 @@ fun OnboardingScreen(
     if (showNameDialog) {
         AlertDialog(
             onDismissRequest = { showNameDialog = false },
-            title = { Text("Name your wallet") },
+            title = { Text(stringResource(R.string.onboarding_name_your_wallet)) },
             text = {
                 Column {
                     Text(
-                        text = "Give this wallet a label so you can spot it if you add more later.",
+                        text = stringResource(R.string.onboarding_give_this_wallet_a_label),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -163,7 +165,7 @@ fun OnboardingScreen(
                         value = pendingWalletName,
                         onValueChange = { pendingWalletName = it },
                         singleLine = true,
-                        label = { Text("Wallet name") },
+                        label = { Text(stringResource(R.string.wallet_settings_wallet_name)) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -173,12 +175,12 @@ fun OnboardingScreen(
                     showNameDialog = false
                     viewModel.createNewWallet(activity, pendingWalletName)
                 }) {
-                    Text("Create")
+                    Text(stringResource(R.string.wallet_settings_create))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showNameDialog = false }) {
-                    Text("Cancel")
+                    Text(stringResource(R.string.common_cancel))
                 }
             },
         )

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.security
 
+import com.rjnr.pocketnode.R
 import android.widget.GridLayout
 import android.widget.Button
 import android.os.Build
@@ -47,11 +48,11 @@ class WalletSecretDialog @Inject constructor() {
                     sensitiveViews.add(this)
                 }
                 val dialog = SecureWalletSheet(activity,
-                    if (mnemonic) "Save your recovery phrase" else "Private key",
-                    if (mnemonic) "Write these words down in order. Anyone with this phrase can spend your funds."
-                    else "This key backs up this account only. Anyone with this key can spend its funds.",
-                    if (positions.isNotEmpty()) "I’ve written it down" else "Close",
-                    if (positions.isNotEmpty()) "Cancel" else null)
+                    if (mnemonic) activity.getString(R.string.wallet_secret_dialog_save_your_recovery_phrase) else activity.getString(R.string.wallet_secret_dialog_private_key),
+                    if (mnemonic) activity.getString(R.string.wallet_secret_dialog_write_these_words_down_in)
+                    else activity.getString(R.string.wallet_secret_dialog_this_key_backs_up_this),
+                    if (positions.isNotEmpty()) activity.getString(R.string.wallet_secret_dialog_ive_written_it_down) else activity.getString(R.string.wallet_secret_dialog_close),
+                    if (positions.isNotEmpty()) activity.getString(R.string.common_cancel) else null)
                 val layout = dialog.body
                 if (mnemonic) {
                     val grid = GridLayout(activity).apply { columnCount = 2; isSaveEnabled = false; setSaveFromParentEnabled(false) }
@@ -64,7 +65,7 @@ class WalletSecretDialog @Inject constructor() {
                     layout.addView(grid)
                 } else {
                     layout.addView(dialog.word(secret.concatToString()).secure())
-                    layout.addView(dialog.secondary("Copy private key").apply { id = android.R.id.button3 })
+                    layout.addView(dialog.secondary(activity.getString(R.string.wallet_secret_dialog_copy_private_key)).apply { id = android.R.id.button3 })
                 }
                 lateinit var observer: LifecycleEventObserver
                 fun wipeViews() { sensitiveViews.forEach { it.text = "" }; sensitiveViews.clear() }
@@ -91,7 +92,7 @@ class WalletSecretDialog @Inject constructor() {
                 dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 if (!mnemonic) dialog.findViewById<Button>(android.R.id.button3).setOnClickListener {
                     com.rjnr.pocketnode.ui.util.SensitiveClipboard.copyWithTimeout(activity, secret.concatToString())
-                    dialog.presentation("Private key", "This key backs up this account only. Copied: clipboard will clear in 60 seconds.")
+                    dialog.presentation(activity.getString(R.string.wallet_secret_dialog_private_key), activity.getString(R.string.wallet_secret_dialog_this_key_backs_up_this_2))
                 }
                 dialog.negative?.setOnClickListener { finish(false) }
                 dialog.positive.setOnClickListener {
@@ -100,12 +101,12 @@ class WalletSecretDialog @Inject constructor() {
                     } else if (!quiz) {
                         quiz = true
                         wipeViews(); layout.removeAllViews()
-                        dialog.presentation("Check your backup", "Select the words you wrote down. Keep your phrase private.")
-                        val progress = dialog.label("0 of 3 selected")
+                        dialog.presentation(activity.getString(R.string.wallet_secret_dialog_check_your_backup), activity.getString(R.string.wallet_secret_dialog_select_the_words_you_wrote))
+                        val progress = dialog.label(activity.getString(R.string.wallet_secret_dialog_selected_count, 0))
                         val error = dialog.label("", error = true).apply { visibility = View.GONE }
                         positions.forEach { position ->
                             val card = dialog.card()
-                            card.addView(dialog.label("Word ${position + 1}"))
+                            card.addView(dialog.label(activity.getString(R.string.wallet_secret_dialog_word_position, position + 1)))
                             val group = BackupChoiceGroup(activity).apply {
                                 tag = position; isSaveEnabled = false; setSaveFromParentEnabled(false)
                                 if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
@@ -119,13 +120,13 @@ class WalletSecretDialog @Inject constructor() {
                             groups.add(group); card.addView(group); layout.addView(card)
                             group.setOnCheckedChangeListener { _, _ ->
                                 val selected = groups.count { it.checkedRadioButtonId != -1 }
-                                progress.text = "$selected of 3 selected"
+                                progress.text = activity.getString(R.string.wallet_secret_dialog_selected_count, selected)
                                 dialog.positive.isEnabled = selected == 3
                             }
                         }
                         layout.addView(progress); layout.addView(error)
                         error.tag = "backup-error"
-                        dialog.positive.text = "Verify backup"
+                        dialog.positive.text = activity.getString(R.string.wallet_secret_dialog_verify_backup)
                         dialog.positive.isEnabled = false
                     } else {
                         val correct = groups.size == 3 && groups.all { group ->
@@ -135,7 +136,7 @@ class WalletSecretDialog @Inject constructor() {
                         else {
                             groups.forEach { it.clearCheck() }
                             layout.findViewWithTag<TextView>("backup-error").apply {
-                                text = "Some words are incorrect. Please try again."; visibility = View.VISIBLE
+                                text = activity.getString(R.string.wallet_secret_dialog_some_words_are_incorrect_please); visibility = View.VISIBLE
                             }
                         }
                     }

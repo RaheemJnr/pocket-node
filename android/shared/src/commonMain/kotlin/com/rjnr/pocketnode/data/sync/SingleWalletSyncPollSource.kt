@@ -41,16 +41,30 @@ class SingleWalletSyncPollSource(
 
     override suspend fun getAccountStatus(): Result<AccountStatusResponse> = runCatching {
         val wallet = activeWallet() ?: throw Exception("No wallet")
-        val state = engine.readChainSyncState()
-        val snapshot = engine.computeStatus(state, wallet.scriptArgs)
+        statusFrom(engine, engine.readChainSyncState(), wallet)
+    }
 
-        AccountStatusResponse(
-            address = wallet.address,
-            isRegistered = state.scripts.any { it.script.args == wallet.scriptArgs },
-            tipNumber = state.tipNumber.toString(),
-            syncedToBlock = snapshot.scriptBlockNumber.toString(),
-            syncProgress = snapshot.progress.coerceIn(0.0, 1.0),
-            isSynced = snapshot.isSynced,
-        )
+    companion object {
+        /**
+         * [wallet]'s numbers from one chain read. Shared with the
+         * multi-wallet poll in [SingleWalletSyncService], which reads the
+         * chain once per tick for every wallet's progress and then reports
+         * the active one through this.
+         */
+        internal fun statusFrom(
+            engine: SyncEngine,
+            state: ChainSyncState,
+            wallet: ActiveWallet,
+        ): AccountStatusResponse {
+            val snapshot = engine.computeStatus(state, wallet.scriptArgs)
+            return AccountStatusResponse(
+                address = wallet.address,
+                isRegistered = state.scripts.any { it.script.args == wallet.scriptArgs },
+                tipNumber = state.tipNumber.toString(),
+                syncedToBlock = snapshot.scriptBlockNumber.toString(),
+                syncProgress = snapshot.progress.coerceIn(0.0, 1.0),
+                isSynced = snapshot.isSynced,
+            )
+        }
     }
 }

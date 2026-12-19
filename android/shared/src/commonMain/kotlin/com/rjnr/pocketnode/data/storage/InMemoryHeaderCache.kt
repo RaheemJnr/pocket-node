@@ -5,15 +5,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * [HeaderCache] held in memory, bounded, for the single-wallet iOS profile.
+ * [HeaderCache] held in memory, bounded.
  *
  * The cache exists to stop a history page costing one `get_header` round trip
- * per transaction when the same headers were resolved seconds earlier. That
- * saving is entirely within a session: a header's timestamp never changes, so
- * losing the map at launch costs one extra walk and nothing else. Android
- * persists its copy in a `header_cache` table because it has one; iOS does not
- * yet, and adding a fourth table for data that is free to re-fetch would be
- * paying storage for no behaviour.
+ * per transaction when the same headers were resolved seconds earlier. Both
+ * apps now persist headers in a `header_cache` table (Android through
+ * `RoomHeaderCache`, iOS through [RoomKmpHeaderCache]); this in-memory copy is
+ * for tests and for any caller with no database to hand, where losing the map
+ * at launch costs one extra walk and nothing else.
  *
  * Bounded at [MAX_ENTRIES] because a full-history wallet resolves a header per
  * transaction and an unbounded map would grow with the wallet forever.
@@ -33,16 +32,21 @@ class InMemoryHeaderCache(
 
     private val mutex = Mutex()
     private val entries = LinkedHashMap<String, JniHeaderView>()
+    private val networks = HashMap<String, String>()
 
     override suspend fun get(blockHash: String): JniHeaderView? = mutex.withLock {
         entries[blockHash]
     }
 
+    /** The network each header was written under, so a verified-cache reader can still refuse it. */
+    override suspend fun getWithNetwork(blockHash: String): Pair<JniHeaderView, String?>? = mutex.withLock {
+        entries[blockHash]?.let { it to networks[blockHash] }
+    }
+
     /**
-     * [network] is accepted and ignored: iOS opens one database and one cache
-     * per network already (`SyncService` builds both under the network's own
-     * data directory), so the scoping the Android table needs is structural
-     * here. Keeping the parameter means the seam stays one interface.
+     * [network] is remembered for [getWithNetwork] only: one instance serves
+     * one network (the iOS profile opens one database and one cache per
+     * network), so [get] needs no scoping.
      */
     override suspend fun getByNumber(number: String, network: String): JniHeaderView? = mutex.withLock {
         entries.values.lastOrNull { it.number == number }
@@ -54,11 +58,21 @@ class InMemoryHeaderCache(
         mutex.withLock {
             entries.remove(key)
             entries[key] = header
+            networks[key] = network
             while (entries.size > maxEntries) {
                 val oldest = entries.keys.firstOrNull() ?: break
                 entries.remove(oldest)
+                networks.remove(oldest)
             }
         }
+    }
+
+    /** Clears everything: one cache per network already, as [put] explains. */
+    override suspend fun deleteByNetwork(network: String) = deleteAll()
+
+    override suspend fun deleteAll() = mutex.withLock {
+        entries.clear()
+        networks.clear()
     }
 
     companion object {

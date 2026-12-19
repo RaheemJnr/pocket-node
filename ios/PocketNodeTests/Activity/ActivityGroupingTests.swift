@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -196,7 +196,7 @@ final class ActivityGroupingTests: XCTestCase {
             item("0xa", at: now),
             item("0xb", at: now),
         ]
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         for _ in 0..<20 { await Task.yield() }
@@ -217,7 +217,7 @@ final class ActivityGroupingTests: XCTestCase {
         let calendar = self.calendar
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = [item("0xa", at: lateYesterday)]
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         for _ in 0..<20 { await Task.yield() }
@@ -241,7 +241,7 @@ final class ActivityGroupingTests: XCTestCase {
     func testATickWithinTheSameDayReassemblesNothing() async {
         let source = FakeActivityPaging()
         source.rows[ActivityFilter.all] = [item("0xa", at: now)]
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         for _ in 0..<20 { await Task.yield() }
@@ -259,7 +259,7 @@ final class ActivityGroupingTests: XCTestCase {
         let source = FakeActivityPaging()
         let rows = [item("0xa", at: now), item("0xb", at: now)]
         source.rows[ActivityFilter.all] = rows
-        let model = ActivityViewModel(source: source)
+        let model = ActivityViewModel(source: source, amountLocale: .enUS)
 
         model.onAppear()
         for _ in 0..<20 { await Task.yield() }

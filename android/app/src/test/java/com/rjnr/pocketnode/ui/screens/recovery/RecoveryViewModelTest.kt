@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.recovery
 
+import com.rjnr.pocketnode.ui.util.UiMessageText
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.data.wallet.RecoveredKeyRestorer
 import com.rjnr.pocketnode.data.vault.VaultReadPreference
@@ -35,7 +36,7 @@ class RecoveryViewModelTest {
         assertEquals(RecoveryStage.RESTORE_FAILED, vm.uiState.value.stage)
         assertEquals(1, vm.uiState.value.restoredWalletCount)
         assertEquals(listOf("b"), vm.uiState.value.missingWallets.map { it.walletId })
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("verified"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("verified"))
     }
     @Test fun `all authenticated wallets complete but empty installation does not assume success`() = runTest {
         val vm = RecoveryViewModel(operations); advanceUntilIdle()
@@ -56,7 +57,7 @@ class RecoveryViewModelTest {
         vm.cancelOperation(); advanceUntilIdle()
         assertEquals(RecoveryStage.RESTORE_FAILED, vm.uiState.value.stage)
         assertEquals(2, vm.uiState.value.missingWallets.size)
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("Cancelled"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("Cancelled"))
     }
     @Test fun `pending cleanup external input remains explicit and incomplete outcome stays pending`() = runTest {
         wallets[0] = wallets[0].copy(cleanupPending = true, hasLegacyArchive = true)
@@ -65,25 +66,25 @@ class RecoveryViewModelTest {
         vm.recoverExternal(activity, "a", true); advanceUntilIdle()
         coVerify(exactly = 1) { operations.external(activity, "a", true) }
         assertEquals(0, vm.uiState.value.restoredWalletCount)
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("blocked"))
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("Keep"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("blocked"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("Keep"))
         coEvery { operations.cleanup(activity, "a") } returns RecoveredKeyRestorer.Outcome.Cancelled
         vm.resumeCleanup(activity, "a"); advanceUntilIdle()
         assertTrue(vm.uiState.value.missingWallets.first().cleanupPending)
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("Cancelled"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("Cancelled"))
     }
     @Test fun `wrong secret and address mismatch retain state without completed health claim`() = runTest {
         val vm = RecoveryViewModel(operations); advanceUntilIdle()
         coEvery { operations.external(activity, "a", true) } returns RecoveredKeyRestorer.RekeyResult.NotThisWallet
         vm.recoverExternal(activity, "a", true); advanceUntilIdle()
         assertEquals(0, vm.uiState.value.restoredWalletCount)
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("does not match"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("does not match"))
     }
     @Test fun `phrase authentication is selectable without prior device decrypt`() = runTest {
         val vm = RecoveryViewModel(operations); advanceUntilIdle()
         coEvery { operations.unlock(activity, "a", VaultReadPreference.PASSPHRASE) } returns RecoveredKeyRestorer.Outcome.Cancelled
         vm.unlock(activity, "a", VaultReadPreference.PASSPHRASE); advanceUntilIdle()
-        assertTrue(vm.uiState.value.outcomes.getValue("a").contains("Cancelled"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("Cancelled"))
         coVerify(exactly = 0) { operations.external(any(), any(), any()) }
     }
 }

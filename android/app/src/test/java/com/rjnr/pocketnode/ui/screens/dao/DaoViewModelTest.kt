@@ -401,6 +401,21 @@ class DaoViewModelTest {
     }
 
     @Test
+    fun `a deposit awaiting the index disables both actions`() {
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        val awaitingDeposit = makeDaoDeposit(status = DaoCellStatus.DEPOSITED).copy(awaitingIndex = true)
+        val awaitingUnlock = makeDaoDeposit(status = DaoCellStatus.UNLOCKABLE).copy(awaitingIndex = true)
+
+        assertFalse(daoActionEnabled(awaitingDeposit, pendingAction = null))
+        assertFalse(daoActionEnabled(awaitingUnlock, pendingAction = null))
+        vm.withdraw(awaitingDeposit)
+        assertNull(vm.uiState.value.pendingAction)
+        vm.unlock(awaitingUnlock)
+        assertNull(vm.uiState.value.pendingAction)
+        assertTrue(daoActionEnabled(awaitingDeposit.copy(awaitingIndex = false), pendingAction = null))
+    }
+
+    @Test
     fun `a same-frame double tap on Unlock runs one preflight and keeps the spinner`() {
         // The preflight never returns, so the first attempt stays in flight and
         // no kotlin.Result crosses the MockK resume boundary (see NOTE above).
@@ -439,6 +454,141 @@ class DaoViewModelTest {
 
         coVerify(exactly = 1) { walletKeyReader.readPrivateKey(any(), any(), any(), any()) }
         assertEquals(DaoAction.Withdrawing(testOutPoint), vm.uiState.value.pendingAction)
+    }
+
+    // --- A light client that cannot answer a page ---
+
+    @Test
+    fun `an unreadable page before any list shows the friendly waiting message`() {
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) returns
+            resultFailure(com.rjnr.pocketnode.data.gateway.DaoReadIncompleteException("cells page 1 unreadable"))
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+
+        testDispatcher.scheduler.runCurrent()
+
+        assertEquals(
+            UiMessage.Resource(com.rjnr.pocketnode.R.string.dao_waiting_for_light_client),
+            vm.uiState.value.error,
+        )
+        assertFalse(vm.uiState.value.isLoading)
+    }
+
+    @Test
+    fun `an unreadable page after a list keeps the list and shows no error`() {
+        val shown = listOf(makeDaoDeposit(status = DaoCellStatus.DEPOSITED))
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) returnsMany listOf(
+            shown, // a successful Result's runtime value is the list itself
+            resultFailure(com.rjnr.pocketnode.data.gateway.DaoReadIncompleteException("cells page 1 unreadable")),
+        )
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(shown, vm.uiState.value.activeDeposits)
+
+        vm.refresh()
+        testDispatcher.scheduler.runCurrent()
+
+        assertEquals(shown, vm.uiState.value.activeDeposits)
+        assertNull(vm.uiState.value.error)
+    }
+
+    @Test
+    fun `a read that completes after a wallet switch never paints the old wallet's rows`() {
+        var activeId = "wallet-a"
+        every { walletRepository.activeWalletIdSnapshot() } answers { activeId }
+        val shownForA = listOf(makeDaoDeposit(status = DaoCellStatus.DEPOSITED))
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) coAnswers {
+            activeId = "wallet-b" // the user switches while the read for A is in flight
+            shownForA
+        }
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue("wallet A's rows were painted under wallet B", vm.uiState.value.activeDeposits.isEmpty())
+        assertEquals(0L, vm.uiState.value.overview.totalLocked)
+    }
+
+    @Test
+    fun `a generic failure after a wallet switch clears the old wallet's rows`() {
+        var activeId = "wallet-a"
+        every { walletRepository.activeWalletIdSnapshot() } answers { activeId }
+        val shownForA = listOf(makeDaoDeposit(status = DaoCellStatus.DEPOSITED))
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) returnsMany listOf(
+            shownForA,
+            resultFailure(IllegalStateException("boom")),
+        )
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(shownForA, vm.uiState.value.activeDeposits)
+
+        activeId = "wallet-b"
+        vm.refresh()
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue(vm.uiState.value.activeDeposits.isEmpty())
+        assertEquals(UiMessage.Raw("boom"), vm.uiState.value.error)
+    }
+
+    @Test
+    fun `a wallet switch with an unreadable page shows the waiting state, never the old wallet's rows`() {
+        val walletInfoFlow = MutableStateFlow<WalletInfo?>(null)
+        every { repository.walletInfo } returns walletInfoFlow
+        var activeId = "wallet-a"
+        every { walletRepository.activeWalletIdSnapshot() } answers { activeId }
+        val shownForA = listOf(makeDaoDeposit(status = DaoCellStatus.DEPOSITED))
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) returnsMany listOf(
+            shownForA,
+            resultFailure(com.rjnr.pocketnode.data.gateway.DaoReadIncompleteException("cells page 1 unreadable")),
+        )
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(shownForA, vm.uiState.value.activeDeposits)
+        assertNull(vm.uiState.value.error)
+
+        activeId = "wallet-b"
+        walletInfoFlow.value = mockk(relaxed = true)
+        testDispatcher.scheduler.runCurrent()
+
+        assertTrue("wallet A's rows are gone", vm.uiState.value.activeDeposits.isEmpty())
+        assertEquals(0L, vm.uiState.value.overview.totalLocked)
+        assertEquals(
+            UiMessage.Resource(com.rjnr.pocketnode.R.string.dao_waiting_for_light_client),
+            vm.uiState.value.error,
+        )
+    }
+
+    @Test
+    fun `the waiting message is said once while polls keep failing`() {
+        every { walletRepository.activeWalletIdSnapshot() } returns "wallet-a"
+        val incomplete = resultFailure(
+            com.rjnr.pocketnode.data.gateway.DaoReadIncompleteException("cells page 1 unreadable")
+        )
+        @Suppress("UNCHECKED_CAST")
+        (coEvery { repository.getDaoDeposits() } as io.mockk.MockKStubScope<Any, Any>) returnsMany listOf(
+            incomplete, incomplete, incomplete,
+        )
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        val waiting = UiMessage.Resource(com.rjnr.pocketnode.R.string.dao_waiting_for_light_client)
+        var emitted = 0
+
+        testDispatcher.scheduler.runCurrent() // first poll
+        if (vm.uiState.value.error == waiting) emitted++
+        vm.clearError() // what DaoScreen does after showing the snackbar
+
+        testDispatcher.scheduler.advanceTimeBy(30_001L) // second poll
+        testDispatcher.scheduler.runCurrent()
+        if (vm.uiState.value.error == waiting) emitted++
+        vm.refresh() // a pull-to-refresh fails the same way
+        testDispatcher.scheduler.runCurrent()
+        if (vm.uiState.value.error == waiting) emitted++
+
+        assertEquals("the message is emitted once", 1, emitted)
+        assertFalse(vm.uiState.value.isLoading)
     }
 
     @Test fun `legacy unlock carries immutable selected proof into repository authentication`() {
@@ -522,4 +672,15 @@ class DaoViewModelTest {
     }
 
 
+}
+
+/**
+ * The runtime form of `Result.failure(t)`. MockK 1.13.16 mis-boxes a `Result`
+ * returned from a suspend stub (see the NOTE above), so the stub hands back
+ * the payload the compiled caller actually unboxes.
+ */
+private fun resultFailure(t: Throwable): Any {
+    val constructor = Class.forName("kotlin.Result\$Failure").getDeclaredConstructor(Throwable::class.java)
+    constructor.isAccessible = true
+    return constructor.newInstance(t)
 }

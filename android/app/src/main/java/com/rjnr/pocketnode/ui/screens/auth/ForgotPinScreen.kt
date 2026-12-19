@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.resolve
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -108,7 +109,7 @@ fun ForgotPinScreen(
 
             uiState.error?.let { error ->
                 Text(
-                    text = error,
+                    text = error.resolve(),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )

@@ -35,6 +35,12 @@ object EmptySubAccountCandidateStore : SubAccountCandidateStore {
      * which is the truth on a profile that derives one address.
      */
     override suspend fun allScriptArgs(): List<String> = emptyList()
+
+    override suspend fun insertAll(candidates: List<SubAccountCandidateRecord>, createdAt: Long) = Unit
+
+    override suspend fun getByState(state: String): List<SubAccountCandidateRecord> = emptyList()
+
+    override suspend fun updateState(parentId: String, derivationPath: String, state: String) = Unit
 }
 
 /**
@@ -91,4 +97,9 @@ object EmptyTransactionStore : TransactionStore {
 
     /** Nothing was ever inserted, so there is nothing to delete. */
     override suspend fun deleteTransaction(txHash: String) = Unit
+
+    /** No table, so no row and no status. */
+    override suspend fun getStatus(txHash: String): String? = null
+
+    override suspend fun cachedInclusion(txHash: String): CachedInclusion? = null
 }

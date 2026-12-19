@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// The four formatters the activity list needs that the shared core cannot
 /// supply: three of them are calendar-relative, and `commonMain` has no
@@ -36,21 +36,21 @@ enum ActivityFormat {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
-        guard let millis = blockTimestampMillis(blockTimestampHex) else { return "PENDING" }
+        guard let millis = blockTimestampMillis(blockTimestampHex) else { return String(localized: "activity.group.pending", defaultValue: "PENDING", comment: "Activity list section header, uppercase: transactions not in a block yet") }
         let date = Date(timeIntervalSince1970: Double(millis) / 1000)
-        if calendar.isDate(date, inSameDayAs: now) { return "TODAY" }
+        if calendar.isDate(date, inSameDayAs: now) { return String(localized: "activity.group.today", defaultValue: "TODAY", comment: "Activity list section header, uppercase") }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
            calendar.isDate(date, inSameDayAs: yesterday) {
-            return "YESTERDAY"
+            return String(localized: "activity.group.yesterday", defaultValue: "YESTERDAY", comment: "Activity list section header, uppercase")
         }
-        return "EARLIER"
+        return String(localized: "activity.group.earlier", defaultValue: "EARLIER", comment: "Activity list section header, uppercase")
     }
 
     /// A block timestamp as the row's right-hand caption: the time alone for
     /// today, month and day within this year, the full date before that. The
     /// same three cases the Android `formatBlockTimestamp` picks between.
     ///
-    /// The placeholder is "Pending" rather than Android's em dash, which reads
+    /// The placeholder is String(localized: "activity.timestamp_pending", defaultValue: "Pending", comment: "Activity row: in place of the block time while the transaction is not in a block") rather than Android's em dash, which reads
     /// as missing data rather than as a transaction that has not landed.
     static func blockTimestamp(
         _ raw: String?,
@@ -59,7 +59,7 @@ enum ActivityFormat {
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> String {
-        guard let millis = blockTimestampMillis(raw) else { return "Pending" }
+        guard let millis = blockTimestampMillis(raw) else { return String(localized: "activity.timestamp_pending", defaultValue: "Pending", comment: "Activity row: in place of the block time while the transaction is not in a block") }
         let date = Date(timeIntervalSince1970: Double(millis) / 1000)
         let formatter = DateFormatter()
         formatter.locale = locale

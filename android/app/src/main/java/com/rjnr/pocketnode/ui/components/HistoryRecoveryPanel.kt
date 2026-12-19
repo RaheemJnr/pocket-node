@@ -6,7 +6,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.data.history.RecoveryPresentation
 
 /** Separate display-only hints. No transaction click, retry, send or DAO action callbacks. */
@@ -19,11 +21,11 @@ fun HistoryRecoveryPanel(model: RecoveryPresentation) {
             Text(model.explanation, style = MaterialTheme.typography.bodySmall)
             if (model.isRevalidating) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text("Checking wallet history", style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.history_recovery_checking), style = MaterialTheme.typography.labelSmall)
             }
             if (model.transactions.isNotEmpty() || model.daoHints.isNotEmpty()) {
                 TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Hide retained records" else "Show retained records")
+                    Text(stringResource(if (expanded) R.string.history_recovery_hide else R.string.history_recovery_show))
                 }
             }
             if (expanded) {

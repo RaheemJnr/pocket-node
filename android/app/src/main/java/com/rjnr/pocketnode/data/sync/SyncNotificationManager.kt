@@ -23,10 +23,10 @@ class SyncNotificationManager @Inject constructor(
     init {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Sync Status",
+            context.getString(R.string.sync_notification_channel_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shows CKB light client sync progress"
+            description = context.getString(R.string.sync_notification_channel_description)
         }
         notificationManager.createNotificationChannel(channel)
     }
@@ -41,11 +41,12 @@ class SyncNotificationManager @Inject constructor(
         )
     }
 
-    fun buildSyncingNotification(percentage: Int, etaDisplay: String): Notification {
+    /** [statusText] is already in the user's language (see `syncNotificationText`). */
+    fun buildSyncingNotification(percentage: Int, statusText: String): Notification {
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Syncing CKB ($percentage%)")
-            .setContentText(etaDisplay)
+            .setContentTitle(context.getString(R.string.sync_notification_syncing_title, percentage))
+            .setContentText(statusText)
             .setProgress(100, percentage, false)
             .setOngoing(true)
             .setContentIntent(launchIntent())
@@ -55,8 +56,8 @@ class SyncNotificationManager @Inject constructor(
     fun buildSyncedNotification(): Notification {
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("CKB synced")
-            .setContentText("Up to date")
+            .setContentTitle(context.getString(R.string.sync_notification_synced_title))
+            .setContentText(context.getString(R.string.sync_notification_synced_text))
             .setOngoing(true)
             .setContentIntent(launchIntent())
             .build()

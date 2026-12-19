@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 
 /// iOS implementation of the shared `core.log.Logger` seam (design D1).
 ///

@@ -32,7 +32,7 @@ final class OnboardingBackupWiringTests: XCTestCase {
             .appendingPathComponent("\(service)-\(UUID().uuidString)")
         walletStore = WalletStore(directory: directory)
         model = OnboardingViewModel(
-            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore)
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id })
         )
     }
 
@@ -57,6 +57,7 @@ final class OnboardingBackupWiringTests: XCTestCase {
     ) -> BackupViewModel {
         BackupViewModel(
             walletKeyStore: keyStore,
+            walletID: TestWallet.id,
             walletStore: walletStore,
             auth: gate,
             isOnboarding: true,
@@ -128,7 +129,7 @@ final class OnboardingBackupWiringTests: XCTestCase {
         XCTAssertNil(walletStore.load(), file: file, line: line)
 
         // The relaunch.
-        let hasKeys = await keyStore.hasWallet
+        let hasKeys = await keyStore.hasAnyWallet
         let destination = OnboardingViewModel.launchDestination(
             hasWallet: hasKeys || walletStore.hasWallet,
             pinPresence: .absent,
@@ -136,7 +137,7 @@ final class OnboardingBackupWiringTests: XCTestCase {
         )
         XCTAssertEqual(destination, .onboarding(.backup), file: file, line: line)
         let resumed = OnboardingViewModel(
-            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore),
+            creator: WalletCreator(keyStore: keyStore, walletStore: walletStore, newWalletID: { TestWallet.id }),
             resumingAt: .backup
         )
 

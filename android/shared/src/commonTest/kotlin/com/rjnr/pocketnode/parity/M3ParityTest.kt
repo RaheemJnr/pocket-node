@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.parity
 
+import com.rjnr.pocketnode.core.format.EN_US_AMOUNTS
 import com.rjnr.pocketnode.core.format.ckbToShannons
 import com.rjnr.pocketnode.core.format.formatCkbAmount
 import com.rjnr.pocketnode.core.format.formatCkbBalance
@@ -152,7 +153,7 @@ class M3ParityTest {
     @Test
     fun `the remaining balance in each sweep sentence is the formatted remainder`() {
         M3ParityFixtures.sweeps.filter { it.expectsWarning }.forEach { case ->
-            val remaining = formatCkbAmount(case.expectedRemainingShannons, ",", ".")
+            val remaining = formatCkbAmount(case.expectedRemainingShannons, EN_US_AMOUNTS)
             val message = assertNotNull(case.expectedMessage, case.note)
             assertEquals(
                 true,
@@ -166,8 +167,8 @@ class M3ParityTest {
     fun `every recorded rejection reads as the mapping says`() {
         M3ParityFixtures.sendErrors.forEach { case ->
             assertEquals(
-                case.expected,
-                com.rjnr.pocketnode.data.send.mapSendErrorMessage(case.raw),
+                case.expectedKey,
+                com.rjnr.pocketnode.data.send.classifySendError(case.raw).key,
                 "${case.raw}: ${case.note}",
             )
         }
@@ -185,8 +186,8 @@ class M3ParityTest {
                 confirmations = 4,
                 feeShannons = case.feeShannons,
             )
-            assertEquals(case.expectedAmount, row.formattedAmount(), case.note)
-            assertEquals(case.expectedFee, row.formattedFee(), case.note)
+            assertEquals(case.expectedAmount, row.formattedAmount(EN_US_AMOUNTS), case.note)
+            assertEquals(case.expectedFee, row.formattedFee(EN_US_AMOUNTS), case.note)
             assertEquals(case.expectedPaysNetworkFee, row.paysNetworkFee(), case.note)
         }
     }
@@ -194,8 +195,8 @@ class M3ParityTest {
     @Test
     fun `every recorded value formats as a balance and as an amount`() {
         M3ParityFixtures.formats.forEach { case ->
-            assertEquals(case.expectedBalance, formatCkbBalance(case.shannons, ",", "."), case.note)
-            assertEquals(case.expectedAmount, formatCkbAmount(case.shannons, ",", "."), case.note)
+            assertEquals(case.expectedBalance, formatCkbBalance(case.shannons, EN_US_AMOUNTS), case.note)
+            assertEquals(case.expectedAmount, formatCkbAmount(case.shannons, EN_US_AMOUNTS), case.note)
         }
     }
 

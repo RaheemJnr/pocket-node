@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.recovery
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import com.rjnr.pocketnode.core.crypto.hexToByteArray
@@ -53,7 +54,7 @@ class RecoveryOperations @Inject constructor(
 
     suspend fun unlock(activity: FragmentActivity, id: String, preference: VaultReadPreference): RecoveredKeyRestorer.Outcome {
         // Reader's ordinary authenticated route owns health-marker removal.
-        return when (val result = vault.read(activity, id, "Recover wallet access", "Authenticate this wallet", preference)) {
+        return when (val result = vault.read(activity, id, activity.getString(R.string.recovery_recover_wallet_access), activity.getString(R.string.wallet_backup_operations_authenticate_this_wallet), preference)) {
             is VaultAccessResult.Success -> {
                 recoveryState.removeUnverified(id)
                 RecoveredKeyRestorer.Outcome.Restored
@@ -63,14 +64,14 @@ class RecoveryOperations @Inject constructor(
             is VaultAccessResult.Unavailable -> RecoveredKeyRestorer.Outcome.Failed(when (result.kind) {
                 VaultFailureKind.MISSING_DEVICE_KEY, VaultFailureKind.INVALIDATED_DEVICE_KEY, VaultFailureKind.NO_DEVICE_WRAP,
                 VaultFailureKind.NO_DEVICE_LOCK, VaultFailureKind.UNSUPPORTED_DEVICE_AUTH ->
-                    "Device access is unavailable. Choose the independent wallet passphrase; device-key loss does not prove the seed is lost."
+                    activity.getString(R.string.recovery_operations_device_access_is_unavailable_choose)
                 VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY ->
-                    "The credential did not authenticate, or its encrypted wrap is damaged. Nothing was replaced. Check the wallet passphrase."
+                    activity.getString(R.string.recovery_operations_the_credential_did_not_authenticate)
                 VaultFailureKind.PAYLOAD_INTEGRITY, VaultFailureKind.MALFORMED_OR_UNSUPPORTED, VaultFailureKind.VERIFICATION_FAILED ->
-                    "Saved data could not be verified. All sources are preserved; this is not proof of permanent key loss."
-                else -> "Authentication is temporarily unavailable. Retry; no replacement was authorized."
+                    activity.getString(R.string.recovery_operations_saved_data_could_not_be)
+                else -> activity.getString(R.string.recovery_operations_authentication_is_temporarily_unavailable_retry)
             })
-            else -> RecoveredKeyRestorer.Outcome.Failed("Authentication did not complete. Retry the selected method or use an external recovery secret; all saved sources are preserved.")
+            else -> RecoveredKeyRestorer.Outcome.Failed(activity.getString(R.string.recovery_operations_authentication_did_not_complete_retry))
         }
     }
     suspend fun external(activity: FragmentActivity, id: String, privateKey: Boolean): RecoveredKeyRestorer.RekeyResult = com.rjnr.pocketnode.data.vault.VaultOperationSession.run(activity) owned@ {

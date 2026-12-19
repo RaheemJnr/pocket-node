@@ -91,8 +91,8 @@ class AddWalletViewModel @Inject constructor(
         bundle: com.rjnr.pocketnode.data.crypto.WalletKeyBundle,
         walletType: String,
         mnemonicBackedUp: Boolean,
-        promptTitle: String = "Secure wallet",
-        promptSubtitle: String = "Protect this wallet with your independent wallet passphrase.",
+        promptTitle: String = activity.getString(R.string.add_wallet_secure_wallet),
+        promptSubtitle: String = activity.getString(R.string.wallet_import_operations_protect_this_wallet_with_your),
     ): WalletKeyWriter.Result = walletKeyWriter.persistCreatedWallet(
         activity, walletId, bundle, walletType, mnemonicBackedUp, promptTitle, promptSubtitle,
     )
@@ -241,7 +241,7 @@ class AddWalletViewModel @Inject constructor(
                 clearRestoreHint()
                 _uiState.update { it.copy(showSyncModeDialog = false, syncChoiceError = null, cancelRemovesWallet = false, createdWallet = wallet) }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { _uiState.update { it.copy(syncChoiceError = UiMessage.Raw("Could not register this wallet. Retry syncing.")) } }
+            catch (_: Exception) { _uiState.update { it.copy(syncChoiceError = UiMessage.Resource(R.string.mnemonic_import_could_not_register_this_wallet)) } }
             finally { _uiState.update { it.copy(isApplyingSyncChoice = false) } }
         }
     }
@@ -401,8 +401,8 @@ class AddWalletViewModel @Inject constructor(
                     val readResult = walletKeyReader.readKeyMaterial(
                         activity = activity,
                         walletId = parentId,
-                        promptTitle = "Unlock parent wallet",
-                        promptSubtitle = "Authentication required to derive a sub-account.",
+                        promptTitle = activity.getString(R.string.add_wallet_unlock_parent_wallet),
+                        promptSubtitle = activity.getString(R.string.add_wallet_authentication_required_to_derive_a),
                     )
                     val parentMnemonic = when (readResult) {
                         is WalletKeyReader.MaterialResult.Success -> {
@@ -423,7 +423,7 @@ class AddWalletViewModel @Inject constructor(
                         }
                         is WalletKeyReader.MaterialResult.AuthError -> {
                             _uiState.update {
-                                it.copy(isLoading = false, error = UiMessage.Raw("Auth error: ${readResult.message}"))
+                                it.copy(isLoading = false, error = UiMessage.Raw(activity.getString(R.string.add_wallet_auth_error, readResult.message)))
                             }
                             return@owned
                         }
@@ -457,8 +457,8 @@ class AddWalletViewModel @Inject constructor(
                             bundle = bundle,
                             walletType = KeyManager.WALLET_TYPE_MNEMONIC,
                             mnemonicBackedUp = false,
-                            promptTitle = "Secure new sub-account",
-                            promptSubtitle = "Protect the new account with your independent wallet passphrase.",
+                            promptTitle = activity.getString(R.string.add_wallet_secure_new_subaccount),
+                            promptSubtitle = activity.getString(R.string.add_wallet_protect_the_new_account_with),
                         )
                         }
                     }
@@ -570,13 +570,13 @@ class AddWalletViewModel @Inject constructor(
             return when (val r = pex?.result) {
                 WalletKeyWriter.Result.Cancelled -> null
                 is WalletKeyWriter.Result.AuthError ->
-                    UiMessage.Raw("Auth error: ${r.message}")
+                    UiMessage.Resource(R.string.add_wallet_auth_error, listOf(r.message))
                 is WalletKeyWriter.Result.WriteFailed ->
-                    UiMessage.Raw("Failed to save wallet: ${r.cause.message ?: "unknown error"}")
+                    r.cause.message?.let { UiMessage.Resource(R.string.wallet_failed_to_save, listOf(it)) } ?: UiMessage.Resource(R.string.wallet_failed_to_save_unknown)
                 WalletKeyWriter.Result.KeyInvalidated ->
-                    UiMessage.Raw("Wallet keys must be re-imported")
+                    UiMessage.Resource(R.string.add_wallet_wallet_keys_must_be_reimported)
                 WalletKeyWriter.Result.NoSecureLock ->
-                    UiMessage.Raw("Could not secure the wallet. Enable a screen lock in device settings and try again.")
+                    UiMessage.Resource(R.string.add_wallet_could_not_secure_the_wallet)
                 null -> error.message?.let(UiMessage::Raw)
                 else -> error.message?.let(UiMessage::Raw)
             }

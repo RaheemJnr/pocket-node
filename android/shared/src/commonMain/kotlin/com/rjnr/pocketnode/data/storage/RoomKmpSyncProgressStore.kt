@@ -38,6 +38,17 @@ class RoomKmpSyncProgressStore(
         ts: Long,
     ): Int = dao.updateLocalSaved(walletId, network, block, ts)
 
+    // The same two calls, for Swift: a failure is thrown as an error it can
+    // catch, instead of an uncaught Kotlin exception that ends the process.
+
+    /** [getAllForNetwork], throwing. */
+    @Throws(Throwable::class)
+    suspend fun rowsFor(network: String): List<SyncProgressRecord> = getAllForNetwork(network)
+
+    /** [upsert], throwing. */
+    @Throws(Throwable::class)
+    suspend fun saveRow(record: SyncProgressRecord) = upsert(record)
+
     private fun SyncProgressRow.toRecord() = SyncProgressRecord(
         walletId = walletId,
         network = network,

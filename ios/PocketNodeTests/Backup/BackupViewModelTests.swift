@@ -15,6 +15,9 @@ final class BackupViewModelTests: XCTestCase {
         directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.rjnr.pocketnode.tests.backupVM-\(UUID().uuidString)")
         walletStore = WalletStore(directory: directory)
+        // The wallet whose phrase the screen reveals: a reveal outside
+        // onboarding only shows words for a wallet that is still listed.
+        try walletStore.save(makeRecord())
     }
 
     override func tearDown() async throws {
@@ -48,6 +51,7 @@ final class BackupViewModelTests: XCTestCase {
         let reader = StubWalletKeyReader(result: .success(bundle))
         let vm = BackupViewModel(
             walletKeyStore: reader,
+            walletID: TestWallet.id,
             walletStore: walletStore,
             auth: auth,
             isOnboarding: isOnboarding,
@@ -88,6 +92,8 @@ final class BackupViewModelTests: XCTestCase {
         await vm.reveal()
 
         XCTAssertEqual(auth.requestCount, 1)
+        XCTAssertEqual(auth.lastKeyID, TestWallet.id, "the gate is told which wallet's key the reveal targets")
+        XCTAssertEqual(auth.keyRequestCount, 1, "a reveal unwraps the key right after, so it takes the one-prompt key path")
         XCTAssertEqual(auth.lastReason, BackupViewModel.revealReason)
         XCTAssertEqual(reader.loadCount, 1)
         XCTAssertEqual(vm.step, .display)
@@ -122,6 +128,7 @@ final class BackupViewModelTests: XCTestCase {
         let reader = StubWalletKeyReader(result: .failure(StubWalletKeyReaderError.unreadable))
         let vm = BackupViewModel(
             walletKeyStore: reader,
+            walletID: TestWallet.id,
             walletStore: walletStore,
             auth: StubAuthGate(),
             isOnboarding: false,
@@ -186,6 +193,36 @@ final class BackupViewModelTests: XCTestCase {
         XCTAssertTrue(vm.words.isEmpty, "the phrase must be wiped once verified")
         let record = try XCTUnwrap(walletStore.load())
         XCTAssertTrue(record.mnemonicBackedUp)
+    }
+
+    /// The backup flag is a copy of the stored record: none of the list's own
+    /// fields may be reset by it.
+    func testMarkingBackedUpKeepsEveryOtherField() async throws {
+        let base = makeRecord(backedUp: false)
+        let stored = WalletRecord(
+            id: base.id, name: base.name, type: base.type, derivationPath: base.derivationPath,
+            mainnetAddress: base.mainnetAddress, testnetAddress: base.testnetAddress,
+            mnemonicBackedUp: false, createdAt: base.createdAt,
+            accountIndex: 2, colorIndex: 3, lastActiveAt: 1_800_000_000_000
+        )
+        // A fresh list holding exactly this record (a save into an existing
+        // list keeps the stored list fields).
+        try walletStore.delete()
+        try walletStore.save(stored)
+        let (vm, _, _) = makeViewModel()
+        await vm.reveal()
+        vm.advanceToVerify()
+        for prompt in vm.quiz {
+            vm.select(position: prompt.position, word: prompt.correctWord)
+        }
+        vm.submitVerify()
+
+        let record = try XCTUnwrap(walletStore.load())
+        XCTAssertEqual(record, stored.with(mnemonicBackedUp: true))
+        XCTAssertNil(record.parentWalletId)
+        XCTAssertEqual(record.accountIndex, 2)
+        XCTAssertEqual(record.colorIndex, 3)
+        XCTAssertEqual(record.lastActiveAt, 1_800_000_000_000)
     }
 
     // MARK: - Backgrounding
@@ -393,6 +430,7 @@ final class BackupViewModelTests: XCTestCase {
     ) -> BackupViewModel {
         BackupViewModel(
             walletKeyStore: StubWalletKeyReader(result: .success(bundle)),
+            walletID: TestWallet.id,
             walletStore: store,
             auth: StubAuthGate(),
             isOnboarding: false,
@@ -411,8 +449,11 @@ final class BackupViewModelTests: XCTestCase {
 
     func testMissingWalletRecordSetsAnErrorAndStaysOnVerifyWithWordsIntact() async {
         let store = StubWalletRecordStore()
+        store.recordToLoad = makeRecord()
         let vm = makeViewModel(store: store)
         await passVerify(vm)
+        // The record goes between the reveal and the quiz's end.
+        store.recordToLoad = nil
 
         vm.submitVerify()
 
@@ -433,6 +474,98 @@ final class BackupViewModelTests: XCTestCase {
         XCTAssertEqual(vm.step, .verify, "a save failure must not be reported as a successful backup")
         XCTAssertEqual(vm.errorMessage, BackupViewModel.saveFailedMessage)
         XCTAssertFalse(vm.words.isEmpty, "the phrase must stay intact so the user can retry")
+    }
+
+    // MARK: - One wallet among several (H4, I7)
+
+    private func addSecondRecord() throws -> WalletRecord {
+        let base = makeRecord()
+        let second = WalletRecord(
+            id: TestWallet.other.rawValue, name: "Second", type: base.type, derivationPath: base.derivationPath,
+            mainnetAddress: "ckb1-second", testnetAddress: "ckt1-second", mnemonicBackedUp: false, createdAt: 2
+        )
+        try walletStore.beginAdd(second)
+        try walletStore.commitAdd(id: second.id)
+        return second
+    }
+
+    /// The flag goes to the wallet whose phrase was revealed, even when
+    /// another wallet became active before the quiz ended.
+    func testTheBackupMarksTheWalletItStartedForEvenAfterASwitch() async throws {
+        try walletStore.save(makeRecord(backedUp: false))
+        _ = try addSecondRecord()
+        let (vm, _, _) = makeViewModel()
+        await vm.reveal()
+        vm.advanceToVerify()
+        for prompt in vm.quiz {
+            vm.select(position: prompt.position, word: prompt.correctWord)
+        }
+        try walletStore.setActive(TestWallet.other.rawValue, now: 5)
+
+        vm.submitVerify()
+
+        XCTAssertEqual(vm.step, .success)
+        XCTAssertEqual(walletStore.record(id: TestWallet.id.rawValue)?.mnemonicBackedUp, true)
+        XCTAssertEqual(walletStore.record(id: TestWallet.other.rawValue)?.mnemonicBackedUp, false, "the active wallet is not the one backed up")
+    }
+
+    func testABackupForANonActiveWalletMarksOnlyThatWallet() async throws {
+        let second = try addSecondRecord()
+        let vm = BackupViewModel(
+            walletKeyStore: StubWalletKeyReader(result: .success(WalletKeyBundle(
+                privateKeyHex: "00",
+                mnemonic: "abandon ability able about above absent absorb abstract absurd abuse access accident"
+            ))),
+            walletID: TestWallet.other,
+            recordId: second.id,
+            walletStore: walletStore,
+            auth: StubAuthGate(),
+            isOnboarding: false,
+            hasPin: { true },
+            rng: SeededRandomNumberGenerator(seed: 123)
+        )
+        await passVerify(vm)
+        vm.submitVerify()
+
+        XCTAssertEqual(walletStore.record(id: second.id)?.mnemonicBackedUp, true)
+        XCTAssertEqual(walletStore.record(id: TestWallet.id.rawValue)?.mnemonicBackedUp, false)
+        XCTAssertEqual(walletStore.load()?.id, TestWallet.id.rawValue, "the active wallet is unchanged")
+    }
+
+    /// I7: a wallet removed while the prompt was up never has its words shown.
+    func testARecordRemovedDuringTheRevealNeverShowsItsWords() async throws {
+        let second = try addSecondRecord()
+        let auth = StubAuthGate()
+        let store = walletStore!
+        auth.whilePrompting = {
+            try? store.mutate { $0.records.removeAll { $0.id == second.id } }
+        }
+        let vm = BackupViewModel(
+            walletKeyStore: StubWalletKeyReader(result: .success(WalletKeyBundle(privateKeyHex: "00", mnemonic: "abandon ability"))),
+            walletID: TestWallet.other,
+            recordId: second.id,
+            walletStore: walletStore,
+            auth: auth,
+            isOnboarding: false,
+            hasPin: { true }
+        )
+
+        await vm.reveal()
+
+        XCTAssertEqual(vm.step, .gate)
+        XCTAssertTrue(vm.words.isEmpty)
+    }
+
+    /// Onboarding keeps its exemption: keys with no readable record still
+    /// show their phrase there.
+    func testOnboardingShowsTheWordsWithNoRecord() async throws {
+        try walletStore.delete()
+        let (vm, _, _) = makeViewModel(isOnboarding: true, hasPin: { false })
+
+        await vm.reveal()
+
+        XCTAssertEqual(vm.step, .display)
+        XCTAssertFalse(vm.words.isEmpty)
     }
 
     // MARK: - Empty quiz guard (H2)

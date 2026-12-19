@@ -132,6 +132,17 @@ class RoomKmpTransactionStoreTest {
     }
 
     @Test
+    fun `a status is read by hash alone and is null without a row`() = runTest {
+        assertNull(store.getStatus("0xaa"))
+
+        store.insertPendingTransaction("0xaa", NETWORK, WALLET, "0x1", "out", "0x0", null)
+        assertEquals("PENDING", store.getStatus("0xaa"))
+
+        store.updateTransactionStatus("0xaa", "FAILED")
+        assertEquals("FAILED", store.getStatus("0xaa"))
+    }
+
+    @Test
     fun `deleting a transaction removes it`() = runTest {
         store.insertPending("0xlocal", NETWORK, WALLET)
         store.deleteTransaction("0xlocal", NETWORK)

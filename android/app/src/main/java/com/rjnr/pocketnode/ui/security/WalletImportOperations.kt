@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.security
 
+import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.crypto.hexToByteArray
 import com.rjnr.pocketnode.ui.screens.auth.ReauthLockEvents
@@ -63,11 +64,11 @@ class WalletImportOperations @Inject constructor(
         } catch (e: CancellationException) { throw e }
         catch (e: WalletKeyWriter.PersistException) {
             return@owned if (e.result == WalletKeyWriter.Result.Cancelled) Outcome.Cancelled
-                else Outcome.Failed("Could not protect the imported wallet. Authenticate and try again.")
+                else Outcome.Failed(activity.getString(R.string.wallet_import_operations_could_not_protect_the_imported))
         } catch (e: Exception) {
             val message = e.message.orEmpty()
             return@owned Outcome.Failed(if (message.startsWith("A wallet named ") || message.startsWith("This wallet is already imported as ")) message
-                else "Could not import this wallet. Check your recovery material and try again.")
+                else activity.getString(R.string.wallet_import_operations_could_not_import_this_wallet))
         } finally { inputChars.fill('\u0000') }
     }
 
@@ -81,9 +82,9 @@ class WalletImportOperations @Inject constructor(
         val words = if (privateKey) emptyList() else text.split(Regex("\\s+"))
         val hex = if (privateKey) text.removePrefix("0x") else ""
         if (!privateKey && !mnemonics.validateMnemonic(words))
-            return@run Prepared(null, null, Outcome.Failed("Invalid recovery phrase. Check your words and try again."))
+            return@run Prepared(null, null, Outcome.Failed(activity.getString(R.string.wallet_import_operations_invalid_recovery_phrase_check_your)))
         if (privateKey && (hex.length != 64 || hex.any { it !in "0123456789abcdef" }))
-            return@run Prepared(null, null, Outcome.Failed("Invalid private key. Enter 64 hexadecimal characters."))
+            return@run Prepared(null, null, Outcome.Failed(activity.getString(R.string.wallet_import_operations_invalid_private_key_enter_64)))
         val previous = wallets.getActive()?.walletId
         var committed: WalletEntity? = null
         var published = false
@@ -91,7 +92,7 @@ class WalletImportOperations @Inject constructor(
             val persist: suspend (WalletRepository.Creation, com.rjnr.pocketnode.data.crypto.WalletKeyBundle) -> WalletKeyWriter.Result = { creation, bundle ->
                 session.persist {
                     writer.persistCreatedWallet(activity, creation, bundle, if (privateKey) "raw_key" else "mnemonic", !privateKey,
-                        "Secure imported wallet", "Protect this wallet with your independent wallet passphrase.").also {
+                        activity.getString(R.string.wallet_import_operations_secure_imported_wallet), activity.getString(R.string.wallet_import_operations_protect_this_wallet_with_your)).also {
                         if (it == WalletKeyWriter.Result.Success) committed = creation.wallet
                     }
                 }

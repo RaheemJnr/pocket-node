@@ -1,6 +1,8 @@
 package com.rjnr.pocketnode.data.storage
 
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSTemporaryDirectory
@@ -48,5 +50,104 @@ class VerificationCacheIosTest {
         assertFailsWith<IllegalStateException> { quarantined.toRecord() }
         assertEquals(setOf("local", "failed"), db.transactions().pageAll("inactive", "MAINNET", 20, 0).map { it.txHash }.toSet())
         assertEquals(listOf(pending), db.pendingBroadcasts().getActive("inactive", "MAINNET"))
+    }
+
+    private fun cell(txHash: String, status: String, network: String = "MAINNET") = DaoCellRow(
+        txHash = txHash, index = "0x0", capacity = 10_200_000_000L, status = status,
+        depositBlockNumber = 100L, depositBlockHash = "0xdb", depositEpochHex = "0xe1",
+        withdrawBlockNumber = null, withdrawBlockHash = null, withdrawEpochHex = null,
+        compensation = 5L, unlockEpochHex = null, depositTimestamp = 7L,
+        network = network, lastUpdatedAt = 9L, walletId = "w1",
+    )
+
+    @Test fun headersAndDaoCellsAreClearedExceptThisDevicesPendingDeposits() = runTest {
+        db.headerCache().upsert(HeaderCacheRow("0xh1", "0x1", "0xe", "0x0", "0xd", "MAINNET", 1))
+        db.headerCache().upsert(HeaderCacheRow("0xh2", "0x2", "0xe", "0x0", "0xd", "TESTNET", 1))
+        val local = TransactionRow("0xlocal", "0x0", "", 1, "0", "dao_deposit", "1", 0,
+            null, "MAINNET", "PENDING", true, 1, "w1", 1)
+        db.transactions().insert(local)
+        db.pendingBroadcasts().insert(
+            PendingBroadcastRow("0xbroadcast", "w1", "MAINNET", "{}", "[]", "BROADCAST", 100, 0, 1, 1)
+        )
+        db.daoCells().upsert(cell("0xchain", "DEPOSITED"))
+        db.daoCells().upsert(cell("0xstale", "DEPOSITING"))
+        db.daoCells().upsert(cell("0xlocal", "DEPOSITING"))
+        db.daoCells().upsert(cell("0xbroadcast", "DEPOSITING"))
+        db.daoCells().upsert(cell("0xother", "DEPOSITED", network = "TESTNET"))
+
+        db.verificationCache().invalidate("MAINNET", "g".repeat(32), emptyMap())
+
+        assertNull(db.headerCache().getByBlockHash("0xh1"))
+        assertNotNull(db.headerCache().getByBlockHash("0xh2"), "the other network's headers survive")
+        assertNull(db.daoCells().getByOutPoint("0xchain", "0x0"))
+        assertNull(db.daoCells().getByOutPoint("0xstale", "0x0"), "a pending deposit no local intent backs is chain state")
+        assertNotNull(db.daoCells().getByOutPoint("0xlocal", "0x0"), "a local pending deposit survives")
+        assertNotNull(db.daoCells().getByOutPoint("0xbroadcast", "0x0"), "a broadcast pending deposit survives")
+        assertNotNull(db.daoCells().getByOutPoint("0xother", "0x0"), "the other network's rows survive")
+    }
+
+    @Test fun gateCommitIsOneTransactionAndAClosedGateRollsItBack() = runTest {
+        val gate = RoomKmpChainCacheGate.forDatabase(db)
+        assertFailsWith<IllegalStateException> { gate.requireReadyRevision("MAINNET") }
+        assertTrue(gate.markVerified("MAINNET"))
+        val ticket = gate.requireReadyRevision("MAINNET")
+        gate.commitIfCurrent("MAINNET", ticket) { db.daoCells().upsert(cell("0xkept", "DEPOSITED")) }
+        assertNotNull(db.daoCells().getByOutPoint("0xkept", "0x0"))
+
+        // A close that arrives mid-commit waits for it: the commit lands, then
+        // the gate closes (Android's close holds the same mutex a commit does).
+        val second = gate.requireReadyRevision("MAINNET")
+        var closer: Job? = null
+        gate.commitIfCurrent("MAINNET", second) {
+            db.daoCells().upsert(cell("0xlanded", "DEPOSITED"))
+            closer = launch { gate.close() }
+            assertTrue(gate.isReady("MAINNET"), "the gate is not closed under a commit in flight")
+        }
+        closer!!.join()
+        assertNotNull(db.daoCells().getByOutPoint("0xlanded", "0x0"))
+        assertFalse(gate.isReady("MAINNET"))
+        // A stale ticket is refused before anything runs.
+        assertTrue(gate.markVerified("MAINNET"))
+        assertFailsWith<IllegalStateException> { gate.commitIfCurrent("MAINNET", second) { error("must not run") } }
+    }
+
+    /**
+     * The DAO handback clears a marker and deletes a watchdog row in one gated
+     * commit. On the real database a batch that fails part way, or whose gate
+     * state changed, leaves BOTH untouched.
+     */
+    @Test fun markerClearAndBroadcastDeleteRollBackTogether() = runTest {
+        val gate = RoomKmpChainCacheGate.forDatabase(db)
+        val withdraws = RoomKmpPendingDaoWithdrawStore(db.pendingDaoWithdraws())
+        val broadcasts = RoomKmpPendingBroadcastStore(db.pendingBroadcasts())
+        withdraws.upsert(PendingDaoWithdrawRow("0xdep", "0x0", "0xw1", "w1", "MAINNET", createdAt = 1L))
+        broadcasts.insert(
+            PendingBroadcastRecord(
+                txHash = "0xw1", state = PendingBroadcastRecord.STATE_BROADCAST, reservedInputs = "[]",
+                signedTxJson = "{}", walletId = "w1", network = "MAINNET", submittedAtTipBlock = 5L,
+                nullCount = 0, createdAt = 1L, lastCheckedAt = 1L,
+            )
+        )
+        assertTrue(gate.markVerified("MAINNET"))
+        val ticket = gate.requireReadyRevision("MAINNET")
+
+        assertFails {
+            gate.commitIfCurrent("MAINNET", ticket) {
+                withdraws.deleteByDeposit("0xdep", "0x0")
+                broadcasts.delete("0xw1")
+                error("the batch fails after both writes")
+            }
+        }
+
+        assertEquals(1, withdraws.getByWalletAndNetwork("w1", "MAINNET").size, "the marker is still there")
+        assertEquals(1, broadcasts.getActive("w1", "MAINNET").size, "and so is the watchdog row")
+
+        // Both go together when the batch completes.
+        gate.commitIfCurrent("MAINNET", ticket) {
+            withdraws.deleteByDeposit("0xdep", "0x0")
+            broadcasts.delete("0xw1")
+        }
+        assertTrue(withdraws.getByWalletAndNetwork("w1", "MAINNET").isEmpty())
+        assertTrue(broadcasts.getActive("w1", "MAINNET").isEmpty())
     }
 }

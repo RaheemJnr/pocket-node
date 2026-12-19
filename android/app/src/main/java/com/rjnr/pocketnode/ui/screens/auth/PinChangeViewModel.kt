@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rjnr.pocketnode.data.auth.AuthManager
@@ -18,7 +20,7 @@ internal data class PinChangeState(
     val step: PinChangeStep = PinChangeStep.CURRENT,
     val digits: String = "",
     val busy: Boolean = false,
-    val message: String? = null,
+    val message: UiMessage? = null,
     val needsUnlock: Boolean = false,
 )
 
@@ -33,7 +35,7 @@ class PinChangeViewModel @Inject constructor(private val pins: PinManager, priva
         viewModelScope.onEachReauthLock {
             clearCandidate()
             state.value = PinChangeState(busy = state.value.busy,
-                message = "Unlock and enter your current PIN to start again.")
+                message = UiMessage.Resource(R.string.pin_change_unlock_and_enter_your_current))
         }
     }
 
@@ -66,11 +68,11 @@ class PinChangeViewModel @Inject constructor(private val pins: PinManager, priva
                         (proof == null && auth.sessionGeneration() != generation)
                     ) {
                         clearCandidate()
-                        state.value = PinChangeState(message = "Unlock and start again.")
+                        state.value = PinChangeState(message = UiMessage.Resource(R.string.pin_change_unlock_and_start_again))
                     } else if (proof == null) {
                         state.value = PinChangeState(message = if (pins.isLockedOut())
-                            "PIN attempts are locked. Wait or use Forgot PIN from the unlock screen."
-                            else "Current PIN could not be verified. ${pins.getRemainingAttempts()} attempts remaining.")
+                            UiMessage.Resource(R.string.pin_change_pin_attempts_are_locked_wait)
+                            else UiMessage.Plural(R.plurals.pin_change_current_pin_could_not_be, pins.getRemainingAttempts()))
                     } else {
                         authorization = proof
                         state.value = PinChangeState(step = PinChangeStep.NEW)
@@ -87,7 +89,7 @@ class PinChangeViewModel @Inject constructor(private val pins: PinManager, priva
                 val pin = digits.toCharArray()
                 if (proof == null || candidate?.contentEquals(pin) != true) {
                     pin.fill('\u0000')
-                    state.update { it.copy(digits = "", message = "PINs do not match. Try again.") }
+                    state.update { it.copy(digits = "", message = UiMessage.Resource(R.string.pin_change_pins_do_not_match_try)) }
                     return
                 }
                 state.update { it.copy(busy = true, digits = "") }
@@ -102,17 +104,17 @@ class PinChangeViewModel @Inject constructor(private val pins: PinManager, priva
                     if (lock != ReauthLockEvents.locks.value ||
                         (result != PinManager.ChangeResult.REJECTED && auth.sessionGeneration() != proof.generation + 1)
                     ) {
-                        state.value = PinChangeState(message = "Change interrupted. Unlock and start again.")
+                        state.value = PinChangeState(message = UiMessage.Resource(R.string.pin_change_change_interrupted_unlock_and_start))
                         return@launch
                     }
                     state.value = when (result) {
                         PinManager.ChangeResult.CHANGED -> PinChangeState(needsUnlock = true,
-                            message = "PIN changed. Unlock with your new PIN.")
+                            message = UiMessage.Resource(R.string.pin_change_pin_changed_unlock_with_your))
                         PinManager.ChangeResult.FAILED_RESTORED -> PinChangeState(needsUnlock = true,
-                            message = "PIN change could not be saved. Your previous PIN was restored. Unlock and try again.")
+                            message = UiMessage.Resource(R.string.pin_change_pin_change_could_not_be))
                         PinManager.ChangeResult.FAILED_UNCERTAIN -> PinChangeState(needsUnlock = true,
-                            message = "PIN storage could not be confirmed. Restart the app before unlocking; your previous or new PIN may be required.")
-                        PinManager.ChangeResult.REJECTED -> PinChangeState(message = "Change was not authorized. Unlock and start again.")
+                            message = UiMessage.Resource(R.string.pin_change_pin_storage_could_not_be))
+                        PinManager.ChangeResult.REJECTED -> PinChangeState(message = UiMessage.Resource(R.string.pin_change_change_was_not_authorized_unlock))
                     }
                 }
             }

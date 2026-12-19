@@ -1,6 +1,12 @@
 package com.rjnr.pocketnode.ui.screens.home
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import android.net.Uri
 import android.util.Log
 import androidx.compose.foundation.background
@@ -85,16 +91,20 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.TriangleAlert
 import com.composables.icons.lucide.X
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.format.formatCkbTrimmed
+import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.ui.util.resolveString
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
-import com.rjnr.pocketnode.data.gateway.models.displayName
+import com.rjnr.pocketnode.ui.util.localizedName
 import com.composables.icons.lucide.ChevronDown
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.ui.components.SecurityBanner
 import com.rjnr.pocketnode.ui.components.SecurityBannerState
 import com.rjnr.pocketnode.ui.components.BgSyncStaleBanner
+import com.rjnr.pocketnode.ui.components.EventNotificationsCard
 import com.rjnr.pocketnode.ui.components.FoundFundsCard
 import com.rjnr.pocketnode.ui.components.GapLimitBanner
 import com.rjnr.pocketnode.ui.components.SyncStallBanner
@@ -145,6 +155,7 @@ fun HomeScreen(
     val uiState by viewModel.uiState.collectAsState()
     val clipboardManager = LocalClipboardManager.current
     val haptic = LocalHapticFeedback.current
+    val txHashCopiedMessage = stringResource(R.string.home_transaction_hash_copied)
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     // #524: only the hash is saved (it survives the re-auth lock and
@@ -156,6 +167,19 @@ fun HomeScreen(
     var retryDialogTx by remember { mutableStateOf<TransactionRecord?>(null) }
     var showAccountSelector by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    // The wallet notifications card's permission request lives here, not in the card, so the
+    // answer is not lost if the card leaves the screen while the system dialog is up.
+    val answerEventNotificationsCard: (Boolean) -> Unit = { granted ->
+        if (!viewModel.onEventNotificationsCardTurnOn(granted)) {
+            scope.launch {
+                snackbarHostState.showSnackbar(context.getString(R.string.event_notifications_denied))
+            }
+        }
+    }
+    val eventNotificationsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> answerEventNotificationsCard(granted) }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
     // Education sheet + coachmark scaffolding (#90).
@@ -176,6 +200,7 @@ fun HomeScreen(
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshSecurityState()
                 viewModel.refreshPriceIfStale()
+                viewModel.refreshEventNotificationsCard()
                 // If we sent the user to Android settings to grant install
                 // permission, resume the download automatically when they
                 // come back instead of making them re-tap Update.
@@ -268,15 +293,13 @@ fun HomeScreen(
     // Network switch confirmation dialog
     val pendingSwitch = uiState.pendingNetworkSwitch
     if (uiState.showNetworkSwitchDialog && pendingSwitch != null) {
-        val targetName = pendingSwitch.displayName
+        val targetName = pendingSwitch.localizedName()
         AlertDialog(
             onDismissRequest = { viewModel.cancelNetworkSwitch() },
             title = { Text(stringResource(R.string.home_switch_network_title, targetName)) },
             text = {
                 Text(
-                    "The app will close and reopen on $targetName. " +
-                            "Your wallet and data on the current network are safe — " +
-                            "you can switch back at any time."
+                    stringResource(R.string.home_the_app_will_close_and, targetName)
                 )
             },
             confirmButton = {
@@ -369,7 +392,7 @@ fun HomeScreen(
                 clipboardManager.setText(AnnotatedString(txHash))
                 scope.launch {
                     snackbarHostState.showSnackbar(
-                        message = "Transaction hash copied",
+                        message = txHashCopiedMessage,
                         duration = SnackbarDuration.Short
                     )
                 }
@@ -393,7 +416,7 @@ fun HomeScreen(
             onSelectAccount = { viewModel.switchWallet(it) },
             onManageWallets = onNavigateToWalletManager,
             onDismiss = { showAccountSelector = false },
-            balances = uiState.walletBalances,
+            balances = uiState.walletBalanceShannons,
             network = uiState.currentNetwork
         )
     }
@@ -414,18 +437,18 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         WalletAvatar(
-                            name = activeWallet?.name ?: "P",
+                            name = activeWallet?.name?.let { com.rjnr.pocketnode.ui.util.walletDisplayName(it) } ?: "P",
                             colorIndex = activeWallet?.colorIndex ?: 0,
                             size = 32.dp
                         )
                         Column {
                             Text(
-                                text = "wallet",
+                                text = stringResource(R.string.home_wallet_caption),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = activeWallet?.name ?: "Pocket Node",
+                                text = activeWallet?.name?.let { com.rjnr.pocketnode.ui.util.walletDisplayName(it) } ?: stringResource(R.string.app_name),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold
                             )
@@ -439,7 +462,7 @@ fun HomeScreen(
                 },
                 actions = {
                     if (uiState.recovery.isRevalidating) {
-                        Text("Revalidating history", style = MaterialTheme.typography.labelSmall)
+                        Text(stringResource(R.string.home_history_revalidating), style = MaterialTheme.typography.labelSmall)
                     } else if (uiState.isSyncing) {
                         SyncingChip()
                     } else {
@@ -466,7 +489,7 @@ fun HomeScreen(
                 ) {
                     CircularProgressIndicator()
                     Text(
-                        "Switching network...",
+                        stringResource(R.string.home_switching_network),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -485,7 +508,7 @@ fun HomeScreen(
                 ) {
                     CircularProgressIndicator()
                     Text(
-                        "Loading wallet...",
+                        stringResource(R.string.home_loading_wallet),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -518,6 +541,18 @@ fun HomeScreen(
                     onSyncStallDismiss = { viewModel.dismissSyncStallBanner() },
                     onBgSyncStaleEnable = { viewModel.enableBackgroundSyncFromPill() },
                     onBgSyncStaleDismiss = { viewModel.dismissBgSyncStalePill() },
+                    onEventNotificationsTurnOn = {
+                        val needsPermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        if (needsPermission) {
+                            eventNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            answerEventNotificationsCard(true)
+                        }
+                    },
+                    onEventNotificationsDismiss = { viewModel.dismissEventNotificationsCard() },
                     onGapLimitLearnMore = { onNavigateToFaq("imported_funds") },
                     onGapLimitDismiss = { viewModel.dismissGapLimitBanner() },
                     onGapLimitScanNow = { (context as? FragmentActivity)?.let { viewModel.runGapLimitScan(it) } },
@@ -541,34 +576,10 @@ fun HomeScreen(
         // gap-limit scan found to this wallet's main address. Amount and the
         // exact fee come from the key-free preview.
         uiState.sweepPreview?.let { preview ->
-            val netCkb = java.lang.String.format(
-                java.util.Locale.US, "%,.2f",
-                (preview.totalShannons - preview.feeShannons) / 100_000_000.0,
-            )
-            val feeCkb = java.math.BigDecimal(preview.feeShannons)
-                .divide(java.math.BigDecimal(100_000_000))
-                .stripTrailingZeros().toPlainString()
-            AlertDialog(
-                onDismissRequest = { viewModel.dismissGapLimitSweep() },
-                title = { Text(stringResource(R.string.sweep_dialog_title)) },
-                text = {
-                    Text(
-                        stringResource(
-                            R.string.sweep_dialog_body,
-                            netCkb, preview.addressCount, feeCkb,
-                        )
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { (context as? FragmentActivity)?.let { viewModel.confirmGapLimitSweep(it) } }) {
-                        Text(stringResource(R.string.sweep_dialog_confirm))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { viewModel.dismissGapLimitSweep() }) {
-                        Text(stringResource(R.string.common_cancel))
-                    }
-                },
+            GapLimitSweepDialog(
+                preview = preview,
+                onConfirm = { (context as? FragmentActivity)?.let { viewModel.confirmGapLimitSweep(it) } },
+                onDismiss = { viewModel.dismissGapLimitSweep() },
             )
         }
 
@@ -632,6 +643,8 @@ fun HomeScreenUI(
     onSyncStallDismiss: () -> Unit = {},
     onBgSyncStaleEnable: () -> Unit = {},
     onBgSyncStaleDismiss: () -> Unit = {},
+    onEventNotificationsTurnOn: () -> Unit = {},
+    onEventNotificationsDismiss: () -> Unit = {},
     onGapLimitLearnMore: () -> Unit = {},
     onGapLimitDismiss: () -> Unit = {},
     onGapLimitScanNow: () -> Unit = {},
@@ -640,6 +653,7 @@ fun HomeScreenUI(
     onUpgradeRescanDismiss: () -> Unit = {},
 ) {
     val homeContentHaptic = LocalHapticFeedback.current
+    val addressCopiedMessage = stringResource(R.string.home_address_copied_to_clipboard)
 
     // "Pending · 2 min" has to age on screen. Ticks only while something is
     // actually in flight; reads the device clock only, no queries or JNI (#432).
@@ -705,8 +719,8 @@ fun HomeScreenUI(
                     hasBalance = uiState.hasBalance,
                     balanceUnavailable = uiState.balanceReadFailed,
                     isBalanceUpdating = uiState.hasBalance && !uiState.isBalanceLive,
-                    fiatBalance = uiState.fiatBalance,
-                    isFiatEnabled = uiState.isPriceServiceEnabled,
+                    fiatCents = uiState.fiatCents,
+                    isFiatEnabled = uiState.isFiatShown,
                     address = uiState.address,
                     peerCount = uiState.peerCount,
                     isBalanceHidden = uiState.isBalanceHidden,
@@ -717,7 +731,7 @@ fun HomeScreenUI(
                         clipboardManager.setText(AnnotatedString(uiState.address))
                         scope.launch {
                             snackbarHostState.showSnackbar(
-                                message = "Address copied to clipboard",
+                                message = addressCopiedMessage,
                                 duration = SnackbarDuration.Short
                             )
                         }
@@ -792,6 +806,16 @@ fun HomeScreenUI(
                 }
             }
 
+            // One-time wallet notifications offer; yields to the cards above.
+            if (uiState.showEventNotificationsCard) {
+                item {
+                    EventNotificationsCard(
+                        onTurnOn = onEventNotificationsTurnOn,
+                        onDismiss = onEventNotificationsDismiss,
+                    )
+                }
+            }
+
             // Sync warning banner
             if (uiState.isSyncing) {
                 item {
@@ -813,7 +837,7 @@ fun HomeScreenUI(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                "Finish syncing before making transactions",
+                                stringResource(R.string.home_finish_syncing_before_making_transactions),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -872,7 +896,7 @@ fun HomeScreenUI(
                     }
                     TextButton(onClick = onNavigateToActivity) {
                         Text(
-                            text = "See All",
+                            text = stringResource(R.string.home_see_all),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -905,6 +929,43 @@ fun HomeScreenUI(
     }
 }
 
+/**
+ * #382 Tier 3 sweep confirm: the net amount (found minus fee) and the exact fee,
+ * both in the device locale. Internal so the amount goldens can render it.
+ */
+@Composable
+internal fun GapLimitSweepDialog(
+    preview: com.rjnr.pocketnode.data.wallet.GapLimitSweepPreview,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val amountLocale = LocalAmountLocale.current
+    val netCkb = formatCkbBalance(preview.totalShannons - preview.feeShannons, amountLocale)
+    val feeCkb = formatCkbTrimmed(preview.feeShannons, amountLocale)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sweep_dialog_title)) },
+        text = {
+            Text(
+                stringResource(
+                    R.string.sweep_dialog_body,
+                    netCkb, preview.addressCount, feeCkb,
+                )
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(stringResource(R.string.sweep_dialog_confirm))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        },
+    )
+}
+
 @Composable
 private fun BackupReminderBanner(
     onDismiss: () -> Unit,
@@ -926,7 +987,7 @@ private fun BackupReminderBanner(
                 )
                 Spacer(modifier = Modifier.width(12.dp))
                 Text(
-                    text = "Back Up Your Wallet",
+                    text = stringResource(R.string.home_back_up_your_wallet),
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     fontWeight = FontWeight.Bold
@@ -942,7 +1003,7 @@ private fun BackupReminderBanner(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Your recovery phrase hasn't been backed up yet. Back it up now to protect your funds.",
+                text = stringResource(R.string.home_your_recovery_phrase_hasnt_been),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer
             )
@@ -1081,7 +1142,7 @@ private fun SyncedChip() {
         modifier = Modifier.padding(vertical = 4.dp)
     ) {
         Text(
-            text = "✓ Synced",
+            text = stringResource(R.string.home_synced),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1111,13 +1172,13 @@ private fun EmptyTransactionState(hasRetainedHistory: Boolean = false) {
             )
             Spacer(modifier = Modifier.height(16.dp))
             Text(
-                text = if (hasRetainedHistory) "No verified activity to show yet" else "No transactions yet",
+                text = if (hasRetainedHistory) stringResource(R.string.home_no_verified_activity) else stringResource(R.string.home_no_transactions_yet),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = if (hasRetainedHistory) "Retained history is listed separately until verified" else "Your transaction history will appear here",
+                text = if (hasRetainedHistory) stringResource(R.string.home_retained_history_listed) else stringResource(R.string.home_your_transaction_history_will_appear),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 textAlign = TextAlign.Center
@@ -1172,7 +1233,7 @@ private fun TransactionDetailSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Transaction Details",
+                    text = stringResource(R.string.home_transaction_details),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -1209,17 +1270,17 @@ private fun TransactionDetailSheet(
                 ) {
                     Text(
                         text = when {
-                            isIncoming -> "Received"
-                            isSelfTransfer -> "Self Transfer"
-                            isOutgoing -> "Sent"
-                            else -> "Amount"
+                            isIncoming -> stringResource(R.string.home_received)
+                            isSelfTransfer -> stringResource(R.string.home_self_transfer)
+                            isOutgoing -> stringResource(R.string.home_sent)
+                            else -> stringResource(R.string.send_review_amount)
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = transaction.formattedAmount(),
+                        text = transaction.formattedAmount(LocalAmountLocale.current),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = when {
@@ -1242,7 +1303,7 @@ private fun TransactionDetailSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "TX Hash",
+                        text = stringResource(R.string.home_tx_hash),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1285,7 +1346,7 @@ private fun TransactionDetailSheet(
             val inFlight = TransactionStatusUi.showsElapsed(displayState)
 
             DetailRow(
-                label = "Block Number",
+                label = stringResource(R.string.home_block_number),
                 value = if (inFlight) {
                     stringResource(R.string.tx_detail_not_in_block)
                 } else {
@@ -1297,7 +1358,7 @@ private fun TransactionDetailSheet(
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
             DetailRow(
-                label = if (inFlight) stringResource(R.string.tx_detail_submitted) else "Time",
+                label = if (inFlight) stringResource(R.string.tx_detail_submitted) else stringResource(R.string.home_time),
                 value = if (inFlight) {
                     elapsedText(sinceMillis, nowMillis)
                 } else {
@@ -1308,7 +1369,7 @@ private fun TransactionDetailSheet(
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
             DetailRow(
-                label = "Confirmations",
+                label = stringResource(R.string.home_confirmations),
                 value = "${transaction.confirmations}"
             )
 
@@ -1320,8 +1381,8 @@ private fun TransactionDetailSheet(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
                 DetailRow(
-                    label = "Network fee",
-                    value = transaction.formattedFee() ?: "Pending"
+                    label = stringResource(R.string.send_review_fee),
+                    value = transaction.formattedFee(LocalAmountLocale.current) ?: stringResource(R.string.tx_status_pending)
                 )
             }
 
@@ -1332,7 +1393,7 @@ private fun TransactionDetailSheet(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
                 DetailRow(
-                    label = "Block Hash",
+                    label = stringResource(R.string.home_block_hash),
                     value = displayBlockHash,
                     isMonospace = true
                 )
@@ -1444,7 +1505,7 @@ private fun NetworkBadge(network: NetworkType, onClick: (() -> Unit)? = null) {
                     .background(dotColor, CircleShape)
             )
             Text(
-                text = "CKB ${network.displayName}",
+                text = stringResource(R.string.common_ckb_network, network.localizedName()),
                 style = MaterialTheme.typography.labelSmall,
                 color = textColor
             )
@@ -1459,7 +1520,7 @@ private fun HomeScreenUIPreview() {
         HomeScreenUI(
             uiState = HomeUiState(
                 balanceShannons = 123_456_000_000L,
-                fiatBalance = "≈ $12.34 USD",
+                fiatCents = 1_234L,
                 address = "ckt1qzda0cr08m85hc8jve3z9rcr97760lg6xl6llx",
                 peerCount = 8,
                 transactions = listOf(

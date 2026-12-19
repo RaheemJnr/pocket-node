@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_YML="$IOS_DIR/project.yml"
 
-DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-ARF4H4N5CV}"
+DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-8Y4Y46VA52}"
 DERIVED_DATA="${DERIVED_DATA:-$IOS_DIR/build/DerivedData}"
 ARCHIVE_PATH="$IOS_DIR/build/PocketNode.xcarchive"
 

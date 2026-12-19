@@ -35,6 +35,7 @@ final class BackupScreenshotTests: XCTestCase {
         )
         let vm = BackupViewModel(
             walletKeyStore: reader,
+            walletID: TestWallet.id,
             walletStore: walletStore,
             auth: StubAuthGate(),
             isOnboarding: true,

@@ -1,5 +1,5 @@
 import Foundation
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import XCTest
 
 @testable import PocketNode
@@ -58,7 +58,8 @@ final class RestoreHintImportTests: XCTestCase {
         return OnboardingViewModel(
             creator: WalletCreator(
                 keyStore: WalletKeyStore(keychain: keychain, wrapper: wrapper),
-                walletStore: walletStore
+                walletStore: walletStore,
+                newWalletID: { TestWallet.id }
             ),
             restoreHint: OnboardingViewModel.RestoreHintSupport(
                 network: { network },
@@ -73,7 +74,7 @@ final class RestoreHintImportTests: XCTestCase {
     func testTheRowIsOfferedOnAFirstRunImport() {
         XCTAssertTrue(makeModel().offersRestoreHint)
         let without = OnboardingViewModel(
-            creator: WalletCreator(keyStore: WalletKeyStore(keychain: keychain, wrapper: wrapper), walletStore: walletStore)
+            creator: WalletCreator(keyStore: WalletKeyStore(keychain: keychain, wrapper: wrapper), walletStore: walletStore, newWalletID: { TestWallet.id })
         )
         XCTAssertFalse(without.offersRestoreHint)
     }
@@ -237,7 +238,7 @@ final class RestoreHintImportTests: XCTestCase {
     }
 
     private func makeHome(_ sync: FakeSyncStatusProvider) -> HomeViewModel {
-        HomeViewModel(walletStore: walletStore, preferences: preferences, sync: sync, restoreHint: handoff)
+        HomeViewModel(walletStore: walletStore, preferences: preferences, amountLocale: .enUS, sync: sync, restoreHint: handoff)
     }
 
     func testStartRestoreAppliesCustomAtTheHintsStart() async throws {
@@ -258,6 +259,53 @@ final class RestoreHintImportTests: XCTestCase {
         XCTAssertEqual(sync.chosen.first?.1, 22_579_000)
         XCTAssertNil(handoff.pending)
         XCTAssertNil(home.restoreHintStart)
+    }
+
+    /// Home disables its choices and Settings hides Sync options on this flag,
+    /// so it has to be up for exactly as long as the apply runs.
+    func testTheApplyIsFlaggedOnlyWhileItRuns() async throws {
+        try saveWallet()
+        handoff.deliver(PendingRestoreHint(
+            walletId: "w1",
+            verification: .ready(RestoreHintStart(startBlock: 22_579_000, sourceCoverageStart: 22_580_000))
+        ))
+        let sync = FakeSyncStatusProvider(mode: nil)
+        let home = makeHome(sync)
+        XCTAssertFalse(home.isApplyingRestoreHint)
+
+        var seenDuring: [Bool] = []
+        var offeredDuring: [Bool] = []
+        sync.duringChoose = {
+            seenDuring.append(home.isApplyingRestoreHint)
+            offeredDuring.append(SettingsLayout.offersSyncOptions(
+                showsSync: home.showsSync,
+                isApplyingRestoreHint: home.isApplyingRestoreHint
+            ))
+        }
+
+        let applied = await home.applyRestoreHint()
+
+        XCTAssertTrue(applied)
+        XCTAssertEqual(seenDuring, [true], "flagged while the choice is in flight")
+        XCTAssertEqual(offeredDuring, [false], "Settings offers no Sync options mid-apply")
+        XCTAssertFalse(home.isApplyingRestoreHint, "cleared once the apply ends")
+        XCTAssertTrue(SettingsLayout.offersSyncOptions(showsSync: home.showsSync, isApplyingRestoreHint: home.isApplyingRestoreHint))
+    }
+
+    func testAnApplyThatIsRefusedStillClearsTheFlag() async throws {
+        try saveWallet()
+        handoff.deliver(PendingRestoreHint(
+            walletId: "w1",
+            verification: .ready(RestoreHintStart(startBlock: 22_579_000, sourceCoverageStart: 22_580_000))
+        ))
+        let sync = FakeSyncStatusProvider(mode: nil)
+        sync.acceptsChoice = false
+        let home = makeHome(sync)
+
+        let applied = await home.applyRestoreHint()
+
+        XCTAssertFalse(applied)
+        XCTAssertFalse(home.isApplyingRestoreHint)
     }
 
     func testStartRestoreAtBlockZeroAppliesFullHistory() async throws {

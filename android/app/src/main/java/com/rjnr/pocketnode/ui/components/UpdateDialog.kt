@@ -83,22 +83,20 @@ fun InstallPermissionDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Permission needed") },
+        title = { Text(stringResource(R.string.update_dialog_permission_needed)) },
         text = {
             Text(
-                "Android needs your permission to install updates for Pocket Node. " +
-                    "Open settings, toggle \"Allow from this source\" on, then return to Pocket Node. " +
-                    "The update will resume automatically."
+                stringResource(R.string.update_dialog_android_needs_your_permission_to)
             )
         },
         confirmButton = {
             Button(onClick = onGrant) {
-                Text("Open settings")
+                Text(stringResource(R.string.event_notifications_open_settings))
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("Not now")
+                Text(stringResource(R.string.update_dialog_not_now))
             }
         },
     )

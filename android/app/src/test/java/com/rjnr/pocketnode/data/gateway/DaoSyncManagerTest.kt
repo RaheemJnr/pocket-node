@@ -6,6 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
+import com.rjnr.pocketnode.data.storage.RoomDaoCellStore
+import com.rjnr.pocketnode.data.storage.RoomHeaderCache
+import com.rjnr.pocketnode.data.storage.RoomPendingDaoUnlockStore
+import com.rjnr.pocketnode.data.storage.RoomPendingDaoWithdrawStore
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -29,11 +33,13 @@ class DaoSyncManagerTest {
             .allowMainThreadQueries()
             .build()
         manager = DaoSyncManager(
-            db.headerCacheDao(),
-            db.daoCellDao(),
-            db.pendingDaoWithdrawDao(),
-            db.pendingDaoUnlockDao(),
-            NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate())
+            RoomDaoCellStore(db.daoCellDao()),
+            RoomHeaderCache(db.headerCacheDao()),
+            RoomPendingDaoUnlockStore(db.pendingDaoUnlockDao()),
+            RoomPendingDaoWithdrawStore(db.pendingDaoWithdrawDao()),
+            NoopLogger,
+            verificationCacheGate = readyVerificationGate(),
+        )
     }
 
     @After

@@ -30,5 +30,6 @@ fun createPocketNodeCoreDatabase(
 ): PocketNodeCoreDatabase =
     builder
         .setDriver(driver)
+        .addMigrations(*CORE_MANUAL_MIGRATIONS)
         .setQueryCoroutineContext(queryContext)
         .build()

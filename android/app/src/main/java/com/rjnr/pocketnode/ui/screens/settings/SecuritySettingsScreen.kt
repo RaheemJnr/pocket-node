@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.settings
 
+import com.rjnr.pocketnode.ui.util.resolve
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -93,10 +94,10 @@ fun SecuritySettingsScreen(
     uiState.biometricEnrollmentWarning?.let { warning ->
         AlertDialog(
             onDismissRequest = { viewModel.dismissBiometricEnrollmentWarning() },
-            title = { Text(if (warning.enabling) "Enable biometric unlock?" else "Disable biometric unlock?") },
+            title = { Text(if (warning.enabling) stringResource(R.string.security_settings_enable_biometric_unlock) else stringResource(R.string.security_settings_disable_biometric_unlock)) },
             text = {
                 Text(
-                    "Device authentication is optional convenience. If Android removes its key, verified vault wallets can still use their independent wallet passphrase. Legacy wallets may require their old backup PIN or external recovery secret. Keep an external backup for device loss or uninstall."
+                    stringResource(R.string.security_settings_device_authentication_is_optional_convenience)
                 )
             },
             confirmButton = {
@@ -119,7 +120,7 @@ fun SecuritySettingsScreen(
                 title = { Text(stringResource(R.string.security_settings_pin_required_title)) },
                 text = {
                     Text(
-                        "Old PIN-encrypted backups remain on this device. Finish verified wallet protection and authenticated legacy cleanup before removing this dashboard PIN. New vault protection uses an independent strong wallet passphrase."
+                        stringResource(R.string.security_settings_old_pinencrypted_backups_remain_on)
                     )
                 },
                 confirmButton = {
@@ -156,10 +157,10 @@ fun SecuritySettingsScreen(
         containerColor = MaterialTheme.colorScheme.surface,
         topBar = {
             LargeTopAppBar(
-                title = { Text(section.title) },
+                title = { Text(stringResource(section.titleRes)) },
                 navigationIcon = {
                     IconButton(onClick = navigateBack) {
-                        Icon(Lucide.ArrowLeft, "Back")
+                        Icon(Lucide.ArrowLeft, stringResource(R.string.common_back_cd))
                     }
                 },
                 scrollBehavior = scrollBehavior,
@@ -191,7 +192,7 @@ fun SecuritySettingsScreen(
                 recover = onNavigateToRecovery,
             )
             if (section == ProtectionSection.APP_LOCK) {
-                Text("Control access to the app dashboard.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(stringResource(R.string.security_settings_control_access_to_the_app), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(16.dp))
                 // PIN Section
                 Card(
@@ -202,7 +203,7 @@ fun SecuritySettingsScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
                         Text(
-                            text = "App PIN",
+                            text = stringResource(R.string.security_settings_app_pin),
                             style = MaterialTheme.typography.titleMedium
                         )
 
@@ -228,14 +229,14 @@ fun SecuritySettingsScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 TextButton(onClick = { showRemoveDialog = true }) {
                                     Text(
-                                        "Remove PIN",
+                                        stringResource(R.string.security_settings_remove_pin),
                                         color = MaterialTheme.colorScheme.error
                                     )
                                 }
                             }
                         } else {
                             Text(
-                                text = "No PIN set. Set a PIN to lock the dashboard on launch.",
+                                text = stringResource(R.string.security_settings_no_pin_set_set_a),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -265,12 +266,12 @@ fun SecuritySettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Biometric app unlock",
+                                    text = stringResource(R.string.security_settings_biometric_app_unlock),
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = uiState.biometricStatusText,
+                                    text = uiState.biometricStatusText?.resolve().orEmpty(),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -292,7 +293,7 @@ fun SecuritySettingsScreen(
                         if (!uiState.hasPin && uiState.isBiometricAvailable) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Set a PIN first to enable biometric unlock",
+                                text = stringResource(R.string.vm_error_set_pin_first_biometric),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -316,12 +317,12 @@ fun SecuritySettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Authenticate before sending",
+                                    text = stringResource(R.string.security_settings_authenticate_before_sending),
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = "Additional dashboard authentication. Vault signing always requires wallet authentication.",
+                                    text = stringResource(R.string.security_settings_additional_dashboard_authentication_vault_signing),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -348,7 +349,7 @@ fun SecuritySettingsScreen(
                         if (!uiState.hasPin) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Set a PIN first to enable send authentication",
+                                text = stringResource(R.string.vm_error_set_pin_first_send),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

@@ -37,7 +37,7 @@ import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Search
 import com.rjnr.pocketnode.R
-import com.rjnr.pocketnode.data.database.entity.ContactEntity
+import com.rjnr.pocketnode.data.storage.ContactRow
 
 /**
  * Modal bottom sheet that surfaces the user's saved contacts during
@@ -55,11 +55,11 @@ import com.rjnr.pocketnode.data.database.entity.ContactEntity
 fun ContactPickerSheet(
     sheetState: SheetState,
     onDismiss: () -> Unit,
-    onContactPicked: (ContactEntity) -> Unit,
-    loadContacts: suspend (String) -> List<ContactEntity>,
+    onContactPicked: (ContactRow) -> Unit,
+    loadContacts: suspend (String) -> List<ContactRow>,
 ) {
     var query by remember { mutableStateOf("") }
-    var contacts by remember { mutableStateOf<List<ContactEntity>>(emptyList()) }
+    var contacts by remember { mutableStateOf<List<ContactRow>>(emptyList()) }
 
     LaunchedEffect(query) {
         contacts = loadContacts(query)
@@ -128,7 +128,7 @@ fun ContactPickerSheet(
 }
 
 @Composable
-private fun ContactPickerRow(contact: ContactEntity, onClick: () -> Unit) {
+private fun ContactPickerRow(contact: ContactRow, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()

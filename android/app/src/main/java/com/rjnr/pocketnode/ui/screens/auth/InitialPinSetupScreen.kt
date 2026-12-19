@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.auth
 
+import com.rjnr.pocketnode.R
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -147,7 +149,7 @@ private fun IntroBody(
         Spacer(Modifier.height(24.dp))
 
         Text(
-            text = "Create a PIN",
+            text = stringResource(R.string.initial_pin_setup_create_a_pin),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.SemiBold
         )
@@ -155,7 +157,7 @@ private fun IntroBody(
         Spacer(Modifier.height(8.dp))
 
         Text(
-            text = "A 6-digit PIN that only you know.",
+            text = stringResource(R.string.initial_pin_setup_a_6digit_pin_that_only),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -163,18 +165,18 @@ private fun IntroBody(
         Spacer(Modifier.height(32.dp))
 
         Reason(
-            title = "Locks your wallet",
-            body = "No one can open your wallet or send your CKB without the PIN — even if they have your phone."
+            title = stringResource(R.string.initial_pin_setup_locks_your_wallet),
+            body = stringResource(R.string.initial_pin_setup_no_one_can_open_your)
         )
         Spacer(Modifier.height(16.dp))
         Reason(
-            title = "Protects a backup of your recovery phrase",
-            body = "An encrypted copy of your recovery phrase is stored on this device. Your PIN is the key that unlocks it if something goes wrong."
+            title = stringResource(R.string.initial_pin_setup_protects_a_backup_of_your),
+            body = stringResource(R.string.initial_pin_setup_an_encrypted_copy_of_your)
         )
         Spacer(Modifier.height(16.dp))
         Reason(
-            title = "You can still recover your wallet without it",
-            body = "Your recovery phrase is the final backup. If you forget the PIN, reinstall the app and restore using your recovery phrase."
+            title = stringResource(R.string.initial_pin_setup_you_can_still_recover_your),
+            body = stringResource(R.string.initial_pin_setup_your_recovery_phrase_is_the)
         )
 
         Spacer(Modifier.height(32.dp))
@@ -184,7 +186,7 @@ private fun IntroBody(
             modifier = Modifier.fillMaxWidth().uaTestTag("pin-intro-continue"),
             colors = ButtonDefaults.buttonColors()
         ) {
-            Text("Create PIN")
+            Text(stringResource(R.string.initial_pin_setup_create_pin))
         }
 
         Spacer(Modifier.height(24.dp))

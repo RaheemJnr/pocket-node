@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import com.rjnr.pocketnode.ui.util.UiMessage
+import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -85,8 +87,8 @@ class WalletManagerViewModel @Inject constructor(
                         val readResult = walletKeyReader.readKeyMaterial(
                             activity = activity,
                             walletId = parentId,
-                            promptTitle = "Authenticate to restore",
-                            promptSubtitle = "Verify your identity to restore discovered sub-accounts.",
+                            promptTitle = activity.getString(R.string.wallet_manager_authenticate_to_restore),
+                            promptSubtitle = activity.getString(R.string.wallet_manager_verify_to_restore_subaccounts),
                         )
                         if (readResult !is com.rjnr.pocketnode.data.wallet.WalletKeyReader.MaterialResult.Success) {
                             return@forEach
@@ -100,7 +102,7 @@ class WalletManagerViewModel @Inject constructor(
                         candidates.sortedBy { it.accountIndex }.forEach { candidate ->
                             walletRepository.createSubAccount(
                                 parentWalletId = parentId,
-                                name = "Sub-account ${candidate.accountIndex}",
+                                name = com.rjnr.pocketnode.data.wallet.SubAccountNames.auto(candidate.accountIndex),
                                 parentMnemonic = words,
                                 explicitIndex = candidate.accountIndex,
                                 expectedParent = expectedParent,
@@ -114,8 +116,8 @@ class WalletManagerViewModel @Inject constructor(
                                             bundle = bundle,
                                             walletType = com.rjnr.pocketnode.data.wallet.KeyManager.WALLET_TYPE_MNEMONIC,
                                             mnemonicBackedUp = false,
-                                            promptTitle = "Secure restored sub-account",
-                                            promptSubtitle = "Encrypt sub-account ${candidate.accountIndex}'s keys.",
+                                            promptTitle = activity.getString(R.string.wallet_manager_secure_restored_subaccount),
+                                            promptSubtitle = activity.getString(R.string.wallet_manager_encrypt_subaccount_s_keys, candidate.accountIndex),
                                         )
                                     }
                                 },
@@ -131,9 +133,7 @@ class WalletManagerViewModel @Inject constructor(
                     if (restored == 0) {
                         _uiState.update {
                             it.copy(
-                                error = com.rjnr.pocketnode.ui.util.UiMessage.Raw(
-                                    "Could not restore sub-accounts. Authenticate and try again."
-                                )
+                                error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(R.string.wallet_manager_could_not_restore_subaccounts)
                             )
                         }
                     }

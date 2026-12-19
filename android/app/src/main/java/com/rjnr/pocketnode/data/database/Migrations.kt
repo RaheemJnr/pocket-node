@@ -658,6 +658,34 @@ val MIGRATION_19_20 = object : Migration(19, 20) {
     }
 }
 
+/**
+ * The background event detector tables: the watched wallets with their scan watermarks, and the
+ * at-most-once event claims. Two new tables and one index; nothing existing is touched.
+ *
+ * This was the ios/m4 branch's own 20 -> 21 before public main shipped a different 21 (the history
+ * archive). It is renumbered to 21 -> 22 so a device that took public 1.8.10 (main's 21) and a
+ * device on the last ios/m4 build (event tables at 21, no archive tables) both land on the same 22.
+ * A device that already has the archive tables keeps its archive rows untouched; a device without
+ * them runs main's 20 -> 21 step, which is the only step that writes the archive copy. No step
+ * touches sync_progress or the balance cache, so every wallet keeps its sync point and balance.
+ */
+val MIGRATION_21_22 = object : Migration(21, 22) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        val hasArchive = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'history_archive'")
+            .use { it.moveToFirst() }
+        if (!hasArchive) MIGRATION_20_21.migrate(db)
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `event_watch` (
+            `walletId` TEXT NOT NULL, `network` TEXT NOT NULL, `lockArgs` TEXT NOT NULL,
+            `baselineBlock` INTEGER, `scannedBlock` INTEGER NOT NULL, `retired` INTEGER NOT NULL,
+            `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`walletId`, `network`))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS `event_claims` (
+            `claimKey` TEXT NOT NULL, `walletId` TEXT NOT NULL, `network` TEXT NOT NULL,
+            `kind` TEXT NOT NULL, `blockNumber` INTEGER NOT NULL, `claimedAt` INTEGER NOT NULL,
+            PRIMARY KEY(`claimKey`))""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS `idx_event_claims_wallet_network` ON `event_claims` (`walletId`, `network`)")
+    }
+}
+
 /** Preserve legacy history before any verifier cleanup can erase display fields. */
 val MIGRATION_20_21 = object : Migration(20, 21) {
     override fun migrate(db: SupportSQLiteDatabase) {

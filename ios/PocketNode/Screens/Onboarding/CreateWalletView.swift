@@ -9,43 +9,52 @@ struct CreateWalletView: View {
     let model: OnboardingViewModel
 
     @State private var wordCount = 12
-    @State private var name = WalletCreator.defaultName
+    @State private var name: String
     @FocusState private var isNaming: Bool
+
+    /// An added wallet starts with an empty name: it has to be typed, and a
+    /// pre-filled default could clash with a wallet already here.
+    init(model: OnboardingViewModel) {
+        self.model = model
+        self._name = State(initialValue: model.purpose == .add ? "" : WalletCreator.defaultName)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                Text("Your recovery phrase is the only way to restore this wallet. It is generated on this device and never leaves it.")
+                Text(OnboardingCopy.createIntro)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Recovery phrase length")
+                    Text(OnboardingCopy.phraseLength)
                         .font(.headline)
-                    Picker("Recovery phrase length", selection: $wordCount) {
-                        Text("12 words").tag(12)
-                        Text("24 words").tag(24)
+                    Picker(OnboardingCopy.phraseLength, selection: $wordCount) {
+                        Text(OnboardingCopy.words12).tag(12)
+                        Text(OnboardingCopy.words24).tag(24)
                     }
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("create.wordCount")
                     Text(wordCount == 12
-                         ? "12 words. The usual choice, and what most wallets produce."
-                         : "24 words. More to write down, for no practical gain in safety.")
+                         ? OnboardingCopy.words12Hint
+                         : OnboardingCopy.words24Hint)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Wallet name")
+                    Text(OnboardingCopy.walletName)
                         .font(.headline)
-                    TextField(WalletCreator.defaultName, text: $name)
+                    TextField(model.purpose == .add ? OnboardingCopy.walletName : WalletCreator.defaultName, text: $name)
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.words)
                         .submitLabel(.done)
                         .focused($isNaming)
                         .accessibilityIdentifier("create.name")
-                    Text("Give this wallet a label so you can spot it if you add more later.")
+                    Text(model.purpose == .add
+                         ? OnboardingCopy.nameHintAdd
+                         : OnboardingCopy.nameHintFirst)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -61,7 +70,7 @@ struct CreateWalletView: View {
                     if model.isBusy {
                         ProgressView().frame(maxWidth: .infinity)
                     } else {
-                        Text("Create wallet").frame(maxWidth: .infinity)
+                        Text(OnboardingCopy.createWallet).frame(maxWidth: .infinity)
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -72,7 +81,10 @@ struct CreateWalletView: View {
             .padding(24)
         }
         .scrollDismissesKeyboard(.interactively)
-        .navigationTitle("Create wallet")
+        .navigationTitle(OnboardingCopy.createWallet)
         .navigationBarTitleDisplayMode(.inline)
+        // An add that is running cannot be walked away from: it would land
+        // on a screen the user has left.
+        .navigationBarBackButtonHidden(model.purpose == .add && model.isBusy)
     }
 }

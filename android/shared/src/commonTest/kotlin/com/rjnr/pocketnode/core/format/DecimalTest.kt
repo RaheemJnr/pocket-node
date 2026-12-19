@@ -101,17 +101,17 @@ class DecimalTest {
     fun formatsAWalletBalanceWithTwoDecimalsAndGroupedThousands() {
         // The same output as the Android home card's "%,.2f CKB", minus the
         // trip through a Double.
-        assertEquals("0.00", formatCkbBalance(0L))
-        assertEquals("61.00", formatCkbBalance(6_100_000_000L))
-        assertEquals("1,234.56", formatCkbBalance(123_456_000_000L))
-        assertEquals("12,345.60", formatCkbBalance(1_234_560_000_000L))
-        assertEquals("100.00", formatCkbBalance(10_000_000_000L))
+        assertEquals("0.00", formatCkbBalance(0L, EN_US_AMOUNTS))
+        assertEquals("61.00", formatCkbBalance(6_100_000_000L, EN_US_AMOUNTS))
+        assertEquals("1,234.56", formatCkbBalance(123_456_000_000L, EN_US_AMOUNTS))
+        assertEquals("12,345.60", formatCkbBalance(1_234_560_000_000L, EN_US_AMOUNTS))
+        assertEquals("100.00", formatCkbBalance(10_000_000_000L, EN_US_AMOUNTS))
     }
 
     @Test
     fun roundsHalfAwayFromZeroLikeTheAndroidFormatter() {
-        assertEquals("0.01", formatCkbBalance(500_000L))
-        assertEquals("0.00", formatCkbBalance(499_999L))
+        assertEquals("0.01", formatCkbBalance(500_000L, EN_US_AMOUNTS))
+        assertEquals("0.00", formatCkbBalance(499_999L, EN_US_AMOUNTS))
     }
 
     @Test
@@ -119,20 +119,20 @@ class DecimalTest {
         // 21 billion CKB, more than the whole supply, is 2.1e18 shannons: well
         // inside Long and well past 2^53, where a Double stops representing a
         // shannon exactly.
-        assertEquals("21,000,000,000.00", formatCkbBalance(2_100_000_000_000_000_000L))
-        assertEquals("92,233,720,368.55", formatCkbBalance(Long.MAX_VALUE))
+        assertEquals("21,000,000,000.00", formatCkbBalance(2_100_000_000_000_000_000L, EN_US_AMOUNTS))
+        assertEquals("92,233,720,368.55", formatCkbBalance(Long.MAX_VALUE, EN_US_AMOUNTS))
     }
 
     @Test
     fun keepsTheSignOnANegativeBalance() {
-        assertEquals("-61.00", formatCkbBalance(-6_100_000_000L))
+        assertEquals("-61.00", formatCkbBalance(-6_100_000_000L, EN_US_AMOUNTS))
     }
 
     @Test
-    fun takesItsSeparatorsFromTheCaller() {
+    fun takesItsSeparatorsFromTheLocale() {
         assertEquals(
             "12.345,60",
-            formatCkbBalance(1_234_560_000_000L, groupSeparator = ".", decimalSeparator = ","),
+            formatCkbBalance(1_234_560_000_000L, requireNotNull(AmountLocale.of(",", ".", "0"))),
         )
     }
 
@@ -140,8 +140,8 @@ class DecimalTest {
 
     @Test
     fun anAmountKeepsTwoDecimalsAndGroupsThousands() {
-        assertEquals("61.00", formatCkbAmount(6_100_000_000L))
-        assertEquals("12,345.60", formatCkbAmount(1_234_560_000_000L))
+        assertEquals("61.00", formatCkbAmount(6_100_000_000L, EN_US_AMOUNTS))
+        assertEquals("12,345.60", formatCkbAmount(1_234_560_000_000L, EN_US_AMOUNTS))
     }
 
     /**
@@ -151,23 +151,23 @@ class DecimalTest {
      */
     @Test
     fun anAmountShowsAsManyDecimalsAsItActuallyHas() {
-        assertEquals("0.00001", formatCkbAmount(1_000L))
-        assertEquals("60.999995", formatCkbAmount(6_099_999_500L))
-        assertEquals("0.00000001", formatCkbAmount(1L))
+        assertEquals("0.00001", formatCkbAmount(1_000L, EN_US_AMOUNTS))
+        assertEquals("60.999995", formatCkbAmount(6_099_999_500L, EN_US_AMOUNTS))
+        assertEquals("0.00000001", formatCkbAmount(1L, EN_US_AMOUNTS))
     }
 
     @Test
     fun anAmountIsExactPastTheDoublePrecisionLimit() {
-        assertEquals("21,000,000,000.00", formatCkbAmount(2_100_000_000_000_000_000L))
+        assertEquals("21,000,000,000.00", formatCkbAmount(2_100_000_000_000_000_000L, EN_US_AMOUNTS))
     }
 
     // ---- formatCkbFixed ----
 
     @Test
     fun aFixedWidthAmountPadsToTheRequestedDecimals() {
-        assertEquals("0.001000", formatCkbFixed(100_000L, decimals = 6))
-        assertEquals("0.000000", formatCkbFixed(0L, decimals = 6))
-        assertEquals("61", formatCkbFixed(6_100_000_000L, decimals = 0))
+        assertEquals("0.001000", formatCkbFixed(100_000L, decimals = 6, locale = EN_US_AMOUNTS))
+        assertEquals("0.000000", formatCkbFixed(0L, decimals = 6, locale = EN_US_AMOUNTS))
+        assertEquals("61", formatCkbFixed(6_100_000_000L, decimals = 0, locale = EN_US_AMOUNTS))
     }
 
     // ---- ckbToShannons ----
@@ -219,9 +219,9 @@ class DecimalTest {
     @Test
     fun maxAndDepositTextRoundTripsEveryShannonAboveDoublePrecision() {
         listOf(9_007_199_254_740_993L, 2_100_000_000_000_000_001L, Long.MAX_VALUE).forEach {
-            val text = formatCkbTrimmed(it)
-            assertEquals(text, com.rjnr.pocketnode.util.sanitizeAmount(text))
-            assertEquals(it, ckbToShannons(text))
+            val text = formatCkbForInput(it, EN_US_AMOUNTS)
+            assertEquals(AmountParse.Value(it), parseCkbAmount(text, EN_US_AMOUNTS))
+            assertEquals(it, ckbToShannons(formatCkbMachine(it)))
         }
     }
 

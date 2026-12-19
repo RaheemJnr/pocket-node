@@ -153,14 +153,13 @@ class AuthViewModel @Inject constructor(
                     is KeystoreV2MigrationRunner.Outcome.Failed -> {
                         logger.e(TAG, "Migration failed: ${outcome.reason} for ${outcome.failedWalletIds}")
                         val errorMessage = if (outcome.failedWalletIds.isEmpty()) {
-                            "Migration could not complete. It will retry the next time you unlock, or you can re-import from your recovery phrase."
+                            activity.getString(R.string.auth_migration_could_not_complete_it)
                         } else {
                             val names = outcome.failedWalletIds.map { id ->
                                 walletDao.getById(id)?.name?.takeIf { it.isNotBlank() } ?: "Wallet ${id.take(8)}"
                             }
                             val nameList = names.joinToString(", ")
-                            "Migration could not complete for: $nameList. " +
-                                "It will retry the next time you unlock, or you can re-import from your recovery phrase."
+                            activity.getString(R.string.auth_migration_could_not_complete_for, nameList)
                         }
                         _uiState.update {
                             it.copy(error = UiMessage.Raw(errorMessage))

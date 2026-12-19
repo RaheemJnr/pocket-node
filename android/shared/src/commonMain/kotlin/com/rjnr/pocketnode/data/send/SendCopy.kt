@@ -1,88 +1,203 @@
 package com.rjnr.pocketnode.data.send
 
+import com.rjnr.pocketnode.data.transaction.AmountRefusalText
 import com.rjnr.pocketnode.data.transaction.TransactionBuilder
 
 /**
  * The two pieces of send-screen judgement that are not UI: what a raw failure
  * means, and whether an amount is about to empty the wallet.
  *
- * Both were Android-only and both are now shared, because both are decisions
- * rather than decoration. [mapSendErrorMessage] turns a node's own words into
- * something a user can act on, and getting one of its branches wrong tells
- * somebody to reopen the app when they should be waiting for a confirmation.
- * [sweepWarning] decides whether the review sheet demands an acknowledgement
- * before a send that leaves nothing behind. A second, independently written
- * copy of either on iOS is a second thing to get wrong.
+ * Both are decisions rather than decoration. [classifySendError] turns a
+ * node's own words into a cause a user can act on, and getting one of its
+ * branches wrong tells somebody to reopen the app when they should be waiting
+ * for a confirmation. [sweepWarning] decides whether the review sheet demands
+ * an acknowledgement before a send that leaves nothing behind. A second,
+ * independently written copy of either on a platform is a second thing to get
+ * wrong.
  *
- * The Android `SendViewModel` still holds its own copy of
- * [mapSendErrorMessage] for now; converging on this one is a follow-up, and
- * `SendCopyTest` pins the strings so the two cannot drift silently in the
- * meantime.
+ * Nothing here is user-facing text. Shared code cannot be localised, so it
+ * answers with keys and numbers and each platform maps them to its own
+ * strings.
  */
+
+/** Every distinct cause [classifySendError] can name. */
+enum class SendErrorKey {
+    /** The wallet holds more coins than one read covers, so a MAX figure would be partial. The user enters an amount instead. */
+    WALLET_TOO_LARGE_FOR_MAX,
+    FETCH_CELLS_FAILED,
+    NO_CELLS_AVAILABLE,
+
+    /**
+     * The balance does not cover the send. [ClassifiedSendError.haveShannons] and
+     * [ClassifiedSendError.needShannons] hold the figures when the refusal names both.
+     */
+    INSUFFICIENT_BALANCE,
+
+    /**
+     * A DAO withdraw's plain cells cannot pay its fee. [ClassifiedSendError.needShannons] is
+     * the fee and [ClassifiedSendError.haveShannons] what the plain cells hold, when the
+     * refusal names both. Not "this transaction needs": the figures are the fee alone.
+     */
+    FEE_SHORTFALL,
+
+    /**
+     * The amount is below what this recipient's lock needs to store the output.
+     * [ClassifiedSendError.amountShannons] holds that minimum, exact.
+     */
+    RECIPIENT_MINIMUM,
+    BELOW_MINIMUM_CELL,
+
+    /**
+     * The change would fall below one whole cell. [ClassifiedSendError.amountShannons] holds the
+     * change when the refusal came from the builder.
+     */
+    DUST_CHANGE,
+
+    /**
+     * A gap-limit sweep found too little to pay the fee and still fill one cell.
+     * [ClassifiedSendError.amountShannons] holds the funds found.
+     */
+    SWEEP_REFUSED,
+    UNCONFIRMED_DEPENDENCY,
+    INPUT_ALREADY_SPENT,
+    NODE_NOT_READY,
+    VERIFICATION_FAILED,
+    BROADCAST_REJECTED,
+    SEND_FAILED,
+    NOT_SYNCED,
+    INTERNAL_DATA_ERROR,
+
+    /** No branch recognised the failure; the platform shows [ClassifiedSendError.rawDetail] after a generic lead-in. */
+    OTHER,
+}
 
 /**
- * Maps a raw send/broadcast failure to a user-facing message.
+ * A classified failure: the cause, the raw text it came from (null when the
+ * failure carried no message at all), and the amounts the refusal names, in
+ * shannons, when it names them.
  *
- * Ported verbatim from `SendViewModel.mapSendErrorMessage`, order included:
- * the branches are tried most-specific-first, and reordering them changes
- * which message a user sees. The Rust bridge now returns the real rejection
- * reason (through the `"Broadcast rejected: ..."` exception
- * [SendPipeline] raises off `BROADCAST_ERROR_PREFIX`), so the broadcast
- * branches name local verification failures instead of blaming the network.
- *
- * Non-null where Android's takes a nullable: a caller with nothing to map
- * passes its own placeholder, which is what the Android version's
- * `raw ?: "Unknown error"` amounted to.
+ * The raw text is machine text: an amount in it is "60.123", which reads as
+ * sixty thousand in a locale whose decimal is a comma, or a bare shannon
+ * count. A platform shows the amounts through its own locale formatter and
+ * shows [shownDetail], never [rawDetail], as the small "raw reason" line.
  */
-fun mapSendErrorMessage(message: String): String = when {
-    message.contains("too many coins to calculate the maximum", ignoreCase = true) ->
-        "This wallet has too many coins to calculate the maximum. Enter an amount instead."
-    // Cell/UTXO fetch
-    message.contains("Failed to get cells", ignoreCase = true) ->
-        "Could not fetch your available funds. Please ensure your wallet is synced and try again."
-    message.contains("No cells available", ignoreCase = true) ||
-        message.contains("Insufficient cells", ignoreCase = true) ->
-        "Not enough funds available. Please wait for your wallet to fully sync."
+data class ClassifiedSendError(
+    val key: SendErrorKey,
+    val rawDetail: String?,
+    /** The change of a dust refusal or the funds of a refused sweep. */
+    val amountShannons: Long? = null,
+    /** What an insufficient-balance refusal says the wallet has; set only with [needShannons]. */
+    val haveShannons: Long? = null,
+    /** What an insufficient-balance refusal says the send needs; set only with [haveShannons]. */
+    val needShannons: Long? = null,
+) {
+    /** True when the localized message can name an amount from this classification. */
+    val namesAnAmount: Boolean
+        get() = amountShannons != null || (haveShannons != null && needShannons != null)
 
-    // Amount/build
-    message.contains("Insufficient balance", ignoreCase = true) ->
-        "Insufficient balance for this transaction."
-    message.contains("minimum", ignoreCase = true) && message.contains("61", ignoreCase = true) ->
-        "Minimum transfer amount is 61 CKB due to CKB's cell model."
-    message.contains("Dust change refused", ignoreCase = true) ->
-        "This exact amount would leave less than 61 CKB of change, which CKB cannot store as a separate output and the protocol would silently absorb into the transaction fee. Try sending a slightly different amount, or send your full balance minus the fee."
+    /**
+     * The raw reason a screen may print under the localized message, or null when
+     * it carries amounts in machine format (the dust, sweep, insufficient balance
+     * and minimum-cell refusals), or when the raw text is itself a sentence meant
+     * for the user ([SendErrorKey.WALLET_TOO_LARGE_FOR_MAX]). For those the
+     * localized message says what the raw text adds, in the user's locale; the
+     * full text still reaches the logs.
+     */
+    val shownDetail: String?
+        get() = if (key in KEYS_WITHOUT_RAW_DETAIL) null else rawDetail
 
-    // Broadcast rejected with a real reason (from the bridge). Specific,
-    // actionable causes first.
-    message.contains("Unknown(", ignoreCase = true) ->
-        "This send depends on a previous transaction that hasn't confirmed yet. Wait for it to confirm, or reopen the app and try again."
-    message.contains("Dead(", ignoreCase = true) ->
-        "Some of the coins for this transaction were already spent. Reopen the app to refresh your balance, then try again."
-    message.contains("light client not ready", ignoreCase = true) ->
-        "The wallet is still starting up. Please wait a moment and try again."
-    message.contains("verification failed", ignoreCase = true) ->
-        "The network rejected this transaction. Reopen the app to refresh your wallet, then try again."
-    // Any other broadcast rejection: surface a concise reason instead of a
-    // network message, since these are usually deterministic and local.
-    message.contains("Broadcast rejected", ignoreCase = true) ->
-        "The network rejected this transaction. Please reopen the app and try again."
-    message.contains("Send failed", ignoreCase = true) ||
-        message.contains("broadcast", ignoreCase = true) ->
-        "Could not send the transaction. Please reopen the app and try again."
+    private companion object {
+        val KEYS_WITHOUT_RAW_DETAIL = setOf(
+            SendErrorKey.DUST_CHANGE,
+            SendErrorKey.SWEEP_REFUSED,
+            SendErrorKey.INSUFFICIENT_BALANCE,
+            SendErrorKey.FEE_SHORTFALL,
+            SendErrorKey.RECIPIENT_MINIMUM,
+            SendErrorKey.BELOW_MINIMUM_CELL,
+            SendErrorKey.WALLET_TOO_LARGE_FOR_MAX,
+        )
+    }
+}
 
-    // Sync
-    message.contains("not synced", ignoreCase = true) ||
-        message.contains("sync", ignoreCase = true) ->
-        "Wallet is still syncing. Please wait for sync to complete before sending."
+/**
+ * Classifies a raw send/broadcast failure.
+ *
+ * The branches are tried most-specific-first, and reordering them changes
+ * which cause a user sees. The Rust bridge returns the real rejection reason
+ * (through the `"Broadcast rejected: ..."` exception [SendPipeline] raises off
+ * `BROADCAST_ERROR_PREFIX`), so the broadcast branches name local
+ * verification failures instead of blaming the network.
+ *
+ * A null [raw] classifies as [SendErrorKey.OTHER] with a null detail.
+ *
+ * For a dust or sweep refusal built by [TransactionBuilder], the amount it names
+ * is read back as shannons ([ClassifiedSendError.amountShannons]) so the
+ * platform can show it in the user's locale instead of the machine text. An
+ * insufficient-balance refusal that names both figures as shannon integers
+ * carries them in [ClassifiedSendError.haveShannons] and
+ * [ClassifiedSendError.needShannons].
+ */
+fun classifySendError(raw: String?): ClassifiedSendError {
+    val message = raw ?: ""
+    val key = when {
+        raw == null -> SendErrorKey.OTHER
 
-    // Data/parsing (likely a bug)
-    message.contains("json", ignoreCase = true) ||
-        message.contains("parse", ignoreCase = true) ||
-        message.contains("serial", ignoreCase = true) ||
-        message.contains("missing", ignoreCase = true) ->
-        "Internal error processing transaction data. Please try again or restart the app."
+        message.contains("too many coins to calculate the maximum", ignoreCase = true) ->
+            SendErrorKey.WALLET_TOO_LARGE_FOR_MAX
 
-    else -> "Transaction failed: $message"
+        // Cell/UTXO fetch
+        message.contains("Failed to get cells", ignoreCase = true) -> SendErrorKey.FETCH_CELLS_FAILED
+        message.contains("No cells available", ignoreCase = true) ||
+            message.contains("Insufficient cells", ignoreCase = true) -> SendErrorKey.NO_CELLS_AVAILABLE
+
+        // Amount/build. The dust, sweep and recipient-minimum refusals mention
+        // "minimum" and can mention 61 too, so they are matched before the
+        // minimum-cell branch; the withdraw fee shortfall before the general
+        // insufficient balance it also starts with.
+        message.contains(AmountRefusalText.RECIPIENT_MINIMUM_PREFIX) -> SendErrorKey.RECIPIENT_MINIMUM
+        AmountRefusalText.isWithdrawFee(message) -> SendErrorKey.FEE_SHORTFALL
+        message.contains("Insufficient balance", ignoreCase = true) -> SendErrorKey.INSUFFICIENT_BALANCE
+        message.contains("Dust change refused", ignoreCase = true) -> SendErrorKey.DUST_CHANGE
+        message.contains("Sweep refused", ignoreCase = true) -> SendErrorKey.SWEEP_REFUSED
+        message.contains("minimum", ignoreCase = true) && message.contains("61", ignoreCase = true) ->
+            SendErrorKey.BELOW_MINIMUM_CELL
+
+        // Broadcast rejected with a real reason (from the bridge). Specific,
+        // actionable causes first.
+        message.contains("Unknown(", ignoreCase = true) -> SendErrorKey.UNCONFIRMED_DEPENDENCY
+        message.contains("Dead(", ignoreCase = true) -> SendErrorKey.INPUT_ALREADY_SPENT
+        message.contains("light client not ready", ignoreCase = true) -> SendErrorKey.NODE_NOT_READY
+        message.contains("verification failed", ignoreCase = true) -> SendErrorKey.VERIFICATION_FAILED
+        // Any other broadcast rejection: usually deterministic and local.
+        message.contains("Broadcast rejected", ignoreCase = true) -> SendErrorKey.BROADCAST_REJECTED
+        message.contains("Send failed", ignoreCase = true) ||
+            message.contains("broadcast", ignoreCase = true) -> SendErrorKey.SEND_FAILED
+
+        // Sync
+        message.contains("not synced", ignoreCase = true) ||
+            message.contains("sync", ignoreCase = true) -> SendErrorKey.NOT_SYNCED
+
+        // Data/parsing (likely a bug)
+        message.contains("json", ignoreCase = true) ||
+            message.contains("parse", ignoreCase = true) ||
+            message.contains("serial", ignoreCase = true) ||
+            message.contains("missing", ignoreCase = true) -> SendErrorKey.INTERNAL_DATA_ERROR
+
+        else -> SendErrorKey.OTHER
+    }
+    val amount = when (key) {
+        SendErrorKey.DUST_CHANGE, SendErrorKey.SWEEP_REFUSED -> AmountRefusalText.amountShannons(message)
+        SendErrorKey.RECIPIENT_MINIMUM -> AmountRefusalText.recipientMinimumShannons(message)
+        else -> null
+    }
+    if (key == SendErrorKey.INSUFFICIENT_BALANCE || key == SendErrorKey.FEE_SHORTFALL) {
+        val have = AmountRefusalText.haveShannons(message)
+        val need = AmountRefusalText.needShannons(message)
+        if (have != null && need != null) {
+            return ClassifiedSendError(key, raw, haveShannons = have, needShannons = need)
+        }
+    }
+    return ClassifiedSendError(key, raw, amount)
 }
 
 /**

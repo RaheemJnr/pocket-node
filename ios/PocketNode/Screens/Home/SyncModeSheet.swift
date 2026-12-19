@@ -1,4 +1,4 @@
-import PocketNodeCore
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The four sync modes as the user meets them, and the explainer above them.
@@ -8,24 +8,50 @@ import SwiftUI
 /// in the same words. The only edits are typographic: Android's em dashes are
 /// commas here, per the repository's copy rule.
 enum SyncCopy {
-    static let headerTitle = "Why is the app syncing?"
-    static let headerBody = "Your phone is checking the blockchain itself, no middleman server. The first sync takes about 2 minutes; after that, updates are quick."
+    static var headerTitle: String {
+        String(localized: "sync.header_title", defaultValue: "Why is the app syncing?", comment: "Sync mode sheet: header title")
+    }
+    static var headerBody: String {
+        String(localized: "sync.header_body", defaultValue: "Your phone is checking the blockchain itself, no middleman server. The first sync takes about 2 minutes; after that, updates are quick.", comment: "Sync mode sheet: header body")
+    }
 
-    static let newWalletTitle = "New wallet"
-    static let newWalletBody = "Pick this if you have never received CKB before. Instant, no past activity to find."
+    static var newWalletTitle: String {
+        String(localized: "sync.new_wallet_title", defaultValue: "New wallet", comment: "Sync mode sheet: new wallet title")
+    }
+    static var newWalletBody: String {
+        String(localized: "sync.new_wallet_body", defaultValue: "Pick this if you have never received CKB before. Instant, no past activity to find.", comment: "Sync mode sheet: new wallet body")
+    }
 
-    static let recentTitle = "Recent activity"
-    static let recentBody = "Pick this if you used a CKB wallet in the last month. Takes about 2 minutes; finds activity from the last 30 days."
+    static var recentTitle: String {
+        String(localized: "sync.recent_title", defaultValue: "Recent activity", comment: "Sync mode sheet: recent title")
+    }
+    static var recentBody: String {
+        String(localized: "sync.recent_body", defaultValue: "Pick this if you used a CKB wallet in the last month. Takes about 2 minutes; finds activity from the last 30 days.", comment: "Sync mode sheet: recent body")
+    }
 
-    static let customTitle = "From a specific date"
-    static let customBody = "Pick this if you know roughly when your first CKB transaction was. You will enter a block number, we will help you find it from the explorer."
+    static var customTitle: String {
+        String(localized: "sync.custom_title", defaultValue: "From a specific block", comment: "Sync mode sheet: custom title")
+    }
+    static var customBody: String {
+        String(localized: "sync.custom_body", defaultValue: "Pick this if you know roughly when your first CKB transaction was. You will enter a block number; you can look it up on a CKB explorer.", comment: "Sync mode sheet: custom body")
+    }
 
-    static let fullHistoryTitle = "All history"
-    static let fullHistoryBody = "Pick this only if you need every transaction since CKB launched. Slow, can take hours on mainnet."
+    static var fullHistoryTitle: String {
+        String(localized: "sync.full_history_title", defaultValue: "All history", comment: "Sync mode sheet: full history title")
+    }
+    static var fullHistoryBody: String {
+        String(localized: "sync.full_history_body", defaultValue: "Pick this only if you need every transaction since CKB launched. Slow, can take hours on mainnet.", comment: "Sync mode sheet: full history body")
+    }
 
-    static let customFieldLabel = "Block height"
-    static let customFieldPlaceholder = "e.g. 12000000"
-    static let customInvalid = "Enter a block number above zero."
+    static var customFieldLabel: String {
+        String(localized: "sync.custom_field_label", defaultValue: "Block height", comment: "Sync mode sheet: custom field label")
+    }
+    static var customFieldPlaceholder: String {
+        String(localized: "sync.custom_field_placeholder", defaultValue: "e.g. 12000000", comment: "Sync mode sheet: custom field placeholder")
+    }
+    static var customInvalid: String {
+        String(localized: "sync.custom_invalid", defaultValue: "Enter a block number above zero.", comment: "Sync mode sheet: custom invalid")
+    }
 
     /// Presentation order, the same one Android lists them in.
     ///
@@ -71,7 +97,13 @@ enum SyncCopy {
     /// (`sync_mode_recent_recommended`).
     static func isRecommended(_ mode: SyncMode) -> Bool { mode == .recent }
 
-    static let recommendedBadge = "Recommended"
+    static var startSyncing: String {
+        String(localized: "sync.start_syncing", defaultValue: "Start syncing", comment: "Sync mode sheet: confirm button")
+    }
+
+    static var recommendedBadge: String {
+        String(localized: "sync.recommended_badge", defaultValue: "Recommended", comment: "Sync mode sheet: recommended badge")
+    }
 }
 
 /// Selection and validation for ``SyncModeSheet``, with no SwiftUI in it.
@@ -126,8 +158,16 @@ struct SyncModeSheet: View {
     let onApply: (SyncMode, Int64?) async -> Bool
     /// Whatever the last attempt failed with, shown under the button.
     let errorMessage: String?
+    /// Opens the FAQ at an anchor, from an education sheet's "Open FAQ". The
+    /// caller closes this sheet. Nil hides that button.
+    var onOpenFaq: ((String) -> Void)?
 
     @State private var model: SyncModeSheetModel
+    /// The help topic on top of this sheet. It is presented over the sheet,
+    /// not in place of it, so closing it leaves the chosen mode and the typed
+    /// height exactly as they were (Android closes the sync sheet and reopens
+    /// it; a stacked sheet has nothing to restore).
+    @State private var education: EducationTopic?
     @Environment(\.dismiss) private var dismiss
 
     init(
@@ -135,10 +175,12 @@ struct SyncModeSheet: View {
         selected: SyncMode? = nil,
         customHeight: Int64? = nil,
         errorMessage: String? = nil,
+        onOpenFaq: ((String) -> Void)? = nil,
         onApply: @escaping (SyncMode, Int64?) async -> Bool
     ) {
         self.theme = theme
         self.errorMessage = errorMessage
+        self.onOpenFaq = onOpenFaq
         self.onApply = onApply
         _model = State(wrappedValue: SyncModeSheetModel(selected: selected, customHeight: customHeight))
     }
@@ -170,14 +212,26 @@ struct SyncModeSheet: View {
                 .padding()
             }
             .background(theme.background)
-            .navigationTitle("Sync")
+            .navigationTitle(HomeCopy.syncTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button(CommonCopy.cancel) { dismiss() }
                         .accessibilityIdentifier("syncMode.cancel")
                 }
             }
+        }
+        .sheet(item: $education) { topic in
+            EducationSheet(
+                topic: topic,
+                theme: theme,
+                onOpenFaq: onOpenFaq.map { open in
+                    { anchor in
+                        education = nil
+                        open(anchor)
+                    }
+                }
+            )
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("syncMode.root")
@@ -198,52 +252,68 @@ struct SyncModeSheet: View {
 
     private func option(_ mode: SyncMode) -> some View {
         let isSelected = model.selected == mode
-        return Button {
-            model.selected = mode
-        } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(isSelected ? theme.primary : .secondary)
-                    .font(.title3)
+        // The help button sits beside the selecting button, not inside its
+        // label: a button within a button takes the whole row's taps.
+        return HStack(alignment: .top, spacing: 0) {
+            Button {
+                model.selected = mode
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(isSelected ? theme.primary : .secondary)
+                        .font(.title3)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(SyncCopy.title(for: mode))
-                            .font(.headline)
-                        if SyncCopy.isRecommended(mode) {
-                            Text(SyncCopy.recommendedBadge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(theme.primary.opacity(0.15), in: Capsule())
-                                .accessibilityIdentifier("syncMode.recommended")
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(SyncCopy.title(for: mode))
+                                .font(.headline)
+                            if SyncCopy.isRecommended(mode) {
+                                Text(SyncCopy.recommendedBadge)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(theme.primary.opacity(0.15), in: Capsule())
+                                    .accessibilityIdentifier("syncMode.recommended")
+                            }
                         }
+                        Text(SyncCopy.body(for: mode))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
                     }
-                    Text(SyncCopy.body(for: mode))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                }
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding([.leading, .vertical])
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("syncMode.option.\(SyncCopy.identifier(for: mode))")
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+
+            HelpButton(identifier: "syncMode.help.\(SyncCopy.identifier(for: mode))") {
+                education = .syncMode(mode)
+            }
+            .padding(.trailing, 4)
         }
-        .buttonStyle(.plain)
         .background(theme.surface, in: RoundedRectangle(cornerRadius: 16))
         .overlay(
             RoundedRectangle(cornerRadius: 16)
                 .stroke(isSelected ? theme.primary : .clear, lineWidth: 1.5)
         )
-        .accessibilityIdentifier("syncMode.option.\(SyncCopy.identifier(for: mode))")
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private var customHeightField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(SyncCopy.customFieldLabel)
-                .font(.subheadline)
+            HStack(spacing: 0) {
+                Text(SyncCopy.customFieldLabel)
+                    .font(.subheadline)
+                HelpButton(identifier: "syncMode.help.blockHeight") {
+                    education = .blockHeight
+                }
+                Spacer(minLength: 0)
+            }
             TextField(SyncCopy.customFieldPlaceholder, text: $model.customHeight)
                 .keyboardType(.numberPad)
                 .textFieldStyle(.roundedBorder)
@@ -268,7 +338,7 @@ struct SyncModeSheet: View {
                 if applied { dismiss() }
             }
         } label: {
-            Text(model.isSubmitting ? "Starting..." : "Start syncing")
+            Text(model.isSubmitting ? HomeCopy.starting : SyncCopy.startSyncing)
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
