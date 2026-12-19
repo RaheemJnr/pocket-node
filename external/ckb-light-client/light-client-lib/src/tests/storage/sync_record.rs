@@ -1052,3 +1052,119 @@ fn a_record_read_error_during_a_rollback_withholds_it() {
     assert_eq!(record(&store, &lock), Some((100, 249)));
     assert_eq!(record(&store, &gone), None);
 }
+
+/// Move `lock`'s old cursor to 120 the way a build without the record does,
+/// leaving the stored record (100, 200) unproven, with no open to repair it.
+fn downgrade_cursor_to_120(store: &Storage, lock: &Script) {
+    use crate::storage::scan::{ScanState, SCAN_STATE};
+    let suffix = script_suffix(lock, &ScriptType::Lock);
+    let id = ScanIdentity::registered(store, lock, ScriptType::Lock).unwrap();
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.settled = 120;
+    let mut batch = StorageBackend::batch(store);
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix].concat(),
+        &120u64.to_be_bytes(),
+    );
+    batch.commit().unwrap();
+    assert_eq!(record(store, lock), Some((100, 200)), "stored, unproven");
+}
+
+/// 1: a registration never carries an unproven record forward. Re-registering
+/// at the old cursor deletes nothing, but the stale (100, 200) is replaced by
+/// what the registration writes; a proven record is still kept.
+#[test]
+fn registration_does_not_carry_an_unproven_record_forward() {
+    let lock = script(34);
+    let (store, _dir) = scoped_store("sync-register-unproven", &lock, 100);
+    advance(&store, &lock, 200);
+    downgrade_cursor_to_120(&store, &lock);
+    store.update_filter_scripts(vec![status(&lock, 120)], SetScriptsCommand::Partial);
+    let (_, synced_to) = record(&store, &lock).unwrap();
+    assert_eq!(synced_to, 120, "never the stale 200");
+    // Proven now: a rewind that deletes nothing keeps it as before.
+    advance(&store, &lock, 300);
+    let (floor, _) = record(&store, &lock).unwrap();
+    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((floor, 300)));
+}
+
+/// 2: unregistering (Delete, or an All registration that leaves the script
+/// out) checks the full anchor while the old keys still exist: an unproven
+/// record is withheld, a proven one is kept.
+#[test]
+fn unregister_withholds_an_unproven_record_and_keeps_a_proven_one() {
+    for all in [false, true] {
+        let lock = script(35);
+        let kept = script(36);
+        let (store, _dir) = scoped_store("sync-unregister-unproven", &lock, 100);
+        store.update_filter_scripts(vec![status(&kept, 100)], SetScriptsCommand::Partial);
+        advance(&store, &lock, 200);
+        advance(&store, &kept, 200);
+        downgrade_cursor_to_120(&store, &lock);
+        if all {
+            let other = script(37);
+            store.update_filter_scripts(vec![status(&other, 10)], SetScriptsCommand::All);
+        } else {
+            store.update_filter_scripts(
+                vec![status(&lock, 120), status(&kept, 200)],
+                SetScriptsCommand::Delete,
+            );
+        }
+        assert_eq!(cursor(&store, &lock), None);
+        assert_eq!(record(&store, &lock), None, "all {all}");
+        assert_eq!(record(&store, &kept), Some((100, 200)), "all {all}");
+        store.prepare_scoped_scans().unwrap();
+        assert_eq!(record(&store, &lock), None);
+        assert_eq!(record(&store, &kept), Some((100, 200)));
+    }
+}
+
+/// 5: the history existence check matches exact rows only, and stops at the
+/// first one: a row of a script whose args extend this one's (same prefix,
+/// longer key) does not count.
+#[test]
+fn history_existence_check_counts_only_exact_rows() {
+    use crate::storage::KeyPrefix;
+    let (store, _dir) = new_storage("sync-history-exists");
+    let prefix = [vec![KeyPrefix::TxLockScript as u8], vec![1, 2, 3]].concat();
+    let exact_len = prefix.len() + 17;
+    assert!(!store.has_key_with_len(&prefix, exact_len).unwrap());
+    let longer = [prefix.clone(), vec![9; 18]].concat();
+    let outside = [
+        vec![KeyPrefix::TxLockScript as u8],
+        vec![1, 2, 4],
+        vec![0; 17],
+    ]
+    .concat();
+    StorageBackend::put(&store, longer, vec![0]).unwrap();
+    StorageBackend::put(&store, outside, vec![0]).unwrap();
+    assert!(!store.has_key_with_len(&prefix, exact_len).unwrap());
+    for i in 0..3u8 {
+        StorageBackend::put(&store, [prefix.clone(), vec![i; 17]].concat(), vec![0]).unwrap();
+    }
+    assert!(store.has_key_with_len(&prefix, exact_len).unwrap());
+    // An all-0xff prefix has no upper bound and still works.
+    let top = vec![0xff, 0xff];
+    assert!(!store.has_key_with_len(&top, 4).unwrap());
+    StorageBackend::put(&store, vec![0xff, 0xff, 0, 0], vec![0]).unwrap();
+    assert!(store.has_key_with_len(&top, 4).unwrap());
+
+    // Through the record logic: a script with only a longer-args neighbor's
+    // history has no rows of its own.
+    let short = Script::new_builder().args(vec![5u8].pack()).build();
+    let long = Script::new_builder().args(vec![5u8, 6].pack()).build();
+    let neighbor = [
+        vec![KeyPrefix::TxLockScript as u8],
+        crate::storage::extract_raw_data(&long),
+        vec![0; 17],
+    ]
+    .concat();
+    StorageBackend::put(&store, neighbor, vec![0]).unwrap();
+    assert!(!store.script_has_any_rows(&short, &ScriptType::Lock));
+    assert!(store.script_has_any_rows(&long, &ScriptType::Lock));
+}

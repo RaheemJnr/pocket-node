@@ -184,6 +184,7 @@ pub trait LightClientStorage: StorageBackend {
                 );
 
                 for kv in existing_keys {
+                    self.stage_sync_unregister(&mut stage, &kv.key[key_prefix.len()..]);
                     batch.delete(&kv.key);
                     self.stage_dormant_coverage(&mut batch, &kv.key[key_prefix.len()..]);
                     let mut registration_key = registration_prefix.clone();
@@ -387,6 +388,7 @@ pub trait LightClientStorage: StorageBackend {
                     ]
                     .concat();
                     resulting.remove(&key);
+                    self.stage_sync_unregister(&mut stage, &key[key_prefix.len()..]);
                     self.stage_dormant_coverage(&mut batch, &key[key_prefix.len()..]);
                     batch.delete(&key);
                     let mut registration_key = registration_prefix.clone();

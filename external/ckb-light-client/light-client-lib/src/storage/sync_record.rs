@@ -437,8 +437,45 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// of a script without such a record withholds the record until genesis
     /// is indexed.
     fn sync_covers_genesis(&self, stage: &SyncStage, suffix: &[u8]) -> bool {
-        self.staged_sync_record(stage, suffix)
+        self.proven_sync_record(stage, suffix)
             .is_some_and(|record| record.floor == 0)
+    }
+
+    /// The record as `stage` leaves it (staged in this batch: trusted), else
+    /// the committed one only while the committed old keys prove it
+    /// ([`SyncRecord::proven_by`]). An unproven or unreadable record reads
+    /// as `None`, so nothing carries its coverage forward.
+    fn proven_sync_record(&self, stage: &SyncStage, suffix: &[u8]) -> Option<SyncRecord> {
+        if let Some(staged) = stage.records.get(suffix) {
+            return staged.clone();
+        }
+        let record =
+            SyncRecord::decode(&super::StorageBackend::get(self, sync_record_key(suffix)).ok()??)?;
+        let committed = self.sync_anchor(suffix).ok()?;
+        let registered = committed.cursor.is_some();
+        record.proven_by(&committed, registered).then_some(record)
+    }
+
+    /// A script about to lose its old keys (unregistered by `Delete`, or left
+    /// out of an `All` registration): its record is checked against the full
+    /// anchor while those keys still exist, in the same batch. A proven
+    /// record is kept across an ordinary unregister; an unproven one is
+    /// withheld, since afterwards only its epoch could be checked.
+    fn stage_sync_unregister(&self, stage: &mut SyncStage, suffix: &[u8]) {
+        if stage.records.contains_key(suffix) {
+            return;
+        }
+        let stored = super::StorageBackend::get(self, sync_record_key(suffix));
+        if matches!(stored, Ok(None)) {
+            return;
+        }
+        if self.proven_sync_record(stage, suffix).is_none() {
+            log::warn!(
+                "sync record for script {} not proven by its old keys at unregister; withheld",
+                hash_prefix(suffix)
+            );
+            stage.withhold(suffix);
+        }
     }
 
     #[allow(dead_code)] // read by the shared core in sync diet step 2
@@ -476,18 +513,11 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             super::extract_raw_data(script),
         ]
         .concat();
-        // height(8) + tx index(4) + io index(4) + io type(1)
+        // height(8) + tx index(4) + io index(4) + io type(1); a longer key is
+        // a row of a script whose args extend these. Stops at the first
+        // exact row. A read error counts as rows (keeps the record behind).
         let row_len = prefix.len() + 17;
-        let starts = prefix.clone();
-        !self
-            .collect_iterator(
-                IteratorStart::From(prefix),
-                IteratorDirection::Forward,
-                Box::new(move |key| key.starts_with(&starts)),
-                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
-                1,
-            )
-            .is_empty()
+        self.has_key_with_len(&prefix, row_len).unwrap_or(true)
     }
 
     /// Every key under the meta `name` prefix, as (suffix, value), or the read
@@ -568,7 +598,10 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             epoch: self.sync_epoch().ok().flatten(),
         };
         let seeded = (floor.min(cursor), cursor);
-        let Some(record) = self.staged_sync_record(stage, suffix) else {
+        // Only a record the committed old keys prove (or one staged in this
+        // batch) is carried forward; an unproven one is replaced by what this
+        // registration writes, as if there were none.
+        let Some(record) = self.proven_sync_record(stage, suffix) else {
             self.put_sync_record(stage, suffix, seeded, anchor);
             return;
         };
@@ -789,7 +822,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// else, or a read error, leaves no record (claims nothing). A record
     /// that already covered genesis is kept.
     fn stage_sync_genesis_indexed(&self, stage: &mut SyncStage, suffix: &[u8]) {
-        if self.staged_sync_record(stage, suffix).is_some() {
+        if self.proven_sync_record(stage, suffix).is_some() {
             return;
         }
         let unseeded =

@@ -321,6 +321,36 @@ impl StorageBackend for Storage {
         self.conn.clear_poison();
     }
 
+    fn has_key_with_len(&self, prefix: &[u8], len: usize) -> Result<bool> {
+        use crate::error::Error;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| Error::runtime("storage lock poisoned"))?;
+        // Keys under `prefix` are those >= prefix and < the prefix with its
+        // last non-0xff byte incremented (no upper bound if all are 0xff).
+        let mut upper = prefix.to_vec();
+        while upper.last() == Some(&255) {
+            upper.pop();
+        }
+        let found = match upper.last_mut() {
+            Some(last) => {
+                *last += 1;
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM kv WHERE key >= ?1 AND key < ?2 AND length(key) = ?3)",
+                    rusqlite::params![prefix, upper, len as i64],
+                    |row| row.get::<_, bool>(0),
+                )
+            }
+            None => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE key >= ?1 AND length(key) = ?2)",
+                rusqlite::params![prefix, len as i64],
+                |row| row.get::<_, bool>(0),
+            ),
+        };
+        found.map_err(|e| Error::runtime(format!("Failed to check for a key: {}", e)))
+    }
+
     fn try_collect_iterator(
         &self,
         start: IteratorStart,

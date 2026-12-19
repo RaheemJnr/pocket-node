@@ -8336,10 +8336,10 @@ index 0000000000000000000000000000000000000000..02fbd4011c922bbdfd7fbc8888949ab3
 +}
 diff --git a/light-client-lib/src/bridge_core/history.rs b/light-client-lib/src/bridge_core/history.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64c81a9638
+index 0000000000000000000000000000000000000000..ef2d50d43472c93d4fa919ac089b2ab995f8a637
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history.rs
-@@ -0,0 +1,1370 @@
+@@ -0,0 +1,1412 @@
 +//! Bounded authoritative history from a consistent SQLite read under the chain guard.
 +use super::{types::*, BridgeError};
 +use crate::{
@@ -8363,16 +8363,26 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +fn unavailable() -> BridgeError {
 +    BridgeError::Storage("authoritative history unavailable".into())
 +}
++const READ_FAILED: &str = "storage read failed";
++/// A failed store read or write, as opposed to data that is not ready.
++/// Callers that only ask "ready or not" still see an error either way.
++fn read_failed(error: rusqlite::Error) -> BridgeError {
++    BridgeError::Storage(format!("{READ_FAILED}: {error}"))
++}
++/// Whether `error` is a failed store read rather than a not-ready answer.
++pub(crate) fn is_read_failure(error: &BridgeError) -> bool {
++    matches!(error, BridgeError::Storage(message) if message.starts_with(READ_FAILED))
++}
 +fn read(conn: &Connection, key: Vec<u8>) -> Result<Vec<u8>, BridgeError> {
 +    conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
 +        .optional()
-+        .map_err(|_| unavailable())?
++        .map_err(read_failed)?
 +        .ok_or_else(unavailable)
 +}
 +fn optional_read(conn: &Connection, key: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
 +    conn.query_row("SELECT value FROM kv WHERE key=?1", [key], |row| row.get(0))
 +        .optional()
-+        .map_err(|_| unavailable())
++        .map_err(read_failed)
 +}
 +fn scoped_state(
 +    conn: &Connection,
@@ -8406,6 +8416,28 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +    tip: u64,
 +    markers: &[(Vec<u8>, Vec<u8>)],
 +) -> Result<u64, BridgeError> {
++    scoped_cells_ready_with(conn, prefix, tip, markers, None)
++}
++/// Every registered script (the FILTER_SCRIPTS rows) for readiness checks, so
++/// a caller checking many prefixes under one hold loads it once.
++pub(crate) fn registered_scripts(
++    conn: &Connection,
++) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BridgeError> {
++    prefixed(
++        conn,
++        &Key::Meta("FILTER_SCRIPTS").into_vec(),
++        MAX_INTERACTIONS,
++    )
++}
++/// [`scoped_cells_ready`] with the registered scripts already loaded under
++/// the same hold (`None`: load them here).
++fn scoped_cells_ready_with(
++    conn: &Connection,
++    prefix: &[u8],
++    tip: u64,
++    markers: &[(Vec<u8>, Vec<u8>)],
++    scripts: Option<&[(Vec<u8>, Vec<u8>)]>,
++) -> Result<u64, BridgeError> {
 +    let kind = match prefix.first() {
 +        Some(p) if *p == KeyPrefix::CellLockScript as u8 => 0,
 +        Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
@@ -8413,7 +8445,15 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +    };
 +    let scripts_prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
 +    let mut covered = BTreeMap::new();
-+    for (key, _) in prefixed(conn, &scripts_prefix, MAX_INTERACTIONS)? {
++    let loaded;
++    let scripts = match scripts {
++        Some(scripts) => scripts,
++        None => {
++            loaded = registered_scripts(conn)?;
++            &loaded
++        }
++    };
++    for (key, _) in scripts {
 +        let suffix = key.get(scripts_prefix.len()..).ok_or_else(unavailable)?;
 +        if suffix.last() != Some(&kind) {
 +            continue;
@@ -8455,15 +8495,15 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +        } else {
 +            "SELECT key FROM kv WHERE key>=?1 AND key<?2 ORDER BY key LIMIT ?3"
 +        };
-+        let mut stmt = conn.prepare(sql).map_err(|_| unavailable())?;
++        let mut stmt = conn.prepare(sql).map_err(read_failed)?;
 +        let keys = stmt
 +            .query_map(
 +                rusqlite::params![lower, upper, HISTORY_SCAN_CHUNK as i64],
 +                |row| row.get::<_, Vec<u8>>(0),
 +            )
-+            .map_err(|_| unavailable())?
++            .map_err(read_failed)?
 +            .collect::<Result<Vec<_>, _>>()
-+            .map_err(|_| unavailable())?;
++            .map_err(read_failed)?;
 +        let count = keys.len();
 +        for key in keys {
 +            let exact = key
@@ -8530,15 +8570,13 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +    *upper.last_mut().ok_or_else(unavailable)? += 1;
 +    let mut stmt = conn
 +        .prepare("SELECT key,value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT ?3")
-+        .map_err(|_| unavailable())?;
++        .map_err(read_failed)?;
 +    let rows = stmt
 +        .query_map(rusqlite::params![prefix, upper, (cap + 1) as i64], |r| {
 +            Ok((r.get(0)?, r.get(1)?))
 +        })
-+        .map_err(|_| unavailable())?;
-+    let result = rows
-+        .collect::<Result<Vec<_>, _>>()
-+        .map_err(|_| unavailable())?;
++        .map_err(read_failed)?;
++    let result = rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)?;
 +    if result.len() > cap {
 +        return Err(unavailable());
 +    }
@@ -8617,15 +8655,19 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +    chain: &ChainSnapshot,
 +) -> Result<u64, BridgeError> {
 +    let conn = storage.conn.lock().map_err(|_| unavailable())?;
-+    cells_ready_in(&conn, cell_prefix, chain)
++    cells_ready_in(&conn, cell_prefix, chain, None)
 +}
 +
 +/// [`cells_ready`] on a connection the caller already holds locked, so it can
 +/// share one observation with other reads. Never locks the connection itself.
++/// `scripts`: [`registered_scripts`] loaded once under the same hold, or
++/// `None` to load them here. A failed store read is an error for which
++/// [`is_read_failure`] holds; any other error means not ready.
 +pub(crate) fn cells_ready_in(
 +    conn: &Connection,
 +    cell_prefix: &[u8],
 +    chain: &ChainSnapshot,
++    scripts: Option<&[(Vec<u8>, Vec<u8>)]>,
 +) -> Result<u64, BridgeError> {
 +    let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
 +    let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
@@ -8648,7 +8690,7 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +    )?
 +    .is_some()
 +    {
-+        return scoped_cells_ready(&conn, cell_prefix, tip, &markers);
++        return scoped_cells_ready_with(conn, cell_prefix, tip, &markers, scripts);
 +    }
 +    // Fresh/reset stores have no rewind markers, but genesis is not a verified empty wallet.
 +    if markers.is_empty() {
@@ -8707,7 +8749,7 @@ index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64
 +        // Completion is durable: later reorgs again have a coherent undo index.
 +        // Clear here to avoid forcing another rewind after normal wallet switching.
 +        conn.execute("DELETE FROM kv WHERE key = ?1", [key])
-+            .map_err(|_| unavailable())?;
++            .map_err(read_failed)?;
 +    }
 +    Ok(tip)
 +}
@@ -16323,10 +16365,10 @@ index 0000000000000000000000000000000000000000..7482bbca4a0a7cd35fad7b57091c6171
 +}
 diff --git a/light-client-lib/src/bridge_core/sync_state.rs b/light-client-lib/src/bridge_core/sync_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e075fc4e5d
+index 0000000000000000000000000000000000000000..b2931bd5f064596c503938f8c26ee78d4c6cc5c8
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/sync_state.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,541 @@
 +//! `get_sync_state`: the per-script sync record (`SYNC_V1`) next to what the
 +//! older keys say, through the existing `call_rpc` passthrough.
 +//!
@@ -16358,7 +16400,7 @@ index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e0
 +//! node is running, that hold is also taken under the matched-work read guard
 +//! and the chain snapshot (see `cell_read::acquire`).
 +use super::error::BridgeError;
-+use crate::protocols::Peers;
++use crate::protocols::{light_client::recovery::ChainSnapshot, Peers};
 +use crate::service::ScriptType;
 +use crate::storage::{
 +    self,
@@ -16417,7 +16459,7 @@ index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e0
 +fn observe(
 +    storage: &Storage,
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
-+    ready: impl Fn(&Connection, &Observed) -> Option<bool>,
++    ready: impl FnOnce(&Connection, &[Observed]) -> Result<Vec<Option<bool>>, String>,
 +) -> Result<Observation, String> {
 +    let conn = storage
 +        .conn
@@ -16480,7 +16522,7 @@ index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e0
 +            })
 +        })
 +        .collect::<Result<Vec<_>, String>>()?;
-+    let ready = observed.iter().map(|o| ready(&conn, o)).collect();
++    let ready = ready(&conn, &observed)?;
 +    Ok((tip, observed, ready))
 +}
 +
@@ -16539,22 +16581,55 @@ index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e0
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
 +) -> Result<Observation, String> {
 +    let Some(peers) = peers else {
-+        return observe(storage, query, |_, _| Some(false));
++        return observe(storage, query, |_, observed| {
++            Ok(vec![Some(false); observed.len()])
++        });
 +    };
 +    let mut seen = None;
 +    let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-+        seen = Some(observe(storage, query, |conn, o| {
-+            Some(
-+                super::history::cells_ready_in(conn, &cell_prefix(&o.script, o.kind), chain)
-+                    .is_ok(),
-+            )
++        seen = Some(observe(storage, query, |conn, observed| {
++            readiness(conn, chain, observed)
 +        }));
 +        Ok(())
 +    });
 +    match (acquired, seen) {
 +        (Ok(_guard), Some(seen)) => seen,
-+        _ => observe(storage, query, |_, _| None),
++        _ => observe(storage, query, |_, observed| Ok(vec![None; observed.len()])),
 +    }
++}
++
++/// `ready_for_send` for each script on the held connection: the registered
++/// scripts are listed once for all of them. Not ready is `Some(false)`; a
++/// failed store read is an error.
++fn readiness(
++    conn: &Connection,
++    chain: &ChainSnapshot,
++    observed: &[Observed],
++) -> Result<Vec<Option<bool>>, String> {
++    use super::history::{cells_ready_in, is_read_failure, registered_scripts};
++    let failed = |error: BridgeError| error.to_string();
++    // A listing that is merely not usable (over its cap) is left to each
++    // check, which then reports not ready as before.
++    let scripts = match registered_scripts(conn) {
++        Ok(scripts) => Some(scripts),
++        Err(error) if is_read_failure(&error) => return Err(failed(error)),
++        Err(_) => None,
++    };
++    observed
++        .iter()
++        .map(|o| {
++            match cells_ready_in(
++                conn,
++                &cell_prefix(&o.script, o.kind),
++                chain,
++                scripts.as_deref(),
++            ) {
++                Ok(_) => Ok(Some(true)),
++                Err(error) if is_read_failure(&error) => Err(failed(error)),
++                Err(_) => Ok(Some(false)),
++            }
++        })
++        .collect()
 +}
 +
 +fn entry(observed: Observed, tip: u64, ready: Option<bool>) -> Value {
@@ -16799,6 +16874,40 @@ index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e0
 +        assert_eq!(gone["scripts"][0]["legacy_cursor"], Value::Null);
 +        assert_eq!(gone["scripts"][0]["floor"], json!("0x1e"));
 +        assert_eq!(gone["scripts"][0]["synced_to"], json!("0x1e"));
++    }
++
++    /// A failed store read during the readiness check is an error, not
++    /// `ready_for_send: false`; a script that is merely not ready stays false.
++    #[test]
++    fn a_readiness_read_failure_is_an_error() {
++        let (store, _dir) = crate::tests::utils::new_storage("sync-state-ready-error");
++        let genesis = ckb_types::core::BlockBuilder::default().build().data();
++        store.init_genesis_block(genesis.clone());
++        store.update_filter_scripts(
++            vec![ScriptStatus {
++                script: script(1),
++                script_type: storage::ScriptType::Lock,
++                block_number: 0,
++            }],
++            SetScriptsCommand::All,
++        );
++        let chain = ChainSnapshot {
++            anchor: genesis.header(),
++        };
++        let (_, _, ready) = observe(&store, None, |conn, observed| {
++            readiness(conn, &chain, observed)
++        })
++        .unwrap();
++        assert_eq!(ready, vec![Some(false)], "genesis is not ready for send");
++        let failed = observe(&store, None, |conn, observed| {
++            conn.execute_batch("ALTER TABLE kv RENAME TO kv_hidden")
++                .unwrap();
++            let ready = readiness(conn, &chain, observed);
++            conn.execute_batch("ALTER TABLE kv_hidden RENAME TO kv")
++                .unwrap();
++            ready
++        });
++        assert!(failed.is_err());
 +    }
 +}
 diff --git a/light-client-lib/src/bridge_core/types.rs b/light-client-lib/src/bridge_core/types.rs
@@ -22725,7 +22834,7 @@ index 4f9fbd4e8af82bd00b76a38413f0aaecfa72d0ff..4695df0ea70c71d8a79c8e42b909e998
  pub enum CellType {
      Input,
 diff --git a/light-client-lib/src/storage/backend.rs b/light-client-lib/src/storage/backend.rs
-index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c88d63f34d 100644
+index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..c8e74a02d5f0ebdb99168b7e535a7cdb251fcab8 100644
 --- a/light-client-lib/src/storage/backend.rs
 +++ b/light-client-lib/src/storage/backend.rs
 @@ -22,6 +22,13 @@ pub trait BatchWriter {
@@ -22742,7 +22851,7 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c8
      /// Add a delete operation to the batch
      fn delete(&mut self, key: &[u8]);
  
-@@ -80,4 +87,24 @@ pub trait StorageBackend: Send + Sync {
+@@ -80,4 +87,40 @@ pub trait StorageBackend: Send + Sync {
          filter_map_fn: FilterMapFn,
          limit: usize,
      ) -> Vec<KVPair>;
@@ -22750,6 +22859,22 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c8
 +    /// Clears a poisoned connection lock after a caught panic, so storage stays
 +    /// usable. No-op for backends without a lock that can poison.
 +    fn clear_lock_poison(&self) {}
++
++    /// Whether any key starting with `prefix` is exactly `len` bytes long.
++    /// Backends that can stop at the first such key do (SQLite); the default
++    /// walks the prefix with the fallible iterator.
++    fn has_key_with_len(&self, prefix: &[u8], len: usize) -> Result<bool> {
++        let starts = prefix.to_vec();
++        Ok(!self
++            .try_collect_iterator(
++                IteratorStart::From(prefix.to_vec()),
++                IteratorDirection::Forward,
++                Box::new(move |key| key.starts_with(&starts)),
++                Box::new(move |key, _| (key.len() == len).then(Vec::new)),
++                1,
++            )?
++            .is_empty())
++    }
 +
 +    /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
 +    /// failure instead of panicking or returning a short result, and never
@@ -23173,7 +23298,7 @@ index 38c18a5dd9258f9140dd9018db640dc2d4b88a56..8b477fffae8c905a0db8f10005e542af
  mod browser;
  #[cfg(target_arch = "wasm32")]
 diff --git a/light-client-lib/src/storage/db/sqlite.rs b/light-client-lib/src/storage/db/sqlite.rs
-index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a0c48e3cd 100644
+index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..52f08b534888e639215b6ec7e72aa4ec02cb4385 100644
 --- a/light-client-lib/src/storage/db/sqlite.rs
 +++ b/light-client-lib/src/storage/db/sqlite.rs
 @@ -16,7 +16,7 @@ use ckb_types::{
@@ -23437,12 +23562,42 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a
              .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
          Ok(())
      }
-@@ -186,6 +317,67 @@ impl StorageBackend for Storage {
+@@ -186,6 +317,97 @@ impl StorageBackend for Storage {
          Storage::batch(self)
      }
  
 +    fn clear_lock_poison(&self) {
 +        self.conn.clear_poison();
++    }
++
++    fn has_key_with_len(&self, prefix: &[u8], len: usize) -> Result<bool> {
++        use crate::error::Error;
++        let conn = self
++            .conn
++            .lock()
++            .map_err(|_| Error::runtime("storage lock poisoned"))?;
++        // Keys under `prefix` are those >= prefix and < the prefix with its
++        // last non-0xff byte incremented (no upper bound if all are 0xff).
++        let mut upper = prefix.to_vec();
++        while upper.last() == Some(&255) {
++            upper.pop();
++        }
++        let found = match upper.last_mut() {
++            Some(last) => {
++                *last += 1;
++                conn.query_row(
++                    "SELECT EXISTS(SELECT 1 FROM kv WHERE key >= ?1 AND key < ?2 AND length(key) = ?3)",
++                    rusqlite::params![prefix, upper, len as i64],
++                    |row| row.get::<_, bool>(0),
++                )
++            }
++            None => conn.query_row(
++                "SELECT EXISTS(SELECT 1 FROM kv WHERE key >= ?1 AND length(key) = ?2)",
++                rusqlite::params![prefix, len as i64],
++                |row| row.get::<_, bool>(0),
++            ),
++        };
++        found.map_err(|e| Error::runtime(format!("Failed to check for a key: {}", e)))
 +    }
 +
 +    fn try_collect_iterator(
@@ -23505,7 +23660,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a
      fn collect_iterator(
          &self,
          start: IteratorStart,
-@@ -201,13 +393,15 @@ impl StorageBackend for Storage {
+@@ -201,13 +423,15 @@ impl StorageBackend for Storage {
          let rows: Vec<(Vec<u8>, Vec<u8>)> = {
              let conn = self.conn.lock().unwrap();
  
@@ -23525,7 +23680,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a
                  comparison, order_clause
              );
  
-@@ -222,10 +416,8 @@ impl StorageBackend for Storage {
+@@ -222,10 +446,8 @@ impl StorageBackend for Storage {
  
              // Collect rows that pass the take_while condition.
              // We need to eagerly collect because the lock must be released before filter_map_fn runs.
@@ -23536,7 +23691,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a
                  .take_while(|(key, _)| take_while_fn(key))
                  .collect()
          };
-@@ -295,3 +487,107 @@ impl CellProvider for Storage {
+@@ -295,3 +517,107 @@ impl CellProvider for Storage {
          CellStatus::Unknown
      }
  }
@@ -24534,7 +24689,7 @@ index 0000000000000000000000000000000000000000..8b8e0f34f4acfc62199c1ea391a6b223
 +
 +impl<S: LightClientStorage + ?Sized> ScanStorage for S {}
 diff --git a/light-client-lib/src/storage/storage_trait.rs b/light-client-lib/src/storage/storage_trait.rs
-index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e2e04f08d 100644
+index d562a63d40b31644b084e68d46e71213f5be5625..c0c9ff03ddbe526fb48fd03ae6113a70d8b3de22 100644
 --- a/light-client-lib/src/storage/storage_trait.rs
 +++ b/light-client-lib/src/storage/storage_trait.rs
 @@ -3,6 +3,8 @@
@@ -24648,9 +24803,11 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                  should_filter_genesis_block = scripts.iter().any(|ss| ss.block_number == 0);
  
                  // Delete all existing filter scripts
-@@ -101,10 +185,36 @@ pub trait LightClientStorage: StorageBackend {
+@@ -100,11 +184,38 @@ pub trait LightClientStorage: StorageBackend {
+                 );
  
                  for kv in existing_keys {
++                    self.stage_sync_unregister(&mut stage, &kv.key[key_prefix.len()..]);
                      batch.delete(&kv.key);
 +                    self.stage_dormant_coverage(&mut batch, &kv.key[key_prefix.len()..]);
 +                    let mut registration_key = registration_prefix.clone();
@@ -24686,7 +24843,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -114,7 +224,68 @@ pub trait LightClientStorage: StorageBackend {
+@@ -114,7 +225,68 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -24755,7 +24912,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                  }
              }
              SetScriptsCommand::Partial => {
-@@ -124,7 +295,9 @@ pub trait LightClientStorage: StorageBackend {
+@@ -124,7 +296,9 @@ pub trait LightClientStorage: StorageBackend {
                  let min_script_block_number = scripts.iter().map(|ss| ss.block_number).min();
                  should_filter_genesis_block = min_script_block_number == Some(0);
  
@@ -24766,7 +24923,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -134,7 +307,68 @@ pub trait LightClientStorage: StorageBackend {
+@@ -134,7 +308,68 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -24835,11 +24992,12 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                  }
              }
              SetScriptsCommand::Delete => {
-@@ -152,22 +386,377 @@ pub trait LightClientStorage: StorageBackend {
+@@ -152,22 +387,378 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
 +                    resulting.remove(&key);
++                    self.stage_sync_unregister(&mut stage, &key[key_prefix.len()..]);
 +                    self.stage_dormant_coverage(&mut batch, &key[key_prefix.len()..]);
                      batch.delete(&key);
 +                    let mut registration_key = registration_prefix.clone();
@@ -25218,7 +25376,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      /// Get scripts hash by block number
      fn get_scripts_hash(&self, block_number: BlockNumber) -> Vec<Byte32> {
          let key_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
-@@ -200,6 +789,7 @@ pub trait LightClientStorage: StorageBackend {
+@@ -200,6 +791,7 @@ pub trait LightClientStorage: StorageBackend {
      /// Update block number for filter scripts
      fn update_block_number(&self, block_number: BlockNumber) {
          let key_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
@@ -25226,7 +25384,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
          let key_prefix_clone = key_prefix.clone();
          let results = self.collect_iterator(
              IteratorStart::From(key_prefix),
-@@ -210,15 +800,23 @@ pub trait LightClientStorage: StorageBackend {
+@@ -210,15 +802,23 @@ pub trait LightClientStorage: StorageBackend {
          );
  
          let mut batch = self.batch();
@@ -25251,7 +25409,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      }
  
      // ========== Matched blocks management ==========
-@@ -252,11 +850,176 @@ pub trait LightClientStorage: StorageBackend {
+@@ -252,11 +852,176 @@ pub trait LightClientStorage: StorageBackend {
          StorageBackend::put(self, key, value).expect("db put matched blocks should be ok");
      }
  
@@ -25430,7 +25588,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      }
  
      /// Cleanup invalid matched blocks
-@@ -477,22 +1240,53 @@ pub trait LightClientStorage: StorageBackend {
+@@ -477,22 +1242,53 @@ pub trait LightClientStorage: StorageBackend {
          batch.commit().expect("batch commit should be ok");
      }
  
@@ -25498,7 +25656,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      }
  
      /// Filter and store block data
-@@ -503,12 +1297,48 @@ pub trait LightClientStorage: StorageBackend {
+@@ -503,12 +1299,48 @@ pub trait LightClientStorage: StorageBackend {
      /// - Creates new UTXO entries (cells created as outputs)
      /// - Records transaction history for matched scripts
      /// - Stores the matched transactions
@@ -25548,7 +25706,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
          let block_number: BlockNumber = block.header().raw().number().unpack();
          let mut filter_matched = false;
          let mut batch = self.batch();
-@@ -674,152 +1504,211 @@ pub trait LightClientStorage: StorageBackend {
+@@ -674,152 +1506,211 @@ pub trait LightClientStorage: StorageBackend {
                  block_hash.as_slice(),
              );
          }
@@ -25892,7 +26050,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
                      let mut key = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
                      key.extend_from_slice(script.as_slice());
                      key.extend_from_slice(match ss.script_type {
-@@ -832,6 +1721,56 @@ pub trait LightClientStorage: StorageBackend {
+@@ -832,6 +1723,56 @@ pub trait LightClientStorage: StorageBackend {
              }
          }
  
@@ -25949,7 +26107,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
          // we should also sync block filters again
          if self.get_min_filtered_block_number() >= to_number {
              batch.put(
-@@ -840,7 +1779,11 @@ pub trait LightClientStorage: StorageBackend {
+@@ -840,7 +1781,11 @@ pub trait LightClientStorage: StorageBackend {
              );
          }
  
@@ -25964,10 +26122,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf3833355efd
+index 0000000000000000000000000000000000000000..e9ff6674dad3982652063f2fc3ad6bef5758403e
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,996 @@
+@@ -0,0 +1,1029 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -26407,8 +26565,45 @@ index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf38
 +    /// of a script without such a record withholds the record until genesis
 +    /// is indexed.
 +    fn sync_covers_genesis(&self, stage: &SyncStage, suffix: &[u8]) -> bool {
-+        self.staged_sync_record(stage, suffix)
++        self.proven_sync_record(stage, suffix)
 +            .is_some_and(|record| record.floor == 0)
++    }
++
++    /// The record as `stage` leaves it (staged in this batch: trusted), else
++    /// the committed one only while the committed old keys prove it
++    /// ([`SyncRecord::proven_by`]). An unproven or unreadable record reads
++    /// as `None`, so nothing carries its coverage forward.
++    fn proven_sync_record(&self, stage: &SyncStage, suffix: &[u8]) -> Option<SyncRecord> {
++        if let Some(staged) = stage.records.get(suffix) {
++            return staged.clone();
++        }
++        let record =
++            SyncRecord::decode(&super::StorageBackend::get(self, sync_record_key(suffix)).ok()??)?;
++        let committed = self.sync_anchor(suffix).ok()?;
++        let registered = committed.cursor.is_some();
++        record.proven_by(&committed, registered).then_some(record)
++    }
++
++    /// A script about to lose its old keys (unregistered by `Delete`, or left
++    /// out of an `All` registration): its record is checked against the full
++    /// anchor while those keys still exist, in the same batch. A proven
++    /// record is kept across an ordinary unregister; an unproven one is
++    /// withheld, since afterwards only its epoch could be checked.
++    fn stage_sync_unregister(&self, stage: &mut SyncStage, suffix: &[u8]) {
++        if stage.records.contains_key(suffix) {
++            return;
++        }
++        let stored = super::StorageBackend::get(self, sync_record_key(suffix));
++        if matches!(stored, Ok(None)) {
++            return;
++        }
++        if self.proven_sync_record(stage, suffix).is_none() {
++            log::warn!(
++                "sync record for script {} not proven by its old keys at unregister; withheld",
++                hash_prefix(suffix)
++            );
++            stage.withhold(suffix);
++        }
 +    }
 +
 +    #[allow(dead_code)] // read by the shared core in sync diet step 2
@@ -26446,18 +26641,11 @@ index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf38
 +            super::extract_raw_data(script),
 +        ]
 +        .concat();
-+        // height(8) + tx index(4) + io index(4) + io type(1)
++        // height(8) + tx index(4) + io index(4) + io type(1); a longer key is
++        // a row of a script whose args extend these. Stops at the first
++        // exact row. A read error counts as rows (keeps the record behind).
 +        let row_len = prefix.len() + 17;
-+        let starts = prefix.clone();
-+        !self
-+            .collect_iterator(
-+                IteratorStart::From(prefix),
-+                IteratorDirection::Forward,
-+                Box::new(move |key| key.starts_with(&starts)),
-+                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
-+                1,
-+            )
-+            .is_empty()
++        self.has_key_with_len(&prefix, row_len).unwrap_or(true)
 +    }
 +
 +    /// Every key under the meta `name` prefix, as (suffix, value), or the read
@@ -26538,7 +26726,10 @@ index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf38
 +            epoch: self.sync_epoch().ok().flatten(),
 +        };
 +        let seeded = (floor.min(cursor), cursor);
-+        let Some(record) = self.staged_sync_record(stage, suffix) else {
++        // Only a record the committed old keys prove (or one staged in this
++        // batch) is carried forward; an unproven one is replaced by what this
++        // registration writes, as if there were none.
++        let Some(record) = self.proven_sync_record(stage, suffix) else {
 +            self.put_sync_record(stage, suffix, seeded, anchor);
 +            return;
 +        };
@@ -26759,7 +26950,7 @@ index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf38
 +    /// else, or a read error, leaves no record (claims nothing). A record
 +    /// that already covered genesis is kept.
 +    fn stage_sync_genesis_indexed(&self, stage: &mut SyncStage, suffix: &[u8]) {
-+        if self.staged_sync_record(stage, suffix).is_some() {
++        if self.proven_sync_record(stage, suffix).is_some() {
 +            return;
 +        }
 +        let unseeded =
@@ -29305,10 +29496,10 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +}
 diff --git a/light-client-lib/src/tests/storage/sync_record.rs b/light-client-lib/src/tests/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..83055db012b65d95cddbc175ce2f45144354f9b1
+index 0000000000000000000000000000000000000000..58dc08f5e0e144f5802e18d3b14bb1d052b5e403
 --- /dev/null
 +++ b/light-client-lib/src/tests/storage/sync_record.rs
-@@ -0,0 +1,1054 @@
+@@ -0,0 +1,1170 @@
 +//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
 +use super::{format_2_store, has_cell};
 +use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
@@ -30362,6 +30553,122 @@ index 0000000000000000000000000000000000000000..83055db012b65d95cddbc175ce2f4514
 +    store.prepare_scoped_scans().unwrap();
 +    assert_eq!(record(&store, &lock), Some((100, 249)));
 +    assert_eq!(record(&store, &gone), None);
++}
++
++/// Move `lock`'s old cursor to 120 the way a build without the record does,
++/// leaving the stored record (100, 200) unproven, with no open to repair it.
++fn downgrade_cursor_to_120(store: &Storage, lock: &Script) {
++    use crate::storage::scan::{ScanState, SCAN_STATE};
++    let suffix = script_suffix(lock, &ScriptType::Lock);
++    let id = ScanIdentity::registered(store, lock, ScriptType::Lock).unwrap();
++    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
++    state.settled = 120;
++    let mut batch = StorageBackend::batch(store);
++    batch.put(
++        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
++        &serde_json::to_vec(&state).unwrap(),
++    );
++    batch.put(
++        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix].concat(),
++        &120u64.to_be_bytes(),
++    );
++    batch.commit().unwrap();
++    assert_eq!(record(store, lock), Some((100, 200)), "stored, unproven");
++}
++
++/// 1: a registration never carries an unproven record forward. Re-registering
++/// at the old cursor deletes nothing, but the stale (100, 200) is replaced by
++/// what the registration writes; a proven record is still kept.
++#[test]
++fn registration_does_not_carry_an_unproven_record_forward() {
++    let lock = script(34);
++    let (store, _dir) = scoped_store("sync-register-unproven", &lock, 100);
++    advance(&store, &lock, 200);
++    downgrade_cursor_to_120(&store, &lock);
++    store.update_filter_scripts(vec![status(&lock, 120)], SetScriptsCommand::Partial);
++    let (_, synced_to) = record(&store, &lock).unwrap();
++    assert_eq!(synced_to, 120, "never the stale 200");
++    // Proven now: a rewind that deletes nothing keeps it as before.
++    advance(&store, &lock, 300);
++    let (floor, _) = record(&store, &lock).unwrap();
++    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
++    assert_eq!(record(&store, &lock), Some((floor, 300)));
++}
++
++/// 2: unregistering (Delete, or an All registration that leaves the script
++/// out) checks the full anchor while the old keys still exist: an unproven
++/// record is withheld, a proven one is kept.
++#[test]
++fn unregister_withholds_an_unproven_record_and_keeps_a_proven_one() {
++    for all in [false, true] {
++        let lock = script(35);
++        let kept = script(36);
++        let (store, _dir) = scoped_store("sync-unregister-unproven", &lock, 100);
++        store.update_filter_scripts(vec![status(&kept, 100)], SetScriptsCommand::Partial);
++        advance(&store, &lock, 200);
++        advance(&store, &kept, 200);
++        downgrade_cursor_to_120(&store, &lock);
++        if all {
++            let other = script(37);
++            store.update_filter_scripts(vec![status(&other, 10)], SetScriptsCommand::All);
++        } else {
++            store.update_filter_scripts(
++                vec![status(&lock, 120), status(&kept, 200)],
++                SetScriptsCommand::Delete,
++            );
++        }
++        assert_eq!(cursor(&store, &lock), None);
++        assert_eq!(record(&store, &lock), None, "all {all}");
++        assert_eq!(record(&store, &kept), Some((100, 200)), "all {all}");
++        store.prepare_scoped_scans().unwrap();
++        assert_eq!(record(&store, &lock), None);
++        assert_eq!(record(&store, &kept), Some((100, 200)));
++    }
++}
++
++/// 5: the history existence check matches exact rows only, and stops at the
++/// first one: a row of a script whose args extend this one's (same prefix,
++/// longer key) does not count.
++#[test]
++fn history_existence_check_counts_only_exact_rows() {
++    use crate::storage::KeyPrefix;
++    let (store, _dir) = new_storage("sync-history-exists");
++    let prefix = [vec![KeyPrefix::TxLockScript as u8], vec![1, 2, 3]].concat();
++    let exact_len = prefix.len() + 17;
++    assert!(!store.has_key_with_len(&prefix, exact_len).unwrap());
++    let longer = [prefix.clone(), vec![9; 18]].concat();
++    let outside = [
++        vec![KeyPrefix::TxLockScript as u8],
++        vec![1, 2, 4],
++        vec![0; 17],
++    ]
++    .concat();
++    StorageBackend::put(&store, longer, vec![0]).unwrap();
++    StorageBackend::put(&store, outside, vec![0]).unwrap();
++    assert!(!store.has_key_with_len(&prefix, exact_len).unwrap());
++    for i in 0..3u8 {
++        StorageBackend::put(&store, [prefix.clone(), vec![i; 17]].concat(), vec![0]).unwrap();
++    }
++    assert!(store.has_key_with_len(&prefix, exact_len).unwrap());
++    // An all-0xff prefix has no upper bound and still works.
++    let top = vec![0xff, 0xff];
++    assert!(!store.has_key_with_len(&top, 4).unwrap());
++    StorageBackend::put(&store, vec![0xff, 0xff, 0, 0], vec![0]).unwrap();
++    assert!(store.has_key_with_len(&top, 4).unwrap());
++
++    // Through the record logic: a script with only a longer-args neighbor's
++    // history has no rows of its own.
++    let short = Script::new_builder().args(vec![5u8].pack()).build();
++    let long = Script::new_builder().args(vec![5u8, 6].pack()).build();
++    let neighbor = [
++        vec![KeyPrefix::TxLockScript as u8],
++        crate::storage::extract_raw_data(&long),
++        vec![0; 17],
++    ]
++    .concat();
++    StorageBackend::put(&store, neighbor, vec![0]).unwrap();
++    assert!(!store.script_has_any_rows(&short, &ScriptType::Lock));
++    assert!(store.script_has_any_rows(&long, &ScriptType::Lock));
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
 index db9e610e8efe9f2330c4ce4a475e002b24399f2d..210d8ebc5f4eaaeeb7e1744204bc56cad971d2b8 100644

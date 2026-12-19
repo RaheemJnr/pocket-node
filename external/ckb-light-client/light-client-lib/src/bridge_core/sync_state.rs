@@ -29,7 +29,7 @@
 //! node is running, that hold is also taken under the matched-work read guard
 //! and the chain snapshot (see `cell_read::acquire`).
 use super::error::BridgeError;
-use crate::protocols::Peers;
+use crate::protocols::{light_client::recovery::ChainSnapshot, Peers};
 use crate::service::ScriptType;
 use crate::storage::{
     self,
@@ -88,7 +88,7 @@ struct Observed {
 fn observe(
     storage: &Storage,
     query: Option<(&packed::Script, &storage::ScriptType)>,
-    ready: impl Fn(&Connection, &Observed) -> Option<bool>,
+    ready: impl FnOnce(&Connection, &[Observed]) -> Result<Vec<Option<bool>>, String>,
 ) -> Result<Observation, String> {
     let conn = storage
         .conn
@@ -151,7 +151,7 @@ fn observe(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let ready = observed.iter().map(|o| ready(&conn, o)).collect();
+    let ready = ready(&conn, &observed)?;
     Ok((tip, observed, ready))
 }
 
@@ -210,22 +210,55 @@ fn observe_with_readiness(
     query: Option<(&packed::Script, &storage::ScriptType)>,
 ) -> Result<Observation, String> {
     let Some(peers) = peers else {
-        return observe(storage, query, |_, _| Some(false));
+        return observe(storage, query, |_, observed| {
+            Ok(vec![Some(false); observed.len()])
+        });
     };
     let mut seen = None;
     let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-        seen = Some(observe(storage, query, |conn, o| {
-            Some(
-                super::history::cells_ready_in(conn, &cell_prefix(&o.script, o.kind), chain)
-                    .is_ok(),
-            )
+        seen = Some(observe(storage, query, |conn, observed| {
+            readiness(conn, chain, observed)
         }));
         Ok(())
     });
     match (acquired, seen) {
         (Ok(_guard), Some(seen)) => seen,
-        _ => observe(storage, query, |_, _| None),
+        _ => observe(storage, query, |_, observed| Ok(vec![None; observed.len()])),
     }
+}
+
+/// `ready_for_send` for each script on the held connection: the registered
+/// scripts are listed once for all of them. Not ready is `Some(false)`; a
+/// failed store read is an error.
+fn readiness(
+    conn: &Connection,
+    chain: &ChainSnapshot,
+    observed: &[Observed],
+) -> Result<Vec<Option<bool>>, String> {
+    use super::history::{cells_ready_in, is_read_failure, registered_scripts};
+    let failed = |error: BridgeError| error.to_string();
+    // A listing that is merely not usable (over its cap) is left to each
+    // check, which then reports not ready as before.
+    let scripts = match registered_scripts(conn) {
+        Ok(scripts) => Some(scripts),
+        Err(error) if is_read_failure(&error) => return Err(failed(error)),
+        Err(_) => None,
+    };
+    observed
+        .iter()
+        .map(|o| {
+            match cells_ready_in(
+                conn,
+                &cell_prefix(&o.script, o.kind),
+                chain,
+                scripts.as_deref(),
+            ) {
+                Ok(_) => Ok(Some(true)),
+                Err(error) if is_read_failure(&error) => Err(failed(error)),
+                Err(_) => Ok(Some(false)),
+            }
+        })
+        .collect()
 }
 
 fn entry(observed: Observed, tip: u64, ready: Option<bool>) -> Value {
@@ -470,5 +503,39 @@ mod tests {
         assert_eq!(gone["scripts"][0]["legacy_cursor"], Value::Null);
         assert_eq!(gone["scripts"][0]["floor"], json!("0x1e"));
         assert_eq!(gone["scripts"][0]["synced_to"], json!("0x1e"));
+    }
+
+    /// A failed store read during the readiness check is an error, not
+    /// `ready_for_send: false`; a script that is merely not ready stays false.
+    #[test]
+    fn a_readiness_read_failure_is_an_error() {
+        let (store, _dir) = crate::tests::utils::new_storage("sync-state-ready-error");
+        let genesis = ckb_types::core::BlockBuilder::default().build().data();
+        store.init_genesis_block(genesis.clone());
+        store.update_filter_scripts(
+            vec![ScriptStatus {
+                script: script(1),
+                script_type: storage::ScriptType::Lock,
+                block_number: 0,
+            }],
+            SetScriptsCommand::All,
+        );
+        let chain = ChainSnapshot {
+            anchor: genesis.header(),
+        };
+        let (_, _, ready) = observe(&store, None, |conn, observed| {
+            readiness(conn, &chain, observed)
+        })
+        .unwrap();
+        assert_eq!(ready, vec![Some(false)], "genesis is not ready for send");
+        let failed = observe(&store, None, |conn, observed| {
+            conn.execute_batch("ALTER TABLE kv RENAME TO kv_hidden")
+                .unwrap();
+            let ready = readiness(conn, &chain, observed);
+            conn.execute_batch("ALTER TABLE kv_hidden RENAME TO kv")
+                .unwrap();
+            ready
+        });
+        assert!(failed.is_err());
     }
 }
