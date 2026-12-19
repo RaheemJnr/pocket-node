@@ -63,6 +63,7 @@ internal fun WalletProtectionSettings(
                     ProtectionAction("Recovery & backup", "Backup and recovery options", enabled) { navigate(ProtectionSection.RECOVERY) }
                 }
                 ProtectionNotice("Keep a recovery backup", "Your wallet passphrase protects this installation. Keep your recovery phrase or private key safe.")
+                com.rjnr.pocketnode.ui.security.ScreenLockWarning(com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.SETTINGS)
                 TextButton(onClick = { sheet = ProtectionSheet.BACKUPS }, enabled = enabled) { Text("Review backups") }
                 TextButton(onClick = { navigate(ProtectionSection.GUIDE) }, enabled = enabled) { Text("How protection works") }
             }

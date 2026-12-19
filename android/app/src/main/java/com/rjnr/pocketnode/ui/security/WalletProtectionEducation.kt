@@ -5,6 +5,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.rjnr.pocketnode.R
 import androidx.compose.ui.unit.dp
 
 /** Guidance is not a migration flag or proof of a verified backup. */
@@ -41,4 +43,24 @@ internal fun ProtectionNotice(title: String, message: String, error: Boolean = f
             Text(message, style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** Which copy to show. Passphrase-protected wallets keep their key; only device unlock stops. */
+enum class ScreenLockWarningKind(@androidx.annotation.StringRes val res: Int) {
+    PHRASE(R.string.screen_lock_warning_phrase),
+    PRIVATE_KEY(R.string.screen_lock_warning_key),
+    EITHER(R.string.screen_lock_warning_either),
+    /** Security settings: covers passphrase wallets and older device-only wallets. */
+    SETTINGS(R.string.screen_lock_warning_settings),
+}
+
+/** Calm note: removing the screen lock turns off device unlock; only older device-only wallets lose their key. */
+@Composable
+fun ScreenLockWarning(kind: ScreenLockWarningKind, modifier: Modifier = Modifier) {
+    Text(
+        stringResource(kind.res),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
+    )
 }

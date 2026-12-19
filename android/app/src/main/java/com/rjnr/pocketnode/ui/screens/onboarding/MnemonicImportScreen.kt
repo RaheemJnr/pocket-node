@@ -397,6 +397,7 @@ fun MnemonicImportScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             )
+            com.rjnr.pocketnode.ui.security.ScreenLockWarning(com.rjnr.pocketnode.ui.security.ScreenLockWarningKind.EITHER, Modifier.align(Alignment.CenterHorizontally))
             Spacer(Modifier.height(4.dp))
 
             // Import button
