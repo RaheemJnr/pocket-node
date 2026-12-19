@@ -4,7 +4,7 @@
 // implementations. Storage backends only need to implement StorageBackend.
 
 use super::scan::{ScanIdentity, ScanStorage, SCAN_EPOCH, SCAN_STATE};
-use super::sync_record::{script_suffix, SyncRecordStorage};
+use super::sync_record::{script_suffix, SyncRecordStorage, SyncStage};
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -163,6 +163,7 @@ pub trait LightClientStorage: StorageBackend {
         let mut should_filter_genesis_block = false;
         let mut genesis_pending = Vec::new();
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         let key_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
 
         let registration_nonce: [u8; 16] = rand::random();
@@ -231,8 +232,10 @@ pub trait LightClientStorage: StorageBackend {
                     let mut registration = registration_floor.to_be_bytes().to_vec();
                     registration.extend_from_slice(&registration_nonce);
                     batch.put(&registration_key, &registration);
+                    let covered_genesis =
+                        self.sync_covers_genesis(&stage, &key[key_prefix.len()..]);
                     self.stage_sync_register(
-                        &mut batch,
+                        &mut stage,
                         &key[key_prefix.len()..],
                         previous_cursors.get(&key).copied(),
                         registration_floor,
@@ -269,6 +272,11 @@ pub trait LightClientStorage: StorageBackend {
                         &ss.script_type,
                         &dormant_coverage_key(&key[key_prefix.len()..]),
                     );
+                    if ss.block_number == 0 && !covered_genesis {
+                        // Genesis is not indexed for this script yet: no
+                        // record until the marker below is cleared.
+                        stage.withhold(&key[key_prefix.len()..]);
+                    }
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -307,8 +315,10 @@ pub trait LightClientStorage: StorageBackend {
                     let mut registration = registration_floor.to_be_bytes().to_vec();
                     registration.extend_from_slice(&registration_nonce);
                     batch.put(&registration_key, &registration);
+                    let covered_genesis =
+                        self.sync_covers_genesis(&stage, &key[key_prefix.len()..]);
                     self.stage_sync_register(
-                        &mut batch,
+                        &mut stage,
                         &key[key_prefix.len()..],
                         previous_cursors.get(&key).copied(),
                         registration_floor,
@@ -345,6 +355,11 @@ pub trait LightClientStorage: StorageBackend {
                         &ss.script_type,
                         &dormant_coverage_key(&key[key_prefix.len()..]),
                     );
+                    if ss.block_number == 0 && !covered_genesis {
+                        // Genesis is not indexed for this script yet: no
+                        // record until the marker below is cleared.
+                        stage.withhold(&key[key_prefix.len()..]);
+                    }
                     if ss.block_number == 0 {
                         let pending = [
                             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -420,7 +435,7 @@ pub trait LightClientStorage: StorageBackend {
         ) {
             batch.delete(&kv.key);
         }
-        batch.commit().expect("batch commit should be ok");
+        stage.commit(batch).expect("batch commit should be ok");
 
         if should_filter_genesis_block {
             if StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
@@ -435,11 +450,14 @@ pub trait LightClientStorage: StorageBackend {
             // Genesis filtering commits its own index batch. A crash before this
             // marker removal causes a safe repeat on the next recovery registration.
             let mut settled = self.batch();
+            let mut stage = SyncStage::default();
+            let pending_prefix = Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec();
             for key in genesis_pending {
+                self.stage_sync_genesis_indexed(&mut stage, &key[pending_prefix.len()..]);
                 settled.delete(&key);
             }
-            settled
-                .commit()
+            stage
+                .commit(settled)
                 .expect("genesis completion commit should be ok");
         }
     }
@@ -782,6 +800,7 @@ pub trait LightClientStorage: StorageBackend {
         );
 
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         for kv in results {
             let stored_block_number = BlockNumber::from_be_bytes(
                 kv.value.as_slice().try_into().expect("stored BlockNumber"),
@@ -789,7 +808,7 @@ pub trait LightClientStorage: StorageBackend {
             if stored_block_number < block_number {
                 batch.put(&kv.key, &block_number.to_be_bytes());
                 self.stage_sync_progress(
-                    &mut batch,
+                    &mut stage,
                     &kv.key[key_prefix_len..],
                     Some(stored_block_number),
                     block_number,
@@ -797,7 +816,7 @@ pub trait LightClientStorage: StorageBackend {
                 );
             }
         }
-        batch.commit().expect("batch commit should be ok");
+        stage.commit(batch).expect("batch commit should be ok");
     }
 
     // ========== Matched blocks management ==========
@@ -869,6 +888,7 @@ pub trait LightClientStorage: StorageBackend {
         );
         let rewind_to = start_number.saturating_sub(1);
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         let mut filtered = self.get_min_filtered_block_number().min(rewind_to);
         for mut status in self.get_filter_scripts() {
             let previous = status.block_number;
@@ -876,7 +896,7 @@ pub trait LightClientStorage: StorageBackend {
             let removed =
                 self.rewind_after_registration(&mut status, &mut batch, Some(indexing_frontier));
             self.stage_sync_cursor(
-                &mut batch,
+                &mut stage,
                 &script_suffix(&status.script, &status.script_type),
                 Some(previous),
                 status.block_number,
@@ -903,8 +923,8 @@ pub trait LightClientStorage: StorageBackend {
         for row in suffix {
             batch.delete(&row.key);
         }
-        batch
-            .commit()
+        stage
+            .commit(batch)
             .expect("discard matched suffix and rewind atomically");
     }
 
@@ -971,13 +991,14 @@ pub trait LightClientStorage: StorageBackend {
             self.filter_block_unscanned(block);
         }
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         for status in self
             .get_filter_scripts()
             .into_iter()
             .filter(|status| status.block_number < end)
         {
             self.stage_sync_progress(
-                &mut batch,
+                &mut stage,
                 &script_suffix(&status.script, &status.script_type),
                 Some(status.block_number),
                 end,
@@ -995,8 +1016,8 @@ pub trait LightClientStorage: StorageBackend {
             batch.put(&cursor_key, &end.to_be_bytes());
         }
         batch.delete(&debt_key);
-        batch
-            .commit()
+        stage
+            .commit(batch)
             .expect("index progress and range acknowledgement commit atomically");
         true
     }
@@ -1651,6 +1672,7 @@ pub trait LightClientStorage: StorageBackend {
             .map(|ss| script_suffix(&ss.script, &ss.script_type))
             .collect();
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         // Blocks from `to_number` up are no longer canonical: the sync record
         // drops to `to_number - 1`. A scoped store does it in
         // stage_scoped_rollback below (which also handles a genesis reset).
@@ -1674,7 +1696,7 @@ pub trait LightClientStorage: StorageBackend {
                         ss.block_number
                     };
                     self.stage_sync_cursor(
-                        &mut batch,
+                        &mut stage,
                         &script_suffix(&ss.script, &ss.script_type),
                         Some(ss.block_number),
                         cursor,
@@ -1737,7 +1759,7 @@ pub trait LightClientStorage: StorageBackend {
             let suffix = &kv.key[record_prefix.len()..];
             if !registered.contains(suffix) {
                 self.stage_sync_unregistered_removed(
-                    &mut batch,
+                    &mut stage,
                     suffix,
                     lowered_unregistered,
                     "reorg rollback (unregistered)",
@@ -1746,7 +1768,7 @@ pub trait LightClientStorage: StorageBackend {
         }
 
         let scoped = self
-            .stage_scoped_rollback(&mut batch, to_number)
+            .stage_scoped_rollback(&mut batch, &mut stage, to_number)
             .expect("stage scoped rollback");
 
         // we should also sync block filters again
@@ -1757,7 +1779,7 @@ pub trait LightClientStorage: StorageBackend {
             );
         }
 
-        batch.commit().expect("batch commit should be ok");
+        stage.commit(batch).expect("batch commit should be ok");
         if scoped {
             self.finish_scoped_genesis()
                 .expect("finish rollback genesis");

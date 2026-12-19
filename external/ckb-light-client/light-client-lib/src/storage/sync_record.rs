@@ -21,9 +21,10 @@
 //! - a write that deletes a script's rows above block X (rows found by
 //!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 //!   no longer canonical, whether or not rows were found): `synced_to` drops to
-//!   at most X in the same batch, and a drop below `floor` leaves (X, X), or
-//!   (0, 0) for a scoped rollback that restarts the script from genesis.
-//!   Counted as `data_removed`.
+//!   at most X in the same batch, and a drop below `floor` leaves (X, X). A
+//!   scoped rollback that restarts the script from genesis withholds the
+//!   record until genesis is indexed again, then (0, 0). Counted as
+//!   `data_removed`.
 //!
 //! A rewind of the old cursor that deletes nothing (no rows above the new
 //! start) leaves the record and is counted as `rewind_kept`. A registration
@@ -32,21 +33,46 @@
 //! rows at all, in which case it is reseeded from the registration.
 //!
 //! Every write also stores the anchor it was derived from: the FILTER_SCRIPTS
-//! cursor and the HISTORY_REGISTRATION_V1 value the same batch leaves behind.
-//! A build without this record (a downgrade) changes those keys without
-//! touching the record; at the next open the anchor no longer matches and the
-//! record is rebuilt from the old keys (`stale_rebuilt`).
+//! cursor and the HISTORY_REGISTRATION_V1 value the same batch leaves behind,
+//! and the scan epoch (`SCAN_EPOCH_V2`, absent on a store without scoped
+//! scans). Every scoped reorg rollback writes a new epoch, so the epoch
+//! changes even when a rollback leaves a script's cursor and registration
+//! alone. A write in this build that changes the epoch restamps every record,
+//! registered or not, in the same batch (`stage_sync_epoch`). A build without
+//! this record (a downgrade) changes those keys without touching the record;
+//! at the next open the anchor no longer matches and the record is rebuilt
+//! from the old keys (`stale_rebuilt`). A record of a script that is no
+//! longer registered has no old keys to rebuild from: it is kept only while
+//! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
+//! an older build made never leaves it claiming removed blocks.
 //!
-//! Value: byte 0 is the version (2), then `floor`, `synced_to`, a cursor flag
-//! byte and the anchor cursor (u64, big-endian), then the anchor registration
-//! length (one byte, 0 for none) and its bytes. Older builds never read the
-//! key, so a downgrade simply ignores it.
-use super::{BatchWriter, Key, KeyPrefix, LightClientStorage, ScriptType};
+//! A script waiting for genesis indexing (HISTORY_GENESIS_PENDING_V1) claims
+//! nothing it has not indexed: a registration at block 0 withholds the record
+//! unless it already covered genesis (floor 0), a reset to genesis withholds
+//! it, and the batch that clears the marker after genesis is indexed writes
+//! (0, 0) for a script left without one.
+//!
+//! Divergences are staged with the batch (`SyncStage`) and counted only after
+//! it commits; a failed commit counts nothing.
+//!
+//! Value: byte 0 is the version (3), then `floor`, `synced_to`, a flag byte
+//! (bit 0: anchor cursor present, bit 1: `resume_gap`, bit 2: anchor epoch
+//! present), the anchor cursor (u64, big-endian), the anchor epoch (16 bytes,
+//! zero when absent), then the anchor registration length (one byte, 0 for
+//! none) and its bytes. A value of another version reads as no record and is
+//! rebuilt at the next open. Older builds never read the key, so a downgrade
+//! simply ignores it.
+use super::{
+    BatchWriter, IteratorDirection, IteratorStart, Key, KeyPrefix, LightClientStorage, ScriptType,
+};
 use ckb_types::{packed::Script, prelude::*};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const SYNC_RECORD: &str = "SYNC_V1";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+/// Version, floor, synced_to, flags, cursor, epoch, registration length.
+const HEADER: usize = 1 + 8 + 8 + 1 + 8 + 16 + 1;
 
 /// Why the record and the old keys disagree after a write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +84,8 @@ pub enum Divergence {
     /// The old code registered above the record.
     RegistrationGap,
     /// At open, the old keys had moved without the record (a downgrade wrote
-    /// them): the record was rebuilt from the old keys.
+    /// them): the record was rebuilt from the old keys, or deleted when the
+    /// script is not registered.
     StaleRebuilt,
 }
 
@@ -105,6 +132,9 @@ pub fn divergence_counts() -> Vec<(Divergence, u64)> {
 pub struct Anchor {
     pub cursor: Option<u64>,
     pub registration: Option<Vec<u8>>,
+    /// The scan epoch when the record was written; `None` on a store without
+    /// scoped scans.
+    pub epoch: Option<[u8; 16]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,28 +152,32 @@ pub struct SyncRecord {
 impl SyncRecord {
     fn encode(&self) -> Vec<u8> {
         let registration = self.anchor.registration.as_deref().unwrap_or(&[]);
+        let flags = u8::from(self.anchor.cursor.is_some())
+            | (u8::from(self.resume_gap) << 1)
+            | (u8::from(self.anchor.epoch.is_some()) << 2);
         [
             vec![VERSION],
             self.floor.to_be_bytes().to_vec(),
             self.synced_to.to_be_bytes().to_vec(),
-            // Bit 0: anchor cursor present. Bit 1: `resume_gap`.
-            vec![u8::from(self.anchor.cursor.is_some()) | (u8::from(self.resume_gap) << 1)],
+            vec![flags],
             self.anchor.cursor.unwrap_or(0).to_be_bytes().to_vec(),
+            self.anchor.epoch.unwrap_or([0; 16]).to_vec(),
             vec![registration.len().min(255) as u8],
             registration[..registration.len().min(255)].to_vec(),
         ]
         .concat()
     }
 
-    fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < 27 || raw[0] != VERSION || raw[17] > 3 {
+    pub(crate) fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < HEADER || raw[0] != VERSION || raw[17] > 7 {
             return None;
         }
         let floor = u64::from_be_bytes(raw[1..9].try_into().ok()?);
         let synced_to = u64::from_be_bytes(raw[9..17].try_into().ok()?);
         let cursor = u64::from_be_bytes(raw[18..26].try_into().ok()?);
-        let length = raw[26] as usize;
-        if raw.len() != 27 + length || floor > synced_to {
+        let epoch: [u8; 16] = raw[26..42].try_into().ok()?;
+        let length = raw[42] as usize;
+        if raw.len() != HEADER + length || floor > synced_to {
             return None;
         }
         Some(Self {
@@ -151,7 +185,8 @@ impl SyncRecord {
             synced_to,
             anchor: Anchor {
                 cursor: (raw[17] & 1 == 1).then_some(cursor),
-                registration: (length > 0).then(|| raw[27..].to_vec()),
+                registration: (length > 0).then(|| raw[HEADER..].to_vec()),
+                epoch: (raw[17] & 4 == 4).then_some(epoch),
             },
             resume_gap: raw[17] & 2 == 2,
         })
@@ -212,21 +247,84 @@ thread_local! {
     static TEST_DIVERGENCES: std::cell::Cell<[u64; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
-fn diverged(kind: Divergence, suffix: &[u8], reason: &str, legacy: u64, record: &SyncRecord) {
-    let total = DIVERGENCES[kind.index()].fetch_add(1, Ordering::Relaxed) + 1;
-    #[cfg(test)]
-    TEST_DIVERGENCES.with(|count| {
-        let mut counts = count.get();
-        counts[kind.index()] += 1;
-        count.set(counts);
-    });
-    log::info!(
-        "sync record {} ({reason}): script {} legacy {legacy} record synced_to {} floor {} ({total} this run)",
-        kind.name(),
-        hash_prefix(suffix),
-        record.synced_to,
-        record.floor,
-    );
+/// Record writes and divergences staged for one batch. Staging reads go
+/// through it first, so two writes to one record in a batch compose. The
+/// divergences are counted and logged only once the batch commits.
+#[derive(Default)]
+pub(crate) struct SyncStage {
+    records: HashMap<Vec<u8>, Option<SyncRecord>>,
+    events: Vec<(Divergence, String)>,
+}
+
+impl SyncStage {
+    fn put(&mut self, suffix: &[u8], record: SyncRecord) {
+        self.records.insert(suffix.to_vec(), Some(record));
+    }
+
+    /// Withhold the record: the script reads as unknown.
+    pub(crate) fn withhold(&mut self, suffix: &[u8]) {
+        self.records.insert(suffix.to_vec(), None);
+    }
+
+    fn diverged(
+        &mut self,
+        kind: Divergence,
+        suffix: &[u8],
+        reason: &str,
+        legacy: u64,
+        record: &SyncRecord,
+    ) {
+        self.events.push((
+            kind,
+            format!(
+                "({reason}): script {} legacy {legacy} record synced_to {} floor {}",
+                hash_prefix(suffix),
+                record.synced_to,
+                record.floor,
+            ),
+        ));
+    }
+
+    /// Write the staged records into `batch` without committing it. The
+    /// returned divergences must be published only after the commit succeeds.
+    #[must_use]
+    pub(crate) fn write<B: BatchWriter>(self, batch: &mut B) -> StagedDivergences {
+        for (suffix, record) in self.records {
+            match record {
+                Some(record) => batch.put(&sync_record_key(&suffix), &record.encode()),
+                None => batch.delete(&sync_record_key(&suffix)),
+            }
+        }
+        StagedDivergences(self.events)
+    }
+
+    /// Write the staged records into `batch`, commit it, and only then count
+    /// the divergences. A failed commit drops them.
+    pub(crate) fn commit<B: BatchWriter>(self, mut batch: B) -> crate::error::Result<()> {
+        let events = self.write(&mut batch);
+        batch.commit()?;
+        events.publish();
+        Ok(())
+    }
+}
+
+/// Divergences of a batch, published after it commits.
+#[must_use]
+pub(crate) struct StagedDivergences(Vec<(Divergence, String)>);
+
+impl StagedDivergences {
+    pub(crate) fn publish(self) {
+        for (kind, line) in self.0 {
+            let total = DIVERGENCES[kind.index()].fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(test)]
+            TEST_DIVERGENCES.with(|count| {
+                let mut counts = count.get();
+                counts[kind.index()] += 1;
+                count.set(counts);
+            });
+            log::info!("sync record {} {line} ({total} this run)", kind.name());
+        }
+    }
 }
 
 /// `record` lowered so it claims at most `kept_through`.
@@ -251,9 +349,34 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         record
     }
 
+    /// The record as `stage` leaves it, else as committed.
+    fn staged_sync_record(&self, stage: &SyncStage, suffix: &[u8]) -> Option<SyncRecord> {
+        match stage.records.get(suffix) {
+            Some(staged) => staged.clone(),
+            None => self.sync_record_by_suffix(suffix),
+        }
+    }
+
+    /// Whether the record (as staged) already covers genesis (floor 0), so
+    /// genesis was indexed for this script before. A registration at block 0
+    /// of a script without such a record withholds the record until genesis
+    /// is indexed.
+    fn sync_covers_genesis(&self, stage: &SyncStage, suffix: &[u8]) -> bool {
+        self.staged_sync_record(stage, suffix)
+            .is_some_and(|record| record.floor == 0)
+    }
+
     #[allow(dead_code)] // read by the shared core in sync diet step 2
     fn sync_record(&self, script: &Script, kind: &ScriptType) -> Option<SyncRecord> {
         self.sync_record_by_suffix(&script_suffix(script, kind))
+    }
+
+    /// The committed scan epoch; `None` on a store without scoped scans.
+    fn sync_epoch(&self) -> crate::error::Result<Option<[u8; 16]>> {
+        Ok(
+            super::StorageBackend::get(self, Key::Meta(super::scan::SCAN_EPOCH).into_vec())?
+                .and_then(|raw| raw.as_slice().try_into().ok()),
+        )
     }
 
     /// The old keys as committed now.
@@ -265,6 +388,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         Ok(Anchor {
             cursor,
             registration,
+            epoch: self.sync_epoch()?,
         })
     }
 
@@ -286,8 +410,8 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         let starts = prefix.clone();
         !self
             .collect_iterator(
-                super::IteratorStart::From(prefix),
-                super::IteratorDirection::Forward,
+                IteratorStart::From(prefix),
+                IteratorDirection::Forward,
                 Box::new(move |key| key.starts_with(&starts)),
                 Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
                 1,
@@ -295,31 +419,51 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             .is_empty()
     }
 
+    /// Every key under the meta `name` prefix, as (suffix, value), or the read
+    /// error. Never panics on a read error.
+    fn try_meta_rows(&self, name: &str) -> crate::error::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let prefix = Key::Meta(name).into_vec();
+        let starts = prefix.clone();
+        Ok(self
+            .try_collect_iterator(
+                IteratorStart::From(prefix.clone()),
+                IteratorDirection::Forward,
+                Box::new(move |key| key.starts_with(&starts)),
+                Box::new(|_, value| Some(value.to_vec())),
+                usize::MAX,
+            )?
+            .into_iter()
+            .map(|kv| (kv.key[prefix.len()..].to_vec(), kv.value))
+            .collect())
+    }
+
     fn put_sync_record(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         values: (u64, u64),
         anchor: Anchor,
     ) {
-        self.put_sync_record_gap(batch, suffix, values, anchor, false);
+        self.put_sync_record_gap(stage, suffix, values, anchor, false);
     }
 
     fn put_sync_record_gap(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         (floor, synced_to): (u64, u64),
         anchor: Anchor,
         resume_gap: bool,
     ) {
-        let record = SyncRecord {
-            floor,
-            synced_to,
-            anchor,
-            resume_gap,
-        };
-        batch.put(&sync_record_key(suffix), &record.encode());
+        stage.put(
+            suffix,
+            SyncRecord {
+                floor,
+                synced_to,
+                anchor,
+                resume_gap,
+            },
+        );
     }
 
     /// Registration (`register(script, start_hint)`). `cursor` and
@@ -331,10 +475,14 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// - A record is otherwise kept: lowered to `cursor` if rows were deleted;
     ///   counted (kept) if the cursor went back without deleting; above it
     ///   (a gap), kept unless the script has no rows at all, then reseeded.
+    ///
+    /// A registration at block 0 waits for genesis indexing: unless the record
+    /// already covered genesis, the caller withholds it
+    /// (`SyncStage::withhold`) after this call.
     #[allow(clippy::too_many_arguments)]
     fn stage_sync_register(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         previous_cursor: Option<u64>,
         floor: u64,
@@ -345,16 +493,18 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         let anchor = Anchor {
             cursor: Some(cursor),
             registration: Some(registration.to_vec()),
+            // Restamped by `stage_sync_epoch` if this batch changes the epoch.
+            epoch: self.sync_epoch().ok().flatten(),
         };
         let seeded = (floor.min(cursor), cursor);
-        let Some(record) = self.sync_record_by_suffix(suffix) else {
-            self.put_sync_record(batch, suffix, seeded, anchor);
+        let Some(record) = self.staged_sync_record(stage, suffix) else {
+            self.put_sync_record(stage, suffix, seeded, anchor);
             return;
         };
         let mut values = (record.floor, record.synced_to);
         if removed && cursor < record.synced_to {
             values = lowered(&record, cursor);
-            diverged(
+            stage.diverged(
                 Divergence::DataRemoved,
                 suffix,
                 "rows deleted by a registration rewind",
@@ -362,7 +512,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 &record,
             );
         } else if cursor < record.synced_to && previous_cursor.map_or(true, |p| cursor < p) {
-            diverged(
+            stage.diverged(
                 Divergence::RewindKept,
                 suffix,
                 "registration below the record",
@@ -377,7 +527,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             if empty {
                 values = seeded;
             }
-            diverged(
+            stage.diverged(
                 Divergence::RegistrationGap,
                 suffix,
                 if empty {
@@ -389,7 +539,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 &record,
             );
         }
-        self.put_sync_record(batch, suffix, values, anchor);
+        self.put_sync_record(stage, suffix, values, anchor);
     }
 
     /// A write of the old cursor in this batch. `previous_cursor`: the old
@@ -402,11 +552,12 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// above the record is not); a lower cursor that deleted nothing
     /// keeps the record and is counted. `registration`: the value the batch
     /// writes, or `None` when it keeps the committed one. A script without a
-    /// record (unseeded, or not yet backfilled) gets none here.
+    /// record (unseeded, awaiting genesis, or not yet backfilled) gets none
+    /// here.
     #[allow(clippy::too_many_arguments)]
     fn stage_sync_cursor(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         previous_cursor: Option<u64>,
         cursor: u64,
@@ -414,16 +565,21 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         registration: Option<&[u8]>,
         reason: &str,
     ) {
-        let Some(record) = self.sync_record_by_suffix(suffix) else {
+        let Some(record) = self.staged_sync_record(stage, suffix) else {
             return;
         };
-        let registration = match registration {
-            Some(value) => Some(value.to_vec()),
-            None => match self.sync_anchor(suffix) {
-                Ok(anchor) => anchor.registration,
-                // Keep the old anchor: the next open rebuilds if it is wrong.
-                Err(_) => record.anchor.registration.clone(),
-            },
+        let (registration, epoch) = match self.sync_anchor(suffix) {
+            Ok(anchor) => (
+                registration.map(<[u8]>::to_vec).or(anchor.registration),
+                anchor.epoch,
+            ),
+            // Keep the old anchor: the next open rebuilds if it is wrong.
+            Err(_) => (
+                registration
+                    .map(<[u8]>::to_vec)
+                    .or_else(|| record.anchor.registration.clone()),
+                record.anchor.epoch,
+            ),
         };
         let mut values = (record.floor, record.synced_to);
         let mut resume_gap = false;
@@ -431,7 +587,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             Some(kept) if kept < record.synced_to => {
                 values = lowered(&record, kept);
                 resume_gap = cursor == kept.saturating_add(1);
-                diverged(Divergence::DataRemoved, suffix, reason, cursor, &record);
+                stage.diverged(Divergence::DataRemoved, suffix, reason, cursor, &record);
             }
             Some(kept) => {
                 // Nothing to lower, but the old cursor may still sit one above
@@ -448,17 +604,18 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 }
             }
             None if cursor < record.synced_to && previous_cursor.map_or(true, |p| cursor < p) => {
-                diverged(Divergence::RewindKept, suffix, reason, cursor, &record);
+                stage.diverged(Divergence::RewindKept, suffix, reason, cursor, &record);
             }
             None => {}
         }
         self.put_sync_record_gap(
-            batch,
+            stage,
             suffix,
             values,
             Anchor {
                 cursor: Some(cursor),
                 registration,
+                epoch,
             },
             resume_gap,
         );
@@ -467,31 +624,31 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// Settled progress: [`Self::stage_sync_cursor`] with nothing deleted.
     fn stage_sync_progress(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         previous_cursor: Option<u64>,
         cursor: u64,
         reason: &str,
     ) {
-        self.stage_sync_cursor(batch, suffix, previous_cursor, cursor, None, None, reason);
+        self.stage_sync_cursor(stage, suffix, previous_cursor, cursor, None, None, reason);
     }
 
     /// A script that is not registered (no old cursor) lost blocks above
     /// `kept_through` to a reorg. Its anchor is unchanged.
     fn stage_sync_unregistered_removed(
         &self,
-        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
         suffix: &[u8],
         kept_through: u64,
         reason: &str,
     ) {
-        let Some(record) = self.sync_record_by_suffix(suffix) else {
+        let Some(record) = self.staged_sync_record(stage, suffix) else {
             return;
         };
         if kept_through >= record.synced_to {
             return;
         }
-        diverged(
+        stage.diverged(
             Divergence::DataRemoved,
             suffix,
             reason,
@@ -499,35 +656,70 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             &record,
         );
         let values = lowered(&record, kept_through);
-        self.put_sync_record(batch, suffix, values, record.anchor);
+        self.put_sync_record(stage, suffix, values, record.anchor);
     }
 
-    /// The old code reset this script to (floor, synced_to) with `registration`
-    /// and deleted every row above it (a scoped rollback that restarts from
-    /// genesis): the record matches what the old keys now say.
-    fn stage_sync_reset(
-        &self,
-        batch: &mut Self::Batch,
-        suffix: &[u8],
-        (floor, synced_to): (u64, u64),
-        registration: &[u8],
-        reason: &str,
-    ) {
-        let Some(record) = self.sync_record_by_suffix(suffix) else {
+    /// The old code reset this script to genesis (floor 0, cursor 0) with
+    /// `registration`, deleted every row above it and marked it pending
+    /// genesis indexing (a scoped rollback that restarts from genesis). The
+    /// record is withheld until genesis is indexed
+    /// ([`Self::stage_sync_genesis_indexed`]).
+    fn stage_sync_genesis_reset(&self, stage: &mut SyncStage, suffix: &[u8], reason: &str) {
+        let Some(record) = self.staged_sync_record(stage, suffix) else {
             return;
         };
-        if (record.floor, record.synced_to) != (floor, synced_to) {
-            diverged(Divergence::DataRemoved, suffix, reason, synced_to, &record);
+        if record.synced_to > 0 {
+            stage.diverged(Divergence::DataRemoved, suffix, reason, 0, &record);
         }
-        self.put_sync_record(
-            batch,
-            suffix,
-            (floor, synced_to),
-            Anchor {
-                cursor: Some(synced_to),
-                registration: Some(registration.to_vec()),
-            },
-        );
+        stage.withhold(suffix);
+    }
+
+    /// The batch that clears the HISTORY_GENESIS_PENDING_V1 marker of a
+    /// registered script after genesis was indexed: a script without a record
+    /// gets (0, 0). Only for a script at cursor 0 with a registration floor
+    /// of 0 that is not flagged unseeded (the app seeds that one); anything
+    /// else, or a read error, leaves no record (claims nothing). A record
+    /// that already covered genesis is kept.
+    fn stage_sync_genesis_indexed(&self, stage: &mut SyncStage, suffix: &[u8]) {
+        if self.staged_sync_record(stage, suffix).is_some() {
+            return;
+        }
+        let unseeded =
+            super::StorageBackend::get(self, meta(super::scan::HISTORY_UNSEEDED, suffix));
+        let (Ok(anchor), Ok(None)) = (self.sync_anchor(suffix), unseeded) else {
+            return;
+        };
+        let floor = anchor.registration.as_deref().and_then(|r| r.get(..8));
+        if anchor.cursor != Some(0) || floor != Some(&[0u8; 8][..]) {
+            return;
+        }
+        self.put_sync_record(stage, suffix, (0, 0), anchor);
+    }
+
+    /// This batch writes a new scan epoch: every record, registered or not,
+    /// staged or committed, is restamped with it in the same batch. Call after
+    /// every other record write of the batch. On a read error the committed
+    /// records keep their old epoch; the next open then rebuilds or deletes
+    /// them, which claims less, never more.
+    fn stage_sync_epoch(&self, stage: &mut SyncStage, epoch: [u8; 16]) {
+        match self.try_meta_rows(SYNC_RECORD) {
+            Ok(rows) => {
+                for (suffix, raw) in rows {
+                    if stage.records.contains_key(&suffix) {
+                        continue;
+                    }
+                    if let Some(record) = SyncRecord::decode(&raw) {
+                        stage.put(&suffix, record);
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!("sync records not restamped ({error}); the next open rechecks them")
+            }
+        }
+        for record in stage.records.values_mut().flatten() {
+            record.anchor.epoch = Some(epoch);
+        }
     }
 
     /// `rescan(script, from)`: the only call that lowers a record without a
@@ -542,28 +734,51 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     ) -> crate::error::Result<()> {
         let suffix = script_suffix(script, kind);
         let anchor = self.sync_anchor(&suffix)?;
-        let mut batch = self.batch();
-        self.put_sync_record(&mut batch, &suffix, (from, from), anchor);
-        batch.commit()
+        let mut stage = SyncStage::default();
+        self.put_sync_record(&mut stage, &suffix, (from, from), anchor);
+        stage.commit(self.batch())
     }
 
     /// Store-open backfill and stale check, best effort: errors are logged and
     /// never fail startup. For each registered script:
-    /// - a record whose anchor matches the old keys is left alone;
+    /// - a record whose anchor matches the old keys (and the scan epoch) is
+    ///   left alone;
     /// - otherwise (missing, unreadable, or stale because a build without the
-    ///   record moved the old keys) it is rebuilt from SCAN_STATE_V2: floor =
-    ///   its floor, synced_to = its settled cursor;
+    ///   record moved the old keys or rolled back the chain) it is rebuilt
+    ///   from SCAN_STATE_V2: floor = its floor, synced_to = its settled cursor;
     /// - scripts flagged HISTORY_UNSEEDED or awaiting genesis get none (a stale
     ///   one is deleted; the app seeds them by registering), as do scripts
     ///   whose keys cannot be read or whose scan state is invalid.
     ///
-    /// Runs after `prepare_scoped_scans`; idempotent. Returns records written.
+    /// For each record of a script that is not registered: kept while its
+    /// epoch matches the current one (no rollback since it was written);
+    /// otherwise deleted, since nothing left proves what it covers. An
+    /// unreadable one is deleted too.
+    ///
+    /// If the scripts, the records or the epoch cannot be listed, nothing is
+    /// written. Runs after `prepare_scoped_scans`; idempotent. Returns records
+    /// written.
     fn backfill_sync_records(&self) -> usize {
         use super::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED};
-        let mut batch = self.batch();
-        let mut written = 0;
-        for status in self.get_filter_scripts() {
-            let suffix = script_suffix(&status.script, &status.script_type);
+        let (scripts, records, epoch) = match (
+            self.try_meta_rows("FILTER_SCRIPTS"),
+            self.try_meta_rows(SYNC_RECORD),
+            self.sync_epoch(),
+        ) {
+            (Ok(scripts), Ok(records), Ok(epoch)) => (scripts, records, epoch),
+            _ => {
+                log::warn!("sync record check skipped: scripts or records unreadable");
+                return 0;
+            }
+        };
+        let mut stage = SyncStage::default();
+        let mut registered = HashSet::new();
+        for (suffix, _) in scripts {
+            let Some((script, kind)) = split_suffix(&suffix) else {
+                log::warn!("sync record check skipped an unreadable script key");
+                continue;
+            };
+            registered.insert(suffix.clone());
             let read = |key: Vec<u8>| super::StorageBackend::get(self, key);
             let (raw, unseeded, genesis, anchor) = match (
                 read(sync_record_key(&suffix)),
@@ -588,16 +803,11 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             }
             if unseeded || genesis {
                 if raw.is_some() {
-                    batch.delete(&sync_record_key(&suffix));
-                    written += 1;
+                    stage.withhold(&suffix);
                 }
                 continue;
             }
-            let kind = match status.script_type {
-                ScriptType::Lock => ScriptType::Lock,
-                ScriptType::Type => ScriptType::Type,
-            };
-            let state = ScanIdentity::registered(self, &status.script, kind)
+            let state = ScanIdentity::registered(self, &script, kind)
                 .and_then(|identity| self.scan_state(&identity));
             let Ok(Some(state)) = state else {
                 log::warn!(
@@ -605,13 +815,12 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                     hash_prefix(&suffix)
                 );
                 if raw.is_some() {
-                    batch.delete(&sync_record_key(&suffix));
-                    written += 1;
+                    stage.withhold(&suffix);
                 }
                 continue;
             };
             if let Some(stale) = &existing {
-                diverged(
+                stage.diverged(
                     Divergence::StaleRebuilt,
                     &suffix,
                     "old keys moved without the record",
@@ -619,13 +828,36 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                     stale,
                 );
             }
-            self.put_sync_record(&mut batch, &suffix, (state.floor, state.settled), anchor);
-            written += 1;
+            self.put_sync_record(&mut stage, &suffix, (state.floor, state.settled), anchor);
         }
+        // Not registered: no old keys to rebuild from. Only the epoch shows
+        // that no rollback happened since the record was written.
+        if epoch.is_some() {
+            for (suffix, raw) in records {
+                if registered.contains(&suffix) {
+                    continue;
+                }
+                match SyncRecord::decode(&raw) {
+                    Some(record) if record.anchor.epoch == epoch => {}
+                    Some(record) => {
+                        stage.diverged(
+                            Divergence::StaleRebuilt,
+                            &suffix,
+                            "unregistered record from before a rollback, withheld",
+                            0,
+                            &record,
+                        );
+                        stage.withhold(&suffix);
+                    }
+                    None => stage.withhold(&suffix),
+                }
+            }
+        }
+        let written = stage.records.len();
         if written == 0 {
             return 0;
         }
-        match batch.commit() {
+        match stage.commit(self.batch()) {
             Ok(()) => {
                 log::info!("sync records backfilled or rebuilt: {written}");
                 written

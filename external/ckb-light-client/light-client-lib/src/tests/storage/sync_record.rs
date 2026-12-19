@@ -580,80 +580,118 @@ fn downgrade_round_trip_rebuilds_a_stale_record() {
     assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 2]);
 }
 
-/// S1: backfill is best effort. A failed commit or a read error leaves
-/// startup (`prepare_scoped_scans`) unaffected and writes nothing.
+/// A store that fails on demand: batch commits (all of them, or only the
+/// one that clears a genesis marker), record reads, or fallible listings.
+struct Faulty {
+    inner: Storage,
+    fail_commit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_genesis_clear: bool,
+    fail_record_reads: bool,
+    fail_listing: bool,
+}
+
+struct FaultyBatch {
+    inner: <Storage as StorageBackend>::Batch,
+    fail: bool,
+    fail_genesis_clear: bool,
+    clears_genesis: bool,
+}
+
+impl Faulty {
+    fn new(inner: Storage) -> Self {
+        Self {
+            inner,
+            fail_commit: Default::default(),
+            fail_genesis_clear: false,
+            fail_record_reads: false,
+            fail_listing: false,
+        }
+    }
+}
+
+impl BatchWriter for FaultyBatch {
+    fn put(&mut self, key: &[u8], value: &[u8]) {
+        self.inner.put(key, value);
+    }
+    fn delete(&mut self, key: &[u8]) {
+        self.clears_genesis |= key.starts_with(&Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec());
+        self.inner.delete(key);
+    }
+    fn commit(self) -> crate::error::Result<()> {
+        if self.fail || (self.fail_genesis_clear && self.clears_genesis) {
+            return Err(crate::error::Error::runtime("injected commit failure"));
+        }
+        self.inner.commit()
+    }
+}
+
+impl StorageBackend for Faulty {
+    type Batch = FaultyBatch;
+    fn get(&self, key: Vec<u8>) -> crate::error::Result<Option<Vec<u8>>> {
+        if self.fail_record_reads && key.starts_with(&Key::Meta(SYNC_RECORD).into_vec()) {
+            return Err(crate::error::Error::runtime("injected read failure"));
+        }
+        StorageBackend::get(&self.inner, key)
+    }
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> crate::error::Result<()> {
+        StorageBackend::put(&self.inner, key, value)
+    }
+    fn delete(&self, key: &[u8]) -> crate::error::Result<()> {
+        StorageBackend::delete(&self.inner, key)
+    }
+    fn batch(&self) -> Self::Batch {
+        FaultyBatch {
+            inner: StorageBackend::batch(&self.inner),
+            fail: self.fail_commit.load(std::sync::atomic::Ordering::SeqCst),
+            fail_genesis_clear: self.fail_genesis_clear,
+            clears_genesis: false,
+        }
+    }
+    fn collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take: crate::storage::TakeWhileFn,
+        map: crate::storage::FilterMapFn,
+        limit: usize,
+    ) -> Vec<crate::storage::KVPair> {
+        StorageBackend::collect_iterator(&self.inner, start, direction, take, map, limit)
+    }
+    fn try_collect_iterator(
+        &self,
+        start: IteratorStart,
+        direction: IteratorDirection,
+        take: crate::storage::TakeWhileFn,
+        map: crate::storage::FilterMapFn,
+        limit: usize,
+    ) -> crate::error::Result<Vec<crate::storage::KVPair>> {
+        if self.fail_listing {
+            return Err(crate::error::Error::runtime("injected listing failure"));
+        }
+        StorageBackend::try_collect_iterator(&self.inner, start, direction, take, map, limit)
+    }
+}
+
+impl LightClientStorage for Faulty {}
+
+/// S1: backfill is best effort. A failed commit, a record read error or a
+/// failed listing of the scripts or records leaves startup
+/// (`prepare_scoped_scans`) unaffected and writes nothing.
 #[test]
 fn backfill_errors_never_fail_startup() {
-    use crate::storage::{FilterMapFn, KVPair, TakeWhileFn};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
-    struct Faulty {
-        inner: Storage,
-        fail_commit: Arc<AtomicBool>,
-        fail_record_reads: bool,
-    }
-    struct FaultyBatch {
-        inner: <Storage as StorageBackend>::Batch,
-        fail: bool,
-    }
-    impl BatchWriter for FaultyBatch {
-        fn put(&mut self, key: &[u8], value: &[u8]) {
-            self.inner.put(key, value);
-        }
-        fn delete(&mut self, key: &[u8]) {
-            self.inner.delete(key);
-        }
-        fn commit(self) -> crate::error::Result<()> {
-            if self.fail {
-                return Err(crate::error::Error::runtime("injected commit failure"));
-            }
-            self.inner.commit()
-        }
-    }
-    impl StorageBackend for Faulty {
-        type Batch = FaultyBatch;
-        fn get(&self, key: Vec<u8>) -> crate::error::Result<Option<Vec<u8>>> {
-            if self.fail_record_reads && key.starts_with(&Key::Meta(SYNC_RECORD).into_vec()) {
-                return Err(crate::error::Error::runtime("injected read failure"));
-            }
-            StorageBackend::get(&self.inner, key)
-        }
-        fn put(&self, key: Vec<u8>, value: Vec<u8>) -> crate::error::Result<()> {
-            StorageBackend::put(&self.inner, key, value)
-        }
-        fn delete(&self, key: &[u8]) -> crate::error::Result<()> {
-            StorageBackend::delete(&self.inner, key)
-        }
-        fn batch(&self) -> Self::Batch {
-            FaultyBatch {
-                inner: StorageBackend::batch(&self.inner),
-                fail: self.fail_commit.load(Ordering::SeqCst),
-            }
-        }
-        fn collect_iterator(
-            &self,
-            start: IteratorStart,
-            direction: IteratorDirection,
-            take: TakeWhileFn,
-            map: FilterMapFn,
-            limit: usize,
-        ) -> Vec<KVPair> {
-            StorageBackend::collect_iterator(&self.inner, start, direction, take, map, limit)
-        }
-    }
-    impl LightClientStorage for Faulty {}
-
-    for fail_record_reads in [false, true] {
+    for mode in 0..3 {
         let lock = script(20);
         let (store, dir) = scoped_store("sync-backfill-faulty", &lock, 100);
         drop_records(&store);
-        let faulty = Faulty {
-            inner: store,
-            fail_commit: Arc::new(AtomicBool::new(!fail_record_reads)),
-            fail_record_reads,
-        };
-        assert!(faulty.prepare_scoped_scans().is_ok());
+        let mut faulty = Faulty::new(store);
+        match mode {
+            0 => faulty
+                .fail_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst),
+            1 => faulty.fail_record_reads = true,
+            _ => faulty.fail_listing = true,
+        }
+        assert!(faulty.prepare_scoped_scans().is_ok(), "mode {mode}");
         assert_eq!(faulty.backfill_sync_records(), 0);
         drop(faulty);
         let store = Storage::new(dir.path().join("store.db"));
@@ -661,5 +699,195 @@ fn backfill_errors_never_fail_startup() {
         // A healthy open later writes it.
         store.prepare_scoped_scans().unwrap();
         assert_eq!(record(&store, &lock), Some((100, 100)));
+    }
+}
+
+/// A divergence counts only once its batch commits: a failed stale rebuild
+/// counts nothing, and the retry that commits counts once.
+#[test]
+fn divergences_count_only_after_the_batch_commits() {
+    use crate::storage::scan::{ScanState, SCAN_STATE};
+    let lock = script(21);
+    let (store, dir) = scoped_store("sync-divergence-commit", &lock, 100);
+    advance(&store, &lock, 200);
+    // A build without the record moves the old cursor to 120.
+    let suffix = script_suffix(&lock, &ScriptType::Lock);
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.settled = 120;
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix].concat(),
+        &120u64.to_be_bytes(),
+    );
+    batch.commit().unwrap();
+
+    let before = counts();
+    let faulty = Faulty::new(store);
+    faulty
+        .fail_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(faulty.prepare_scoped_scans().is_ok());
+    assert_eq!(faulty.backfill_sync_records(), 0);
+    assert_eq!(counts(), before, "a failed commit counts nothing");
+    faulty
+        .fail_commit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(faulty.backfill_sync_records(), 1);
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+    assert_eq!(faulty.backfill_sync_records(), 0);
+    drop(faulty);
+    let store = Storage::new(dir.path().join("store.db"));
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 120)));
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+}
+
+/// An older build's scoped rollback writes a new scan epoch. Here it leaves
+/// the script's cursor and registration alone (its cursor was already below
+/// the fork), but the record still claimed the removed blocks. The epoch in
+/// the anchor shows the record is stale; it is rebuilt from the old keys.
+#[test]
+fn an_older_build_rollback_that_moves_only_the_epoch_rebuilds_the_record() {
+    use crate::storage::scan::{ScanState, SCAN_STATE};
+    let lock = script(22);
+    let (store, _dir) = scoped_store("sync-epoch-stale", &lock, 100);
+    advance(&store, &lock, 200);
+    // The cursor goes back to 120 without deleting rows: the record stays.
+    store.update_filter_scripts(vec![status(&lock, 120)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(120));
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    let before = counts();
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(counts(), before, "matching anchor: nothing to do");
+
+    // The older build rolls back to 150: cursor 120 and the registration are
+    // untouched, only the epoch (and the scan state's copy of it) changes.
+    let new_epoch = [0x5a; 16];
+    let suffix = script_suffix(&lock, &ScriptType::Lock);
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.epoch = new_epoch;
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &new_epoch);
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix].concat(),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    batch.commit().unwrap();
+
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 120)));
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+}
+
+/// A rollback in this build writes a new epoch and restamps every record,
+/// registered or not, in the same batch: the next open finds nothing stale
+/// and an unregistered record (an ordinary unregister) is kept.
+#[test]
+fn a_rollback_in_this_build_restamps_every_record() {
+    let lock = script(23);
+    let gone = script(24);
+    let (store, _dir) = scoped_store("sync-epoch-restamp", &lock, 100);
+    store.update_filter_scripts(vec![status(&gone, 100)], SetScriptsCommand::Partial);
+    advance(&store, &lock, 300);
+    advance(&store, &gone, 300);
+    store.update_filter_scripts(vec![status(&gone, 300)], SetScriptsCommand::Delete);
+    // An ordinary unregister keeps the record across an open.
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &gone), Some((100, 300)));
+
+    let old_epoch = epoch(&store);
+    store.rollback_to_block(250);
+    assert_ne!(epoch(&store), old_epoch);
+    for script in [&lock, &gone] {
+        let anchor = store.sync_record(script, &ScriptType::Lock).unwrap().anchor;
+        assert_eq!(anchor.epoch, Some(epoch(&store)));
+    }
+    let before = counts();
+    let records = all_records(&store);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(counts(), before);
+    assert_eq!(all_records(&store), records);
+    assert_eq!(record(&store, &lock), Some((100, 249)));
+    assert_eq!(record(&store, &gone), Some((100, 249)));
+}
+
+/// An older build rolled the chain back while a script was unregistered: its
+/// record was not lowered and there are no old keys to rebuild it from. The
+/// epoch no longer matches, so the open withholds it (reads as unknown).
+#[test]
+fn an_unregistered_record_from_before_an_older_build_rollback_is_withheld() {
+    let lock = script(25);
+    let (store, _dir) = scoped_store("sync-unregistered-stale", &lock, 100);
+    advance(&store, &lock, 200);
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    // What the older build's scoped rollback leaves: only a new epoch (no
+    // registered script has scan state to restamp).
+    StorageBackend::put(&store, Key::Meta(SCAN_EPOCH).into_vec(), vec![0x6b; 16]).unwrap();
+    let before = counts();
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), None);
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+    // Registering it again seeds a fresh record.
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((200, 200)));
+}
+
+/// A registration at block 0 claims nothing until genesis is indexed: if the
+/// commit that clears the genesis marker fails, no record exists; the next
+/// open indexes genesis and publishes (0, 0) with the marker clear.
+#[test]
+fn a_genesis_registration_claims_nothing_until_genesis_is_indexed() {
+    for scoped in [true, false] {
+        let lock = script(26);
+        let genesis = script(27);
+        let (store, dir) = if scoped {
+            scoped_store("sync-genesis-pending", &lock, 100)
+        } else {
+            let (store, dir) = new_storage("sync-genesis-pending-legacy");
+            store.init_genesis_block(BlockBuilder::default().build().data());
+            (store, dir)
+        };
+        let mut faulty = Faulty::new(store);
+        faulty.fail_genesis_clear = true;
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            faulty.update_filter_scripts(vec![status(&genesis, 0)], SetScriptsCommand::Partial);
+        }));
+        assert!(crashed.is_err(), "the marker clear failed");
+        drop(faulty);
+        let store = Storage::new(dir.path().join("store.db"));
+        let marker = [
+            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
+            script_suffix(&genesis, &ScriptType::Lock),
+        ]
+        .concat();
+        assert!(StorageBackend::get(&store, marker.clone())
+            .unwrap()
+            .is_some());
+        assert_eq!(cursor(&store, &genesis), Some(0));
+        assert_eq!(record(&store, &genesis), None, "scoped {scoped}");
+
+        if scoped {
+            store.prepare_scoped_scans().unwrap();
+        } else {
+            // The legacy lane repeats genesis indexing on the next registration.
+            store.update_filter_scripts(vec![status(&genesis, 0)], SetScriptsCommand::Partial);
+        }
+        assert!(StorageBackend::get(&store, marker).unwrap().is_none());
+        assert_eq!(record(&store, &genesis), Some((0, 0)));
+        if scoped {
+            // A record that already covers genesis is kept across another
+            // registration at block 0.
+            advance(&store, &genesis, 50);
+            store.update_filter_scripts(vec![status(&genesis, 0)], SetScriptsCommand::Partial);
+            assert_eq!(record(&store, &genesis), Some((0, 50)));
+        }
     }
 }

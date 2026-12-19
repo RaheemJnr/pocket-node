@@ -2,11 +2,11 @@
 //! guard across reads and commits. A received range is not settled progress.
 //! Cryptographic filter/proof verification precedes these storage operations;
 //! matched blocks must be scoped and indexed before `finish_scan_range`.
+use super::sync_record::{SyncRecordStorage, SyncStage};
 use super::{
     BatchWriter, IteratorDirection, IteratorStart, Key, LightClientStorage, ScriptType,
     StorageBackend,
 };
-use super::sync_record::SyncRecordStorage;
 use crate::error::{Error, Result};
 use ckb_types::{
     packed::{Block, Script},
@@ -156,6 +156,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             .get(Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec())?
             .is_some();
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         let mut minimum = None::<u64>;
         for mut status in self.get_filter_scripts() {
             let cursor = status.block_number;
@@ -220,9 +221,10 @@ pub(crate) trait ScanStorage: LightClientStorage {
             // The sync record follows the seeded coverage, except where the
             // migration has none to give (unseeded, or a genesis restart). An
             // existing record drops to what the rollback above kept.
+            let covered_genesis = self.sync_covers_genesis(&stage, &suffix);
             if self.sync_record_by_suffix(&suffix).is_some() {
                 self.stage_sync_cursor(
-                    &mut batch,
+                    &mut stage,
                     &suffix,
                     Some(cursor),
                     through,
@@ -232,7 +234,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 );
             } else if coverage.is_some() && !unseeded {
                 self.stage_sync_register(
-                    &mut batch,
+                    &mut stage,
                     &suffix,
                     Some(cursor),
                     floor,
@@ -249,6 +251,11 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
             if coverage.is_none() {
                 batch.put(&key("HISTORY_GENESIS_PENDING_V1", &suffix), &nonce);
+                // No record until genesis is indexed (finish_scoped_genesis),
+                // unless the record already covered genesis.
+                if !covered_genesis {
+                    stage.withhold(&suffix);
+                }
             }
             if unseeded {
                 batch.put(&key(HISTORY_UNSEEDED, &suffix), &[1u8]);
@@ -272,8 +279,9 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
         }
         batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &epoch);
+        self.stage_sync_epoch(&mut stage, epoch);
         batch.delete(&Key::Meta("SCAN_MIGRATION_REQUIRED_V2").into_vec());
-        batch.commit()?;
+        stage.commit(batch)?;
         self.finish_scoped_genesis()?;
         self.scan_states()?;
         self.backfill_sync_records();
@@ -408,16 +416,25 @@ pub(crate) trait ScanStorage: LightClientStorage {
         }
         if !markers.is_empty() {
             self.filter_block_for_scripts(self.get_genesis_block(), &scripts)?;
+            // Genesis is indexed: the marker clear publishes each record.
             let mut batch = self.batch();
+            let mut stage = SyncStage::default();
+            let prefix = Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec();
             for marker in markers {
+                self.stage_sync_genesis_indexed(&mut stage, &marker[prefix.len()..]);
                 batch.delete(&marker);
             }
-            batch.commit()?;
+            stage.commit(batch)?;
         }
         Ok(())
     }
 
-    fn stage_scoped_rollback(&self, batch: &mut Self::Batch, removed_from: u64) -> Result<bool> {
+    fn stage_scoped_rollback(
+        &self,
+        batch: &mut Self::Batch,
+        stage: &mut SyncStage,
+        removed_from: u64,
+    ) -> Result<bool> {
         let Some(states) = self.scan_states()? else {
             return Ok(false);
         };
@@ -431,7 +448,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             // Blocks from `removed_from` up are no longer canonical.
             if state.floor <= state.settled {
                 self.stage_sync_cursor(
-                    batch,
+                    stage,
                     &state.identity.suffix,
                     Some(previous),
                     state.settled,
@@ -468,12 +485,10 @@ pub(crate) trait ScanStorage: LightClientStorage {
                     &state.identity.registration,
                 );
                 // Restart from genesis: every row from block 1 was deleted
-                // above. The record matches the old keys.
-                self.stage_sync_reset(
-                    batch,
+                // above. No record until genesis is indexed again.
+                self.stage_sync_genesis_reset(
+                    stage,
                     &state.identity.suffix,
-                    (0, 0),
-                    &state.identity.registration,
                     "reorg rollback below the floor",
                 );
                 batch.put(
@@ -495,6 +510,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
         }
         batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &epoch);
+        self.stage_sync_epoch(stage, epoch);
         Ok(true)
     }
 
@@ -554,6 +570,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
     fn install_scan_states(&self, epoch: [u8; 16], states: Vec<ScanState>) -> Result<()> {
         let mut seen = HashSet::new();
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         for state in states {
             state.validate()?;
             state.identity.validate(self)?;
@@ -579,7 +596,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 &state.settled.to_be_bytes(),
             );
             self.stage_sync_progress(
-                &mut batch,
+                &mut stage,
                 &state.identity.suffix,
                 Some(cursor),
                 state.settled,
@@ -587,7 +604,8 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
         }
         batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &epoch);
-        batch.commit()
+        self.stage_sync_epoch(&mut stage, epoch);
+        stage.commit(batch)
     }
 
     fn scan_state(&self, identity: &ScanIdentity) -> Result<Option<ScanState>> {
@@ -661,8 +679,9 @@ pub(crate) trait ScanStorage: LightClientStorage {
             state.pending = Some(range.clone());
         }
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         self.stage_sync_progress(
-            &mut batch,
+            &mut stage,
             &identity.suffix,
             Some(previous),
             state.settled,
@@ -676,7 +695,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             &key("FILTER_SCRIPTS", &identity.suffix),
             &state.settled.to_be_bytes(),
         );
-        batch.commit()?;
+        stage.commit(batch)?;
         Ok(range)
     }
 
@@ -702,6 +721,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             _ => return Err(invalid()),
         };
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         let removed = self
             .rollback_script_to_block(
                 &super::ScriptStatus {
@@ -714,7 +734,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             )
             .is_some();
         self.stage_sync_cursor(
-            &mut batch,
+            &mut stage,
             &identity.suffix,
             Some(state.settled),
             state.settled,
@@ -731,7 +751,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             &key("FILTER_SCRIPTS", &identity.suffix),
             &state.settled.to_be_bytes(),
         );
-        batch.commit()
+        stage.commit(batch)
     }
 
     /// Acknowledge only the exact range whose proved bodies have been indexed.
@@ -757,8 +777,9 @@ pub(crate) trait ScanStorage: LightClientStorage {
         state.settled = pending.end;
         state.pending = None;
         let mut batch = self.batch();
+        let mut stage = SyncStage::default();
         self.stage_sync_progress(
-            &mut batch,
+            &mut stage,
             &identity.suffix,
             Some(previous),
             state.settled,
@@ -772,7 +793,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             &key("FILTER_SCRIPTS", &identity.suffix),
             &state.settled.to_be_bytes(),
         );
-        batch.commit()
+        stage.commit(batch)
     }
 
     /// Bodies must already have passed canonical membership and body validation.

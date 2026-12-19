@@ -14,16 +14,25 @@
 //!   are null when the script has no record (unseeded, or never registered).
 //! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 //!   `registration_gap` (see `storage::sync_record`), as plain integers.
+//!
+//! Consistency: the script list, the tip, each record and the old keys are
+//! read under one hold of the store's connection lock. Every batch commit
+//! takes that lock for its whole transaction, so no commit lands between
+//! these reads and they describe one state of the store. When the node is
+//! running, that read and `ready_for_send` both happen under the matched-work
+//! read guard and the chain snapshot that registrations and filter commits
+//! exclude (see `cell_read::acquire`).
 use super::error::BridgeError;
 use crate::protocols::Peers;
 use crate::service::ScriptType;
 use crate::storage::{
     self,
-    sync_record::{divergence_counts, script_suffix, SyncRecordStorage},
-    Key, KeyPrefix, LightClientStorage, Storage, StorageBackend,
+    sync_record::{divergence_counts, SyncRecord, SYNC_RECORD},
+    Key, KeyPrefix, Storage,
 };
 use ckb_jsonrpc_types::{Script as JsonScript, Uint64};
 use ckb_types::{packed, prelude::*};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -56,83 +65,161 @@ fn to_storage_kind(kind: &ScriptType) -> storage::ScriptType {
     }
 }
 
-fn u64_at(raw: Option<Vec<u8>>, range: std::ops::Range<usize>) -> Option<u64> {
-    raw.and_then(|r| r.get(range)?.try_into().ok().map(u64::from_be_bytes))
-}
-
-/// The existing send rule (`history::cells_ready`, SCOPED_FILTER_LAG), for
-/// each script's own cell prefix, under one lock acquisition for all of them.
-/// `Some(false)` when the node is not running or a script is not ready;
-/// `None` (unknown) for every script when the locks could not be taken.
-fn ready_for_send(
-    storage: &Storage,
-    peers: Option<&Arc<Peers>>,
-    scripts: &[(packed::Script, storage::ScriptType)],
-) -> Vec<Option<bool>> {
-    let Some(peers) = peers else {
-        return vec![Some(false); scripts.len()];
-    };
-    let prefixes: Vec<Vec<u8>> = scripts
-        .iter()
-        .map(|(script, kind)| {
-            [
-                vec![match kind {
-                    storage::ScriptType::Lock => KeyPrefix::CellLockScript as u8,
-                    storage::ScriptType::Type => KeyPrefix::CellTypeScript as u8,
-                }],
-                storage::extract_raw_data(script),
-            ]
-            .concat()
-        })
-        .collect();
-    let mut ready = Vec::new();
-    let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-        ready = prefixes
-            .iter()
-            .map(|prefix| Some(super::history::cells_ready(storage, prefix, chain).is_ok()))
-            .collect();
-        Ok(())
-    });
-    match acquired {
-        Ok(_guard) => ready,
-        Err(_) => vec![None; scripts.len()],
-    }
-}
-
-fn entry(
-    storage: &Storage,
+/// One script as the store described it in a single observation.
+struct Observed {
     script: packed::Script,
-    kind: storage::ScriptType,
-    tip: u64,
-    ready: Option<bool>,
-) -> Value {
-    let suffix = script_suffix(&script, &kind);
-    let read = |name: &str| {
-        StorageBackend::get(
-            storage,
-            [Key::Meta(name).into_vec(), suffix.clone()].concat(),
-        )
+    /// 0 lock, 1 type (the per-script key suffix byte).
+    kind: u8,
+    record: Option<SyncRecord>,
+    legacy_cursor: Option<u64>,
+    legacy_floor: Option<u64>,
+}
+
+/// The tip and every queried script (or every registered one), read under
+/// one hold of the connection lock. A read error reads as absent.
+fn observe(
+    storage: &Storage,
+    query: Option<(&packed::Script, &storage::ScriptType)>,
+) -> (u64, Vec<Observed>) {
+    let conn = storage
+        .conn
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let get = |key: Vec<u8>| -> Option<Vec<u8>> {
+        conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
         .ok()
         .flatten()
     };
-    let record = storage.sync_record_by_suffix(&suffix);
-    // Temporary (sync diet step 2 compares these in the field; removed with
-    // the old keys): what FILTER_SCRIPTS and HISTORY_REGISTRATION_V1 say.
-    let legacy_cursor = u64_at(read("FILTER_SCRIPTS"), 0..8);
-    let legacy_floor = u64_at(read("HISTORY_REGISTRATION_V1"), 0..8);
+    let tip = get(Key::Meta("LAST_STATE").into_vec())
+        .and_then(|raw| packed::Header::from_slice(raw.get(32..)?).ok())
+        .map(|header| header.raw().number().unpack())
+        .unwrap_or(0);
+    let scripts: Vec<(packed::Script, u8)> = match query {
+        Some((script, kind)) => vec![(
+            script.clone(),
+            match kind {
+                storage::ScriptType::Lock => 0,
+                storage::ScriptType::Type => 1,
+            },
+        )],
+        None => registered(&conn),
+    };
+    let observed = scripts
+        .into_iter()
+        .map(|(script, kind)| {
+            let suffix = [script.as_slice(), &[kind]].concat();
+            let meta = |name: &str| get([Key::Meta(name).into_vec(), suffix.clone()].concat());
+            let u64_at = |raw: Option<Vec<u8>>| {
+                raw.and_then(|r| r.get(0..8)?.try_into().ok().map(u64::from_be_bytes))
+            };
+            Observed {
+                record: meta(SYNC_RECORD).as_deref().and_then(SyncRecord::decode),
+                // Temporary (sync diet step 2 compares these in the field;
+                // removed with the old keys): what FILTER_SCRIPTS and
+                // HISTORY_REGISTRATION_V1 say.
+                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")),
+                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")),
+                script,
+                kind,
+            }
+        })
+        .collect();
+    (tip, observed)
+}
+
+/// Every registered script (FILTER_SCRIPTS), skipping unreadable keys.
+fn registered(conn: &Connection) -> Vec<(packed::Script, u8)> {
+    let prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
+    let mut upper = prefix.clone();
+    if let Some(last) = upper.last_mut() {
+        *last += 1;
+    }
+    let Ok(mut statement) =
+        conn.prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([prefix.clone(), upper], |row| row.get::<_, Vec<u8>>(0))
+    else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
+        .filter_map(|key| {
+            let (&kind, script) = key.get(prefix.len()..)?.split_last()?;
+            (kind <= 1).then_some(())?;
+            Some((packed::Script::from_slice(script).ok()?, kind))
+        })
+        .collect()
+}
+
+fn cell_prefix(script: &packed::Script, kind: u8) -> Vec<u8> {
+    [
+        vec![if kind == 0 {
+            KeyPrefix::CellLockScript as u8
+        } else {
+            KeyPrefix::CellTypeScript as u8
+        }],
+        storage::extract_raw_data(script),
+    ]
+    .concat()
+}
+
+/// The observation plus the existing send rule (`history::cells_ready`,
+/// SCOPED_FILTER_LAG) for each script's own cell prefix, all under one
+/// acquisition of the matched-work guard and the chain snapshot.
+/// `ready_for_send` is `Some(false)` when the node is not running or a script
+/// is not ready; `None` (unknown) for every script when the guards could not
+/// be taken, in which case the observation is still one consistent read.
+fn observe_with_readiness(
+    storage: &Storage,
+    peers: Option<&Arc<Peers>>,
+    query: Option<(&packed::Script, &storage::ScriptType)>,
+) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
+    let Some(peers) = peers else {
+        let (tip, observed) = observe(storage, query);
+        let ready = vec![Some(false); observed.len()];
+        return (tip, observed, ready);
+    };
+    let mut seen = None;
+    let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
+        let (tip, observed) = observe(storage, query);
+        let ready = observed
+            .iter()
+            .map(|o| {
+                Some(
+                    super::history::cells_ready(storage, &cell_prefix(&o.script, o.kind), chain)
+                        .is_ok(),
+                )
+            })
+            .collect();
+        seen = Some((tip, observed, ready));
+        Ok(())
+    });
+    match (acquired, seen) {
+        (Ok(_guard), Some(seen)) => seen,
+        _ => {
+            let (tip, observed) = observe(storage, query);
+            let ready = vec![None; observed.len()];
+            (tip, observed, ready)
+        }
+    }
+}
+
+fn entry(observed: Observed, tip: u64, ready: Option<bool>) -> Value {
     let hex = |n: Option<u64>| n.map(Uint64::from);
+    let record = observed.record.as_ref();
     json!({
-        "script": JsonScript::from(script),
-        "script_type": match kind {
-            storage::ScriptType::Lock => ScriptType::Lock,
-            storage::ScriptType::Type => ScriptType::Type,
-        },
-        "floor": hex(record.as_ref().map(|r| r.floor)),
-        "synced_to": hex(record.as_ref().map(|r| r.synced_to)),
+        "script": JsonScript::from(observed.script),
+        "script_type": if observed.kind == 0 { ScriptType::Lock } else { ScriptType::Type },
+        "floor": hex(record.map(|r| r.floor)),
+        "synced_to": hex(record.map(|r| r.synced_to)),
         "tip": Uint64::from(tip),
         "ready_for_send": ready,
-        "legacy_cursor": hex(legacy_cursor),
-        "legacy_floor": hex(legacy_floor),
+        "legacy_cursor": hex(observed.legacy_cursor),
+        "legacy_floor": hex(observed.legacy_floor),
     })
 }
 
@@ -142,25 +229,17 @@ pub(crate) fn sync_state(
     peers: Option<&Arc<Peers>>,
     query: Option<(packed::Script, storage::ScriptType)>,
 ) -> Value {
-    let tip: u64 = storage.get_tip_header().raw().number().unpack();
-    let scripts = match query {
-        Some(one) => vec![one],
-        None => storage
-            .get_filter_scripts()
-            .into_iter()
-            .map(|s| (s.script, s.script_type))
-            .collect(),
-    };
     let divergences: serde_json::Map<String, Value> = divergence_counts()
         .into_iter()
         .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
         .collect();
-    let ready = ready_for_send(storage, peers, &scripts);
+    let (tip, observed, ready) =
+        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)));
     json!({
-        "scripts": scripts
+        "scripts": observed
             .into_iter()
             .zip(ready)
-            .map(|((script, kind), ready)| entry(storage, script, kind, tip, ready))
+            .map(|(observed, ready)| entry(observed, tip, ready))
             .collect::<Vec<_>>(),
         "divergences": divergences,
     })
@@ -186,7 +265,7 @@ pub(crate) fn split_request(method: &str) -> Result<(String, Option<Value>), Bri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{ScriptStatus, SetScriptsCommand};
+    use crate::storage::{LightClientStorage, ScriptStatus, SetScriptsCommand};
 
     fn script(arg: u8) -> packed::Script {
         packed::Script::new_builder().args(vec![arg].pack()).build()
