@@ -51,6 +51,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Cache Gradle
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -59,12 +60,53 @@ jobs:
           key: ci-ios-ci-${{ runner.os }}-shared-gradle-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
           restore-keys: ci-ios-ci-${{ runner.os }}-shared-gradle-
 
+      - name: Cache Gradle (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ci-ios-ci-${{ runner.os }}-shared-gradle-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-shared-gradle-
+
       - name: Cache Kotlin/Native
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.konan
           key: ci-ios-ci-${{ runner.os }}-shared-konan-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
           restore-keys: ci-ios-ci-${{ runner.os }}-shared-konan-
+
+      - name: Cache Kotlin/Native (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.konan
+          key: ci-ios-ci-${{ runner.os }}-shared-konan-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-shared-konan-
+
+      # Gradle's task output cache (about 2 MB). The Kotlin/Native compile of
+      # :shared is the ~7 minute part of the framework build and is cacheable
+      # (FROM-CACHE on a repeat run), so a pull request that does not touch
+      # android/shared reuses main's compile. The Gradle cache above is saved
+      # once per dependency hash and goes stale, so this one is keyed by commit:
+      # main saves a fresh copy on every run, pull requests only restore it.
+      - name: Cache Gradle build cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ci-ios-ci-${{ runner.os }}-shared-buildcache-${{ github.sha }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-shared-buildcache-
+
+      - name: Cache Gradle build cache (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ci-ios-ci-${{ runner.os }}-shared-buildcache-${{ github.sha }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-shared-buildcache-
 
       # :shared:* tasks do not configure :app (verified locally: running them
       # without app/google-services.json succeeds, no dummy file needed here,
@@ -103,6 +145,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Cache Gradle
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -111,12 +154,53 @@ jobs:
           key: ci-ios-ci-${{ runner.os }}-ios-gradle-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
           restore-keys: ci-ios-ci-${{ runner.os }}-ios-gradle-
 
+      - name: Cache Gradle (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ci-ios-ci-${{ runner.os }}-ios-gradle-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-ios-gradle-
+
       - name: Cache Kotlin/Native
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.konan
           key: ci-ios-ci-${{ runner.os }}-ios-konan-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
           restore-keys: ci-ios-ci-${{ runner.os }}-ios-konan-
+
+      - name: Cache Kotlin/Native (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.konan
+          key: ci-ios-ci-${{ runner.os }}-ios-konan-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties', 'android/**/*.gradle.kts') }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-ios-konan-
+
+      # Gradle's task output cache (about 2 MB). The Kotlin/Native compile of
+      # :shared is the ~7 minute part of the framework build and is cacheable
+      # (FROM-CACHE on a repeat run), so a pull request that does not touch
+      # android/shared reuses main's compile. The Gradle cache above is saved
+      # once per dependency hash and goes stale, so this one is keyed by commit:
+      # main saves a fresh copy on every run, pull requests only restore it.
+      - name: Cache Gradle build cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ci-ios-ci-${{ runner.os }}-ios-buildcache-${{ github.sha }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-ios-buildcache-
+
+      - name: Cache Gradle build cache (restore only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ci-ios-ci-${{ runner.os }}-ios-buildcache-${{ github.sha }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-ios-buildcache-
 
       # The built xcframework and generated bindings, keyed on everything that
       # affects them. build-ios.sh moves the generated Swift into Sources, so that
@@ -133,8 +217,19 @@ jobs:
           key: ci-ios-ci-${{ runner.os }}-ios-lightclient-${{ hashFiles('external/ckb-light-client/**/*.rs', 'external/ckb-light-client/**/Cargo.toml', 'external/ckb-light-client/Cargo.lock', 'external/ckb-light-client/rust-toolchain', 'external/ckb-light-client/build-ios.sh', '!external/ckb-light-client/target/**') }}
 
       - name: Cache Cargo
-        if: steps.lightclient.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.lightclient.outputs.cache-hit != 'true'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            external/ckb-light-client/target
+          key: ci-ios-ci-${{ runner.os }}-ios-cargo-${{ runner.os }}-${{ hashFiles('external/ckb-light-client/Cargo.lock', 'external/ckb-light-client/rust-toolchain') }}
+          restore-keys: ci-ios-ci-${{ runner.os }}-ios-cargo-${{ runner.os }}-
+
+      - name: Cache Cargo (restore only)
+        if: github.ref != 'refs/heads/main' && steps.lightclient.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -158,8 +253,9 @@ jobs:
         working-directory: external/ckb-light-client
         run: ./build-ios.sh
 
+      # Only main saves; pull requests that miss just build it.
       - name: Save light client build
-        if: steps.lightclient.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.lightclient.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
