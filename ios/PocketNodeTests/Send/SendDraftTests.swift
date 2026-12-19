@@ -546,7 +546,7 @@ final class SendDraftTests: XCTestCase {
         ] {
             XCTAssertFalse(code.contains(forbidden), "SendDraftStore must stay memory only: \(forbidden)")
         }
-        let imports = code.split(separator: "\n").filter { $0.hasPrefix("import ") }
-        XCTAssertEqual(imports.map(String.init), ["import PocketNodeCore"])
+        let imports = code.split(separator: "\n").filter { $0.hasPrefix("import ") || $0.hasPrefix("@preconcurrency import ") }
+        XCTAssertEqual(imports.map(String.init), ["@preconcurrency import PocketNodeCore"])
     }
 }
