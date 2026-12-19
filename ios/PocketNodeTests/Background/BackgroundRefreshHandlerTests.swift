@@ -452,6 +452,17 @@ final class BackgroundRefreshHandlerTests: XCTestCase {
         XCTAssertEqual(poster.posted.map(\.walletId), ["A"], "B was removed while the pass ran")
     }
 
+    /// Opting out while the pass awaits reads: the events are claimed but nothing is shown.
+    func testNotificationsTurnedOffDuringThePassPostNothing() async throws {
+        detector.onPass = { [unowned self] in self.settings.eventNotificationsEnabled = false }
+
+        let posted = try await makeRunner().runPass(deadline: clock.addingTimeInterval(10), reason: "test")
+
+        XCTAssertEqual(posted, 0)
+        XCTAssertTrue(poster.posted.isEmpty, "the user opted out mid-pass")
+        XCTAssertEqual(detector.passes.count, 1, "the pass ran, so its events stay claimed")
+    }
+
     func testAnUnreadableListLeavesTheRowsAndEventsAlone() async throws {
         list = nil
         let posted = try await makeRunner().runPass(deadline: clock.addingTimeInterval(10), reason: "test")

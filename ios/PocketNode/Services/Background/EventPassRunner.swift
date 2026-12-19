@@ -150,6 +150,12 @@ final class EventPassRunner {
         // was cancelled or expired after the pass, because dropping them would lose them for good.
         // Cancellation is rethrown after the posting.
 
+        // The user may have turned notifications off while the pass awaited reads. The events stay
+        // claimed (at-most-once) but nothing is shown.
+        guard settings.eventNotificationsEnabled else {
+            logger.debug("pass (\(reason, privacy: .public)): notifications turned off mid-pass; nothing posted")
+            return 0
+        }
         // The app may be in front by now: judge it at the moment we act.
         if isAppInForeground() {
             logger.debug("pass (\(reason, privacy: .public), foreground): nothing posted")
@@ -169,6 +175,8 @@ final class EventPassRunner {
         let posted = await Task { @MainActor in
             var count = 0
             for event in toPost {
+                // Turned off while an earlier post was awaiting: stop, the rest stay claimed.
+                guard self.settings.eventNotificationsEnabled else { break }
                 // One failing post must not drop the others, which are already claimed.
                 do {
                     let shown = try await poster.post(event)

@@ -246,6 +246,10 @@ class ChainEventDetector(
         }
         if (!walk.complete) {
             logger.d(TAG, "Walk did not finish (pages=${walk.pagesWalked}); watermark left as is")
+            // Stamp the row as attempted without moving the watermark (it stays where it was, so the
+            // next walk resumes there and no receipt is skipped). Otherwise a wallet that always runs
+            // out of budget stays first in the fair ordering and starves every wallet behind it.
+            store.commitScan(watch.walletId, net, emptyList(), watch.scannedBlock, clock.nowMs())
             return null
         }
 

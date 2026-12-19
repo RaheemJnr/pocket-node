@@ -413,6 +413,31 @@ class ChainEventDetectorTest {
     }
 
     @Test
+    fun aBackloggedWalletDoesNotStarveTheOthers() = runTest {
+        val d = detector()
+        d.watch(listOf(wallet("w1", ARGS_A), wallet("w2", ARGS_B)), NetworkType.TESTNET)
+        d.run()
+        advance(1_200)
+        // w1 has two pages of receipts and every read burns the budget, so its walk never finishes.
+        for (i in 1..150) node.addRows(ARGS_A, receipt("0xr$i", 1_000L + i, 1_00000000L))
+        node.addRows(ARGS_B, receipt("0xb1", 1_100, 4_00000000L))
+        node.onTxRead = { clock.now += 40_000L }
+
+        val first = received(d.run(budgetMs = 30_000L))
+        assertTrue(first.isEmpty(), "w1 ran out of budget mid-walk")
+        assertEquals(1_000L, store.watch("w1")?.scannedBlock, "the watermark does not move for an unfinished walk")
+
+        val second = received(d.run(budgetMs = 30_000L))
+        assertEquals(listOf("w2"), second.map { it.walletId }, "w2 is scanned within two passes")
+        assertEquals(1_000L, store.watch("w1")?.scannedBlock)
+        assertTrue(store.claims("w1", "TESTNET").isEmpty(), "no receipt of w1 was claimed or skipped")
+
+        // Once the budget is back, w1 resumes from its watermark and reports all 150.
+        node.onTxRead = null
+        assertEquals(150, received(d.run()).single { it.walletId == "w1" }.txCount)
+    }
+
+    @Test
     fun pageCapSkipsAheadSilentlyThenResumes() = runTest {
         val d = detector()
         d.baseline("w1", ARGS_A)
