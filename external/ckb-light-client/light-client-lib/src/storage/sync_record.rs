@@ -15,9 +15,20 @@
 //!   through `synced_to`; a floor of 0 also covers genesis. History at or below
 //!   a non-zero floor is unknown.
 //!
-//! Both values only move forward. The one exception is `rescan_sync_record`.
-//! When the old code rewinds a cursor (cell rewind rescue, registration clamp,
-//! reorg rollback) the record stays put and the divergence is counted.
+//! The record states honestly what the stored data covers. Both values only
+//! move forward, with two exceptions:
+//! - `rescan_sync_record` (explicit user action);
+//! - a write that deletes a script's rows above block X (rows found by
+//!   `rollback_script_to_block`), or a reorg rollback to X+1 (blocks above X are
+//!   no longer canonical, whether or not rows were found): `synced_to` drops to
+//!   at most X in the same batch, and a drop below `floor` leaves (X, X), or
+//!   (0, 0) for a scoped rollback that restarts the script from genesis.
+//!   Counted as `data_removed`.
+//!
+//! A rewind of the old cursor that deletes nothing (no rows above the new
+//! start) leaves the record and is counted as `rewind_kept`. A registration
+//! above the record is counted as `registration_gap`; the record stays behind
+//! because the blocks in between are never filtered.
 //!
 //! The value is versioned: byte 0 is the version (1), then `floor` and
 //! `synced_to` as big-endian u64. Older builds never read the key, so a
@@ -29,9 +40,47 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) const SYNC_RECORD: &str = "SYNC_V1";
 const VERSION: u8 = 1;
 
-/// Rewinds by the old code that left the record above the legacy cursor,
-/// since this process started. Diagnostic only.
-static DIVERGENCES: AtomicU64 = AtomicU64::new(0);
+/// Why the record and the old keys disagree after a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Divergence {
+    /// Rows deleted (or a reorg) below the record: the record was lowered.
+    DataRemoved,
+    /// The old cursor went back without deleting rows: the record was kept.
+    RewindKept,
+    /// The old code registered above the record: the record stays behind.
+    RegistrationGap,
+}
+
+impl Divergence {
+    pub const ALL: [Divergence; 3] = [
+        Divergence::DataRemoved,
+        Divergence::RewindKept,
+        Divergence::RegistrationGap,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Divergence::DataRemoved => "data_removed",
+            Divergence::RewindKept => "rewind_kept",
+            Divergence::RegistrationGap => "registration_gap",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Divergences since this process started, by kind. Diagnostic only.
+static DIVERGENCES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Divergence counts since this process started.
+pub fn divergence_counts() -> Vec<(Divergence, u64)> {
+    Divergence::ALL
+        .iter()
+        .map(|kind| (*kind, DIVERGENCES[kind.index()].load(Ordering::Relaxed)))
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncRecord {
@@ -59,10 +108,10 @@ impl SyncRecord {
     }
 }
 
-/// Divergences counted on the calling test thread.
+/// Divergences of `kind` counted on the calling test thread.
 #[cfg(test)]
-pub(crate) fn sync_divergences() -> u64 {
-    TEST_DIVERGENCES.with(|count| count.get())
+pub(crate) fn sync_divergences(kind: Divergence) -> u64 {
+    TEST_DIVERGENCES.with(|count| count.get()[kind.index()])
 }
 
 /// The per-script key suffix used by every per-script meta key.
@@ -103,15 +152,20 @@ fn hash_prefix(suffix: &[u8]) -> String {
 #[cfg(test)]
 thread_local! {
     // Per test thread, so parallel tests do not see each other's counts.
-    static TEST_DIVERGENCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_DIVERGENCES: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
-fn diverged(suffix: &[u8], reason: &str, legacy: u64, record: SyncRecord) {
-    let total = DIVERGENCES.fetch_add(1, Ordering::Relaxed) + 1;
+fn diverged(kind: Divergence, suffix: &[u8], reason: &str, legacy: u64, record: SyncRecord) {
+    let total = DIVERGENCES[kind.index()].fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(test)]
-    TEST_DIVERGENCES.with(|count| count.set(count.get() + 1));
+    TEST_DIVERGENCES.with(|count| {
+        let mut counts = count.get();
+        counts[kind.index()] += 1;
+        count.set(counts);
+    });
     log::info!(
-        "sync record kept above legacy cursor ({reason}): script {} legacy {legacy} synced_to {} floor {} (divergences this run: {total})",
+        "sync record {} ({reason}): script {} legacy {legacy} record synced_to {} floor {} ({total} this run)",
+        kind.name(),
         hash_prefix(suffix),
         record.synced_to,
         record.floor,
@@ -141,10 +195,12 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     }
 
     /// Registration (`register(script, start_hint)`): an existing record is
-    /// never changed. Without one, the record starts at the registration the
-    /// old code is writing in this batch: `floor` = its registration floor,
-    /// `synced_to` = its cursor (the effective start after the old code's
-    /// clamps, so the record never claims more than the old keys do).
+    /// not changed by the registration itself (only by any deletion it made,
+    /// staged earlier in this batch by `stage_sync_data_removed`). Without one,
+    /// the record starts at the registration the old code is writing in this
+    /// batch: `floor` = its registration floor, `synced_to` = its cursor (the
+    /// effective start after the old code's clamps, so the record never claims
+    /// more than the old keys do). `removed`: this registration deleted rows.
     fn stage_sync_register(
         &self,
         batch: &mut Self::Batch,
@@ -152,16 +208,32 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         previous_cursor: Option<u64>,
         floor: u64,
         cursor: u64,
+        removed: bool,
     ) {
         match self.sync_record_by_suffix(suffix) {
             Some(record) => {
-                if cursor < record.synced_to && previous_cursor.map_or(true, |p| cursor < p) {
-                    diverged(suffix, "registration below the record", cursor, record);
+                if cursor < record.synced_to
+                    && !removed
+                    && previous_cursor.map_or(true, |p| cursor < p)
+                {
+                    diverged(
+                        Divergence::RewindKept,
+                        suffix,
+                        "registration below the record",
+                        cursor,
+                        record,
+                    );
                 } else if cursor > record.synced_to {
                     // The old code starts above the record: the blocks between
                     // are never filtered, so the record stays behind (see
                     // stage_sync_progress) until the old cursor comes back.
-                    diverged(suffix, "registration above the record", cursor, record);
+                    diverged(
+                        Divergence::RegistrationGap,
+                        suffix,
+                        "registration above the record",
+                        cursor,
+                        record,
+                    );
                 }
             }
             None => batch.put(
@@ -179,8 +251,9 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// `synced_to` forward only, and only over a contiguous range: the old
     /// cursor must have been at or below `synced_to` before this write, or
     /// the blocks in between were never filtered. A lower cursor (a rewind)
-    /// leaves the record as is and is counted. A script without a record
-    /// (unseeded, or not yet backfilled) gets none here.
+    /// that deleted nothing leaves the record as is and is counted (deleting
+    /// rewinds go through `stage_sync_data_removed` instead). A script without
+    /// a record (unseeded, or not yet backfilled) gets none here.
     fn stage_sync_progress(
         &self,
         batch: &mut Self::Batch,
@@ -205,11 +278,64 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 .encode(),
             );
         } else if cursor < record.synced_to && previous_cursor.map_or(true, |p| cursor < p) {
-            diverged(suffix, reason, cursor, record);
+            diverged(Divergence::RewindKept, suffix, reason, cursor, record);
         }
     }
 
-    /// `rescan(script, from)`: the only call that lowers a record. Sets
+    /// The script's rows above `kept_through` were deleted (or are no longer
+    /// canonical) in this batch: the record may claim at most `kept_through`.
+    /// A drop below the floor leaves nothing covered: (kept_through, kept_through).
+    fn stage_sync_data_removed(
+        &self,
+        batch: &mut Self::Batch,
+        suffix: &[u8],
+        kept_through: u64,
+        reason: &str,
+    ) {
+        let Some(record) = self.sync_record_by_suffix(suffix) else {
+            return;
+        };
+        if kept_through >= record.synced_to {
+            return;
+        }
+        let lowered = SyncRecord {
+            floor: record.floor.min(kept_through),
+            synced_to: kept_through,
+        };
+        batch.put(&sync_record_key(suffix), &lowered.encode());
+        diverged(
+            Divergence::DataRemoved,
+            suffix,
+            reason,
+            kept_through,
+            record,
+        );
+    }
+
+    /// The old code reset this script to (floor, synced_to) and deleted every
+    /// row above it (a scoped rollback that restarts from genesis): the record
+    /// matches what the old keys now say.
+    fn stage_sync_reset(
+        &self,
+        batch: &mut Self::Batch,
+        suffix: &[u8],
+        floor: u64,
+        synced_to: u64,
+        reason: &str,
+    ) {
+        let Some(record) = self.sync_record_by_suffix(suffix) else {
+            return;
+        };
+        let reset = SyncRecord { floor, synced_to };
+        if reset == record {
+            return;
+        }
+        batch.put(&sync_record_key(suffix), &reset.encode());
+        diverged(Divergence::DataRemoved, suffix, reason, synced_to, record);
+    }
+
+    /// `rescan(script, from)`: the only call that lowers a record without a
+    /// deletion. Sets
     /// floor = synced_to = `from` (cursor convention). Reserved for an
     /// explicit user action; nothing calls it yet.
     #[allow(dead_code)]

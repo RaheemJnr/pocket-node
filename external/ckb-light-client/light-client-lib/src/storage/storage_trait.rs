@@ -212,7 +212,7 @@ pub trait LightClientStorage: StorageBackend {
 
                 // Insert new scripts
                 for mut ss in scripts {
-                    self.rewind_after_registration(&mut ss, &mut batch, None);
+                    let removed = self.rewind_after_registration(&mut ss, &mut batch, None);
                     should_filter_genesis_block |= ss.block_number == 0;
                     let key = [
                         key_prefix.as_ref(),
@@ -237,6 +237,7 @@ pub trait LightClientStorage: StorageBackend {
                         previous_cursors.get(&key).copied(),
                         registration_floor,
                         ss.block_number,
+                        removed,
                     );
                     self.stage_scoped_registration(
                         &mut batch,
@@ -286,7 +287,7 @@ pub trait LightClientStorage: StorageBackend {
                 should_filter_genesis_block = min_script_block_number == Some(0);
 
                 for mut ss in scripts {
-                    self.rewind_after_registration(&mut ss, &mut batch, None);
+                    let removed = self.rewind_after_registration(&mut ss, &mut batch, None);
                     should_filter_genesis_block |= ss.block_number == 0;
                     let key = [
                         key_prefix.as_ref(),
@@ -311,6 +312,7 @@ pub trait LightClientStorage: StorageBackend {
                         previous_cursors.get(&key).copied(),
                         registration_floor,
                         ss.block_number,
+                        removed,
                     );
                     self.stage_scoped_registration(
                         &mut batch,
@@ -634,7 +636,7 @@ pub trait LightClientStorage: StorageBackend {
         status: &mut ScriptStatus,
         batch: &mut Self::Batch,
         indexing_frontier: Option<u64>,
-    ) {
+    ) -> bool {
         let pending_genesis = [
             Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
             status.script.as_slice().to_vec(),
@@ -704,12 +706,24 @@ pub trait LightClientStorage: StorageBackend {
                     .min(previous_cursor.map(|_| covered).unwrap_or(safe_start));
             }
         }
+        let mut removed = false;
         if let Some(first) = status.block_number.checked_add(1) {
             let highest = self.rollback_script_to_block(status, first, batch);
+            if highest.is_some() {
+                // Rows above the new start are gone: the sync record may not
+                // claim them any more.
+                removed = true;
+                self.stage_sync_data_removed(
+                    batch,
+                    &script_suffix(&status.script, &status.script_type),
+                    status.block_number,
+                    "rows deleted by a rewind",
+                );
+            }
             if highest.is_some() || indexing_frontier.is_some() {
                 // Preserve corrupt metadata so availability stays fail-closed.
                 if previous.is_some() && parsed.is_none() {
-                    return;
+                    return removed;
                 }
                 let frontier = highest
                     .unwrap_or(0)
@@ -728,6 +742,7 @@ pub trait LightClientStorage: StorageBackend {
                 batch.put(&marker_key, &value);
             }
         }
+        removed
     }
 
     /// Get scripts hash by block number
@@ -864,14 +879,17 @@ pub trait LightClientStorage: StorageBackend {
         for mut status in self.get_filter_scripts() {
             let previous = status.block_number;
             status.block_number = status.block_number.min(rewind_to);
-            self.rewind_after_registration(&mut status, &mut batch, Some(indexing_frontier));
-            self.stage_sync_progress(
-                &mut batch,
-                &script_suffix(&status.script, &status.script_type),
-                Some(previous),
-                status.block_number,
-                "matched work discarded",
-            );
+            let removed =
+                self.rewind_after_registration(&mut status, &mut batch, Some(indexing_frontier));
+            if !removed {
+                self.stage_sync_progress(
+                    &mut batch,
+                    &script_suffix(&status.script, &status.script_type),
+                    Some(previous),
+                    status.block_number,
+                    "matched work discarded",
+                );
+            }
             filtered = filtered.min(status.block_number);
             let cursor_key = [
                 Key::Meta(FILTER_SCRIPTS_KEY).into_vec(),
@@ -1635,8 +1653,9 @@ pub trait LightClientStorage: StorageBackend {
     fn rollback_to_block(&self, to_number: BlockNumber) {
         let scripts = self.get_filter_scripts();
         let mut batch = self.batch();
-        // A scoped store's cursors are staged by stage_scoped_rollback below;
-        // only the legacy lane's cursor write is counted here.
+        // Blocks from `to_number` up are no longer canonical: the sync record
+        // drops to `to_number - 1`. A scoped store does it in
+        // stage_scoped_rollback below (which also handles a genesis reset).
         let scoped_store = StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
             .expect("read scan epoch")
             .is_some();
@@ -1646,6 +1665,14 @@ pub trait LightClientStorage: StorageBackend {
             // Rollback invalidates those indexes regardless of scan progress.
             {
                 self.rollback_script_to_block(&ss, to_number, &mut batch);
+                if !scoped_store {
+                    self.stage_sync_data_removed(
+                        &mut batch,
+                        &script_suffix(&ss.script, &ss.script_type),
+                        to_number.saturating_sub(1),
+                        "reorg rollback",
+                    );
+                }
                 let script = ss.script;
 
                 // Never advance a rescan that already starts below the fork.
@@ -1658,15 +1685,6 @@ pub trait LightClientStorage: StorageBackend {
                     });
                     let value = to_number.to_be_bytes().to_vec();
                     batch.put(&key, &value);
-                    if !scoped_store {
-                        self.stage_sync_progress(
-                            &mut batch,
-                            &key[Key::Meta(FILTER_SCRIPTS_KEY).into_vec().len()..],
-                            Some(ss.block_number),
-                            to_number,
-                            "reorg rollback",
-                        );
-                    }
                 }
             }
         }
@@ -1692,10 +1710,9 @@ pub trait LightClientStorage: StorageBackend {
                 .unwrap_or(u64::MAX);
             if recorded > lowered {
                 batch.put(&kv.key, &lowered.to_be_bytes());
-                self.stage_sync_progress(
+                self.stage_sync_data_removed(
                     &mut batch,
                     &kv.key[dormant_prefix_len..],
-                    Some(recorded),
                     lowered,
                     "reorg rollback (dormant)",
                 );

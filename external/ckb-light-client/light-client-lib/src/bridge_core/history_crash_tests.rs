@@ -1103,3 +1103,69 @@ fn sync_record_and_cursor_commit_together() {
         assert_eq!(synced_to(&storage, &added), expected);
     }
 }
+
+/// A rewind that deletes rows lowers the sync record in the same commit as
+/// the deletion: after a crash on either side, the record claims block 12
+/// exactly when the row at 12 is still there.
+#[test]
+fn lowered_sync_record_and_row_deletion_commit_together() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::sync_record::SyncRecordStorage;
+    for after in [false, true] {
+        let (storage, dir) = crate::tests::utils::new_storage("sync-record-deletion-crash");
+        let f = setup(&storage);
+        let id = ScanIdentity::registered(&storage, &f.script, ScriptType::Lock).unwrap();
+        storage
+            .install_scan_states([7; 16], vec![ScanState::settled(id.clone(), [7; 16], 0, 0)])
+            .unwrap();
+        let range = storage
+            .begin_scan_range(
+                &id,
+                [7; 16],
+                1,
+                12,
+                [9; 32],
+                f.blocks
+                    .iter()
+                    .map(|b| b.calc_header_hash().as_slice().try_into().unwrap())
+                    .collect(),
+            )
+            .unwrap();
+        storage
+            .index_scan_range(&id, [7; 16], range.id, f.blocks.clone())
+            .unwrap();
+        let record = |storage: &Storage| {
+            storage
+                .sync_record(&f.script, &ScriptType::Lock)
+                .map(|r| (r.floor, r.synced_to))
+        };
+        assert_eq!(record(&storage), Some((0, 12)));
+        assert!(cell(&storage, &f.script, 12).is_some());
+
+        let crashing = CrashStorage {
+            inner: storage,
+            commits: Arc::new(AtomicUsize::new(0)),
+            stop: 1,
+            after,
+        };
+        crashing.assert_interrupted(|| {
+            crashing.update_filter_scripts(
+                vec![ScriptStatus {
+                    script: f.script.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 5,
+                }],
+                SetScriptsCommand::Partial,
+            );
+        });
+        drop(crashing);
+        let storage = Storage::new(dir.path().join("store.db"));
+        if after {
+            assert!(cell(&storage, &f.script, 12).is_none());
+            assert_eq!(record(&storage), Some((0, 5)));
+        } else {
+            assert!(cell(&storage, &f.script, 12).is_some());
+            assert_eq!(record(&storage), Some((0, 12)));
+        }
+    }
+}

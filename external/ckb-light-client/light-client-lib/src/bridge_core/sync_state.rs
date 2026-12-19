@@ -7,16 +7,19 @@
 //!   `{"method":"get_sync_state","params":[script,"type"]}`: one script, by the
 //!   same Script JSON `get_scripts` returns; the kind defaults to `"lock"`.
 //!
-//! Result: an array with one object per script:
-//! `{ script, script_type, floor, synced_to, tip, ready_for_send, legacy_cursor, legacy_floor }`.
-//! Block numbers are hex strings, as in `get_scripts`. `floor`/`synced_to` are
-//! null when the script has no record (unseeded, or never registered).
+//! Result: `{ "scripts": [...], "divergences": { kind: count } }`.
+//! - `scripts`: one object per script:
+//!   `{ script, script_type, floor, synced_to, tip, ready_for_send, legacy_cursor, legacy_floor }`.
+//!   Block numbers are hex strings, as in `get_scripts`. `floor`/`synced_to`
+//!   are null when the script has no record (unseeded, or never registered).
+//! - `divergences`: per-process counts of `data_removed`, `rewind_kept` and
+//!   `registration_gap` (see `storage::sync_record`), as plain integers.
 use super::error::BridgeError;
 use crate::protocols::Peers;
 use crate::service::ScriptType;
 use crate::storage::{
     self,
-    sync_record::{script_suffix, SyncRecordStorage},
+    sync_record::{divergence_counts, script_suffix, SyncRecordStorage},
     Key, KeyPrefix, LightClientStorage, Storage, StorageBackend,
 };
 use ckb_jsonrpc_types::{Script as JsonScript, Uint64};
@@ -135,12 +138,17 @@ pub(crate) fn sync_state(
             .map(|s| (s.script, s.script_type))
             .collect(),
     };
-    Value::Array(
-        scripts
+    let divergences: serde_json::Map<String, Value> = divergence_counts()
+        .into_iter()
+        .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
+        .collect();
+    json!({
+        "scripts": scripts
             .into_iter()
             .map(|(script, kind)| entry(storage, peers, script, kind, tip))
-            .collect(),
-    )
+            .collect::<Vec<_>>(),
+        "divergences": divergences,
+    })
 }
 
 /// Split a `call_rpc` method string into the method name and its params.
@@ -182,7 +190,15 @@ mod tests {
             SetScriptsCommand::All,
         );
         let all = sync_state(&store, None, None);
-        let list = all.as_array().unwrap();
+        let mut top: Vec<_> = all.as_object().unwrap().keys().cloned().collect();
+        top.sort();
+        assert_eq!(top, ["divergences", "scripts"]);
+        let divergences = all["divergences"].as_object().unwrap();
+        let mut kinds: Vec<_> = divergences.keys().cloned().collect();
+        kinds.sort();
+        assert_eq!(kinds, ["data_removed", "registration_gap", "rewind_kept"]);
+        assert!(divergences.values().all(Value::is_u64));
+        let list = all["scripts"].as_array().unwrap();
         assert_eq!(list.len(), 1);
         let item = list[0].as_object().unwrap();
         let mut keys: Vec<_> = item.keys().cloned().collect();
@@ -222,13 +238,13 @@ mod tests {
         let (name, params) = split_request(&request).unwrap();
         assert_eq!(name, "get_sync_state");
         let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap());
-        assert_eq!(one.as_array().unwrap().len(), 1);
-        assert_eq!(one[0]["synced_to"], json!("0xa"));
+        assert_eq!(one["scripts"].as_array().unwrap().len(), 1);
+        assert_eq!(one["scripts"][0]["synced_to"], json!("0xa"));
         let other = parse_params(Some(&json!([JsonScript::from(script(2)), "type"]))).unwrap();
         let unknown = sync_state(&store, None, other);
-        assert_eq!(unknown[0]["floor"], Value::Null);
-        assert_eq!(unknown[0]["legacy_cursor"], Value::Null);
-        assert_eq!(unknown[0]["script_type"], json!("type"));
+        assert_eq!(unknown["scripts"][0]["floor"], Value::Null);
+        assert_eq!(unknown["scripts"][0]["legacy_cursor"], Value::Null);
+        assert_eq!(unknown["scripts"][0]["script_type"], json!("type"));
 
         assert_eq!(
             split_request("get_sync_state").unwrap(),

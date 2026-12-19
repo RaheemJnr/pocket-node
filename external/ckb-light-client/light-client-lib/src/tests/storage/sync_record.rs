@@ -2,7 +2,8 @@
 use super::{format_2_store, has_cell};
 use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
 use crate::storage::sync_record::{
-    script_suffix, sync_divergences, sync_record_key, SyncRecord, SyncRecordStorage, SYNC_RECORD,
+    script_suffix, sync_divergences, sync_record_key, Divergence, SyncRecord, SyncRecordStorage,
+    SYNC_RECORD,
 };
 use crate::storage::{
     BatchWriter, IteratorDirection, IteratorStart, Key, LightClientStorage, ScriptStatus,
@@ -93,8 +94,37 @@ fn advance(store: &Storage, script: &Script, end: u64) {
         .unwrap();
 }
 
+/// Index one block holding a live cell for `script` at `number`.
+fn add_cell(store: &Storage, script: &Script, number: u64) {
+    let tx = TransactionBuilder::default()
+        .output(
+            CellOutput::new_builder()
+                .capacity(number + 1000)
+                .lock(script.clone())
+                .build(),
+        )
+        .output_data(vec![0u8].pack())
+        .build();
+    store.filter_block(
+        BlockBuilder::default()
+            .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
+            .number(number)
+            .transaction(tx)
+            .build()
+            .data(),
+    );
+}
+
+fn counts() -> [u64; 3] {
+    [
+        sync_divergences(Divergence::DataRemoved),
+        sync_divergences(Divergence::RewindKept),
+        sync_divergences(Divergence::RegistrationGap),
+    ]
+}
+
 #[test]
-fn progress_moves_synced_to_forward_and_rewinds_leave_it() {
+fn reorg_lowers_synced_to_and_a_rewind_without_deletion_keeps_it() {
     let lock = script(1);
     let (store, _dir) = scoped_store("sync-forward-only", &lock, 10);
     assert_eq!(record(&store, &lock), Some((10, 10)));
@@ -102,26 +132,74 @@ fn progress_moves_synced_to_forward_and_rewinds_leave_it() {
     assert_eq!(record(&store, &lock), Some((10, 50)));
     assert_eq!(cursor(&store, &lock), Some(50));
 
-    // Reorg rollback: the old code rewinds its cursor, the record stays.
-    let before = sync_divergences();
+    // Reorg rollback to 30: blocks from 30 up are gone, the record drops to 29.
+    let before = counts();
     store.rollback_to_block(30);
     assert_eq!(cursor(&store, &lock), Some(29));
-    assert_eq!(record(&store, &lock), Some((10, 50)));
-    assert_eq!(sync_divergences(), before + 1);
+    assert_eq!(record(&store, &lock), Some((10, 29)));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
 
-    // Registration below the cursor (a rewind): record unchanged, counted.
+    // A registration below the cursor that deletes nothing (no rows above
+    // block 5): the filtered blocks are still covered, the record stays.
     store.update_filter_scripts(vec![status(&lock, 5)], SetScriptsCommand::Partial);
     assert_eq!(cursor(&store, &lock), Some(5));
-    assert_eq!(record(&store, &lock), Some((10, 50)));
-    assert_eq!(sync_divergences(), before + 2);
+    assert_eq!(record(&store, &lock), Some((10, 29)));
+    assert_eq!(counts(), [before[0] + 1, before[1] + 1, before[2]]);
 
     // Refiltering below synced_to is progress, not another divergence.
-    advance(&store, &lock, 40);
-    assert_eq!(record(&store, &lock), Some((10, 50)));
-    assert_eq!(sync_divergences(), before + 2);
+    advance(&store, &lock, 20);
+    assert_eq!(record(&store, &lock), Some((10, 29)));
     advance(&store, &lock, 60);
     assert_eq!(record(&store, &lock), Some((10, 60)));
     assert_eq!(cursor(&store, &lock), Some(60));
+    assert_eq!(counts(), [before[0] + 1, before[1] + 1, before[2]]);
+}
+
+#[test]
+fn a_rewind_that_deletes_rows_lowers_the_record() {
+    let lock = script(14);
+    let (store, _dir) = scoped_store("sync-rewind-deletes", &lock, 100);
+    add_cell(&store, &lock, 110);
+    add_cell(&store, &lock, 150);
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    let before = counts();
+    store.update_filter_scripts(vec![status(&lock, 120)], SetScriptsCommand::Partial);
+    assert!(
+        !has_cell(&store, &lock, 150),
+        "rewind deleted the row at 150"
+    );
+    assert_eq!(record(&store, &lock), Some((100, 120)));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
+
+    // Below the floor: nothing covered remains; the record matches the old keys.
+    store.update_filter_scripts(vec![status(&lock, 50)], SetScriptsCommand::Partial);
+    assert!(!has_cell(&store, &lock, 110));
+    assert_eq!(record(&store, &lock), Some((50, 50)));
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (50, 50));
+    assert_eq!(counts(), [before[0] + 2, before[1], before[2]]);
+}
+
+#[test]
+fn scoped_rollback_to_genesis_resets_the_record_to_the_old_keys() {
+    let lock = script(15);
+    let (store, _dir) = scoped_store("sync-genesis-reset", &lock, 100);
+    add_cell(&store, &lock, 150);
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    let before = counts();
+    store.rollback_to_block(50);
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let state = store.scan_state(&id).unwrap().unwrap();
+    assert_eq!((state.floor, state.settled), (0, 0));
+    assert_eq!(cursor(&store, &lock), Some(0));
+    assert_eq!(record(&store, &lock), Some((0, 0)));
+    assert!(!has_cell(&store, &lock, 150));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
 }
 
 #[test]
@@ -134,11 +212,13 @@ fn legacy_lane_progress_and_rollback_follow_the_same_rule() {
     store.update_block_number(100);
     assert_eq!(record(&store, &lock), Some((10, 100)));
     store.update_min_filtered_block_number(100);
-    let before = sync_divergences();
+    let before = counts();
     store.rollback_to_block(60);
+    // The legacy lane leaves its cursor at the removed block; the record
+    // claims only what is left.
     assert_eq!(cursor(&store, &lock), Some(60));
-    assert_eq!(record(&store, &lock), Some((10, 100)));
-    assert_eq!(sync_divergences(), before + 1);
+    assert_eq!(record(&store, &lock), Some((10, 59)));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2]]);
 }
 
 #[test]
@@ -149,14 +229,14 @@ fn registration_keeps_an_existing_record_and_seeds_a_missing_one() {
     assert_eq!(record(&store, &lock), Some((100, 200)));
 
     // Same script again with other start hints: the record wins.
-    let before = sync_divergences();
+    let before = counts();
     store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Partial);
     assert_eq!(record(&store, &lock), Some((100, 200)));
-    assert_eq!(sync_divergences(), before);
+    assert_eq!(counts(), before);
     store.update_filter_scripts(vec![status(&lock, 900)], SetScriptsCommand::Partial);
     assert_eq!(cursor(&store, &lock), Some(900));
     assert_eq!(record(&store, &lock), Some((100, 200)));
-    assert_eq!(sync_divergences(), before + 1);
+    assert_eq!(counts(), [before[0], before[1], before[2] + 1]);
     // 201..900 were never filtered: progress above the gap does not move it.
     advance(&store, &lock, 950);
     assert_eq!(record(&store, &lock), Some((100, 200)));

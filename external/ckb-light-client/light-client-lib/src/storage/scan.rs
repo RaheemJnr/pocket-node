@@ -184,8 +184,11 @@ pub(crate) trait ScanStorage: LightClientStorage {
             });
             let (floor, through) = coverage.unwrap_or((0, 0));
             status.block_number = through;
+            let mut removed = false;
             if let Some(first) = through.checked_add(1) {
-                self.rollback_script_to_block(&status, first, &mut batch);
+                removed = self
+                    .rollback_script_to_block(&status, first, &mut batch)
+                    .is_some();
             }
             if from_format_2 && through < cursor {
                 // Cells above `through` were rolled back below this script's old
@@ -215,9 +218,19 @@ pub(crate) trait ScanStorage: LightClientStorage {
             );
             batch.put(&key("FILTER_SCRIPTS", &suffix), &through.to_be_bytes());
             // The sync record follows the seeded coverage, except where the
-            // migration has none to give (unseeded, or a genesis restart).
-            if coverage.is_some() && !unseeded {
-                self.stage_sync_register(&mut batch, &suffix, Some(cursor), floor, through);
+            // migration has none to give (unseeded, or a genesis restart). An
+            // existing record drops to what the rollback above kept.
+            if self.sync_record_by_suffix(&suffix).is_some() {
+                if removed {
+                    self.stage_sync_data_removed(
+                        &mut batch,
+                        &suffix,
+                        through,
+                        "rows deleted by the format-3 migration",
+                    );
+                }
+            } else if coverage.is_some() && !unseeded {
+                self.stage_sync_register(&mut batch, &suffix, Some(cursor), floor, through, false);
             }
             batch.put(&key("HISTORY_REGISTRATION_V1", &suffix), &registration);
             batch.put(&key("HISTORY_SEGMENT_V1", &suffix), &registration);
@@ -402,13 +415,30 @@ pub(crate) trait ScanStorage: LightClientStorage {
         let epoch = rand::random();
         let through = removed_from.saturating_sub(1);
         for mut state in states {
-            let previous = state.settled;
             state.epoch = epoch;
             state.pending = None;
             state.settled = state.settled.min(through);
+            // Blocks from `removed_from` up are no longer canonical.
+            if state.floor <= state.settled {
+                self.stage_sync_data_removed(
+                    batch,
+                    &state.identity.suffix,
+                    through,
+                    "reorg rollback",
+                );
+            }
             if state.floor > state.settled {
                 state.floor = 0;
                 state.settled = 0;
+                // Restart from genesis: every row from block 1 is deleted below.
+                // The record matches the old keys.
+                self.stage_sync_reset(
+                    batch,
+                    &state.identity.suffix,
+                    0,
+                    0,
+                    "reorg rollback below the floor",
+                );
                 let script =
                     Script::from_slice(&state.identity.suffix[..state.identity.suffix.len() - 1])
                         .map_err(|_| invalid())?;
@@ -445,13 +475,6 @@ pub(crate) trait ScanStorage: LightClientStorage {
             batch.put(
                 &key("FILTER_SCRIPTS", &state.identity.suffix),
                 &state.settled.to_be_bytes(),
-            );
-            self.stage_sync_progress(
-                batch,
-                &state.identity.suffix,
-                Some(previous),
-                state.settled,
-                "reorg rollback",
             );
             batch.put(
                 &key(SCAN_STATE, &state.identity.suffix),
@@ -666,15 +689,25 @@ pub(crate) trait ScanStorage: LightClientStorage {
             _ => return Err(invalid()),
         };
         let mut batch = self.batch();
-        self.rollback_script_to_block(
-            &super::ScriptStatus {
-                script,
-                script_type,
-                block_number: state.settled,
-            },
-            range.start,
-            &mut batch,
-        );
+        let removed = self
+            .rollback_script_to_block(
+                &super::ScriptStatus {
+                    script,
+                    script_type,
+                    block_number: state.settled,
+                },
+                range.start,
+                &mut batch,
+            )
+            .is_some();
+        if removed {
+            self.stage_sync_data_removed(
+                &mut batch,
+                &identity.suffix,
+                state.settled,
+                "unsettled range invalidated",
+            );
+        }
         state.pending = None;
         batch.put(
             &key(SCAN_STATE, &identity.suffix),
