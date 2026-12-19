@@ -7,8 +7,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import com.rjnr.pocketnode.R
 import androidx.compose.ui.unit.dp
 
 /** Guidance is not a migration flag or proof of a verified backup. */
