@@ -73,6 +73,72 @@ impl Storage {
         results
     }
 
+    /// One bounded page of rows from `start` in `direction`, reading at most
+    /// `row_limit` rows (SQL `LIMIT`) so a page costs O(page), not O(remaining).
+    /// `exclusive` makes `start` itself excluded (strict `>` / `<`), which is how
+    /// a cursor resumes: it stays correct if the cursor row was deleted since the
+    /// previous page. Rows stop at the first one `predicate` rejects.
+    ///
+    /// Returns the accepted rows, whether more rows may follow, and the key of
+    /// the last row SQL returned. `more` counts every row SQL returned, whether
+    /// or not its value could be read, so one undecodable row never looks like
+    /// the end of the scan; such a row is skipped as the old full scan skipped it.
+    pub fn iterator_page<F>(
+        &self,
+        start: &[u8],
+        direction: Direction,
+        exclusive: bool,
+        row_limit: usize,
+        mut predicate: F,
+    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool, Option<Vec<u8>>)
+    where
+        F: FnMut(&(Vec<u8>, Vec<u8>)) -> bool,
+    {
+        let comparison = match (direction, exclusive) {
+            (Direction::Forward, false) => ">=",
+            (Direction::Forward, true) => ">",
+            (Direction::Reverse, false) => "<=",
+            (Direction::Reverse, true) => "<",
+        };
+        let order = match direction {
+            Direction::Forward => "ASC",
+            Direction::Reverse => "DESC",
+        };
+        let sql = format!(
+            "SELECT key, value FROM kv WHERE key {} ?1 ORDER BY key {} LIMIT ?2",
+            comparison, order
+        );
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(&sql).expect("prepare iterator page");
+        let iter = stmt
+            .query_map(rusqlite::params![start, row_limit as i64], |row| {
+                let key = row.get::<_, Vec<u8>>(0)?;
+                Ok((key, row.get::<_, Vec<u8>>(1).ok()))
+            })
+            .expect("query map");
+        let mut results = Vec::new();
+        let mut rows_read = 0usize;
+        let mut last_key = None;
+        let mut rejected = false;
+        for item in iter {
+            rows_read += 1;
+            let Ok((key, value)) = item else {
+                continue;
+            };
+            last_key = Some(key.clone());
+            let Some(value) = value else {
+                continue;
+            };
+            let kv = (key, value);
+            if !predicate(&kv) {
+                rejected = true;
+                break;
+            }
+            results.push(kv);
+        }
+        let more = !rejected && rows_read >= row_limit;
+        (results, more, last_key)
+    }
 
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
         let db_path = path.as_ref();

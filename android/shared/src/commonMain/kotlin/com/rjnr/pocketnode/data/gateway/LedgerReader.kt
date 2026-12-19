@@ -86,6 +86,12 @@ class LedgerReader(
 ) {
 
     /**
+     * Whether a read still needs the spent-outpoint walk: only while the light
+     * client reports the script's spent-cell repair as pending, or cannot say.
+     */
+    private val spentFilter = SpentFilterPolicy(lightClient, json, logger, queryContext)
+
+    /**
      * Spendable balance for the active wallet.
      *
      * Two pieces of the original `refreshBalance` deliberately stay with the
@@ -139,15 +145,17 @@ class LedgerReader(
         // Convert to balance response
         var capacityVal = 0L
 
-        // The light client's getCellsCapacity may include spent cells
-        // We need to calculate the true balance by getting live cells only
-        logger.d(TAG, "🔍 Calculating true balance by filtering out spent cells...")
+        // The raw capacity is never the balance: it counts cells that are not plain
+        // spendable capacity (typed, with data, other locks). Sum the live plain
+        // cells instead, and subtract the spent set while the light client's
+        // spent-cell repair is pending or unknown (see spentOutpointsForRead).
+        logger.d(TAG, "🔍 Calculating true balance from live plain cells...")
 
         try {
             // ALL spent outpoints, cursor-walked (see fetchAllSpentOutpoints
             // KDoc — the old single limit=100 page under/over-counted balances
             // for wallets with >100 transactions).
-            val spentOutpoints = fetchAllSpentOutpoints(json.encodeToString(searchKey))
+            val spentOutpoints = spentOutpointsForRead(searchKey)
             logger.d(TAG, "📋 Found ${spentOutpoints.size} spent outpoints")
 
             // Walk ALL cells the same way — one page hid everything past the
@@ -314,7 +322,7 @@ class LedgerReader(
 
         // Same plain-capacity policy as readBalance, including observed empty data.
         try {
-            val spentOutpoints = fetchAllSpentOutpoints(searchKeyJson)
+            val spentOutpoints = spentOutpointsForRead(searchKey)
             val allBalanceCells = mutableListOf<JniCell>()
             var c: String? = null
             var pages = 0
@@ -370,7 +378,7 @@ class LedgerReader(
 
         // ALL spent outpoints, cursor-walked to the end (see helper KDoc —
         // the old single limit=100 page broke wallets with >100 txs).
-        val spentOutpoints = fetchAllSpentOutpoints(json.encodeToString(searchKey))
+        val spentOutpoints = spentOutpointsForRead(searchKey)
         logger.d(TAG, "📋 getCells: Found ${spentOutpoints.size} spent outpoints")
 
         // Walk the cell cursor too: a wallet holding >`limit` cells only ever
@@ -417,6 +425,22 @@ class LedgerReader(
     }
 
     /**
+     * The spent outpoints a read must subtract from `get_cells`: the full
+     * [fetchAllSpentOutpoints] walk while the script's repair is pending or its
+     * status is unknown (see [SpentFilterPolicy]), and an empty set once the
+     * light client reports the repair done, because it then never serves a
+     * spent cell. The wallet's pending-send held inputs are applied by the
+     * callers and are not affected.
+     */
+    suspend fun spentOutpointsForRead(searchKey: JniSearchKey): MutableSet<String> {
+        if (!needsSpentWalk(searchKey)) return mutableSetOf()
+        return fetchAllSpentOutpoints(json.encodeToString(searchKey))
+    }
+
+    /** True while [searchKey]'s script still needs the app-side spent walk. */
+    suspend fun needsSpentWalk(searchKey: JniSearchKey): Boolean = spentFilter.needsSpentWalk(searchKey)
+
+    /**
      * ALL spent outpoints for a script, walking the transaction cursor to the
      * end. The previous single limit=100 page silently truncated the spent
      * set for wallets with >100 transactions: cell selection then picked
@@ -450,7 +474,7 @@ class LedgerReader(
             page
         }
         if (walk.hitCap) {
-            logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete")
+            logger.w(TAG, "fetchAllSpentOutpoints: hit $MAX_TX_PAGES-page cap — spent set may be incomplete (pending repair, spent cells may remain in the read)")
         }
         return spent
     }

@@ -12,6 +12,7 @@ import com.rjnr.pocketnode.data.gateway.models.JniPagination
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionWithStatus
 import com.rjnr.pocketnode.data.gateway.models.JniTxStatus
+import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.OutPoint
 import com.rjnr.pocketnode.data.gateway.models.Script
@@ -25,6 +26,7 @@ import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -88,20 +90,52 @@ class DaoDepositReaderCompensationTest {
 
         DaoUnlockShadowLightClientNative.headersByNumber["0x64"] = json.encodeToString(headersByHash.getValue(depositBlockHash))
         DaoUnlockShadowLightClientNative.headersByNumber["0xc8"] = json.encodeToString(headersByHash.getValue(withdrawBlockHash))
-        val resolver = mockk<DaoHeaderResolver>()
+        resolver = mockk<DaoHeaderResolver>()
         // The deposited cell sits in the deposit block, the withdrawing cell in
         // the withdraw block; its original deposit header comes via header_deps.
         coEvery { resolver.getBlockHashForCell(depositTx) } returns depositBlockHash
         coEvery { resolver.getBlockHashForCell(withdrawTx) } returns withdrawBlockHash
         coEvery { resolver.getOrFetchHeader(any(), any(), any()) } answers { headersByHash[firstArg()] }
 
-        val noRecovery = mockk<DaoRecoveryCoordinator>(relaxed = true)
+        noRecovery = mockk<DaoRecoveryCoordinator>(relaxed = true)
         coEvery { noRecovery.project(any(), any(), any()) } answers { thirdArg() }
-        reader = DaoDepositReader(json, resolver, NoopLogger, noRecovery)
+        reader = DaoDepositReader(json, resolver, NoopLogger, noRecovery, ledgerNeedingSpentWalk())
     }
 
     @After
     fun teardown() = resetShadow()
+
+    private lateinit var resolver: DaoHeaderResolver
+    private lateinit var noRecovery: DaoRecoveryCoordinator
+
+    private fun readerWalking(walk: Boolean): DaoDepositReader {
+        val ledger = mockk<LedgerReader>()
+        coEvery { ledger.needsSpentWalk(any()) } returns walk
+        return DaoDepositReader(json, resolver, NoopLogger, noRecovery, ledger)
+    }
+
+    @Test
+    fun `no history is walked when the light client repair is done`() = runTest {
+        DaoUnlockShadowLightClientNative.cellsPage = cellsJson(depositedCell())
+        DaoUnlockShadowLightClientNative.transactionPageCalls = 0
+
+        val deposits = readerWalking(false).list(walletScript, currentEpoch = null, network = NetworkType.TESTNET)
+
+        assertEquals(0, DaoUnlockShadowLightClientNative.transactionPageCalls)
+        assertEquals(1, deposits.size)
+    }
+
+    @Test
+    fun `history is walked and the same deposit listed while the repair is pending`() = runTest {
+        DaoUnlockShadowLightClientNative.cellsPage = cellsJson(depositedCell())
+        DaoUnlockShadowLightClientNative.transactionsPage = json.encodeToString(JniPagination<JniTxWithCell>(objects = emptyList(), lastCursor = null))
+        DaoUnlockShadowLightClientNative.transactionPageCalls = 0
+
+        val deposits = readerWalking(true).list(walletScript, currentEpoch = null, network = NetworkType.TESTNET)
+
+        assertTrue(DaoUnlockShadowLightClientNative.transactionPageCalls > 0)
+        assertEquals(1, deposits.size)
+    }
 
     private fun resetShadow() {
         DaoUnlockShadowLightClientNative.headersByNumber.clear()
@@ -109,6 +143,8 @@ class DaoDepositReaderCompensationTest {
         DaoUnlockShadowLightClientNative.tipHeader = null
         DaoUnlockShadowLightClientNative.chainStatus = null
         DaoUnlockShadowLightClientNative.cellsPage = null
+        DaoUnlockShadowLightClientNative.transactionsPage = null
+        DaoUnlockShadowLightClientNative.transactionPageCalls = 0
         DaoUnlockShadowLightClientNative.transactionOverride = null
         DaoUnlockShadowLightClientNative.maxWithdrawCalls.clear()
         DaoUnlockShadowLightClientNative.transactionQueries.clear()

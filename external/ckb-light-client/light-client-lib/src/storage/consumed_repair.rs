@@ -81,6 +81,92 @@ impl Budget {
     }
 }
 
+/// Whether the script's repair is not finished yet. True when the done marker
+/// is absent or cannot be read: the app keeps its own spent filter then.
+pub(crate) fn repair_pending<S: LightClientStorage>(
+    storage: &S,
+    script: &[u8],
+    script_type: &ScriptType,
+) -> bool {
+    let suffix = [
+        script,
+        match script_type {
+            ScriptType::Lock => &[0],
+            ScriptType::Type => &[1],
+        },
+    ]
+    .concat();
+    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
+    !matches!(storage.get(done_key), Ok(Some(_)))
+}
+
+/// Whether no row exists under `prefix`. The scan stops at the first row (the
+/// counter bounds it at the source, so a large history is never read);
+/// `visited` counts the keys the scan looked at.
+pub(crate) fn prefix_is_empty<S: LightClientStorage + ?Sized>(
+    storage: &S,
+    prefix: Vec<u8>,
+    visited: &Arc<AtomicUsize>,
+) -> Result<bool> {
+    let starts = prefix.clone();
+    let counter = Arc::clone(visited);
+    let rows = storage.try_collect_iterator(
+        IteratorStart::From(prefix),
+        IteratorDirection::Forward,
+        Box::new(move |key| key.starts_with(&starts) && counter.fetch_add(1, Ordering::Relaxed) < 1),
+        Box::new(|_, _| Some(Vec::new())),
+        1,
+    )?;
+    Ok(rows.is_empty())
+}
+
+/// Stages the done marker for a script registered with no stored rows at all.
+///
+/// The repair only targets rows the legacy all-scripts lane wrote. That lane is
+/// retired and every block commits its cell and history rows together, so a
+/// script that holds no cell row and no history row at registration cannot
+/// hold a stale-spent row, and every later row comes from the current code.
+/// Call it before the registration batch commits, while the matched-blocks write
+/// lock is held, so no indexing can land between the probe and the commit.
+///
+/// Conservative on purpose: any row under either prefix blocks it, including a
+/// longer neighbouring script's row, and so does a retained dormant record (a
+/// previously unregistered script must wait for the real repair). The marker is
+/// written only when absent. A failed read stages nothing.
+pub(crate) fn stage_done_for_fresh_script<S: LightClientStorage + ?Sized>(
+    storage: &S,
+    batch: &mut S::Batch,
+    script: &ckb_types::packed::Script,
+    script_type: &ScriptType,
+    dormant_key: &[u8],
+) {
+    let (cell_prefix, history_prefix) = match script_type {
+        ScriptType::Lock => (KeyPrefix::CellLockScript, KeyPrefix::TxLockScript),
+        ScriptType::Type => (KeyPrefix::CellTypeScript, KeyPrefix::TxTypeScript),
+    };
+    let raw = super::extract_raw_data(script);
+    let suffix = [
+        script.as_slice(),
+        match script_type {
+            ScriptType::Lock => &[0],
+            ScriptType::Type => &[1],
+        },
+    ]
+    .concat();
+    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
+    match (storage.get(done_key.clone()), storage.get(dormant_key.to_vec())) {
+        (Ok(None), Ok(None)) => {}
+        _ => return,
+    }
+    for kind in [cell_prefix, history_prefix] {
+        let prefix = [vec![kind as u8], raw.clone()].concat();
+        if !matches!(prefix_is_empty(storage, prefix, &Arc::new(AtomicUsize::new(0))), Ok(true)) {
+            return;
+        }
+    }
+    batch.put(&done_key, &[1]);
+}
+
 pub(crate) trait ConsumedRepair: LightClientStorage {
     fn repair_consumed_cells(&self) -> Result<ConsumedRepairStats> {
         self.repair_consumed_cells_bounded(LAUNCH_BUDGET, CHUNK_ROWS)

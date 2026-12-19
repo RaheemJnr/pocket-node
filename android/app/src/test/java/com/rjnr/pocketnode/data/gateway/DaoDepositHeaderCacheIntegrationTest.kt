@@ -70,7 +70,7 @@ class DaoDepositHeaderCacheIntegrationTest {
             db.pendingDaoUnlockDao(), NoopLogger, gate)
         recovery = DaoRecoveryCoordinator(db, gate, api, json, DaoRecoveryLifetime().apply { onStarted() })
         resolver = DaoHeaderResolver(json, sync, NoopLogger)
-        reader = DaoDepositReader(json, resolver, NoopLogger, recovery)
+        reader = DaoDepositReader(json, resolver, NoopLogger, recovery, ledgerNeedingSpentWalk())
         gateway = DaoGateway(db, sync, reader, resolver, LightClientReadOnly(api, json, NoopLogger),
             mockk(relaxed = true), mockk(relaxed = true), NoopLogger, gate, recovery)
         listOf(deposit, withdraw).forEach {

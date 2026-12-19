@@ -977,6 +977,18 @@ class DaoUnlockShadowLightClientNative {
         @Suppress("UNUSED_PARAMETER") cursor: String?,
     ): String? = cellsPage
 
+    /** The history page the bridge answers, and how many pages were asked (spent-walk tests). */
+    @Implementation
+    fun nativeGetTransactions(
+        @Suppress("UNUSED_PARAMETER") searchKeyJson: String,
+        @Suppress("UNUSED_PARAMETER") order: String,
+        @Suppress("UNUSED_PARAMETER") limit: Int,
+        @Suppress("UNUSED_PARAMETER") cursor: String?,
+    ): String? {
+        transactionPageCalls++
+        return transactionsPage
+    }
+
     @Implementation
     fun nativeGetHeaderByNumber(number: String): String? = headersByNumber[number]
 
@@ -991,6 +1003,8 @@ class DaoUnlockShadowLightClientNative {
         var tipHeader: String? = null
         var chainStatus: String? = null
         var cellsPage: String? = null
+        var transactionsPage: String? = null
+        var transactionPageCalls = 0
 
         /**
          * When set, nativeGetTransaction answers every hash with this JSON

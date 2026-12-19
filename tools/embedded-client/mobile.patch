@@ -11791,10 +11791,10 @@ index 0000000000000000000000000000000000000000..81ef9d917aad0bfc68cc508a300968d1
 +pub use error::BridgeError;
 diff --git a/light-client-lib/src/bridge_core/query.rs b/light-client-lib/src/bridge_core/query.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788f02ccde2
+index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b0484de956c0
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/query.rs
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1749 @@
 +//! Platform-neutral query APIs
 +//!
 +//! Each function returns the exact JSON string the corresponding JNI export
@@ -11808,7 +11808,7 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +    ScriptType, SearchKey, SetScriptsCommand, Status, TransactionWithStatus, Tx, TxStatus,
 +    TxWithCell,
 +};
-+use crate::storage::{self, extract_raw_data, Direction, IteratorMode, Key, KeyPrefix};
++use crate::storage::{self, extract_raw_data, Direction, IteratorMode, Key, KeyPrefix, Storage};
 +use crate::verify::verify_tx;
 +use ckb_jsonrpc_types::{BlockView, HeaderView, JsonBytes, Transaction};
 +use ckb_network::extract_peer_id;
@@ -12232,6 +12232,11 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +        .ok()
 +        .flatten()
 +        .is_some();
++        let pending = crate::storage::consumed_repair::repair_pending(
++            storage,
++            s.script.as_slice(),
++            &s.script_type,
++        );
 +        let status = ScriptStatus {
 +            script: s.script.into(),
 +            script_type: match s.script_type {
@@ -12242,10 +12247,17 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +        };
 +        let mut value =
 +            serde_json::to_value(&status).map_err(|e| BridgeError::Internal(e.to_string()))?;
-+        if unseeded {
-+            if let Some(object) = value.as_object_mut() {
++        // `repair_pending` tells the app whether the one-off spent-cell repair
++        // is still unfinished for this script. While true the app keeps its own
++        // spent-outpoint filter; once false `get_cells` is trusted on its own.
++        if let Some(object) = value.as_object_mut() {
++            if unseeded {
 +                object.insert("history_unseeded".to_owned(), serde_json::Value::Bool(true));
 +            }
++            object.insert(
++                "repair_pending".to_owned(),
++                serde_json::Value::Bool(pending),
++            );
 +        }
 +        out.push(value);
 +    }
@@ -12273,15 +12285,19 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +    prefix
 +}
 +
-+/// Starting key and skip count for a paginated scan.
-+fn from_key_for(prefix: &[u8], direction: Direction, cursor_str: &str) -> (Vec<u8>, usize) {
++/// Starting key for a paginated scan, and whether it is exclusive.
++///
++/// A cursor resumes strictly after (or before, in reverse) the last row of the
++/// previous page, so a cursor row deleted between pages never makes the walk
++/// skip the next live row.
++fn from_key_for(prefix: &[u8], direction: Direction, cursor_str: &str) -> (Vec<u8>, bool) {
 +    if cursor_str.is_empty() {
 +        if matches!(direction, Direction::Forward) {
-+            (prefix.to_vec(), 0)
++            (prefix.to_vec(), false)
 +        } else {
 +            let mut key = prefix.to_vec();
 +            key.extend(vec![0xff; 100]); // Max key for reverse iteration
-+            (key, 0)
++            (key, false)
 +        }
 +    } else {
 +        // Cursor round-trip fix: `last_cursor` is emitted as a JsonBytes, which
@@ -12290,8 +12306,54 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +        // to `prefix`, so every page-2 fetch returned empty and reads capped at
 +        // 100 items. Wrap it as the JSON string JsonBytes deserializes from.
 +        match serde_json::from_str::<JsonBytes>(&format!("\"{}\"", cursor_str)) {
-+            Ok(cursor) => (cursor.as_bytes().to_vec(), 1),
-+            Err(_) => (prefix.to_vec(), 0),
++            Ok(cursor) => (cursor.as_bytes().to_vec(), true),
++            Err(_) => (prefix.to_vec(), false),
++        }
++    }
++}
++
++/// Whether a page step keeps reading or stops (the page is full).
++enum Step {
++    Continue,
++    Stop,
++}
++
++/// Walk rows under `prefix` from `from_key`, reading SQL-limited chunks of
++/// `max(limit, 1)` rows so each page costs O(page) rows and holds the SQLite
++/// connection only per chunk. `visit` sees rows in order, exactly as the old
++/// full-scan loop did, and returns `Step::Stop` once the page is full. Rows it
++/// skips do not count toward the page, so another chunk is read to fill it.
++fn scan_page<F>(
++    storage: &Storage,
++    prefix: &[u8],
++    direction: Direction,
++    from_key: Vec<u8>,
++    exclusive: bool,
++    limit: usize,
++    mut visit: F,
++) -> Result<(), BridgeError>
++where
++    F: FnMut(Vec<u8>, Vec<u8>) -> Result<Step, BridgeError>,
++{
++    let chunk = limit.max(1);
++    let mut start = from_key;
++    let mut exclusive = exclusive;
++    loop {
++        let (rows, more, next) =
++            storage.iterator_page(&start, direction, exclusive, chunk, |(key, _)| {
++                key.starts_with(prefix)
++            });
++        for (key, value) in rows {
++            if let Step::Stop = visit(key, value)? {
++                return Ok(());
++            }
++        }
++        match (more, next) {
++            (true, Some(key)) => {
++                start = key;
++                exclusive = true;
++            }
++            _ => return Ok(()),
 +        }
 +    }
 +}
@@ -12398,12 +12460,7 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +    })?;
 +
 +    // Determine from_key based on cursor
-+    let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
-+
-+    let mode = IteratorMode::From(&from_key, direction);
-+    let items = swc
-+        .storage()
-+        .iterator_collect(mode, |(key, _)| key.starts_with(&prefix));
++    let (from_key, exclusive) = from_key_for(&prefix, direction, cursor_str);
 +
 +    // A row that cannot be decoded is skipped, exactly as before; only a
 +    // structurally corrupt key or stored value (which used to panic here)
@@ -12412,30 +12469,30 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +    let mut last_key = Vec::new();
 +    let mut cells: Vec<Cell> = Vec::new();
 +
-+    for (key, value) in items.into_iter().skip(skip) {
++    scan_page(swc.storage(), &prefix, direction, from_key, exclusive, limit, |key, value| {
 +        if cells.len() >= limit {
-+            break;
++            return Ok(Step::Stop);
 +        }
 +
 +        let (block_number, tx_index, output_index) =
 +            decode_cell_key(&key).ok_or_else(|| corrupt_key("get_cells", key.len()))?;
 +
 +        let Ok(tx_hash) = packed::Byte32::from_slice(&value) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +
 +        // Get the transaction to extract output details
 +        let Ok(Some(tx_data)) = swc.storage().get(Key::TxHash(&tx_hash).into_vec()) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +        let tx_body = stored_tx_body(&tx_data)
 +            .ok_or_else(|| corrupt_tx_value("get_cells", tx_data.len()))?;
 +        let Ok(tx) = packed::Transaction::from_slice(tx_body) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +
 +        let Some(output) = tx.raw().outputs().get(output_index as usize) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +        let output_data = tx.raw().outputs_data().get(output_index as usize);
 +
@@ -12451,7 +12508,9 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +            block_number: block_number.into(),
 +            tx_index: tx_index.into(),
 +        });
-+    }
++        // Stop on the row that fills the page, so no extra chunk is read.
++        Ok(if cells.len() >= limit { Step::Stop } else { Step::Continue })
++    })?;
 +
 +    let result = Pagination {
 +        objects: cells,
@@ -12482,21 +12541,17 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +    let prefix = search_prefix(&search_key, KeyPrefix::TxLockScript, KeyPrefix::TxTypeScript);
 +
 +    // Determine from_key
-+    let (from_key, skip) = from_key_for(&prefix, direction, cursor_str);
++    let (from_key, exclusive) = from_key_for(&prefix, direction, cursor_str);
 +
-+    let mode = IteratorMode::From(&from_key, direction);
-+    let items = swc
-+        .storage()
-+        .iterator_collect(mode, |(key, _)| key.starts_with(&prefix));
 +    // As in `get_cells`: an undecodable row is skipped, a structurally corrupt
 +    // key or stored value fails the query instead of panicking.
 +    let limit = limit.max(0) as usize;
 +    let mut last_key = Vec::new();
 +    let mut txs: Vec<Tx> = Vec::new();
 +
-+    for (key, value) in items.into_iter().skip(skip) {
++    scan_page(swc.storage(), &prefix, direction, from_key, exclusive, limit, |key, value| {
 +        if txs.len() >= limit {
-+            break;
++            return Ok(Step::Stop);
 +        }
 +
 +        let (block_number, tx_index, io_index, io_type_flag) =
@@ -12508,15 +12563,15 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +        };
 +
 +        let Ok(tx_hash) = packed::Byte32::from_slice(&value) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +        let Ok(Some(tx_data)) = swc.storage().get(Key::TxHash(&tx_hash).into_vec()) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +        let tx_body = stored_tx_body(&tx_data)
 +            .ok_or_else(|| corrupt_tx_value("get_transactions", tx_data.len()))?;
 +        let Ok(tx) = packed::Transaction::from_slice(tx_body) else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +
 +        // Wrapped in a closure so the `?`-on-Option skip paths below (including
@@ -12621,7 +12676,7 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +            })
 +        })();
 +        let Some(io_capacity) = io_capacity else {
-+            continue;
++            return Ok(Step::Continue);
 +        };
 +
 +        last_key = key.to_vec();
@@ -12633,7 +12688,8 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +            io_type,
 +            io_capacity: io_capacity.into(),
 +        }));
-+    }
++        Ok(if txs.len() >= limit { Step::Stop } else { Step::Continue })
++    })?;
 +
 +    let result = Pagination {
 +        objects: txs,
@@ -13019,6 +13075,474 @@ index 0000000000000000000000000000000000000000..4ebebd938a2cbff90299f7619ceb6788
 +            "matched blocks must be cleared on the happy path"
 +        );
 +    }
++    /// The previous paging: read every remaining row, then skip one for a cursor.
++    fn old_walk(
++        storage: &Storage,
++        prefix: &[u8],
++        direction: Direction,
++        cursor: Option<&[u8]>,
++        limit: usize,
++    ) -> Vec<Vec<u8>> {
++        let (from, skip) = match cursor {
++            Some(cursor) => (cursor.to_vec(), 1),
++            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), 0),
++            None => ([prefix, &[0xffu8; 100][..]].concat(), 0),
++        };
++        storage
++            .iterator_collect(IteratorMode::From(&from, direction), |(k, _)| {
++                k.starts_with(prefix)
++            })
++            .into_iter()
++            .skip(skip)
++            .take(limit)
++            .map(|(k, _)| k)
++            .collect()
++    }
++
++    /// The new paging through `scan_page` with a visitor that keeps every row.
++    fn new_walk(
++        storage: &Storage,
++        prefix: &[u8],
++        direction: Direction,
++        cursor: Option<&[u8]>,
++        limit: usize,
++    ) -> Vec<Vec<u8>> {
++        let (from, exclusive) = match cursor {
++            Some(cursor) => (cursor.to_vec(), true),
++            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), false),
++            None => ([prefix, &[0xffu8; 100][..]].concat(), false),
++        };
++        let mut keys = Vec::new();
++        scan_page(storage, prefix, direction, from, exclusive, limit, |key, _| {
++            if keys.len() >= limit {
++                return Ok(Step::Stop);
++            }
++            keys.push(key);
++            Ok(Step::Continue)
++        })
++        .unwrap();
++        keys
++    }
++
++    fn big_store(dir: &tempfile::TempDir) -> Storage {
++        let storage = Storage::new(dir.path().join("paging.db"));
++        let mut batch = storage::StorageBackend::batch(&storage);
++        for i in 0u32..10_000 {
++            let mut key = vec![0x20, 0xAA];
++            key.extend_from_slice(&i.to_be_bytes());
++            storage::BatchWriter::put(&mut batch, &key, &[1u8]);
++        }
++        // Neighbours that must never appear in the walk.
++        storage::BatchWriter::put(&mut batch, &[0x20, 0xA9, 0xff], &[1u8]);
++        storage::BatchWriter::put(&mut batch, &[0x20, 0xAB, 0x00], &[1u8]);
++        storage::BatchWriter::commit(batch).unwrap();
++        storage
++    }
++
++    #[test]
++    fn paged_walk_matches_the_full_scan_on_a_large_store() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        for direction in [Direction::Forward, Direction::Reverse] {
++            for limit in [37usize, 100, 4096] {
++                let mut old_cursor: Option<Vec<u8>> = None;
++                let mut new_cursor: Option<Vec<u8>> = None;
++                let mut total = 0;
++                loop {
++                    let old = old_walk(&storage, &prefix, direction, old_cursor.as_deref(), limit);
++                    let new = new_walk(&storage, &prefix, direction, new_cursor.as_deref(), limit);
++                    assert_eq!(old, new, "page differs ({direction:?}, limit {limit})");
++                    total += new.len();
++                    if new.is_empty() {
++                        break;
++                    }
++                    old_cursor = old.last().cloned();
++                    new_cursor = new.last().cloned();
++                }
++                assert_eq!(total, 10_000);
++            }
++        }
++    }
++
++    #[test]
++    fn paged_walk_matches_with_rows_deleted_between_pages() {
++        for direction in [Direction::Forward, Direction::Reverse] {
++            let dir = tempfile::tempdir().unwrap();
++            let storage = big_store(&dir);
++            let prefix = [0x20u8, 0xAA];
++            let mut cursor: Option<Vec<u8>> = None;
++            let mut seen = Vec::new();
++            let mut page = 0;
++            loop {
++                let rows = new_walk(&storage, &prefix, direction, cursor.as_deref(), 100);
++                if rows.is_empty() {
++                    break;
++                }
++                seen.extend(rows.iter().cloned());
++                let last = rows.last().unwrap().clone();
++                // Delete the cursor row itself (the F4 case) on some pages and
++                // a few rows ahead of it on others.
++                let mut batch = storage::StorageBackend::batch(&storage);
++                storage::BatchWriter::delete(&mut batch, &last);
++                if page % 2 == 1 {
++                    let n = u32::from_be_bytes(last[2..6].try_into().unwrap());
++                    let ahead = match direction {
++                        Direction::Forward => n + 3,
++                        Direction::Reverse => n.saturating_sub(3),
++                    };
++                    let mut key = vec![0x20, 0xAA];
++                    key.extend_from_slice(&ahead.to_be_bytes());
++                    storage::BatchWriter::delete(&mut batch, &key);
++                }
++                storage::BatchWriter::commit(batch).unwrap();
++                cursor = Some(last);
++                page += 1;
++            }
++            // Every row that was never deleted must have been seen exactly once.
++            let mut expected: Vec<Vec<u8>> = (0u32..10_000)
++                .map(|i| [&[0x20u8, 0xAA][..], &i.to_be_bytes()].concat())
++                .collect();
++            if matches!(direction, Direction::Reverse) {
++                expected.reverse();
++            }
++            let seen_set: std::collections::HashSet<_> = seen.iter().cloned().collect();
++            assert_eq!(seen_set.len(), seen.len(), "a row was returned twice");
++            let remaining: Vec<Vec<u8>> = storage
++                .iterator_collect(IteratorMode::From(&prefix, Direction::Forward), |(k, _)| {
++                    k.starts_with(&prefix)
++                })
++                .into_iter()
++                .map(|(k, _)| k)
++                .collect();
++            for key in &remaining {
++                // Rows deleted ahead of the cursor were never visited; every
++                // surviving row must have been.
++                assert!(seen_set.contains(key), "live row skipped: {key:?}");
++            }
++            let _ = expected;
++        }
++    }
++
++    #[test]
++    fn deleted_cursor_row_does_not_skip_the_next_live_row() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        let first = new_walk(&storage, &prefix, Direction::Forward, None, 3);
++        let cursor = first.last().unwrap().clone();
++        let mut batch = storage::StorageBackend::batch(&storage);
++        storage::BatchWriter::delete(&mut batch, &cursor);
++        storage::BatchWriter::commit(batch).unwrap();
++        let next = new_walk(&storage, &prefix, Direction::Forward, Some(&cursor), 1);
++        assert_eq!(next[0], [&prefix[..], &3u32.to_be_bytes()].concat());
++    }
++
++    #[test]
++    fn skipped_rows_do_not_shrink_a_page() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        let mut kept = Vec::new();
++        // Skip every row whose index is not a multiple of 5: pages still fill.
++        scan_page(&storage, &prefix, Direction::Forward, prefix.to_vec(), false, 10, |key, _| {
++            if kept.len() >= 10 {
++                return Ok(Step::Stop);
++            }
++            let n = u32::from_be_bytes(key[2..6].try_into().unwrap());
++            if n % 5 == 0 {
++                kept.push(n);
++            }
++            Ok(Step::Continue)
++        })
++        .unwrap();
++        assert_eq!(kept, (0..10).map(|i| i * 5).collect::<Vec<_>>());
++    }
++
++    #[test]
++    fn paged_walk_reads_o_page_rows() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        let mut seen = 0usize;
++        let (rows, more, _) = storage.iterator_page(&prefix, Direction::Forward, false, 100, |_| {
++            seen += 1;
++            true
++        });
++        assert_eq!((rows.len(), more, seen), (100, true, 100));
++    }
++
++    #[test]
++    fn repair_pending_is_true_until_the_script_marker_exists() {
++        use crate::storage::consumed_repair::repair_pending;
++        use crate::storage::StorageBackend;
++        let (storage, _dir) = crate::tests::utils::new_storage("repair_pending");
++        let script = ckb_types::packed::Script::new_builder()
++            .args(vec![7u8].pack())
++            .build();
++        let raw = script.as_slice();
++        assert!(repair_pending(&storage, raw, &storage::ScriptType::Lock));
++        let key = [
++            Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec(),
++            [raw, &[0u8]].concat(),
++        ]
++        .concat();
++        StorageBackend::put(&storage, key, vec![1]).unwrap();
++        assert!(!repair_pending(&storage, raw, &storage::ScriptType::Lock));
++        // The marker is per script type.
++        assert!(repair_pending(&storage, raw, &storage::ScriptType::Type));
++    }
++
++    // ---- adversarial paging tests ----
++    fn r655_old_page(
++        storage: &Storage,
++        prefix: &[u8],
++        direction: Direction,
++        cursor: Option<&[u8]>,
++        limit: usize,
++        keep: &dyn Fn(&[u8]) -> bool,
++    ) -> (Vec<Vec<u8>>, Vec<u8>) {
++        let (from, skip) = match cursor {
++            Some(c) => (c.to_vec(), 1),
++            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), 0),
++            None => ([prefix, &[0xffu8; 100][..]].concat(), 0),
++        };
++        let items = storage.iterator_collect(IteratorMode::From(&from, direction), |(k, _)| {
++            k.starts_with(prefix)
++        });
++        let mut out = Vec::new();
++        let mut last = Vec::new();
++        for (k, _) in items.into_iter().skip(skip) {
++            if out.len() >= limit {
++                break;
++            }
++            if !keep(&k) {
++                continue;
++            }
++            last = k.clone();
++            out.push(k);
++        }
++        (out, last)
++    }
++
++    fn r655_new_page(
++        storage: &Storage,
++        prefix: &[u8],
++        direction: Direction,
++        cursor: Option<&[u8]>,
++        limit: usize,
++        keep: &dyn Fn(&[u8]) -> bool,
++    ) -> (Vec<Vec<u8>>, Vec<u8>) {
++        let (from, exclusive) = match cursor {
++            Some(c) => (c.to_vec(), true),
++            None if matches!(direction, Direction::Forward) => (prefix.to_vec(), false),
++            None => ([prefix, &[0xffu8; 100][..]].concat(), false),
++        };
++        let mut out = Vec::new();
++        let mut last = Vec::new();
++        scan_page(storage, prefix, direction, from, exclusive, limit, |k, _| {
++            if out.len() >= limit {
++                return Ok(Step::Stop);
++            }
++            if !keep(&k) {
++                return Ok(Step::Continue);
++            }
++            last = k.clone();
++            out.push(k);
++            Ok(Step::Continue)
++        })
++        .unwrap();
++        (out, last)
++    }
++
++    /// Kotlin-style driver: stop on a short page or an empty cursor.
++    fn r655_drive(
++        page: &dyn Fn(Option<&[u8]>) -> (Vec<Vec<u8>>, Vec<u8>),
++        limit: usize,
++    ) -> Vec<Vec<u8>> {
++        let mut all = Vec::new();
++        let mut cursor: Option<Vec<u8>> = None;
++        for _ in 0..100_000 {
++            let (rows, last) = page(cursor.as_deref());
++            let n = rows.len();
++            all.extend(rows);
++            if n == 0 || n < limit || last.is_empty() {
++                break;
++            }
++            cursor = Some(last);
++        }
++        all
++    }
++
++    fn r655_n(k: &[u8]) -> u32 {
++        u32::from_be_bytes(k[2..6].try_into().unwrap())
++    }
++
++    #[test]
++    fn r655_differential_with_skipped_rows_both_orders_many_limits() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        let patterns: Vec<(&str, Box<dyn Fn(&[u8]) -> bool>)> = vec![
++            ("all", Box::new(|_k: &[u8]| true)),
++            ("mod3", Box::new(|k: &[u8]| r655_n(k) % 3 != 0)),
++            (
++                "runs",
++                Box::new(|k: &[u8]| {
++                    let n = r655_n(k);
++                    !(1000..1700).contains(&n) && !(9950..10000).contains(&n) && n >= 25
++                }),
++            ),
++            ("sparse", Box::new(|k: &[u8]| r655_n(k) % 997 == 0)),
++            ("none", Box::new(|_k: &[u8]| false)),
++        ];
++        for (label, keep) in &patterns {
++            for direction in [Direction::Forward, Direction::Reverse] {
++                for limit in [0usize, 1, 2, 7, 100, 101, 9_999, 10_000, 20_000] {
++                    let mut c_old: Option<Vec<u8>> = None;
++                    let mut c_new: Option<Vec<u8>> = None;
++                    for _ in 0..200 {
++                        let o = r655_old_page(&storage, &prefix, direction, c_old.as_deref(), limit, keep.as_ref());
++                        let n = r655_new_page(&storage, &prefix, direction, c_new.as_deref(), limit, keep.as_ref());
++                        assert_eq!(o, n, "{label} {direction:?} limit {limit}");
++                        if n.0.is_empty() || n.1.is_empty() {
++                            break;
++                        }
++                        c_old = Some(o.1);
++                        c_new = Some(n.1);
++                    }
++                    if limit == 0 {
++                        continue;
++                    }
++                    let all_new = r655_drive(
++                        &|c| r655_new_page(&storage, &prefix, direction, c, limit, keep.as_ref()),
++                        limit,
++                    );
++                    let mut expected: Vec<Vec<u8>> = (0u32..10_000)
++                        .map(|i| [&prefix[..], &i.to_be_bytes()].concat())
++                        .filter(|k| keep(k))
++                        .collect();
++                    if matches!(direction, Direction::Reverse) {
++                        expected.reverse();
++                    }
++                    assert_eq!(all_new, expected, "full walk {label} {direction:?} limit {limit}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn r655_deletes_between_pages_never_skip_or_duplicate() {
++        use rand::{Rng, SeedableRng};
++        for seed in 0u64..6 {
++            for direction in [Direction::Forward, Direction::Reverse] {
++                let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
++                let dir = tempfile::tempdir().unwrap();
++                let storage = big_store(&dir);
++                let prefix = [0x20u8, 0xAA];
++                let keep = |k: &[u8]| r655_n(k) % 4 != 1;
++                let limit = 50;
++                let mut cursor: Option<Vec<u8>> = None;
++                let mut seen: Vec<Vec<u8>> = Vec::new();
++                let mut deleted: std::collections::HashSet<Vec<u8>> = Default::default();
++                loop {
++                    let (rows, last) =
++                        r655_new_page(&storage, &prefix, direction, cursor.as_deref(), limit, &keep);
++                    seen.extend(rows.iter().cloned());
++                    if rows.len() < limit || last.is_empty() {
++                        break;
++                    }
++                    let mut dels: Vec<Vec<u8>> = vec![last.clone()];
++                    let n = r655_n(&last);
++                    for d in 1..4u32 {
++                        let m = match direction {
++                            Direction::Forward => n.saturating_add(d),
++                            Direction::Reverse => n.saturating_sub(d),
++                        };
++                        if m < 10_000 && rng.gen_bool(0.5) {
++                            dels.push([&prefix[..], &m.to_be_bytes()].concat());
++                        }
++                    }
++                    for _ in 0..3 {
++                        let m: u32 = rng.gen_range(0..10_000);
++                        dels.push([&prefix[..], &m.to_be_bytes()].concat());
++                    }
++                    let mut batch = storage::StorageBackend::batch(&storage);
++                    for k in &dels {
++                        storage::BatchWriter::delete(&mut batch, k);
++                        deleted.insert(k.clone());
++                    }
++                    storage::BatchWriter::commit(batch).unwrap();
++                    cursor = Some(last);
++                }
++                let set: std::collections::HashSet<_> = seen.iter().cloned().collect();
++                assert_eq!(set.len(), seen.len(), "duplicate row seed {seed} {direction:?}");
++                for w in seen.windows(2) {
++                    match direction {
++                        Direction::Forward => assert!(w[0] < w[1]),
++                        Direction::Reverse => assert!(w[0] > w[1]),
++                    }
++                }
++                for i in 0u32..10_000 {
++                    let k = [&prefix[..], &i.to_be_bytes()].concat();
++                    if keep(&k) && !deleted.contains(&k) {
++                        assert!(set.contains(&k), "live kept row {i} skipped seed {seed} {direction:?}");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn r655_full_page_reads_no_extra_chunk() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        let mut visited = 0usize;
++        scan_page(&storage, &prefix, Direction::Forward, prefix.to_vec(), false, 100, |_, _| {
++            visited += 1;
++            Ok(if visited >= 100 { Step::Stop } else { Step::Continue })
++        })
++        .unwrap();
++        assert_eq!(visited, 100);
++    }
++
++    #[test]
++    fn r655_undecodable_row_does_not_truncate_the_walk() {
++        let dir = tempfile::tempdir().unwrap();
++        let storage = big_store(&dir);
++        let prefix = [0x20u8, 0xAA];
++        {
++            let conn = storage.conn.lock().unwrap();
++            let k = [&prefix[..], &50u32.to_be_bytes()].concat();
++            conn.execute("UPDATE kv SET value = 'text' WHERE key = ?1", rusqlite::params![k])
++                .unwrap();
++        }
++        let keep = |_: &[u8]| true;
++        let old = r655_drive(
++            &|c| r655_old_page(&storage, &prefix, Direction::Forward, c, 100, &keep),
++            100,
++        );
++        let new = r655_drive(
++            &|c| r655_new_page(&storage, &prefix, Direction::Forward, c, 100, &keep),
++            100,
++        );
++        println!("r655: old walk {} rows, new walk {} rows", old.len(), new.len());
++        assert_eq!(old.len(), new.len(), "paged walk truncated by one undecodable row");
++    }
++
++    #[test]
++    fn r655_from_key_for_cursor_forms() {
++        let prefix = [0x20u8, 0xAA];
++        let (k, excl) = from_key_for(&prefix, Direction::Reverse, "0x");
++        assert!(k.is_empty() && excl);
++        let (k, excl) = from_key_for(&prefix, Direction::Forward, "0x20aa00000001");
++        assert_eq!(k, vec![0x20, 0xAA, 0, 0, 0, 1]);
++        assert!(excl);
++        let (k, excl) = from_key_for(&prefix, Direction::Forward, "garbage");
++        assert_eq!(k, prefix.to_vec());
++        assert!(!excl);
++    }
 +}
 diff --git a/light-client-lib/src/bridge_core/rpc.rs b/light-client-lib/src/bridge_core/rpc.rs
 new file mode 100644
@@ -13196,10 +13720,10 @@ index 0000000000000000000000000000000000000000..868bb95cba36a03fcd804a625d0cb8e9
 +}
 diff --git a/light-client-lib/src/bridge_core/spent_cells_tests.rs b/light-client-lib/src/bridge_core/spent_cells_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f195864423cce
+index 0000000000000000000000000000000000000000..bcb66141dbcaaa8daa111a6b37717af8d9630ef0
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/spent_cells_tests.rs
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,734 @@
 +//! Regression tests: the light client never serves a cell that is already spent.
 +//! A and B: a historical replay for another script resurrecting a spent cell.
 +//! C: a registration start above the scanned point opening an unscanned gap.
@@ -13443,6 +13967,25 @@ index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f1958
 +    assert_eq!(cursor_of(&storage, &wallet), 10);
 +}
 +
++/// A store written before the done markers existed: registration of an empty
++/// script now marks it done, so the legacy-damage tests forget those markers.
++fn forget_done_markers(storage: &crate::storage::Storage) {
++    let prefix = Key::Meta("CONSUMED_REPAIR_SCRIPT_V1").into_vec();
++    let keys: Vec<Vec<u8>> = storage
++        .iterator_collect(
++            crate::storage::IteratorMode::From(&prefix, crate::storage::Direction::Forward),
++            |(key, _)| key.starts_with(&prefix),
++        )
++        .into_iter()
++        .map(|(key, _)| key)
++        .collect();
++    let mut batch = storage.batch();
++    for key in keys {
++        batch.delete(&key);
++    }
++    batch.commit().unwrap();
++}
++
 +/// Damaged store as written by <= 1.8.7.1: the wallet's cell row is back
 +/// although its spend (change to the wallet) is in the wallet's history.
 +fn damaged_store(name: &str) -> (crate::storage::Storage, tempfile::TempDir, Script, Script) {
@@ -13464,6 +14007,7 @@ index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f1958
 +        &storage,
 +        Key::CellLockScript(&wallet, 10, 0, 0).into_vec()
 +    ));
++    forget_done_markers(&storage);
 +    (storage, dir, wallet, other)
 +}
 +
@@ -13527,6 +14071,7 @@ index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f1958
 +    storage.update_min_filtered_block_number(30);
 +    // The wallet is not registered at the first launch.
 +    storage.update_filter_scripts(vec![status(&other, 30)], SetScriptsCommand::All);
++    forget_done_markers(&storage);
 +    let first = storage.repair_consumed_cells().unwrap();
 +    assert_eq!((first.scripts, first.complete), (1, true));
 +    assert!(
@@ -13771,6 +14316,7 @@ index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f1958
 +    storage
 +        .filter_block_for_scripts(b10.data(), &only_b)
 +        .unwrap();
++    forget_done_markers(&storage);
 +    let stale = Key::CellLockScript(&b, 10, 0, 0).into_vec();
 +    assert!(has(&storage, stale.clone()));
 +
@@ -13815,6 +14361,102 @@ index 0000000000000000000000000000000000000000..3a27315749a57c657c9b2f3cb25f1958
 +    StorageBackend::clear_lock_poison(&storage);
 +    assert!(!storage.conn.is_poisoned());
 +    assert_eq!(storage.get_filter_scripts().len(), 1);
++}
++
++fn repair_done(storage: &crate::storage::Storage, script: &Script) -> bool {
++    !crate::storage::consumed_repair::repair_pending(storage, script.as_slice(), &ScriptType::Lock)
++}
++
++/// A script registered with no stored rows cannot hold a stale-spent row, so it
++/// is done at registration and needs no repair.
++#[test]
++fn fresh_script_is_done_at_registration() {
++    let (storage, _dir) = new_storage("fresh-done");
++    let wallet = lock(1);
++    assert!(!repair_done(&storage, &wallet));
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    assert!(repair_done(&storage, &wallet));
++}
++
++#[test]
++fn script_with_cells_only_is_not_marked_done() {
++    let (storage, _dir) = new_storage("cells-only");
++    let wallet = lock(1);
++    StorageBackend::put(
++        &storage,
++        Key::CellLockScript(&wallet, 10, 0, 0).into_vec(),
++        vec![0u8; 32],
++    )
++    .unwrap();
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    assert!(!repair_done(&storage, &wallet));
++}
++
++#[test]
++fn script_with_history_only_is_not_marked_done() {
++    let (storage, _dir) = new_storage("history-only");
++    let wallet = lock(1);
++    StorageBackend::put(
++        &storage,
++        Key::TxLockScript(&wallet, 10, 0, 0, crate::storage::CellType::Output).into_vec(),
++        vec![0u8; 32],
++    )
++    .unwrap();
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
++    assert!(!repair_done(&storage, &wallet));
++}
++
++/// A longer neighbouring script shares the raw prefix: any row under the prefix
++/// blocks the marker.
++#[test]
++fn neighbour_prefix_row_blocks_the_marker() {
++    let (storage, _dir) = new_storage("neighbour");
++    let wallet = lock(1);
++    let neighbour = Script::new_builder().args(vec![1u8, 9].pack()).build();
++    StorageBackend::put(
++        &storage,
++        Key::CellLockScript(&neighbour, 10, 0, 0).into_vec(),
++        vec![0u8; 32],
++    )
++    .unwrap();
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    assert!(!repair_done(&storage, &wallet));
++}
++
++/// A marker already present is never rewritten, and an existing one is kept.
++#[test]
++fn existing_marker_is_kept_when_rows_exist() {
++    let (storage, _dir) = new_storage("marker-kept");
++    let wallet = lock(1);
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::All);
++    storage.filter_block(block(10, Some(pay(&[(&wallet, 100)]))).data());
++    storage.update_filter_scripts(vec![status(&wallet, 1)], SetScriptsCommand::Partial);
++    assert!(repair_done(&storage, &wallet));
++}
++
++/// The probe stops at the first row: a large history is never read.
++#[test]
++fn registration_probe_reads_at_most_one_row_of_a_large_history() {
++    let (storage, _dir) = new_storage("probe-bounded");
++    let wallet = lock(1);
++    let mut batch = StorageBackend::batch(&storage);
++    for i in 0..10_000u64 {
++        BatchWriter::put(
++            &mut batch,
++            &Key::TxLockScript(&wallet, i, 0, 0, crate::storage::CellType::Output).into_vec(),
++            &[0u8; 32],
++        );
++    }
++    BatchWriter::commit(batch).unwrap();
++    let prefix = [
++        vec![crate::storage::KeyPrefix::TxLockScript as u8],
++        crate::storage::extract_raw_data(&wallet),
++    ]
++    .concat();
++    let visited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++    let empty = crate::storage::consumed_repair::prefix_is_empty(&storage, prefix, &visited).unwrap();
++    assert!(!empty);
++    assert!(visited.load(std::sync::atomic::Ordering::Relaxed) <= 2);
 +}
 diff --git a/light-client-lib/src/bridge_core/store_version.rs b/light-client-lib/src/bridge_core/store_version.rs
 new file mode 100644
@@ -21484,10 +22126,10 @@ index 02581c3f396ed63bd7b34f07e6b9ecd5ff58dbdb..81d9e306fda9f6b94bd7507aa6dc72c8
  }
 diff --git a/light-client-lib/src/storage/consumed_repair.rs b/light-client-lib/src/storage/consumed_repair.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a04a46938c84320ce3e9b3941e2f238c777e79b
+index 0000000000000000000000000000000000000000..169d2ece679f5f169821ce0153b66745b9a5e0c5
 --- /dev/null
 +++ b/light-client-lib/src/storage/consumed_repair.rs
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,373 @@
 +//! One-off repair of live-cell rows whose spend is already stored.
 +//!
 +//! Stores written by the legacy all-scripts lane (<= 1.8.7.1) could re-insert a
@@ -21569,6 +22211,92 @@ index 0000000000000000000000000000000000000000..5a04a46938c84320ce3e9b3941e2f238
 +            false
 +        }
 +    }
++}
++
++/// Whether the script's repair is not finished yet. True when the done marker
++/// is absent or cannot be read: the app keeps its own spent filter then.
++pub(crate) fn repair_pending<S: LightClientStorage>(
++    storage: &S,
++    script: &[u8],
++    script_type: &ScriptType,
++) -> bool {
++    let suffix = [
++        script,
++        match script_type {
++            ScriptType::Lock => &[0],
++            ScriptType::Type => &[1],
++        },
++    ]
++    .concat();
++    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
++    !matches!(storage.get(done_key), Ok(Some(_)))
++}
++
++/// Whether no row exists under `prefix`. The scan stops at the first row (the
++/// counter bounds it at the source, so a large history is never read);
++/// `visited` counts the keys the scan looked at.
++pub(crate) fn prefix_is_empty<S: LightClientStorage + ?Sized>(
++    storage: &S,
++    prefix: Vec<u8>,
++    visited: &Arc<AtomicUsize>,
++) -> Result<bool> {
++    let starts = prefix.clone();
++    let counter = Arc::clone(visited);
++    let rows = storage.try_collect_iterator(
++        IteratorStart::From(prefix),
++        IteratorDirection::Forward,
++        Box::new(move |key| key.starts_with(&starts) && counter.fetch_add(1, Ordering::Relaxed) < 1),
++        Box::new(|_, _| Some(Vec::new())),
++        1,
++    )?;
++    Ok(rows.is_empty())
++}
++
++/// Stages the done marker for a script registered with no stored rows at all.
++///
++/// The repair only targets rows the legacy all-scripts lane wrote. That lane is
++/// retired and every block commits its cell and history rows together, so a
++/// script that holds no cell row and no history row at registration cannot
++/// hold a stale-spent row, and every later row comes from the current code.
++/// Call it before the registration batch commits, while the matched-blocks write
++/// lock is held, so no indexing can land between the probe and the commit.
++///
++/// Conservative on purpose: any row under either prefix blocks it, including a
++/// longer neighbouring script's row, and so does a retained dormant record (a
++/// previously unregistered script must wait for the real repair). The marker is
++/// written only when absent. A failed read stages nothing.
++pub(crate) fn stage_done_for_fresh_script<S: LightClientStorage + ?Sized>(
++    storage: &S,
++    batch: &mut S::Batch,
++    script: &ckb_types::packed::Script,
++    script_type: &ScriptType,
++    dormant_key: &[u8],
++) {
++    let (cell_prefix, history_prefix) = match script_type {
++        ScriptType::Lock => (KeyPrefix::CellLockScript, KeyPrefix::TxLockScript),
++        ScriptType::Type => (KeyPrefix::CellTypeScript, KeyPrefix::TxTypeScript),
++    };
++    let raw = super::extract_raw_data(script);
++    let suffix = [
++        script.as_slice(),
++        match script_type {
++            ScriptType::Lock => &[0],
++            ScriptType::Type => &[1],
++        },
++    ]
++    .concat();
++    let done_key = [Key::Meta(REPAIR_SCRIPT_DONE).into_vec(), suffix].concat();
++    match (storage.get(done_key.clone()), storage.get(dormant_key.to_vec())) {
++        (Ok(None), Ok(None)) => {}
++        _ => return,
++    }
++    for kind in [cell_prefix, history_prefix] {
++        let prefix = [vec![kind as u8], raw.clone()].concat();
++        if !matches!(prefix_is_empty(storage, prefix, &Arc::new(AtomicUsize::new(0))), Ok(true)) {
++            return;
++        }
++    }
++    batch.put(&done_key, &[1]);
 +}
 +
 +pub(crate) trait ConsumedRepair: LightClientStorage {
@@ -21802,7 +22530,7 @@ index 38c18a5dd9258f9140dd9018db640dc2d4b88a56..8b477fffae8c905a0db8f10005e542af
  mod browser;
  #[cfg(target_arch = "wasm32")]
 diff --git a/light-client-lib/src/storage/db/sqlite.rs b/light-client-lib/src/storage/db/sqlite.rs
-index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e302c46bee 100644
+index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8ba780d7188a04cc09b85d038244a87a0c48e3cd 100644
 --- a/light-client-lib/src/storage/db/sqlite.rs
 +++ b/light-client-lib/src/storage/db/sqlite.rs
 @@ -16,7 +16,7 @@ use ckb_types::{
@@ -21814,7 +22542,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
      sync::{Arc, Mutex},
  };
  
-@@ -25,16 +25,61 @@ pub struct Storage {
+@@ -25,16 +25,127 @@ pub struct Storage {
      pub(crate) conn: Arc<Mutex<Connection>>,
  }
  
@@ -21873,6 +22601,72 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
 +        results
 +    }
 +
++    /// One bounded page of rows from `start` in `direction`, reading at most
++    /// `row_limit` rows (SQL `LIMIT`) so a page costs O(page), not O(remaining).
++    /// `exclusive` makes `start` itself excluded (strict `>` / `<`), which is how
++    /// a cursor resumes: it stays correct if the cursor row was deleted since the
++    /// previous page. Rows stop at the first one `predicate` rejects.
++    ///
++    /// Returns the accepted rows, whether more rows may follow, and the key of
++    /// the last row SQL returned. `more` counts every row SQL returned, whether
++    /// or not its value could be read, so one undecodable row never looks like
++    /// the end of the scan; such a row is skipped as the old full scan skipped it.
++    pub fn iterator_page<F>(
++        &self,
++        start: &[u8],
++        direction: Direction,
++        exclusive: bool,
++        row_limit: usize,
++        mut predicate: F,
++    ) -> (Vec<(Vec<u8>, Vec<u8>)>, bool, Option<Vec<u8>>)
++    where
++        F: FnMut(&(Vec<u8>, Vec<u8>)) -> bool,
++    {
++        let comparison = match (direction, exclusive) {
++            (Direction::Forward, false) => ">=",
++            (Direction::Forward, true) => ">",
++            (Direction::Reverse, false) => "<=",
++            (Direction::Reverse, true) => "<",
++        };
++        let order = match direction {
++            Direction::Forward => "ASC",
++            Direction::Reverse => "DESC",
++        };
++        let sql = format!(
++            "SELECT key, value FROM kv WHERE key {} ?1 ORDER BY key {} LIMIT ?2",
++            comparison, order
++        );
++        let conn = self.conn.lock().unwrap();
++        let mut stmt = conn.prepare_cached(&sql).expect("prepare iterator page");
++        let iter = stmt
++            .query_map(rusqlite::params![start, row_limit as i64], |row| {
++                let key = row.get::<_, Vec<u8>>(0)?;
++                Ok((key, row.get::<_, Vec<u8>>(1).ok()))
++            })
++            .expect("query map");
++        let mut results = Vec::new();
++        let mut rows_read = 0usize;
++        let mut last_key = None;
++        let mut rejected = false;
++        for item in iter {
++            rows_read += 1;
++            let Ok((key, value)) = item else {
++                continue;
++            };
++            last_key = Some(key.clone());
++            let Some(value) = value else {
++                continue;
++            };
++            let kv = (key, value);
++            if !predicate(&kv) {
++                rejected = true;
++                break;
++            }
++            results.push(kv);
++        }
++        let more = !rejected && rows_read >= row_limit;
++        (results, more, last_key)
++    }
 +
 +    pub fn new<P: AsRef<Path>>(path: P) -> Self {
 +        let db_path = path.as_ref();
@@ -21883,7 +22677,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
          let conn = Connection::open_with_flags(
              &db_path,
              OpenFlags::SQLITE_OPEN_READ_WRITE
-@@ -54,19 +99,15 @@ impl Storage {
+@@ -54,19 +165,15 @@ impl Storage {
      fn init_schema(conn: &Connection) -> Result<()> {
          conn.execute_batch(
              r#"
@@ -21909,7 +22703,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
              "#,
          )
          .map_err(|e| crate::error::Error::runtime(format!("Failed to initialize schema: {}", e)))
-@@ -82,7 +123,7 @@ impl Storage {
+@@ -82,7 +189,7 @@ impl Storage {
      pub fn get<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<Vec<u8>>> {
          let conn = self.conn.lock().unwrap();
          let mut stmt = conn
@@ -21918,7 +22712,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
              .map_err(|e| crate::error::Error::runtime(format!("Failed to prepare get: {}", e)))?;
  
          let result = stmt.query_row(rusqlite::params![key.as_ref()], |row| {
-@@ -108,6 +149,7 @@ pub struct Batch {
+@@ -108,6 +215,7 @@ pub struct Batch {
  enum BatchOp {
      Put(Vec<u8>, Vec<u8>),
      Delete(Vec<u8>),
@@ -21926,7 +22720,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
  }
  
  // Implement BatchWriter trait for Batch
-@@ -117,12 +159,21 @@ impl BatchWriter for Batch {
+@@ -117,12 +225,21 @@ impl BatchWriter for Batch {
              .push(BatchOp::Put(key.to_vec(), value.to_vec()));
      }
  
@@ -21949,7 +22743,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
          let tx = conn.unchecked_transaction().map_err(|e| {
              crate::error::Error::runtime(format!("Failed to begin transaction: {}", e))
          })?;
-@@ -131,16 +182,30 @@ impl BatchWriter for Batch {
+@@ -131,16 +248,30 @@ impl BatchWriter for Batch {
              match op {
                  BatchOp::Put(key, value) => {
                      tx.execute(
@@ -21982,7 +22776,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
                          rusqlite::params![&key],
                      )
                      .map_err(|e| {
-@@ -168,7 +233,7 @@ impl StorageBackend for Storage {
+@@ -168,7 +299,7 @@ impl StorageBackend for Storage {
      fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
          let conn = self.conn.lock().unwrap();
          conn.execute(
@@ -21991,7 +22785,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
              rusqlite::params![key.as_slice(), value.as_slice()],
          )
          .map_err(|e| crate::error::Error::runtime(format!("Failed to put: {}", e)))?;
-@@ -177,7 +242,7 @@ impl StorageBackend for Storage {
+@@ -177,7 +308,7 @@ impl StorageBackend for Storage {
  
      fn delete(&self, key: &[u8]) -> Result<()> {
          let conn = self.conn.lock().unwrap();
@@ -22000,7 +22794,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
              .map_err(|e| crate::error::Error::runtime(format!("Failed to delete: {}", e)))?;
          Ok(())
      }
-@@ -186,6 +251,67 @@ impl StorageBackend for Storage {
+@@ -186,6 +317,67 @@ impl StorageBackend for Storage {
          Storage::batch(self)
      }
  
@@ -22068,7 +22862,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
      fn collect_iterator(
          &self,
          start: IteratorStart,
-@@ -201,13 +327,15 @@ impl StorageBackend for Storage {
+@@ -201,13 +393,15 @@ impl StorageBackend for Storage {
          let rows: Vec<(Vec<u8>, Vec<u8>)> = {
              let conn = self.conn.lock().unwrap();
  
@@ -22088,7 +22882,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
                  comparison, order_clause
              );
  
-@@ -222,10 +350,8 @@ impl StorageBackend for Storage {
+@@ -222,10 +416,8 @@ impl StorageBackend for Storage {
  
              // Collect rows that pass the take_while condition.
              // We need to eagerly collect because the lock must be released before filter_map_fn runs.
@@ -22099,7 +22893,7 @@ index 250eca2bac43f6ec6381c6ffe7756d9cf2d8508a..8d84f6181b578b763b3ef22224aa65e3
                  .take_while(|(key, _)| take_while_fn(key))
                  .collect()
          };
-@@ -295,3 +421,107 @@ impl CellProvider for Storage {
+@@ -295,3 +487,107 @@ impl CellProvider for Storage {
          CellStatus::Unknown
      }
  }
@@ -22989,7 +23783,7 @@ index 0000000000000000000000000000000000000000..3f4f4e6c3263b6d462907fa6374fbe86
 +
 +impl<S: LightClientStorage + ?Sized> ScanStorage for S {}
 diff --git a/light-client-lib/src/storage/storage_trait.rs b/light-client-lib/src/storage/storage_trait.rs
-index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a85edd750 100644
+index d562a63d40b31644b084e68d46e71213f5be5625..62ddbfa28bafdd8663fcae92a6a0b7dc25aca506 100644
 --- a/light-client-lib/src/storage/storage_trait.rs
 +++ b/light-client-lib/src/storage/storage_trait.rs
 @@ -3,6 +3,7 @@
@@ -23137,7 +23931,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -114,7 +220,47 @@ pub trait LightClientStorage: StorageBackend {
+@@ -114,7 +220,54 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -23173,6 +23967,13 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
 +                        .concat(),
 +                    );
 +                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
++                    super::consumed_repair::stage_done_for_fresh_script(
++                        self,
++                        &mut batch,
++                        &ss.script,
++                        &ss.script_type,
++                        &dormant_coverage_key(&key[key_prefix.len()..]),
++                    );
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -23185,7 +23986,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
                  }
              }
              SetScriptsCommand::Partial => {
-@@ -124,7 +270,9 @@ pub trait LightClientStorage: StorageBackend {
+@@ -124,7 +277,9 @@ pub trait LightClientStorage: StorageBackend {
                  let min_script_block_number = scripts.iter().map(|ss| ss.block_number).min();
                  should_filter_genesis_block = min_script_block_number == Some(0);
  
@@ -23196,7 +23997,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
                      let key = [
                          key_prefix.as_ref(),
                          ss.script.as_slice(),
-@@ -134,7 +282,47 @@ pub trait LightClientStorage: StorageBackend {
+@@ -134,7 +289,54 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -23232,6 +24033,13 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
 +                        .concat(),
 +                    );
 +                    batch.delete(&dormant_coverage_key(&key[key_prefix.len()..]));
++                    super::consumed_repair::stage_done_for_fresh_script(
++                        self,
++                        &mut batch,
++                        &ss.script,
++                        &ss.script_type,
++                        &dormant_coverage_key(&key[key_prefix.len()..]),
++                    );
 +                    if ss.block_number == 0 {
 +                        let pending = [
 +                            Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
@@ -23244,7 +24052,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
                  }
              }
              SetScriptsCommand::Delete => {
-@@ -152,19 +340,366 @@ pub trait LightClientStorage: StorageBackend {
+@@ -152,19 +354,366 @@ pub trait LightClientStorage: StorageBackend {
                          },
                      ]
                      .concat();
@@ -23615,7 +24423,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
          }
      }
  
-@@ -252,11 +787,156 @@ pub trait LightClientStorage: StorageBackend {
+@@ -252,11 +801,156 @@ pub trait LightClientStorage: StorageBackend {
          StorageBackend::put(self, key, value).expect("db put matched blocks should be ok");
      }
  
@@ -23774,7 +24582,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
      }
  
      /// Cleanup invalid matched blocks
-@@ -477,22 +1157,53 @@ pub trait LightClientStorage: StorageBackend {
+@@ -477,22 +1171,53 @@ pub trait LightClientStorage: StorageBackend {
          batch.commit().expect("batch commit should be ok");
      }
  
@@ -23842,7 +24650,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
      }
  
      /// Filter and store block data
-@@ -503,12 +1214,48 @@ pub trait LightClientStorage: StorageBackend {
+@@ -503,12 +1228,48 @@ pub trait LightClientStorage: StorageBackend {
      /// - Creates new UTXO entries (cells created as outputs)
      /// - Records transaction history for matched scripts
      /// - Stores the matched transactions
@@ -23892,7 +24700,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
          let block_number: BlockNumber = block.header().raw().number().unpack();
          let mut filter_matched = false;
          let mut batch = self.batch();
-@@ -674,152 +1421,180 @@ pub trait LightClientStorage: StorageBackend {
+@@ -674,152 +1435,180 @@ pub trait LightClientStorage: StorageBackend {
                  block_hash.as_slice(),
              );
          }
@@ -24095,7 +24903,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
 -                    Box::new(|_key, value| Some(value.to_vec())),
 -                    usize::MAX,
 -                );
--
+ 
 -                for kv in results {
 -                    let key = &kv.key;
 -                    let value = &kv.value;
@@ -24177,7 +24985,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
 -                        }
 -                        .into_vec();
 -                        batch.delete(&key);
- 
+-
 -                        // delete tx history
 -                        let key = match ss.script_type {
 -                            ScriptType::Lock => Key::TxLockScript(
@@ -24207,7 +25015,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
                      let mut key = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
                      key.extend_from_slice(script.as_slice());
                      key.extend_from_slice(match ss.script_type {
-@@ -832,6 +1607,33 @@ pub trait LightClientStorage: StorageBackend {
+@@ -832,6 +1621,33 @@ pub trait LightClientStorage: StorageBackend {
              }
          }
  
@@ -24241,7 +25049,7 @@ index d562a63d40b31644b084e68d46e71213f5be5625..98498c2b08a823ffc486f15eb6c6205a
          // we should also sync block filters again
          if self.get_min_filtered_block_number() >= to_number {
              batch.put(
-@@ -841,6 +1643,10 @@ pub trait LightClientStorage: StorageBackend {
+@@ -841,6 +1657,10 @@ pub trait LightClientStorage: StorageBackend {
          }
  
          batch.commit().expect("batch commit should be ok");

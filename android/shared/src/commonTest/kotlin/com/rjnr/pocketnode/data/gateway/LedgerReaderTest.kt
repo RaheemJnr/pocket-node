@@ -566,7 +566,7 @@ class LedgerReaderTest {
         assertEquals(0L, readerOver(FakeLightClientApi()).existingScriptBlock(null))
     }
 
-    private companion object {
+    internal companion object {
         const val WALLET = "w1"
 
         /**

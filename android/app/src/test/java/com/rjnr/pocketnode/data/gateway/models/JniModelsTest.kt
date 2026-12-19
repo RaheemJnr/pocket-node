@@ -251,6 +251,15 @@ class JniModelsTest {
         assertEquals("0x100", result.blockNumber)
     }
 
+    @Test
+    fun `JniScriptStatus tolerates the repair_pending field the light client adds`() {
+        val input = """{
+            "script":{"code_hash":"0xcode","hash_type":"type","args":"0xargs"},
+            "script_type":"lock","block_number":"0x100","repair_pending":true
+        }"""
+        assertEquals("0x100", json.decodeFromString<JniScriptStatus>(input).blockNumber)
+    }
+
     // --- JniSearchKey ---
 
     @Test
