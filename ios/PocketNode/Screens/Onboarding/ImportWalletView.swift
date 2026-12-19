@@ -414,7 +414,11 @@ struct ImportWalletView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(OnboardingCopy.modeKey)
                 .font(.headline)
-            SecureField(String("0x…"), text: $privateKey) // i18n-allow: a hex prefix, not words
+            // A plain field, like the phrase words, not a SecureField: iOS
+            // treats a submitted SecureField as a password and offers
+            // "Save Password?", which would put the private key in the
+            // Passwords app and iCloud Keychain. Seen on the iOS 18 simulator.
+            TextField(String("0x…"), text: $privateKey) // i18n-allow: a hex prefix, not words
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)

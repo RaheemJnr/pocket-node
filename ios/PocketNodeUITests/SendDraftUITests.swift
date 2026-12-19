@@ -165,7 +165,7 @@ final class SendDraftUITests: XCTestCase {
         let modes = app.segmentedControls["import.mode"]
         XCTAssertTrue(modes.waitForExistence(timeout: 10))
         modes.buttons.element(boundBy: 1).tap()
-        let keyField = app.secureTextFields["import.privateKey"]
+        let keyField = app.textFields["import.privateKey"]
         XCTAssertTrue(keyField.waitForExistence(timeout: 10))
         keyField.tap()
         keyField.typeText(Self.testPrivateKeyHex)

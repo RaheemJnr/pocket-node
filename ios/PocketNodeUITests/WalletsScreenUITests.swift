@@ -101,7 +101,7 @@ final class WalletsScreenUITests: XCTestCase {
         openWallets(app)
         app.buttons["wallets.add"].firstMatch.tap()
         app.buttons["addWallet.key"].firstMatch.tap()
-        let key = app.secureTextFields["import.privateKey"]
+        let key = app.textFields["import.privateKey"]
         XCTAssertTrue(key.waitForExistence(timeout: 10))
         key.tap()
         key.typeText(Self.secondKeyHex)
@@ -161,7 +161,7 @@ final class WalletsScreenUITests: XCTestCase {
         let keyMode = app.segmentedControls["import.mode"].buttons["Private key"]
         XCTAssertTrue(keyMode.waitForExistence(timeout: 10))
         keyMode.tap()
-        let keyField = app.secureTextFields["import.privateKey"]
+        let keyField = app.textFields["import.privateKey"]
         XCTAssertTrue(keyField.waitForExistence(timeout: 10))
         keyField.tap()
         keyField.typeText(Self.firstKeyHex)
@@ -193,7 +193,7 @@ final class WalletsScreenUITests: XCTestCase {
         let option = app.buttons["addWallet.key"]
         XCTAssertTrue(option.waitForExistence(timeout: 10))
         option.tap()
-        let key = app.secureTextFields["import.privateKey"]
+        let key = app.textFields["import.privateKey"]
         XCTAssertTrue(key.waitForExistence(timeout: 10))
         key.tap()
         key.typeText(hex)

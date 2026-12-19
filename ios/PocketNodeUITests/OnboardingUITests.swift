@@ -197,7 +197,7 @@ final class OnboardingUITests: XCTestCase {
         let keyMode = app.segmentedControls["import.mode"].buttons["Private key"]
         XCTAssertTrue(keyMode.waitForExistence(timeout: 10))
         keyMode.tap()
-        let keyField = app.secureTextFields["import.privateKey"]
+        let keyField = app.textFields["import.privateKey"]
         XCTAssertTrue(keyField.waitForExistence(timeout: 10))
         keyField.tap()
         keyField.typeText(Self.testPrivateKeyHex)
@@ -237,7 +237,7 @@ final class OnboardingUITests: XCTestCase {
         let keyMode = app.segmentedControls["import.mode"].buttons["Private key"]
         XCTAssertTrue(keyMode.waitForExistence(timeout: 10))
         keyMode.tap()
-        let keyField = app.secureTextFields["import.privateKey"]
+        let keyField = app.textFields["import.privateKey"]
         XCTAssertTrue(keyField.waitForExistence(timeout: 10))
         keyField.tap()
         keyField.typeText(Self.testPrivateKeyHex)
