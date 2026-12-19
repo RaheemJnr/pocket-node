@@ -275,6 +275,16 @@ pub(crate) fn cells_ready(
     chain: &ChainSnapshot,
 ) -> Result<u64, BridgeError> {
     let conn = storage.conn.lock().map_err(|_| unavailable())?;
+    cells_ready_in(&conn, cell_prefix, chain)
+}
+
+/// [`cells_ready`] on a connection the caller already holds locked, so it can
+/// share one observation with other reads. Never locks the connection itself.
+pub(crate) fn cells_ready_in(
+    conn: &Connection,
+    cell_prefix: &[u8],
+    chain: &ChainSnapshot,
+) -> Result<u64, BridgeError> {
     let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
     let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
     // A process may have indexed only part of a retained matched range.

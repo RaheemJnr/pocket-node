@@ -21,7 +21,10 @@
 //! - a write that deletes a script's rows above block X (rows found by
 //!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 //!   no longer canonical, whether or not rows were found): `synced_to` drops to
-//!   at most X in the same batch, and a drop below `floor` leaves (X, X). A
+//!   at most X in the same batch. A drop below a non-zero `floor` leaves
+//!   nothing the record covered: a registration rewind reseeds it from the
+//!   registration it writes, and every other path withholds it (reads as
+//!   unknown), so it never claims a start it never had, such as genesis. A
 //!   scoped rollback that restarts the script from genesis withholds the
 //!   record until genesis is indexed again, then (0, 0). Counted as
 //!   `data_removed`.
@@ -327,9 +330,12 @@ impl StagedDivergences {
     }
 }
 
-/// `record` lowered so it claims at most `kept_through`.
-fn lowered(record: &SyncRecord, kept_through: u64) -> (u64, u64) {
-    (record.floor.min(kept_through), kept_through)
+/// `record` lowered so it claims at most `kept_through`, or `None` when that
+/// is below its floor: nothing it covered is left, and (X, X) would claim a
+/// start it never had (at X = 0, genesis, which was never indexed). The
+/// caller then withholds the record or reseeds it from the old keys.
+fn lowered(record: &SyncRecord, kept_through: u64) -> Option<(u64, u64)> {
+    (kept_through >= record.floor).then_some((record.floor, kept_through))
 }
 
 pub(crate) trait SyncRecordStorage: LightClientStorage {
@@ -503,7 +509,8 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         };
         let mut values = (record.floor, record.synced_to);
         if removed && cursor < record.synced_to {
-            values = lowered(&record, cursor);
+            // Below the floor: what the old keys now say (the registration).
+            values = lowered(&record, cursor).unwrap_or(seeded);
             stage.diverged(
                 Divergence::DataRemoved,
                 suffix,
@@ -585,9 +592,13 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         let mut resume_gap = false;
         match kept_through {
             Some(kept) if kept < record.synced_to => {
-                values = lowered(&record, kept);
-                resume_gap = cursor == kept.saturating_add(1);
                 stage.diverged(Divergence::DataRemoved, suffix, reason, cursor, &record);
+                let Some(kept_values) = lowered(&record, kept) else {
+                    stage.withhold(suffix);
+                    return;
+                };
+                values = kept_values;
+                resume_gap = cursor == kept.saturating_add(1);
             }
             Some(kept) => {
                 // Nothing to lower, but the old cursor may still sit one above
@@ -655,8 +666,10 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             kept_through,
             &record,
         );
-        let values = lowered(&record, kept_through);
-        self.put_sync_record(stage, suffix, values, record.anchor);
+        match lowered(&record, kept_through) {
+            Some(values) => self.put_sync_record(stage, suffix, values, record.anchor),
+            None => stage.withhold(suffix),
+        }
     }
 
     /// The old code reset this script to genesis (floor 0, cursor 0) with

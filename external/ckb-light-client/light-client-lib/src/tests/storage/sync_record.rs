@@ -189,23 +189,67 @@ fn a_rewind_that_deletes_rows_lowers_the_record() {
     assert_eq!(counts(), [before[0] + 2, before[1], before[2], before[3]]);
 }
 
+/// A scoped rollback below the floor restarts the script from genesis: the
+/// record is withheld until genesis is indexed again (here the marker clear
+/// fails once), then (0, 0).
 #[test]
-fn scoped_rollback_to_genesis_resets_the_record_to_the_old_keys() {
+fn scoped_rollback_to_genesis_withholds_the_record_until_genesis_is_reindexed() {
     let lock = script(15);
-    let (store, _dir) = scoped_store("sync-genesis-reset", &lock, 100);
+    let (store, dir) = scoped_store("sync-genesis-reset", &lock, 100);
     add_cell(&store, &lock, 150);
     advance(&store, &lock, 200);
     assert_eq!(record(&store, &lock), Some((100, 200)));
 
     let before = counts();
-    store.rollback_to_block(50);
+    let mut faulty = Faulty::new(store);
+    faulty.fail_genesis_clear = true;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        faulty.rollback_to_block(50);
+    }));
+    assert!(crashed.is_err(), "the marker clear failed");
+    drop(faulty);
+    let store = Storage::new(dir.path().join("store.db"));
+    assert_eq!(cursor(&store, &lock), Some(0));
+    assert_eq!(record(&store, &lock), None, "withheld until genesis");
+    assert!(!has_cell(&store, &lock, 150));
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
+
+    store.prepare_scoped_scans().unwrap();
     let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
     let state = store.scan_state(&id).unwrap().unwrap();
     assert_eq!((state.floor, state.settled), (0, 0));
-    assert_eq!(cursor(&store, &lock), Some(0));
     assert_eq!(record(&store, &lock), Some((0, 0)));
-    assert!(!has_cell(&store, &lock, 150));
     assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
+}
+
+/// A reorg to block 1 keeps nothing of an unregistered record above a
+/// non-zero floor: it is withheld, never lowered to (0, 0), which would claim
+/// genesis. A later registration at block 0 is then withheld until genesis
+/// is indexed.
+#[test]
+fn a_reorg_below_the_floor_withholds_an_unregistered_record() {
+    let lock = script(28);
+    let (store, dir) = scoped_store("sync-unregistered-below-floor", &lock, 100);
+    advance(&store, &lock, 200);
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    let before = counts();
+    store.rollback_to_block(1);
+    assert_eq!(record(&store, &lock), None);
+    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
+
+    let mut faulty = Faulty::new(store);
+    faulty.fail_genesis_clear = true;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        faulty.update_filter_scripts(vec![status(&lock, 0)], SetScriptsCommand::Partial);
+    }));
+    assert!(crashed.is_err(), "the marker clear failed");
+    drop(faulty);
+    let store = Storage::new(dir.path().join("store.db"));
+    assert_eq!(cursor(&store, &lock), Some(0));
+    assert_eq!(record(&store, &lock), None, "withheld until genesis");
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((0, 0)));
 }
 
 #[test]

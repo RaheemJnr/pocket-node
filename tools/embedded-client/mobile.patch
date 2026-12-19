@@ -8336,10 +8336,10 @@ index 0000000000000000000000000000000000000000..02fbd4011c922bbdfd7fbc8888949ab3
 +}
 diff --git a/light-client-lib/src/bridge_core/history.rs b/light-client-lib/src/bridge_core/history.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..36af740c2bb2e60ef2a8037ca91fdb70779d1920
+index 0000000000000000000000000000000000000000..4da586e2f05e6307de693addb9768c64c81a9638
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history.rs
-@@ -0,0 +1,1360 @@
+@@ -0,0 +1,1370 @@
 +//! Bounded authoritative history from a consistent SQLite read under the chain guard.
 +use super::{types::*, BridgeError};
 +use crate::{
@@ -8617,6 +8617,16 @@ index 0000000000000000000000000000000000000000..36af740c2bb2e60ef2a8037ca91fdb70
 +    chain: &ChainSnapshot,
 +) -> Result<u64, BridgeError> {
 +    let conn = storage.conn.lock().map_err(|_| unavailable())?;
++    cells_ready_in(&conn, cell_prefix, chain)
++}
++
++/// [`cells_ready`] on a connection the caller already holds locked, so it can
++/// share one observation with other reads. Never locks the connection itself.
++pub(crate) fn cells_ready_in(
++    conn: &Connection,
++    cell_prefix: &[u8],
++    chain: &ChainSnapshot,
++) -> Result<u64, BridgeError> {
 +    let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
 +    let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
 +    // A process may have indexed only part of a retained matched range.
@@ -16314,10 +16324,10 @@ index 0000000000000000000000000000000000000000..7482bbca4a0a7cd35fad7b57091c6171
 +}
 diff --git a/light-client-lib/src/bridge_core/sync_state.rs b/light-client-lib/src/bridge_core/sync_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f2e7c7e87
+index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1ff0ef4a7a
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/sync_state.rs
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,355 @@
 +//! `get_sync_state`: the per-script sync record (`SYNC_V1`) next to what the
 +//! older keys say, through the existing `call_rpc` passthrough.
 +//!
@@ -16335,13 +16345,13 @@ index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f
 +//! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 +//!   `registration_gap` (see `storage::sync_record`), as plain integers.
 +//!
-+//! Consistency: the script list, the tip, each record and the old keys are
-+//! read under one hold of the store's connection lock. Every batch commit
-+//! takes that lock for its whole transaction, so no commit lands between
-+//! these reads and they describe one state of the store. When the node is
-+//! running, that read and `ready_for_send` both happen under the matched-work
-+//! read guard and the chain snapshot that registrations and filter commits
-+//! exclude (see `cell_read::acquire`).
++//! Consistency: the script list, the tip, each record, the old keys and
++//! `ready_for_send` are read under one hold of the store's connection lock
++//! (`history::cells_ready_in` runs on the held connection). Every batch
++//! commit takes that lock for its whole transaction, so no commit lands
++//! between these reads and they describe one state of the store. When the
++//! node is running, that hold is also taken under the matched-work read guard
++//! and the chain snapshot (see `cell_read::acquire`).
 +use super::error::BridgeError;
 +use crate::protocols::Peers;
 +use crate::service::ScriptType;
@@ -16395,12 +16405,15 @@ index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f
 +    legacy_floor: Option<u64>,
 +}
 +
-+/// The tip and every queried script (or every registered one), read under
-+/// one hold of the connection lock. A read error reads as absent.
++/// The tip, every queried script (or every registered one) and each
++/// script's `ready_for_send`, read under one hold of the connection lock.
++/// `ready` gets the held connection and must not lock it again. A read error
++/// reads as absent.
 +fn observe(
 +    storage: &Storage,
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
-+) -> (u64, Vec<Observed>) {
++    ready: impl Fn(&Connection, &Observed) -> Option<bool>,
++) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
 +    let conn = storage
 +        .conn
 +        .lock()
@@ -16446,8 +16459,9 @@ index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f
 +                kind,
 +            }
 +        })
-+        .collect();
-+    (tip, observed)
++        .collect::<Vec<_>>();
++    let ready = observed.iter().map(|o| ready(&conn, o)).collect();
++    (tip, observed, ready)
 +}
 +
 +/// Every registered script (FILTER_SCRIPTS), skipping unreadable keys.
@@ -16487,9 +16501,10 @@ index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f
 +    .concat()
 +}
 +
-+/// The observation plus the existing send rule (`history::cells_ready`,
++/// The observation including the existing send rule (`history::cells_ready`,
 +/// SCOPED_FILTER_LAG) for each script's own cell prefix, all under one
-+/// acquisition of the matched-work guard and the chain snapshot.
++/// acquisition of the matched-work guard and the chain snapshot and one hold
++/// of the connection lock.
 +/// `ready_for_send` is `Some(false)` when the node is not running or a script
 +/// is not ready; `None` (unknown) for every script when the guards could not
 +/// be taken, in which case the observation is still one consistent read.
@@ -16499,32 +16514,21 @@ index 0000000000000000000000000000000000000000..f4c9e9803b97f051ad43101fd9b0f26f
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
 +) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
 +    let Some(peers) = peers else {
-+        let (tip, observed) = observe(storage, query);
-+        let ready = vec![Some(false); observed.len()];
-+        return (tip, observed, ready);
++        return observe(storage, query, |_, _| Some(false));
 +    };
 +    let mut seen = None;
 +    let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-+        let (tip, observed) = observe(storage, query);
-+        let ready = observed
-+            .iter()
-+            .map(|o| {
-+                Some(
-+                    super::history::cells_ready(storage, &cell_prefix(&o.script, o.kind), chain)
-+                        .is_ok(),
-+                )
-+            })
-+            .collect();
-+        seen = Some((tip, observed, ready));
++        seen = Some(observe(storage, query, |conn, o| {
++            Some(
++                super::history::cells_ready_in(conn, &cell_prefix(&o.script, o.kind), chain)
++                    .is_ok(),
++            )
++        }));
 +        Ok(())
 +    });
 +    match (acquired, seen) {
 +        (Ok(_guard), Some(seen)) => seen,
-+        _ => {
-+            let (tip, observed) = observe(storage, query);
-+            let ready = vec![None; observed.len()];
-+            (tip, observed, ready)
-+        }
++        _ => observe(storage, query, |_, _| None),
 +    }
 +}
 +
@@ -25842,10 +25846,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296371a4c16
+index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a8796fb22
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,886 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -25869,7 +25873,10 @@ index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296
 +//! - a write that deletes a script's rows above block X (rows found by
 +//!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 +//!   no longer canonical, whether or not rows were found): `synced_to` drops to
-+//!   at most X in the same batch, and a drop below `floor` leaves (X, X). A
++//!   at most X in the same batch. A drop below a non-zero `floor` leaves
++//!   nothing the record covered: a registration rewind reseeds it from the
++//!   registration it writes, and every other path withholds it (reads as
++//!   unknown), so it never claims a start it never had, such as genesis. A
 +//!   scoped rollback that restarts the script from genesis withholds the
 +//!   record until genesis is indexed again, then (0, 0). Counted as
 +//!   `data_removed`.
@@ -26175,9 +26182,12 @@ index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296
 +    }
 +}
 +
-+/// `record` lowered so it claims at most `kept_through`.
-+fn lowered(record: &SyncRecord, kept_through: u64) -> (u64, u64) {
-+    (record.floor.min(kept_through), kept_through)
++/// `record` lowered so it claims at most `kept_through`, or `None` when that
++/// is below its floor: nothing it covered is left, and (X, X) would claim a
++/// start it never had (at X = 0, genesis, which was never indexed). The
++/// caller then withholds the record or reseeds it from the old keys.
++fn lowered(record: &SyncRecord, kept_through: u64) -> Option<(u64, u64)> {
++    (kept_through >= record.floor).then_some((record.floor, kept_through))
 +}
 +
 +pub(crate) trait SyncRecordStorage: LightClientStorage {
@@ -26351,7 +26361,8 @@ index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296
 +        };
 +        let mut values = (record.floor, record.synced_to);
 +        if removed && cursor < record.synced_to {
-+            values = lowered(&record, cursor);
++            // Below the floor: what the old keys now say (the registration).
++            values = lowered(&record, cursor).unwrap_or(seeded);
 +            stage.diverged(
 +                Divergence::DataRemoved,
 +                suffix,
@@ -26433,9 +26444,13 @@ index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296
 +        let mut resume_gap = false;
 +        match kept_through {
 +            Some(kept) if kept < record.synced_to => {
-+                values = lowered(&record, kept);
-+                resume_gap = cursor == kept.saturating_add(1);
 +                stage.diverged(Divergence::DataRemoved, suffix, reason, cursor, &record);
++                let Some(kept_values) = lowered(&record, kept) else {
++                    stage.withhold(suffix);
++                    return;
++                };
++                values = kept_values;
++                resume_gap = cursor == kept.saturating_add(1);
 +            }
 +            Some(kept) => {
 +                // Nothing to lower, but the old cursor may still sit one above
@@ -26503,8 +26518,10 @@ index 0000000000000000000000000000000000000000..0214bc921779da94b93363dc8bd07296
 +            kept_through,
 +            &record,
 +        );
-+        let values = lowered(&record, kept_through);
-+        self.put_sync_record(stage, suffix, values, record.anchor);
++        match lowered(&record, kept_through) {
++            Some(values) => self.put_sync_record(stage, suffix, values, record.anchor),
++            None => stage.withhold(suffix),
++        }
 +    }
 +
 +    /// The old code reset this script to genesis (floor 0, cursor 0) with
@@ -29060,10 +29077,10 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +}
 diff --git a/light-client-lib/src/tests/storage/sync_record.rs b/light-client-lib/src/tests/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5ded3f879748b49af983fe1f70b2f6533cdb50cb
+index 0000000000000000000000000000000000000000..5a62962928d67a323d7be93587664dfdfe5ad5b6
 --- /dev/null
 +++ b/light-client-lib/src/tests/storage/sync_record.rs
-@@ -0,0 +1,893 @@
+@@ -0,0 +1,937 @@
 +//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
 +use super::{format_2_store, has_cell};
 +use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
@@ -29255,23 +29272,67 @@ index 0000000000000000000000000000000000000000..5ded3f879748b49af983fe1f70b2f653
 +    assert_eq!(counts(), [before[0] + 2, before[1], before[2], before[3]]);
 +}
 +
++/// A scoped rollback below the floor restarts the script from genesis: the
++/// record is withheld until genesis is indexed again (here the marker clear
++/// fails once), then (0, 0).
 +#[test]
-+fn scoped_rollback_to_genesis_resets_the_record_to_the_old_keys() {
++fn scoped_rollback_to_genesis_withholds_the_record_until_genesis_is_reindexed() {
 +    let lock = script(15);
-+    let (store, _dir) = scoped_store("sync-genesis-reset", &lock, 100);
++    let (store, dir) = scoped_store("sync-genesis-reset", &lock, 100);
 +    add_cell(&store, &lock, 150);
 +    advance(&store, &lock, 200);
 +    assert_eq!(record(&store, &lock), Some((100, 200)));
 +
 +    let before = counts();
-+    store.rollback_to_block(50);
++    let mut faulty = Faulty::new(store);
++    faulty.fail_genesis_clear = true;
++    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        faulty.rollback_to_block(50);
++    }));
++    assert!(crashed.is_err(), "the marker clear failed");
++    drop(faulty);
++    let store = Storage::new(dir.path().join("store.db"));
++    assert_eq!(cursor(&store, &lock), Some(0));
++    assert_eq!(record(&store, &lock), None, "withheld until genesis");
++    assert!(!has_cell(&store, &lock, 150));
++    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
++
++    store.prepare_scoped_scans().unwrap();
 +    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
 +    let state = store.scan_state(&id).unwrap().unwrap();
 +    assert_eq!((state.floor, state.settled), (0, 0));
-+    assert_eq!(cursor(&store, &lock), Some(0));
 +    assert_eq!(record(&store, &lock), Some((0, 0)));
-+    assert!(!has_cell(&store, &lock, 150));
 +    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
++}
++
++/// A reorg to block 1 keeps nothing of an unregistered record above a
++/// non-zero floor: it is withheld, never lowered to (0, 0), which would claim
++/// genesis. A later registration at block 0 is then withheld until genesis
++/// is indexed.
++#[test]
++fn a_reorg_below_the_floor_withholds_an_unregistered_record() {
++    let lock = script(28);
++    let (store, dir) = scoped_store("sync-unregistered-below-floor", &lock, 100);
++    advance(&store, &lock, 200);
++    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
++    assert_eq!(record(&store, &lock), Some((100, 200)));
++    let before = counts();
++    store.rollback_to_block(1);
++    assert_eq!(record(&store, &lock), None);
++    assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
++
++    let mut faulty = Faulty::new(store);
++    faulty.fail_genesis_clear = true;
++    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        faulty.update_filter_scripts(vec![status(&lock, 0)], SetScriptsCommand::Partial);
++    }));
++    assert!(crashed.is_err(), "the marker clear failed");
++    drop(faulty);
++    let store = Storage::new(dir.path().join("store.db"));
++    assert_eq!(cursor(&store, &lock), Some(0));
++    assert_eq!(record(&store, &lock), None, "withheld until genesis");
++    store.prepare_scoped_scans().unwrap();
++    assert_eq!(record(&store, &lock), Some((0, 0)));
 +}
 +
 +#[test]

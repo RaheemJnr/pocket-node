@@ -15,13 +15,13 @@
 //! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 //!   `registration_gap` (see `storage::sync_record`), as plain integers.
 //!
-//! Consistency: the script list, the tip, each record and the old keys are
-//! read under one hold of the store's connection lock. Every batch commit
-//! takes that lock for its whole transaction, so no commit lands between
-//! these reads and they describe one state of the store. When the node is
-//! running, that read and `ready_for_send` both happen under the matched-work
-//! read guard and the chain snapshot that registrations and filter commits
-//! exclude (see `cell_read::acquire`).
+//! Consistency: the script list, the tip, each record, the old keys and
+//! `ready_for_send` are read under one hold of the store's connection lock
+//! (`history::cells_ready_in` runs on the held connection). Every batch
+//! commit takes that lock for its whole transaction, so no commit lands
+//! between these reads and they describe one state of the store. When the
+//! node is running, that hold is also taken under the matched-work read guard
+//! and the chain snapshot (see `cell_read::acquire`).
 use super::error::BridgeError;
 use crate::protocols::Peers;
 use crate::service::ScriptType;
@@ -75,12 +75,15 @@ struct Observed {
     legacy_floor: Option<u64>,
 }
 
-/// The tip and every queried script (or every registered one), read under
-/// one hold of the connection lock. A read error reads as absent.
+/// The tip, every queried script (or every registered one) and each
+/// script's `ready_for_send`, read under one hold of the connection lock.
+/// `ready` gets the held connection and must not lock it again. A read error
+/// reads as absent.
 fn observe(
     storage: &Storage,
     query: Option<(&packed::Script, &storage::ScriptType)>,
-) -> (u64, Vec<Observed>) {
+    ready: impl Fn(&Connection, &Observed) -> Option<bool>,
+) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
     let conn = storage
         .conn
         .lock()
@@ -126,8 +129,9 @@ fn observe(
                 kind,
             }
         })
-        .collect();
-    (tip, observed)
+        .collect::<Vec<_>>();
+    let ready = observed.iter().map(|o| ready(&conn, o)).collect();
+    (tip, observed, ready)
 }
 
 /// Every registered script (FILTER_SCRIPTS), skipping unreadable keys.
@@ -167,9 +171,10 @@ fn cell_prefix(script: &packed::Script, kind: u8) -> Vec<u8> {
     .concat()
 }
 
-/// The observation plus the existing send rule (`history::cells_ready`,
+/// The observation including the existing send rule (`history::cells_ready`,
 /// SCOPED_FILTER_LAG) for each script's own cell prefix, all under one
-/// acquisition of the matched-work guard and the chain snapshot.
+/// acquisition of the matched-work guard and the chain snapshot and one hold
+/// of the connection lock.
 /// `ready_for_send` is `Some(false)` when the node is not running or a script
 /// is not ready; `None` (unknown) for every script when the guards could not
 /// be taken, in which case the observation is still one consistent read.
@@ -179,32 +184,21 @@ fn observe_with_readiness(
     query: Option<(&packed::Script, &storage::ScriptType)>,
 ) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
     let Some(peers) = peers else {
-        let (tip, observed) = observe(storage, query);
-        let ready = vec![Some(false); observed.len()];
-        return (tip, observed, ready);
+        return observe(storage, query, |_, _| Some(false));
     };
     let mut seen = None;
     let acquired = super::cell_read::acquire(peers.matched_blocks(), peers.recovery(), |chain| {
-        let (tip, observed) = observe(storage, query);
-        let ready = observed
-            .iter()
-            .map(|o| {
-                Some(
-                    super::history::cells_ready(storage, &cell_prefix(&o.script, o.kind), chain)
-                        .is_ok(),
-                )
-            })
-            .collect();
-        seen = Some((tip, observed, ready));
+        seen = Some(observe(storage, query, |conn, o| {
+            Some(
+                super::history::cells_ready_in(conn, &cell_prefix(&o.script, o.kind), chain)
+                    .is_ok(),
+            )
+        }));
         Ok(())
     });
     match (acquired, seen) {
         (Ok(_guard), Some(seen)) => seen,
-        _ => {
-            let (tip, observed) = observe(storage, query);
-            let ready = vec![None; observed.len()];
-            (tip, observed, ready)
-        }
+        _ => observe(storage, query, |_, _| None),
     }
 }
 
