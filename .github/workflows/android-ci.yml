@@ -74,68 +74,113 @@ jobs:
               - 'android/app/src/main/assets/*.toml'
               - 'ios/PocketNode/Resources/*.toml'
 
-  build:
+  unit-tests:
+    # App unit tests run in parallel shards (classes split by a stable hash, see
+    # testShardIndex/testShardCount in android/app/build.gradle.kts). Pull requests,
+    # pushes to main and manual runs use the debug variant (the variants share one
+    # test source set). Only the nightly schedule runs every variant (`test`), which
+    # is slow, so keep headroom for slower runners.
     needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
-    # Pull requests, pushes to main and manual runs run the debug app variant
-    # plus the shared host tests (the variants share one test source set; none
-    # has variant-specific tests). Only the nightly schedule runs every variant
-    # (`test`), which takes ~40 minutes, so keep headroom for slower runners.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Android setup
+        uses: ./.github/actions/android-setup
+
+      - name: Run unit tests (shard ${{ matrix.shard }} of 3)
+        working-directory: android
+        env:
+          # Full matrix (all app variants) only on the nightly schedule.
+          APP_TESTS: ${{ github.event_name == 'schedule' && 'test' || 'testDebugUnitTest' }}
+        run: |
+          run_tests() {
+            ./gradlew "$APP_TESTS" -PtestShardIndex=${{ matrix.shard }} -PtestShardCount=3 -x cargoBuild 2>&1 | tee test-run.log
+            return "${PIPESTATUS[0]}"
+          }
+          if ! run_tests; then
+            # Robolectric fetches its android-all jars over HTTP; retry once
+            # only when that download is what failed.
+            if grep -q 'MavenArtifactFetcher' test-run.log; then
+              echo '::warning::Robolectric jar download failed, retrying once'
+              run_tests
+            else
+              exit 1
+            fi
+          fi
+
+      # Always uploaded so shard timings and counts can be measured.
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-app-shard-${{ matrix.shard }}
+          path: android/app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload failure reports
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: test-results-shard-${{ matrix.shard }}
+          path: |
+            android/app/build/reports/tests/
+            ~/.gradle/pocket-node-jvm-crashes/
+          retention-days: 7
+
+  shared-host-tests:
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - name: Android setup
+        uses: ./.github/actions/android-setup
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+      - name: Run shared host tests
+        working-directory: android
+        run: ./gradlew :shared:testAndroidHostTest -x cargoBuild
 
-      - name: Setup Android SDK
-        if: needs.changes.outputs.android == 'true'
-        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          # The legacy 'tools' package (the action's default) no longer exists in
-          # cmdline-tools 16+ on the GitHub runner image; only platform-tools is needed.
-          packages: platform-tools
+          name: junit-shared-host
+          path: android/shared/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
 
-      - name: Cache Gradle
-        if: needs.changes.outputs.android == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Upload failure reports
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
+          name: test-results-shared
           path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ci-android-ci-${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/verification-metadata.xml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: ci-android-ci-${{ runner.os }}-gradle-
+            android/shared/build/reports/tests/
+            ~/.gradle/pocket-node-jvm-crashes/
+          retention-days: 7
 
-      # Robolectric downloads android-all runtime jars into ~/.m2 on first use.
-      # Cache them so a flaky Maven fetch cannot fail an otherwise green run.
-      - name: Cache Robolectric runtime jars
-        if: needs.changes.outputs.android == 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.m2/repository/org/robolectric
-          key: ci-android-ci-${{ runner.os }}-robolectric-${{ hashFiles('android/app/build.gradle.kts') }}
-          restore-keys: ci-android-ci-${{ runner.os }}-robolectric-
+  build:
+    # Required status check: summarises the test jobs. It always reports, so
+    # PRs that skip the Android jobs (docs, iOS-only) still satisfy branch protection.
+    needs: [changes, unit-tests, shared-host-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
-      # This job validates Kotlin compilation and unit tests. Native release
-      # ABI compilation remains a separate mobile integration check.
-
-      - name: Create dummy google-services.json
-        if: needs.changes.outputs.android == 'true'
-        run: |
-          cat > android/app/google-services.json << 'GSEOF'
-          {
-            "project_info": { "project_number": "0", "project_id": "dummy", "storage_bucket": "dummy.appspot.com" },
-            "client": [{ "client_info": { "mobilesdk_app_id": "1:0:android:0", "android_client_info": { "package_name": "com.rjnr.pocketnode" } }, "api_key": [{ "current_key": "dummy" }] }],
-            "configuration_version": "1"
-          }
-          GSEOF
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Reject control bytes in source
         run: |
@@ -152,40 +197,17 @@ jobs:
           sys.exit(1 if bad else 0)
           PYEOF
 
-      - name: Run unit tests
-        if: needs.changes.outputs.android == 'true'
-        working-directory: android
+      - name: Require every test job to pass or be skipped
         env:
-          # Full matrix (all app variants) only on the nightly schedule; pull
-          # requests, pushes to main and manual runs use the debug variant,
-          # which covers the same sources.
-          APP_TESTS: ${{ github.event_name == 'schedule' && 'test' || 'testDebugUnitTest' }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          run_tests() {
-            ./gradlew "$APP_TESTS" :shared:testAndroidHostTest -x cargoBuild 2>&1 | tee test-run.log
-            return "${PIPESTATUS[0]}"
-          }
-          if ! run_tests; then
-            # Robolectric fetches its android-all jars over HTTP; retry once
-            # only when that download is what failed.
-            if grep -q 'MavenArtifactFetcher' test-run.log; then
-              echo '::warning::Robolectric jar download failed, retrying once'
-              run_tests
-            else
-              exit 1
-            fi
-          fi
-
-      - name: Upload test results
-        if: failure() && needs.changes.outputs.android == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: test-results
-          path: |
-            android/app/build/reports/tests/
-            android/shared/build/reports/tests/
-            ~/.gradle/pocket-node-jvm-crashes/
-          retention-days: 7
+          echo "Results: $RESULTS"
+          for r in $RESULTS; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "::error::a needed job finished as $r"; exit 1 ;;
+            esac
+          done
 
   lint:
     # Runs in parallel with `build`; new lint errors fail, the baseline holds the old ones.
