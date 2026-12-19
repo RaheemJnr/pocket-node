@@ -157,6 +157,7 @@ jobs:
           path: |
             android/app/build/reports/tests/
             android/shared/build/reports/tests/
+            ~/.gradle/pocket-node-jvm-crashes/
           retention-days: 7
 
   rust-tests:
