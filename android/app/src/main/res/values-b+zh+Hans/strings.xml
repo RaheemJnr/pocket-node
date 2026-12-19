@@ -1347,4 +1347,8 @@
     <string name="history_recovery_checking">正在检查钱包历史记录</string>
     <string name="history_recovery_hide">隐藏保留的记录</string>
     <string name="history_recovery_show">显示保留的记录</string>
+    <string name="screen_lock_warning_phrase">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的助记词，以防忘记密码短语。</string>
+    <string name="screen_lock_warning_key">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的私钥，以防忘记密码短语。</string>
+    <string name="screen_lock_warning_either">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的助记词或私钥，以防忘记密码短语。</string>
+    <string name="screen_lock_warning_settings">移除此手机的屏幕锁或添加新的指纹或面容会关闭设备解锁。使用钱包密码短语保护的钱包仍可用它打开。尚未使用密码短语保护的旧钱包会在此手机上丢失密钥，需要使用助记词或私钥来恢复。</string>
 </resources>
