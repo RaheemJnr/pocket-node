@@ -13693,10 +13693,10 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +}
 diff --git a/light-client-lib/src/bridge_core/rpc.rs b/light-client-lib/src/bridge_core/rpc.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3139cf266f09ed389c34912a588df145ae7183eb
+index 0000000000000000000000000000000000000000..00513fbad3a86be8a7df06448727ab3f14990daf
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/rpc.rs
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,184 @@
 +//! Platform-neutral JSON-RPC passthrough.
 +//!
 +//! A generic dispatcher over a handful of read-only node methods, returning a
@@ -13774,11 +13774,10 @@ index 0000000000000000000000000000000000000000..3139cf266f09ed389c34912a588df145
 +    match method {
 +        "get_verification_epoch" => rpc_response(super::verification_epoch::read(swc.storage())?),
 +        "get_sync_state" => match super::sync_state::parse_params(params.as_ref()) {
-+            Ok(query) => rpc_response(super::sync_state::sync_state(
-+                swc.storage(),
-+                PEERS.get(),
-+                query,
-+            )),
++            Ok(query) => match super::sync_state::sync_state(swc.storage(), PEERS.get(), query) {
++                Ok(state) => rpc_response(state),
++                Err(e) => rpc_error_response(-32603, &e),
++            },
 +            Err(e) => rpc_error_response(-32602, &format!("Invalid params: {e}")),
 +        },
 +        "get_peers" => {
@@ -16324,10 +16323,10 @@ index 0000000000000000000000000000000000000000..7482bbca4a0a7cd35fad7b57091c6171
 +}
 diff --git a/light-client-lib/src/bridge_core/sync_state.rs b/light-client-lib/src/bridge_core/sync_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1ff0ef4a7a
+index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b107b32243d
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/sync_state.rs
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,395 @@
 +//! `get_sync_state`: the per-script sync record (`SYNC_V1`) next to what the
 +//! older keys say, through the existing `call_rpc` passthrough.
 +//!
@@ -16407,29 +16406,32 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +
 +/// The tip, every queried script (or every registered one) and each
 +/// script's `ready_for_send`, read under one hold of the connection lock.
-+/// `ready` gets the held connection and must not lock it again. A read error
-+/// reads as absent.
++/// `ready` gets the held connection and must not lock it again. An absent
++/// key reads as absent; a failed read is an error, never an empty store.
 +fn observe(
 +    storage: &Storage,
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
 +    ready: impl Fn(&Connection, &Observed) -> Option<bool>,
-+) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
++) -> Result<Observation, String> {
 +    let conn = storage
 +        .conn
 +        .lock()
 +        .unwrap_or_else(std::sync::PoisonError::into_inner);
-+    let get = |key: Vec<u8>| -> Option<Vec<u8>> {
++    let get = |key: Vec<u8>| -> Result<Option<Vec<u8>>, String> {
 +        conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
 +            row.get(0)
 +        })
 +        .optional()
-+        .ok()
-+        .flatten()
++        .map_err(|e| format!("sync state read failed: {e}"))
 +    };
-+    let tip = get(Key::Meta("LAST_STATE").into_vec())
-+        .and_then(|raw| packed::Header::from_slice(raw.get(32..)?).ok())
-+        .map(|header| header.raw().number().unpack())
-+        .unwrap_or(0);
++    let tip = match get(Key::Meta("LAST_STATE").into_vec())? {
++        None => 0,
++        Some(raw) => raw
++            .get(32..)
++            .and_then(|header| packed::Header::from_slice(header).ok())
++            .map(|header| header.raw().number().unpack())
++            .ok_or("sync state read failed: unreadable tip")?,
++    };
 +    let scripts: Vec<(packed::Script, u8)> = match query {
 +        Some((script, kind)) => vec![(
 +            script.clone(),
@@ -16438,7 +16440,7 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +                storage::ScriptType::Type => 1,
 +            },
 +        )],
-+        None => registered(&conn),
++        None => registered(&conn)?,
 +    };
 +    let observed = scripts
 +        .into_iter()
@@ -16448,45 +16450,50 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +            let u64_at = |raw: Option<Vec<u8>>| {
 +                raw.and_then(|r| r.get(0..8)?.try_into().ok().map(u64::from_be_bytes))
 +            };
-+            Observed {
-+                record: meta(SYNC_RECORD).as_deref().and_then(SyncRecord::decode),
++            Ok(Observed {
++                record: meta(SYNC_RECORD)?.as_deref().and_then(SyncRecord::decode),
 +                // Temporary (sync diet step 2 compares these in the field;
 +                // removed with the old keys): what FILTER_SCRIPTS and
 +                // HISTORY_REGISTRATION_V1 say.
-+                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")),
-+                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")),
++                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")?),
++                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")?),
 +                script,
 +                kind,
-+            }
++            })
 +        })
-+        .collect::<Vec<_>>();
++        .collect::<Result<Vec<_>, String>>()?;
 +    let ready = observed.iter().map(|o| ready(&conn, o)).collect();
-+    (tip, observed, ready)
++    Ok((tip, observed, ready))
 +}
 +
-+/// Every registered script (FILTER_SCRIPTS), skipping unreadable keys.
-+fn registered(conn: &Connection) -> Vec<(packed::Script, u8)> {
++/// The tip, each script and its `ready_for_send`.
++type Observation = (u64, Vec<Observed>, Vec<Option<bool>>);
++
++/// Every registered script (FILTER_SCRIPTS), skipping keys that do not parse
++/// as a script. A failed read is an error.
++fn registered(conn: &Connection) -> Result<Vec<(packed::Script, u8)>, String> {
 +    let prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
 +    let mut upper = prefix.clone();
 +    if let Some(last) = upper.last_mut() {
 +        *last += 1;
 +    }
-+    let Ok(mut statement) =
-+        conn.prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
-+    else {
-+        return Vec::new();
-+    };
-+    let Ok(rows) = statement.query_map([prefix.clone(), upper], |row| row.get::<_, Vec<u8>>(0))
-+    else {
-+        return Vec::new();
-+    };
-+    rows.filter_map(Result::ok)
++    let failed = |e: rusqlite::Error| format!("sync state read failed: {e}");
++    let mut statement = conn
++        .prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
++        .map_err(failed)?;
++    let keys = statement
++        .query_map([prefix.clone(), upper], |row| row.get::<_, Vec<u8>>(0))
++        .map_err(failed)?
++        .collect::<Result<Vec<_>, _>>()
++        .map_err(failed)?;
++    Ok(keys
++        .into_iter()
 +        .filter_map(|key| {
 +            let (&kind, script) = key.get(prefix.len()..)?.split_last()?;
 +            (kind <= 1).then_some(())?;
 +            Some((packed::Script::from_slice(script).ok()?, kind))
 +        })
-+        .collect()
++        .collect())
 +}
 +
 +fn cell_prefix(script: &packed::Script, kind: u8) -> Vec<u8> {
@@ -16512,7 +16519,7 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +    storage: &Storage,
 +    peers: Option<&Arc<Peers>>,
 +    query: Option<(&packed::Script, &storage::ScriptType)>,
-+) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
++) -> Result<Observation, String> {
 +    let Some(peers) = peers else {
 +        return observe(storage, query, |_, _| Some(false));
 +    };
@@ -16547,26 +16554,27 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +    })
 +}
 +
-+/// Sync state for one script, or for every registered script.
++/// Sync state for one script, or for every registered script. A failed
++/// store read is an error, never an empty or zero state.
 +pub(crate) fn sync_state(
 +    storage: &Storage,
 +    peers: Option<&Arc<Peers>>,
 +    query: Option<(packed::Script, storage::ScriptType)>,
-+) -> Value {
++) -> Result<Value, String> {
 +    let divergences: serde_json::Map<String, Value> = divergence_counts()
 +        .into_iter()
 +        .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
 +        .collect();
 +    let (tip, observed, ready) =
-+        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)));
-+    json!({
++        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)))?;
++    Ok(json!({
 +        "scripts": observed
 +            .into_iter()
 +            .zip(ready)
 +            .map(|(observed, ready)| entry(observed, tip, ready))
 +            .collect::<Vec<_>>(),
 +        "divergences": divergences,
-+    })
++    }))
 +}
 +
 +/// Split a `call_rpc` method string into the method name and its params.
@@ -16607,7 +16615,7 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +            }],
 +            SetScriptsCommand::All,
 +        );
-+        let all = sync_state(&store, None, None);
++        let all = sync_state(&store, None, None).unwrap();
 +        let mut top: Vec<_> = all.as_object().unwrap().keys().cloned().collect();
 +        top.sort();
 +        assert_eq!(top, ["divergences", "scripts"]);
@@ -16663,11 +16671,11 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +        .to_string();
 +        let (name, params) = split_request(&request).unwrap();
 +        assert_eq!(name, "get_sync_state");
-+        let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap());
++        let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap()).unwrap();
 +        assert_eq!(one["scripts"].as_array().unwrap().len(), 1);
 +        assert_eq!(one["scripts"][0]["synced_to"], json!("0xa"));
 +        let other = parse_params(Some(&json!([JsonScript::from(script(2)), "type"]))).unwrap();
-+        let unknown = sync_state(&store, None, other);
++        let unknown = sync_state(&store, None, other).unwrap();
 +        assert_eq!(unknown["scripts"][0]["floor"], Value::Null);
 +        assert_eq!(unknown["scripts"][0]["legacy_cursor"], Value::Null);
 +        assert_eq!(unknown["scripts"][0]["script_type"], json!("type"));
@@ -16681,6 +16689,37 @@ index 0000000000000000000000000000000000000000..cb7be0a7ed79d9fd698a54088365dd1f
 +        let (_, null_params) =
 +            split_request(r#"{"method":"get_sync_state","params":null}"#).unwrap();
 +        assert!(parse_params(null_params.as_ref()).unwrap().is_none());
++    }
++
++    #[test]
++    fn a_failed_store_read_is_an_error_not_an_empty_state() {
++        let (store, _dir) = crate::tests::utils::new_storage("sync-state-read-error");
++        store.init_genesis_block(ckb_types::core::BlockBuilder::default().build().data());
++        store.update_filter_scripts(
++            vec![ScriptStatus {
++                script: script(1),
++                script_type: storage::ScriptType::Lock,
++                block_number: 10,
++            }],
++            SetScriptsCommand::All,
++        );
++        let rename = |from: &str, to: &str| {
++            store
++                .conn
++                .lock()
++                .unwrap()
++                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
++                .unwrap();
++        };
++        // Every read now fails as SQL, as a real I/O or corruption error would.
++        rename("kv", "kv_hidden");
++        assert!(sync_state(&store, None, None).is_err());
++        let one = Some((script(1), storage::ScriptType::Lock));
++        assert!(sync_state(&store, None, one).is_err());
++        rename("kv_hidden", "kv");
++        let all = sync_state(&store, None, None).unwrap();
++        assert_eq!(all["scripts"][0]["synced_to"], json!("0xa"));
++        assert_eq!(all["scripts"][0]["tip"], json!("0x0"));
 +    }
 +}
 diff --git a/light-client-lib/src/bridge_core/types.rs b/light-client-lib/src/bridge_core/types.rs
@@ -25846,10 +25885,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a8796fb22
+index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4d738ba4f
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,886 @@
+@@ -0,0 +1,951 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -25900,6 +25939,14 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +//! longer registered has no old keys to rebuild from: it is kept only while
 +//! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
 +//! an older build made never leaves it claiming removed blocks.
++//!
++//! When the code cannot prove what a record covers, it withholds the record
++//! (reads as unknown) instead of carrying it forward: a cursor write whose
++//! committed record no longer matches the committed old keys, a reorg that
++//! meets an unregistered record of an older epoch, and a record whose read
++//! fails while a batch stages it (that batch's epoch restamp never reloads
++//! it). A registered script left without a record is rebuilt from its
++//! validated scan state at the next open.
 +//!
 +//! A script waiting for genesis indexing (HISTORY_GENESIS_PENDING_V1) claims
 +//! nothing it has not indexed: a registration at block 0 withholds the record
@@ -26215,6 +26262,31 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +        }
 +    }
 +
++    /// Like [`Self::staged_sync_record`], but a read error of the committed
++    /// record withholds it in `stage` (so no later pass of this batch, such
++    /// as the epoch restamp, reloads it) and reads as `None`. The bool is
++    /// whether the record came from `stage` rather than from the store.
++    fn staged_sync_record_or_withhold(
++        &self,
++        stage: &mut SyncStage,
++        suffix: &[u8],
++    ) -> (Option<SyncRecord>, bool) {
++        if let Some(staged) = stage.records.get(suffix) {
++            return (staged.clone(), true);
++        }
++        match super::StorageBackend::get(self, sync_record_key(suffix)) {
++            Ok(raw) => (raw.as_deref().and_then(SyncRecord::decode), false),
++            Err(error) => {
++                log::warn!(
++                    "sync record for script {} unreadable ({error}); withheld",
++                    hash_prefix(suffix)
++                );
++                stage.withhold(suffix);
++                (None, false)
++            }
++        }
++    }
++
 +    /// Whether the record (as staged) already covers genesis (floor 0), so
 +    /// genesis was indexed for this script before. A registration at block 0
 +    /// of a script without such a record withholds the record until genesis
@@ -26424,22 +26496,32 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +        registration: Option<&[u8]>,
 +        reason: &str,
 +    ) {
-+        let Some(record) = self.staged_sync_record(stage, suffix) else {
++        let (Some(record), from_stage) = self.staged_sync_record_or_withhold(stage, suffix) else {
 +            return;
 +        };
-+        let (registration, epoch) = match self.sync_anchor(suffix) {
-+            Ok(anchor) => (
-+                registration.map(<[u8]>::to_vec).or(anchor.registration),
-+                anchor.epoch,
-+            ),
-+            // Keep the old anchor: the next open rebuilds if it is wrong.
-+            Err(_) => (
-+                registration
-+                    .map(<[u8]>::to_vec)
-+                    .or_else(|| record.anchor.registration.clone()),
-+                record.anchor.epoch,
-+            ),
++        // The committed old keys this write starts from. A committed record
++        // is carried forward only if it was derived from exactly them: a
++        // write that moved them without the record (a downgrade, not yet
++        // rechecked by an open) leaves it proving nothing, so it is withheld
++        // and the next open rebuilds it. A record staged earlier in this
++        // batch already describes the batch's own writes.
++        let committed = match self.sync_anchor(suffix) {
++            Ok(anchor) if from_stage || record.anchor == anchor => anchor,
++            Ok(_) => {
++                log::warn!(
++                    "sync record for script {} no longer matches the old keys; withheld",
++                    hash_prefix(suffix)
++                );
++                stage.withhold(suffix);
++                return;
++            }
++            Err(_) => {
++                stage.withhold(suffix);
++                return;
++            }
 +        };
++        let registration = registration.map(<[u8]>::to_vec).or(committed.registration);
++        let epoch = committed.epoch;
 +        let mut values = (record.floor, record.synced_to);
 +        let mut resume_gap = false;
 +        match kept_through {
@@ -26505,9 +26587,26 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +        kept_through: u64,
 +        reason: &str,
 +    ) {
-+        let Some(record) = self.staged_sync_record(stage, suffix) else {
++        let (Some(record), from_stage) = self.staged_sync_record_or_withhold(stage, suffix) else {
 +            return;
 +        };
++        // Written before a rollback this build never saw (its epoch is not
++        // the committed one): nothing proves what it covers, so it is
++        // withheld rather than lowered and restamped.
++        match self.sync_epoch() {
++            Ok(epoch) if from_stage || record.anchor.epoch == epoch => {}
++            _ => {
++                stage.diverged(
++                    Divergence::StaleRebuilt,
++                    suffix,
++                    "unregistered record from before a rollback, withheld",
++                    kept_through,
++                    &record,
++                );
++                stage.withhold(suffix);
++                return;
++            }
++        }
 +        if kept_through >= record.synced_to {
 +            return;
 +        }
@@ -26530,10 +26629,8 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +    /// record is withheld until genesis is indexed
 +    /// ([`Self::stage_sync_genesis_indexed`]).
 +    fn stage_sync_genesis_reset(&self, stage: &mut SyncStage, suffix: &[u8], reason: &str) {
-+        let Some(record) = self.staged_sync_record(stage, suffix) else {
-+            return;
-+        };
-+        if record.synced_to > 0 {
++        let (record, _) = self.staged_sync_record_or_withhold(stage, suffix);
++        if let Some(record) = record.filter(|r| r.synced_to > 0) {
 +            stage.diverged(Divergence::DataRemoved, suffix, reason, 0, &record);
 +        }
 +        stage.withhold(suffix);
@@ -26567,18 +26664,25 @@ index 0000000000000000000000000000000000000000..496eaa194823a18498d2330227d1989a
 +    /// records keep their old epoch; the next open then rebuilds or deletes
 +    /// them, which claims less, never more.
 +    fn stage_sync_epoch(&self, stage: &mut SyncStage, epoch: [u8; 16]) {
-+        match self.try_meta_rows(SYNC_RECORD) {
-+            Ok(rows) => {
++        // A record this batch did not stage is restamped only if it carries
++        // the epoch being replaced; one from an older epoch is left as is
++        // (the next open withholds or rebuilds it). A record withheld in
++        // this batch (a read error, or proven stale) is never reloaded.
++        match (self.try_meta_rows(SYNC_RECORD), self.sync_epoch()) {
++            (Ok(rows), Ok(previous)) => {
 +                for (suffix, raw) in rows {
 +                    if stage.records.contains_key(&suffix) {
 +                        continue;
 +                    }
-+                    if let Some(record) = SyncRecord::decode(&raw) {
-+                        stage.put(&suffix, record);
++                    match SyncRecord::decode(&raw) {
++                        Some(record) if record.anchor.epoch == previous => {
++                            stage.put(&suffix, record)
++                        }
++                        _ => {}
 +                    }
 +                }
 +            }
-+            Err(error) => {
++            (Err(error), _) | (_, Err(error)) => {
 +                log::warn!("sync records not restamped ({error}); the next open rechecks them")
 +            }
 +        }
@@ -29077,10 +29181,10 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +}
 diff --git a/light-client-lib/src/tests/storage/sync_record.rs b/light-client-lib/src/tests/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a62962928d67a323d7be93587664dfdfe5ad5b6
+index 0000000000000000000000000000000000000000..83055db012b65d95cddbc175ce2f45144354f9b1
 --- /dev/null
 +++ b/light-client-lib/src/tests/storage/sync_record.rs
-@@ -0,0 +1,937 @@
+@@ -0,0 +1,1054 @@
 +//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
 +use super::{format_2_store, has_cell};
 +use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
@@ -30017,6 +30121,123 @@ index 0000000000000000000000000000000000000000..5a62962928d67a323d7be93587664dfd
 +            assert_eq!(record(&store, &genesis), Some((0, 50)));
 +        }
 +    }
++}
++
++/// B: a reorg in this build meets an unregistered record whose epoch is
++/// already stale (an older build rolled back first, and no open rechecked it
++/// yet). It is withheld, not lowered and restamped as if still valid.
++#[test]
++fn a_reorg_withholds_an_unregistered_record_with_a_stale_epoch() {
++    let lock = script(29);
++    let kept = script(30);
++    let (store, _dir) = scoped_store("sync-unregistered-stale-reorg", &lock, 100);
++    advance(&store, &lock, 200);
++    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
++    // A second unregistered record, written under the current epoch.
++    store.update_filter_scripts(vec![status(&kept, 100)], SetScriptsCommand::Partial);
++    advance(&store, &kept, 200);
++    store.update_filter_scripts(vec![status(&kept, 200)], SetScriptsCommand::Delete);
++    // Only `lock`'s record predates the older build's rollback: restamp
++    // `kept` as if written after it.
++    let new_epoch = [0x7c; 16];
++    let suffix = script_suffix(&kept, &ScriptType::Lock);
++    let mut current = store.sync_record(&kept, &ScriptType::Lock).unwrap();
++    current.anchor.epoch = Some(new_epoch);
++    let mut stage = crate::storage::sync_record::SyncStage::default();
++    store.put_sync_record(
++        &mut stage,
++        &suffix,
++        (current.floor, current.synced_to),
++        current.anchor,
++    );
++    let mut batch = StorageBackend::batch(&store);
++    batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &new_epoch);
++    stage.commit(batch).unwrap();
++
++    let before = counts();
++    store.rollback_to_block(150);
++    assert_eq!(record(&store, &lock), None, "stale epoch: withheld");
++    assert_eq!(
++        record(&store, &kept),
++        Some((100, 149)),
++        "current epoch: lowered"
++    );
++    assert_eq!(
++        store
++            .sync_record(&kept, &ScriptType::Lock)
++            .unwrap()
++            .anchor
++            .epoch,
++        Some(epoch(&store))
++    );
++    assert_eq!(
++        counts(),
++        [before[0] + 1, before[1], before[2], before[3] + 1]
++    );
++}
++
++/// C: progress meets a record whose anchor no longer matches the committed
++/// old keys (a downgrade moved the cursor and no open rechecked it yet). It is
++/// withheld rather than carried forward over blocks it may not cover; the
++/// next open rebuilds it from the validated scan state.
++#[test]
++fn progress_withholds_a_record_whose_anchor_no_longer_matches() {
++    use crate::storage::scan::{ScanState, SCAN_STATE};
++    let lock = script(31);
++    let (store, _dir) = scoped_store("sync-anchor-mismatch", &lock, 100);
++    advance(&store, &lock, 200);
++    let suffix = script_suffix(&lock, &ScriptType::Lock);
++    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
++    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
++    state.settled = 120;
++    let mut batch = StorageBackend::batch(&store);
++    batch.put(
++        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
++        &serde_json::to_vec(&state).unwrap(),
++    );
++    batch.put(
++        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix].concat(),
++        &120u64.to_be_bytes(),
++    );
++    batch.commit().unwrap();
++
++    advance(&store, &lock, 300);
++    assert_eq!(cursor(&store, &lock), Some(300));
++    assert_eq!(record(&store, &lock), None, "not carried forward");
++    store.prepare_scoped_scans().unwrap();
++    assert_eq!(record(&store, &lock), Some((100, 300)), "rebuilt at open");
++
++    // With a matching anchor, a rewind that deletes nothing still keeps it.
++    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
++    assert_eq!(record(&store, &lock), Some((100, 300)));
++    advance(&store, &lock, 320);
++    assert_eq!(record(&store, &lock), Some((100, 320)));
++}
++
++/// D: a record whose point read fails while a rollback stages it is withheld
++/// in that batch, and the epoch restamp never reloads it. The registered one
++/// is rebuilt at the next open from the validated scan state.
++#[test]
++fn a_record_read_error_during_a_rollback_withholds_it() {
++    let lock = script(32);
++    let gone = script(33);
++    let (store, dir) = scoped_store("sync-rollback-read-error", &lock, 100);
++    store.update_filter_scripts(vec![status(&gone, 100)], SetScriptsCommand::Partial);
++    advance(&store, &lock, 300);
++    advance(&store, &gone, 300);
++    store.update_filter_scripts(vec![status(&gone, 300)], SetScriptsCommand::Delete);
++
++    let mut faulty = Faulty::new(store);
++    faulty.fail_record_reads = true;
++    faulty.rollback_to_block(250);
++    drop(faulty);
++    let store = Storage::new(dir.path().join("store.db"));
++    assert_eq!(cursor(&store, &lock), Some(249));
++    assert_eq!(record(&store, &lock), None);
++    assert_eq!(record(&store, &gone), None);
++    store.prepare_scoped_scans().unwrap();
++    assert_eq!(record(&store, &lock), Some((100, 249)));
++    assert_eq!(record(&store, &gone), None);
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
 index db9e610e8efe9f2330c4ce4a475e002b24399f2d..210d8ebc5f4eaaeeb7e1744204bc56cad971d2b8 100644

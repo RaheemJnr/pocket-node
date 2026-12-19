@@ -935,3 +935,120 @@ fn a_genesis_registration_claims_nothing_until_genesis_is_indexed() {
         }
     }
 }
+
+/// B: a reorg in this build meets an unregistered record whose epoch is
+/// already stale (an older build rolled back first, and no open rechecked it
+/// yet). It is withheld, not lowered and restamped as if still valid.
+#[test]
+fn a_reorg_withholds_an_unregistered_record_with_a_stale_epoch() {
+    let lock = script(29);
+    let kept = script(30);
+    let (store, _dir) = scoped_store("sync-unregistered-stale-reorg", &lock, 100);
+    advance(&store, &lock, 200);
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
+    // A second unregistered record, written under the current epoch.
+    store.update_filter_scripts(vec![status(&kept, 100)], SetScriptsCommand::Partial);
+    advance(&store, &kept, 200);
+    store.update_filter_scripts(vec![status(&kept, 200)], SetScriptsCommand::Delete);
+    // Only `lock`'s record predates the older build's rollback: restamp
+    // `kept` as if written after it.
+    let new_epoch = [0x7c; 16];
+    let suffix = script_suffix(&kept, &ScriptType::Lock);
+    let mut current = store.sync_record(&kept, &ScriptType::Lock).unwrap();
+    current.anchor.epoch = Some(new_epoch);
+    let mut stage = crate::storage::sync_record::SyncStage::default();
+    store.put_sync_record(
+        &mut stage,
+        &suffix,
+        (current.floor, current.synced_to),
+        current.anchor,
+    );
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &new_epoch);
+    stage.commit(batch).unwrap();
+
+    let before = counts();
+    store.rollback_to_block(150);
+    assert_eq!(record(&store, &lock), None, "stale epoch: withheld");
+    assert_eq!(
+        record(&store, &kept),
+        Some((100, 149)),
+        "current epoch: lowered"
+    );
+    assert_eq!(
+        store
+            .sync_record(&kept, &ScriptType::Lock)
+            .unwrap()
+            .anchor
+            .epoch,
+        Some(epoch(&store))
+    );
+    assert_eq!(
+        counts(),
+        [before[0] + 1, before[1], before[2], before[3] + 1]
+    );
+}
+
+/// C: progress meets a record whose anchor no longer matches the committed
+/// old keys (a downgrade moved the cursor and no open rechecked it yet). It is
+/// withheld rather than carried forward over blocks it may not cover; the
+/// next open rebuilds it from the validated scan state.
+#[test]
+fn progress_withholds_a_record_whose_anchor_no_longer_matches() {
+    use crate::storage::scan::{ScanState, SCAN_STATE};
+    let lock = script(31);
+    let (store, _dir) = scoped_store("sync-anchor-mismatch", &lock, 100);
+    advance(&store, &lock, 200);
+    let suffix = script_suffix(&lock, &ScriptType::Lock);
+    let id = ScanIdentity::registered(&store, &lock, ScriptType::Lock).unwrap();
+    let mut state: ScanState = store.scan_state(&id).unwrap().unwrap();
+    state.settled = 120;
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(
+        &[Key::Meta(SCAN_STATE).into_vec(), suffix.clone()].concat(),
+        &serde_json::to_vec(&state).unwrap(),
+    );
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix].concat(),
+        &120u64.to_be_bytes(),
+    );
+    batch.commit().unwrap();
+
+    advance(&store, &lock, 300);
+    assert_eq!(cursor(&store, &lock), Some(300));
+    assert_eq!(record(&store, &lock), None, "not carried forward");
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 300)), "rebuilt at open");
+
+    // With a matching anchor, a rewind that deletes nothing still keeps it.
+    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((100, 300)));
+    advance(&store, &lock, 320);
+    assert_eq!(record(&store, &lock), Some((100, 320)));
+}
+
+/// D: a record whose point read fails while a rollback stages it is withheld
+/// in that batch, and the epoch restamp never reloads it. The registered one
+/// is rebuilt at the next open from the validated scan state.
+#[test]
+fn a_record_read_error_during_a_rollback_withholds_it() {
+    let lock = script(32);
+    let gone = script(33);
+    let (store, dir) = scoped_store("sync-rollback-read-error", &lock, 100);
+    store.update_filter_scripts(vec![status(&gone, 100)], SetScriptsCommand::Partial);
+    advance(&store, &lock, 300);
+    advance(&store, &gone, 300);
+    store.update_filter_scripts(vec![status(&gone, 300)], SetScriptsCommand::Delete);
+
+    let mut faulty = Faulty::new(store);
+    faulty.fail_record_reads = true;
+    faulty.rollback_to_block(250);
+    drop(faulty);
+    let store = Storage::new(dir.path().join("store.db"));
+    assert_eq!(cursor(&store, &lock), Some(249));
+    assert_eq!(record(&store, &lock), None);
+    assert_eq!(record(&store, &gone), None);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 249)));
+    assert_eq!(record(&store, &gone), None);
+}

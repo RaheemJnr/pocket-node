@@ -49,6 +49,14 @@
 //! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
 //! an older build made never leaves it claiming removed blocks.
 //!
+//! When the code cannot prove what a record covers, it withholds the record
+//! (reads as unknown) instead of carrying it forward: a cursor write whose
+//! committed record no longer matches the committed old keys, a reorg that
+//! meets an unregistered record of an older epoch, and a record whose read
+//! fails while a batch stages it (that batch's epoch restamp never reloads
+//! it). A registered script left without a record is rebuilt from its
+//! validated scan state at the next open.
+//!
 //! A script waiting for genesis indexing (HISTORY_GENESIS_PENDING_V1) claims
 //! nothing it has not indexed: a registration at block 0 withholds the record
 //! unless it already covered genesis (floor 0), a reset to genesis withholds
@@ -363,6 +371,31 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         }
     }
 
+    /// Like [`Self::staged_sync_record`], but a read error of the committed
+    /// record withholds it in `stage` (so no later pass of this batch, such
+    /// as the epoch restamp, reloads it) and reads as `None`. The bool is
+    /// whether the record came from `stage` rather than from the store.
+    fn staged_sync_record_or_withhold(
+        &self,
+        stage: &mut SyncStage,
+        suffix: &[u8],
+    ) -> (Option<SyncRecord>, bool) {
+        if let Some(staged) = stage.records.get(suffix) {
+            return (staged.clone(), true);
+        }
+        match super::StorageBackend::get(self, sync_record_key(suffix)) {
+            Ok(raw) => (raw.as_deref().and_then(SyncRecord::decode), false),
+            Err(error) => {
+                log::warn!(
+                    "sync record for script {} unreadable ({error}); withheld",
+                    hash_prefix(suffix)
+                );
+                stage.withhold(suffix);
+                (None, false)
+            }
+        }
+    }
+
     /// Whether the record (as staged) already covers genesis (floor 0), so
     /// genesis was indexed for this script before. A registration at block 0
     /// of a script without such a record withholds the record until genesis
@@ -572,22 +605,32 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         registration: Option<&[u8]>,
         reason: &str,
     ) {
-        let Some(record) = self.staged_sync_record(stage, suffix) else {
+        let (Some(record), from_stage) = self.staged_sync_record_or_withhold(stage, suffix) else {
             return;
         };
-        let (registration, epoch) = match self.sync_anchor(suffix) {
-            Ok(anchor) => (
-                registration.map(<[u8]>::to_vec).or(anchor.registration),
-                anchor.epoch,
-            ),
-            // Keep the old anchor: the next open rebuilds if it is wrong.
-            Err(_) => (
-                registration
-                    .map(<[u8]>::to_vec)
-                    .or_else(|| record.anchor.registration.clone()),
-                record.anchor.epoch,
-            ),
+        // The committed old keys this write starts from. A committed record
+        // is carried forward only if it was derived from exactly them: a
+        // write that moved them without the record (a downgrade, not yet
+        // rechecked by an open) leaves it proving nothing, so it is withheld
+        // and the next open rebuilds it. A record staged earlier in this
+        // batch already describes the batch's own writes.
+        let committed = match self.sync_anchor(suffix) {
+            Ok(anchor) if from_stage || record.anchor == anchor => anchor,
+            Ok(_) => {
+                log::warn!(
+                    "sync record for script {} no longer matches the old keys; withheld",
+                    hash_prefix(suffix)
+                );
+                stage.withhold(suffix);
+                return;
+            }
+            Err(_) => {
+                stage.withhold(suffix);
+                return;
+            }
         };
+        let registration = registration.map(<[u8]>::to_vec).or(committed.registration);
+        let epoch = committed.epoch;
         let mut values = (record.floor, record.synced_to);
         let mut resume_gap = false;
         match kept_through {
@@ -653,9 +696,26 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         kept_through: u64,
         reason: &str,
     ) {
-        let Some(record) = self.staged_sync_record(stage, suffix) else {
+        let (Some(record), from_stage) = self.staged_sync_record_or_withhold(stage, suffix) else {
             return;
         };
+        // Written before a rollback this build never saw (its epoch is not
+        // the committed one): nothing proves what it covers, so it is
+        // withheld rather than lowered and restamped.
+        match self.sync_epoch() {
+            Ok(epoch) if from_stage || record.anchor.epoch == epoch => {}
+            _ => {
+                stage.diverged(
+                    Divergence::StaleRebuilt,
+                    suffix,
+                    "unregistered record from before a rollback, withheld",
+                    kept_through,
+                    &record,
+                );
+                stage.withhold(suffix);
+                return;
+            }
+        }
         if kept_through >= record.synced_to {
             return;
         }
@@ -678,10 +738,8 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// record is withheld until genesis is indexed
     /// ([`Self::stage_sync_genesis_indexed`]).
     fn stage_sync_genesis_reset(&self, stage: &mut SyncStage, suffix: &[u8], reason: &str) {
-        let Some(record) = self.staged_sync_record(stage, suffix) else {
-            return;
-        };
-        if record.synced_to > 0 {
+        let (record, _) = self.staged_sync_record_or_withhold(stage, suffix);
+        if let Some(record) = record.filter(|r| r.synced_to > 0) {
             stage.diverged(Divergence::DataRemoved, suffix, reason, 0, &record);
         }
         stage.withhold(suffix);
@@ -715,18 +773,25 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// records keep their old epoch; the next open then rebuilds or deletes
     /// them, which claims less, never more.
     fn stage_sync_epoch(&self, stage: &mut SyncStage, epoch: [u8; 16]) {
-        match self.try_meta_rows(SYNC_RECORD) {
-            Ok(rows) => {
+        // A record this batch did not stage is restamped only if it carries
+        // the epoch being replaced; one from an older epoch is left as is
+        // (the next open withholds or rebuilds it). A record withheld in
+        // this batch (a read error, or proven stale) is never reloaded.
+        match (self.try_meta_rows(SYNC_RECORD), self.sync_epoch()) {
+            (Ok(rows), Ok(previous)) => {
                 for (suffix, raw) in rows {
                     if stage.records.contains_key(&suffix) {
                         continue;
                     }
-                    if let Some(record) = SyncRecord::decode(&raw) {
-                        stage.put(&suffix, record);
+                    match SyncRecord::decode(&raw) {
+                        Some(record) if record.anchor.epoch == previous => {
+                            stage.put(&suffix, record)
+                        }
+                        _ => {}
                     }
                 }
             }
-            Err(error) => {
+            (Err(error), _) | (_, Err(error)) => {
                 log::warn!("sync records not restamped ({error}); the next open rechecks them")
             }
         }

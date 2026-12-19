@@ -77,29 +77,32 @@ struct Observed {
 
 /// The tip, every queried script (or every registered one) and each
 /// script's `ready_for_send`, read under one hold of the connection lock.
-/// `ready` gets the held connection and must not lock it again. A read error
-/// reads as absent.
+/// `ready` gets the held connection and must not lock it again. An absent
+/// key reads as absent; a failed read is an error, never an empty store.
 fn observe(
     storage: &Storage,
     query: Option<(&packed::Script, &storage::ScriptType)>,
     ready: impl Fn(&Connection, &Observed) -> Option<bool>,
-) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
+) -> Result<Observation, String> {
     let conn = storage
         .conn
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let get = |key: Vec<u8>| -> Option<Vec<u8>> {
+    let get = |key: Vec<u8>| -> Result<Option<Vec<u8>>, String> {
         conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
             row.get(0)
         })
         .optional()
-        .ok()
-        .flatten()
+        .map_err(|e| format!("sync state read failed: {e}"))
     };
-    let tip = get(Key::Meta("LAST_STATE").into_vec())
-        .and_then(|raw| packed::Header::from_slice(raw.get(32..)?).ok())
-        .map(|header| header.raw().number().unpack())
-        .unwrap_or(0);
+    let tip = match get(Key::Meta("LAST_STATE").into_vec())? {
+        None => 0,
+        Some(raw) => raw
+            .get(32..)
+            .and_then(|header| packed::Header::from_slice(header).ok())
+            .map(|header| header.raw().number().unpack())
+            .ok_or("sync state read failed: unreadable tip")?,
+    };
     let scripts: Vec<(packed::Script, u8)> = match query {
         Some((script, kind)) => vec![(
             script.clone(),
@@ -108,7 +111,7 @@ fn observe(
                 storage::ScriptType::Type => 1,
             },
         )],
-        None => registered(&conn),
+        None => registered(&conn)?,
     };
     let observed = scripts
         .into_iter()
@@ -118,45 +121,50 @@ fn observe(
             let u64_at = |raw: Option<Vec<u8>>| {
                 raw.and_then(|r| r.get(0..8)?.try_into().ok().map(u64::from_be_bytes))
             };
-            Observed {
-                record: meta(SYNC_RECORD).as_deref().and_then(SyncRecord::decode),
+            Ok(Observed {
+                record: meta(SYNC_RECORD)?.as_deref().and_then(SyncRecord::decode),
                 // Temporary (sync diet step 2 compares these in the field;
                 // removed with the old keys): what FILTER_SCRIPTS and
                 // HISTORY_REGISTRATION_V1 say.
-                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")),
-                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")),
+                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")?),
+                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")?),
                 script,
                 kind,
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
     let ready = observed.iter().map(|o| ready(&conn, o)).collect();
-    (tip, observed, ready)
+    Ok((tip, observed, ready))
 }
 
-/// Every registered script (FILTER_SCRIPTS), skipping unreadable keys.
-fn registered(conn: &Connection) -> Vec<(packed::Script, u8)> {
+/// The tip, each script and its `ready_for_send`.
+type Observation = (u64, Vec<Observed>, Vec<Option<bool>>);
+
+/// Every registered script (FILTER_SCRIPTS), skipping keys that do not parse
+/// as a script. A failed read is an error.
+fn registered(conn: &Connection) -> Result<Vec<(packed::Script, u8)>, String> {
     let prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
     let mut upper = prefix.clone();
     if let Some(last) = upper.last_mut() {
         *last += 1;
     }
-    let Ok(mut statement) =
-        conn.prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = statement.query_map([prefix.clone(), upper], |row| row.get::<_, Vec<u8>>(0))
-    else {
-        return Vec::new();
-    };
-    rows.filter_map(Result::ok)
+    let failed = |e: rusqlite::Error| format!("sync state read failed: {e}");
+    let mut statement = conn
+        .prepare("SELECT key FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key")
+        .map_err(failed)?;
+    let keys = statement
+        .query_map([prefix.clone(), upper], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(failed)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    Ok(keys
+        .into_iter()
         .filter_map(|key| {
             let (&kind, script) = key.get(prefix.len()..)?.split_last()?;
             (kind <= 1).then_some(())?;
             Some((packed::Script::from_slice(script).ok()?, kind))
         })
-        .collect()
+        .collect())
 }
 
 fn cell_prefix(script: &packed::Script, kind: u8) -> Vec<u8> {
@@ -182,7 +190,7 @@ fn observe_with_readiness(
     storage: &Storage,
     peers: Option<&Arc<Peers>>,
     query: Option<(&packed::Script, &storage::ScriptType)>,
-) -> (u64, Vec<Observed>, Vec<Option<bool>>) {
+) -> Result<Observation, String> {
     let Some(peers) = peers else {
         return observe(storage, query, |_, _| Some(false));
     };
@@ -217,26 +225,27 @@ fn entry(observed: Observed, tip: u64, ready: Option<bool>) -> Value {
     })
 }
 
-/// Sync state for one script, or for every registered script.
+/// Sync state for one script, or for every registered script. A failed
+/// store read is an error, never an empty or zero state.
 pub(crate) fn sync_state(
     storage: &Storage,
     peers: Option<&Arc<Peers>>,
     query: Option<(packed::Script, storage::ScriptType)>,
-) -> Value {
+) -> Result<Value, String> {
     let divergences: serde_json::Map<String, Value> = divergence_counts()
         .into_iter()
         .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
         .collect();
     let (tip, observed, ready) =
-        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)));
-    json!({
+        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)))?;
+    Ok(json!({
         "scripts": observed
             .into_iter()
             .zip(ready)
             .map(|(observed, ready)| entry(observed, tip, ready))
             .collect::<Vec<_>>(),
         "divergences": divergences,
-    })
+    }))
 }
 
 /// Split a `call_rpc` method string into the method name and its params.
@@ -277,7 +286,7 @@ mod tests {
             }],
             SetScriptsCommand::All,
         );
-        let all = sync_state(&store, None, None);
+        let all = sync_state(&store, None, None).unwrap();
         let mut top: Vec<_> = all.as_object().unwrap().keys().cloned().collect();
         top.sort();
         assert_eq!(top, ["divergences", "scripts"]);
@@ -333,11 +342,11 @@ mod tests {
         .to_string();
         let (name, params) = split_request(&request).unwrap();
         assert_eq!(name, "get_sync_state");
-        let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap());
+        let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap()).unwrap();
         assert_eq!(one["scripts"].as_array().unwrap().len(), 1);
         assert_eq!(one["scripts"][0]["synced_to"], json!("0xa"));
         let other = parse_params(Some(&json!([JsonScript::from(script(2)), "type"]))).unwrap();
-        let unknown = sync_state(&store, None, other);
+        let unknown = sync_state(&store, None, other).unwrap();
         assert_eq!(unknown["scripts"][0]["floor"], Value::Null);
         assert_eq!(unknown["scripts"][0]["legacy_cursor"], Value::Null);
         assert_eq!(unknown["scripts"][0]["script_type"], json!("type"));
@@ -351,5 +360,36 @@ mod tests {
         let (_, null_params) =
             split_request(r#"{"method":"get_sync_state","params":null}"#).unwrap();
         assert!(parse_params(null_params.as_ref()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_store_read_is_an_error_not_an_empty_state() {
+        let (store, _dir) = crate::tests::utils::new_storage("sync-state-read-error");
+        store.init_genesis_block(ckb_types::core::BlockBuilder::default().build().data());
+        store.update_filter_scripts(
+            vec![ScriptStatus {
+                script: script(1),
+                script_type: storage::ScriptType::Lock,
+                block_number: 10,
+            }],
+            SetScriptsCommand::All,
+        );
+        let rename = |from: &str, to: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+                .unwrap();
+        };
+        // Every read now fails as SQL, as a real I/O or corruption error would.
+        rename("kv", "kv_hidden");
+        assert!(sync_state(&store, None, None).is_err());
+        let one = Some((script(1), storage::ScriptType::Lock));
+        assert!(sync_state(&store, None, one).is_err());
+        rename("kv_hidden", "kv");
+        let all = sync_state(&store, None, None).unwrap();
+        assert_eq!(all["scripts"][0]["synced_to"], json!("0xa"));
+        assert_eq!(all["scripts"][0]["tip"], json!("0x0"));
     }
 }
