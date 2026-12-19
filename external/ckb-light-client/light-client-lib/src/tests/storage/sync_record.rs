@@ -220,10 +220,10 @@ fn legacy_lane_progress_and_rollback_follow_the_same_rule() {
     store.update_min_filtered_block_number(100);
     let before = counts();
     store.rollback_to_block(60);
-    // The legacy lane leaves its cursor at the rollback block; the record
-    // follows the same convention, so progress resumes from there.
+    // Block 60 is removed: the record keeps through 59. The legacy lane
+    // leaves its cursor at 60, and progress from there still resumes.
     assert_eq!(cursor(&store, &lock), Some(60));
-    assert_eq!(record(&store, &lock), Some((10, 60)));
+    assert_eq!(record(&store, &lock), Some((10, 59)));
     assert_eq!(counts(), [before[0] + 1, before[1], before[2], before[3]]);
     store.update_block_number(80);
     assert_eq!(cursor(&store, &lock), Some(80));

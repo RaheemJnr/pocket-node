@@ -1664,8 +1664,10 @@ pub trait LightClientStorage: StorageBackend {
             {
                 self.rollback_script_to_block(&ss, to_number, &mut batch);
                 if !scoped_store {
-                    // The legacy lane leaves the cursor at `to_number`; the
-                    // record follows that convention so progress can resume.
+                    // Block `to_number` itself is removed: the record keeps
+                    // through `to_number - 1`. The legacy lane leaves its cursor
+                    // at `to_number`; stage_sync_cursor accepts a previous
+                    // cursor one above `synced_to`, so progress still resumes.
                     let cursor = if ss.block_number >= to_number {
                         to_number
                     } else {
@@ -1676,7 +1678,7 @@ pub trait LightClientStorage: StorageBackend {
                         &script_suffix(&ss.script, &ss.script_type),
                         Some(ss.block_number),
                         cursor,
-                        Some(to_number),
+                        Some(to_number.saturating_sub(1)),
                         None,
                         "reorg rollback",
                     );

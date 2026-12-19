@@ -377,8 +377,9 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// cursor before it; `cursor`: the value written. `kept_through`: rows
     /// above this block were deleted (or the reorg made them non-canonical),
     /// so the record drops to at most it. Otherwise `synced_to` moves forward
-    /// only, and only over a contiguous range (the old cursor was at or below
-    /// `synced_to` before this write); a lower cursor that deleted nothing
+    /// only, and only over a contiguous range (the old cursor was at most one
+    /// above `synced_to` before this write: the legacy rollback leaves its
+    /// cursor on the removed fork block); a lower cursor that deleted nothing
     /// keeps the record and is counted. `registration`: the value the batch
     /// writes, or `None` when it keeps the committed one. A script without a
     /// record (unseeded, or not yet backfilled) gets none here.
@@ -412,7 +413,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             }
             Some(_) => {}
             None if cursor > record.synced_to => {
-                if previous_cursor.is_some_and(|p| p <= record.synced_to) {
+                if previous_cursor.is_some_and(|p| p <= record.synced_to.saturating_add(1)) {
                     values.1 = cursor;
                 }
             }
