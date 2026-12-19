@@ -70,6 +70,9 @@ jobs:
               - 'external/ckb-light-client/**'
               - 'tools/embedded-client/**'
               - '.github/workflows/android-ci.yml'
+              # Bundled network configs: lifecycle.rs include_str!s and checks them.
+              - 'android/app/src/main/assets/*.toml'
+              - 'ios/PocketNode/Resources/*.toml'
 
   build:
     needs: changes
