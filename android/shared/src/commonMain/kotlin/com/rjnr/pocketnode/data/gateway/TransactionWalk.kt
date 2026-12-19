@@ -3,6 +3,8 @@ package com.rjnr.pocketnode.data.gateway
 import com.rjnr.pocketnode.data.gateway.models.JniPagination
 import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.JniTxWithCell
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Shared, unit-testable core of the light-client paginated read paths.
@@ -47,6 +49,10 @@ suspend fun <T> walkAllPages(
     var cursor: String? = null
     var pages = 0
     while (pages < maxPages) {
+        // A page is a blocking native read that does not itself check for
+        // cancellation: stop between pages so a cancelled caller (shutdown,
+        // a closed screen) never waits out the remaining pages.
+        currentCoroutineContext().ensureActive()
         val page = fetchPage(cursor) ?: if (failOnLostPage) {
             throw PartialLedgerReadException("transaction history")
         } else break
