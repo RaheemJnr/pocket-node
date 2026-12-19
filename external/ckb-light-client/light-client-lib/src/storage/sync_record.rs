@@ -49,6 +49,11 @@
 //! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
 //! an older build made never leaves it claiming removed blocks.
 //!
+//! A record is reported (`get_sync_state`) only while `SyncRecord::proven_by`
+//! holds against the old keys committed at the same moment; otherwise it is
+//! reported as unknown, even before the next open repairs it (for example
+//! when the open's commit failed).
+//!
 //! When the code cannot prove what a record covers, it withholds the record
 //! (reads as unknown) instead of carrying it forward: a cursor write whose
 //! committed record no longer matches the committed old keys, a reorg that
@@ -148,6 +153,23 @@ pub struct Anchor {
     pub epoch: Option<[u8; 16]>,
 }
 
+impl Anchor {
+    /// The anchor the committed old keys give, from their raw values: the
+    /// FILTER_SCRIPTS cursor, HISTORY_REGISTRATION_V1 and SCAN_EPOCH_V2.
+    /// A malformed cursor or epoch reads as absent.
+    pub(crate) fn from_raw(
+        cursor: Option<Vec<u8>>,
+        registration: Option<Vec<u8>>,
+        epoch: Option<Vec<u8>>,
+    ) -> Self {
+        Self {
+            cursor: cursor.and_then(|raw| raw.as_slice().try_into().ok().map(u64::from_be_bytes)),
+            registration,
+            epoch: epoch.and_then(|raw| raw.as_slice().try_into().ok()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncRecord {
     pub floor: u64,
@@ -161,6 +183,20 @@ pub struct SyncRecord {
 }
 
 impl SyncRecord {
+    /// The one rule for whether the committed old keys (`committed`) still
+    /// prove this record. A registered script: the whole anchor (cursor,
+    /// registration, epoch) must match, or something moved the old keys
+    /// without the record. A script that is not registered has no old keys
+    /// left: only a matching epoch shows that no rollback happened since the
+    /// record was written. A record that is not proven reads as unknown.
+    pub(crate) fn proven_by(&self, committed: &Anchor, registered: bool) -> bool {
+        if registered {
+            self.anchor == *committed
+        } else {
+            self.anchor.epoch == committed.epoch
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
         let registration = self.anchor.registration.as_deref().unwrap_or(&[]);
         let flags = u8::from(self.anchor.cursor.is_some())
@@ -420,15 +456,11 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
 
     /// The old keys as committed now.
     fn sync_anchor(&self, suffix: &[u8]) -> crate::error::Result<Anchor> {
-        let cursor = super::StorageBackend::get(self, meta("FILTER_SCRIPTS", suffix))?
-            .and_then(|raw| raw.as_slice().try_into().ok().map(u64::from_be_bytes));
-        let registration =
-            super::StorageBackend::get(self, meta("HISTORY_REGISTRATION_V1", suffix))?;
-        Ok(Anchor {
-            cursor,
-            registration,
-            epoch: self.sync_epoch()?,
-        })
+        Ok(Anchor::from_raw(
+            super::StorageBackend::get(self, meta("FILTER_SCRIPTS", suffix))?,
+            super::StorageBackend::get(self, meta("HISTORY_REGISTRATION_V1", suffix))?,
+            super::StorageBackend::get(self, Key::Meta(super::scan::SCAN_EPOCH).into_vec())?,
+        ))
     }
 
     /// Whether the script keeps any exact cell or history row.
@@ -615,7 +647,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         // and the next open rebuilds it. A record staged earlier in this
         // batch already describes the batch's own writes.
         let committed = match self.sync_anchor(suffix) {
-            Ok(anchor) if from_stage || record.anchor == anchor => anchor,
+            Ok(anchor) if from_stage || record.proven_by(&anchor, true) => anchor,
             Ok(_) => {
                 log::warn!(
                     "sync record for script {} no longer matches the old keys; withheld",
@@ -702,8 +734,13 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         // Written before a rollback this build never saw (its epoch is not
         // the committed one): nothing proves what it covers, so it is
         // withheld rather than lowered and restamped.
+        let unregistered = |epoch| Anchor {
+            cursor: None,
+            registration: None,
+            epoch,
+        };
         match self.sync_epoch() {
-            Ok(epoch) if from_stage || record.anchor.epoch == epoch => {}
+            Ok(epoch) if from_stage || record.proven_by(&unregistered(epoch), false) => {}
             _ => {
                 stage.diverged(
                     Divergence::StaleRebuilt,
@@ -876,7 +913,10 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 }
             };
             let existing = raw.as_deref().and_then(SyncRecord::decode);
-            if existing.as_ref().is_some_and(|r| r.anchor == anchor) {
+            if existing
+                .as_ref()
+                .is_some_and(|r| r.proven_by(&anchor, true))
+            {
                 continue;
             }
             if unseeded || genesis {
@@ -911,12 +951,17 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         // Not registered: no old keys to rebuild from. Only the epoch shows
         // that no rollback happened since the record was written.
         if epoch.is_some() {
+            let unregistered = Anchor {
+                cursor: None,
+                registration: None,
+                epoch,
+            };
             for (suffix, raw) in records {
                 if registered.contains(&suffix) {
                     continue;
                 }
                 match SyncRecord::decode(&raw) {
-                    Some(record) if record.anchor.epoch == epoch => {}
+                    Some(record) if record.proven_by(&unregistered, false) => {}
                     Some(record) => {
                         stage.diverged(
                             Divergence::StaleRebuilt,

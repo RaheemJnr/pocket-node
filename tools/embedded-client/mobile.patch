@@ -16323,10 +16323,10 @@ index 0000000000000000000000000000000000000000..7482bbca4a0a7cd35fad7b57091c6171
 +}
 diff --git a/light-client-lib/src/bridge_core/sync_state.rs b/light-client-lib/src/bridge_core/sync_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b107b32243d
+index 0000000000000000000000000000000000000000..a01abd22ed9aa730f022ef400f02c6e075fc4e5d
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/sync_state.rs
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,474 @@
 +//! `get_sync_state`: the per-script sync record (`SYNC_V1`) next to what the
 +//! older keys say, through the existing `call_rpc` passthrough.
 +//!
@@ -16344,6 +16344,12 @@ index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b10
 +//! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 +//!   `registration_gap` (see `storage::sync_record`), as plain integers.
 +//!
++//! A record is reported only while its anchor matches the old keys read in
++//! the same hold (`SyncRecord::proven_by`: cursor, registration and epoch for
++//! a registered script, the epoch for one that is not). Otherwise `floor` and
++//! `synced_to` are null, as for no record; `ready_for_send` does not depend on
++//! the record. The RPC never writes.
++//!
 +//! Consistency: the script list, the tip, each record, the old keys and
 +//! `ready_for_send` are read under one hold of the store's connection lock
 +//! (`history::cells_ready_in` runs on the held connection). Every batch
@@ -16356,7 +16362,7 @@ index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b10
 +use crate::service::ScriptType;
 +use crate::storage::{
 +    self,
-+    sync_record::{divergence_counts, SyncRecord, SYNC_RECORD},
++    sync_record::{divergence_counts, Anchor, SyncRecord, SYNC_RECORD},
 +    Key, KeyPrefix, Storage,
 +};
 +use ckb_jsonrpc_types::{Script as JsonScript, Uint64};
@@ -16442,6 +16448,7 @@ index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b10
 +        )],
 +        None => registered(&conn)?,
 +    };
++    let epoch = get(Key::Meta(storage::scan::SCAN_EPOCH).into_vec())?;
 +    let observed = scripts
 +        .into_iter()
 +        .map(|(script, kind)| {
@@ -16450,13 +16457,24 @@ index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b10
 +            let u64_at = |raw: Option<Vec<u8>>| {
 +                raw.and_then(|r| r.get(0..8)?.try_into().ok().map(u64::from_be_bytes))
 +            };
++            let cursor = meta("FILTER_SCRIPTS")?;
++            let registration = meta("HISTORY_REGISTRATION_V1")?;
++            // A record is reported only if the old keys of this same read
++            // still prove it (a stale one the open could not repair yet,
++            // for example after a failed commit, reads as unknown).
++            let registered = cursor.is_some();
++            let committed = Anchor::from_raw(cursor.clone(), registration.clone(), epoch.clone());
++            let record = meta(SYNC_RECORD)?
++                .as_deref()
++                .and_then(SyncRecord::decode)
++                .filter(|record| record.proven_by(&committed, registered));
 +            Ok(Observed {
-+                record: meta(SYNC_RECORD)?.as_deref().and_then(SyncRecord::decode),
++                record,
 +                // Temporary (sync diet step 2 compares these in the field;
 +                // removed with the old keys): what FILTER_SCRIPTS and
 +                // HISTORY_REGISTRATION_V1 say.
-+                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")?),
-+                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")?),
++                legacy_cursor: u64_at(cursor),
++                legacy_floor: u64_at(registration),
 +                script,
 +                kind,
 +            })
@@ -16720,6 +16738,67 @@ index 0000000000000000000000000000000000000000..4b3f8c514f4c67086e001b15afd87b10
 +        let all = sync_state(&store, None, None).unwrap();
 +        assert_eq!(all["scripts"][0]["synced_to"], json!("0xa"));
 +        assert_eq!(all["scripts"][0]["tip"], json!("0x0"));
++    }
++
++    /// A record the old keys no longer prove (a build without the record
++    /// moved the cursor, and no open has repaired it, here because the
++    /// repair's commit failed) is reported as unknown; a proven one, and an
++    /// unregistered one of the current epoch, keep their values.
++    #[test]
++    fn a_record_the_old_keys_no_longer_prove_is_reported_as_unknown() {
++        use crate::storage::{sync_record::SyncRecordStorage, BatchWriter, StorageBackend};
++        let (store, _dir) = crate::tests::utils::new_storage("sync-state-stale");
++        store.init_genesis_block(ckb_types::core::BlockBuilder::default().build().data());
++        let register = |arg: u8, block_number: u64, command| {
++            store.update_filter_scripts(
++                vec![ScriptStatus {
++                    script: script(arg),
++                    script_type: storage::ScriptType::Lock,
++                    block_number,
++                }],
++                command,
++            )
++        };
++        register(1, 10, SetScriptsCommand::Partial);
++        register(2, 20, SetScriptsCommand::Partial);
++        register(3, 30, SetScriptsCommand::Partial);
++        register(3, 30, SetScriptsCommand::Delete);
++        store.update_block_number(40);
++
++        // What a downgrade writes: the old cursor only, never the record.
++        let mut batch = StorageBackend::batch(&store);
++        batch.put(
++            &[
++                Key::Meta("FILTER_SCRIPTS").into_vec(),
++                crate::storage::sync_record::script_suffix(&script(1), &storage::ScriptType::Lock),
++            ]
++            .concat(),
++            &5u64.to_be_bytes(),
++        );
++        batch.commit().unwrap();
++        // The repair is not run here (an open whose commit failed leaves the
++        // same store): the stored record is still the stale one.
++        assert_eq!(
++            store
++                .sync_record(&script(1), &storage::ScriptType::Lock)
++                .map(|r| r.synced_to),
++            Some(40)
++        );
++
++        let state = sync_state(&store, None, None).unwrap();
++        let scripts = state["scripts"].as_array().unwrap();
++        assert_eq!(scripts.len(), 2);
++        assert_eq!(scripts[0]["legacy_cursor"], json!("0x5"));
++        assert_eq!(scripts[0]["floor"], Value::Null);
++        assert_eq!(scripts[0]["synced_to"], Value::Null);
++        assert_eq!(scripts[0]["ready_for_send"], json!(false));
++        assert_eq!(scripts[1]["floor"], json!("0x14"));
++        assert_eq!(scripts[1]["synced_to"], json!("0x28"));
++        let gone = Some((script(3), storage::ScriptType::Lock));
++        let gone = sync_state(&store, None, gone).unwrap();
++        assert_eq!(gone["scripts"][0]["legacy_cursor"], Value::Null);
++        assert_eq!(gone["scripts"][0]["floor"], json!("0x1e"));
++        assert_eq!(gone["scripts"][0]["synced_to"], json!("0x1e"));
 +    }
 +}
 diff --git a/light-client-lib/src/bridge_core/types.rs b/light-client-lib/src/bridge_core/types.rs
@@ -25885,10 +25964,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..258d7b6c10afefc8ec7e7f7973fed00e
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4d738ba4f
+index 0000000000000000000000000000000000000000..b7577becf6b552b9645d6989a11cbf3833355efd
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,951 @@
+@@ -0,0 +1,996 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -25939,6 +26018,11 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +//! longer registered has no old keys to rebuild from: it is kept only while
 +//! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
 +//! an older build made never leaves it claiming removed blocks.
++//!
++//! A record is reported (`get_sync_state`) only while `SyncRecord::proven_by`
++//! holds against the old keys committed at the same moment; otherwise it is
++//! reported as unknown, even before the next open repairs it (for example
++//! when the open's commit failed).
 +//!
 +//! When the code cannot prove what a record covers, it withholds the record
 +//! (reads as unknown) instead of carrying it forward: a cursor write whose
@@ -26039,6 +26123,23 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +    pub epoch: Option<[u8; 16]>,
 +}
 +
++impl Anchor {
++    /// The anchor the committed old keys give, from their raw values: the
++    /// FILTER_SCRIPTS cursor, HISTORY_REGISTRATION_V1 and SCAN_EPOCH_V2.
++    /// A malformed cursor or epoch reads as absent.
++    pub(crate) fn from_raw(
++        cursor: Option<Vec<u8>>,
++        registration: Option<Vec<u8>>,
++        epoch: Option<Vec<u8>>,
++    ) -> Self {
++        Self {
++            cursor: cursor.and_then(|raw| raw.as_slice().try_into().ok().map(u64::from_be_bytes)),
++            registration,
++            epoch: epoch.and_then(|raw| raw.as_slice().try_into().ok()),
++        }
++    }
++}
++
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct SyncRecord {
 +    pub floor: u64,
@@ -26052,6 +26153,20 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +}
 +
 +impl SyncRecord {
++    /// The one rule for whether the committed old keys (`committed`) still
++    /// prove this record. A registered script: the whole anchor (cursor,
++    /// registration, epoch) must match, or something moved the old keys
++    /// without the record. A script that is not registered has no old keys
++    /// left: only a matching epoch shows that no rollback happened since the
++    /// record was written. A record that is not proven reads as unknown.
++    pub(crate) fn proven_by(&self, committed: &Anchor, registered: bool) -> bool {
++        if registered {
++            self.anchor == *committed
++        } else {
++            self.anchor.epoch == committed.epoch
++        }
++    }
++
 +    fn encode(&self) -> Vec<u8> {
 +        let registration = self.anchor.registration.as_deref().unwrap_or(&[]);
 +        let flags = u8::from(self.anchor.cursor.is_some())
@@ -26311,15 +26426,11 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +
 +    /// The old keys as committed now.
 +    fn sync_anchor(&self, suffix: &[u8]) -> crate::error::Result<Anchor> {
-+        let cursor = super::StorageBackend::get(self, meta("FILTER_SCRIPTS", suffix))?
-+            .and_then(|raw| raw.as_slice().try_into().ok().map(u64::from_be_bytes));
-+        let registration =
-+            super::StorageBackend::get(self, meta("HISTORY_REGISTRATION_V1", suffix))?;
-+        Ok(Anchor {
-+            cursor,
-+            registration,
-+            epoch: self.sync_epoch()?,
-+        })
++        Ok(Anchor::from_raw(
++            super::StorageBackend::get(self, meta("FILTER_SCRIPTS", suffix))?,
++            super::StorageBackend::get(self, meta("HISTORY_REGISTRATION_V1", suffix))?,
++            super::StorageBackend::get(self, Key::Meta(super::scan::SCAN_EPOCH).into_vec())?,
++        ))
 +    }
 +
 +    /// Whether the script keeps any exact cell or history row.
@@ -26506,7 +26617,7 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +        // and the next open rebuilds it. A record staged earlier in this
 +        // batch already describes the batch's own writes.
 +        let committed = match self.sync_anchor(suffix) {
-+            Ok(anchor) if from_stage || record.anchor == anchor => anchor,
++            Ok(anchor) if from_stage || record.proven_by(&anchor, true) => anchor,
 +            Ok(_) => {
 +                log::warn!(
 +                    "sync record for script {} no longer matches the old keys; withheld",
@@ -26593,8 +26704,13 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +        // Written before a rollback this build never saw (its epoch is not
 +        // the committed one): nothing proves what it covers, so it is
 +        // withheld rather than lowered and restamped.
++        let unregistered = |epoch| Anchor {
++            cursor: None,
++            registration: None,
++            epoch,
++        };
 +        match self.sync_epoch() {
-+            Ok(epoch) if from_stage || record.anchor.epoch == epoch => {}
++            Ok(epoch) if from_stage || record.proven_by(&unregistered(epoch), false) => {}
 +            _ => {
 +                stage.diverged(
 +                    Divergence::StaleRebuilt,
@@ -26767,7 +26883,10 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +                }
 +            };
 +            let existing = raw.as_deref().and_then(SyncRecord::decode);
-+            if existing.as_ref().is_some_and(|r| r.anchor == anchor) {
++            if existing
++                .as_ref()
++                .is_some_and(|r| r.proven_by(&anchor, true))
++            {
 +                continue;
 +            }
 +            if unseeded || genesis {
@@ -26802,12 +26921,17 @@ index 0000000000000000000000000000000000000000..49d1fe56c0147a702692ec3761d4ecc4
 +        // Not registered: no old keys to rebuild from. Only the epoch shows
 +        // that no rollback happened since the record was written.
 +        if epoch.is_some() {
++            let unregistered = Anchor {
++                cursor: None,
++                registration: None,
++                epoch,
++            };
 +            for (suffix, raw) in records {
 +                if registered.contains(&suffix) {
 +                    continue;
 +                }
 +                match SyncRecord::decode(&raw) {
-+                    Some(record) if record.anchor.epoch == epoch => {}
++                    Some(record) if record.proven_by(&unregistered, false) => {}
 +                    Some(record) => {
 +                        stage.diverged(
 +                            Divergence::StaleRebuilt,

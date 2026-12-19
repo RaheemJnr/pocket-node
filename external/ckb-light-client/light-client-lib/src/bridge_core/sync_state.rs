@@ -15,6 +15,12 @@
 //! - `divergences`: per-process counts of `data_removed`, `rewind_kept`, `stale_rebuilt` and
 //!   `registration_gap` (see `storage::sync_record`), as plain integers.
 //!
+//! A record is reported only while its anchor matches the old keys read in
+//! the same hold (`SyncRecord::proven_by`: cursor, registration and epoch for
+//! a registered script, the epoch for one that is not). Otherwise `floor` and
+//! `synced_to` are null, as for no record; `ready_for_send` does not depend on
+//! the record. The RPC never writes.
+//!
 //! Consistency: the script list, the tip, each record, the old keys and
 //! `ready_for_send` are read under one hold of the store's connection lock
 //! (`history::cells_ready_in` runs on the held connection). Every batch
@@ -27,7 +33,7 @@ use crate::protocols::Peers;
 use crate::service::ScriptType;
 use crate::storage::{
     self,
-    sync_record::{divergence_counts, SyncRecord, SYNC_RECORD},
+    sync_record::{divergence_counts, Anchor, SyncRecord, SYNC_RECORD},
     Key, KeyPrefix, Storage,
 };
 use ckb_jsonrpc_types::{Script as JsonScript, Uint64};
@@ -113,6 +119,7 @@ fn observe(
         )],
         None => registered(&conn)?,
     };
+    let epoch = get(Key::Meta(storage::scan::SCAN_EPOCH).into_vec())?;
     let observed = scripts
         .into_iter()
         .map(|(script, kind)| {
@@ -121,13 +128,24 @@ fn observe(
             let u64_at = |raw: Option<Vec<u8>>| {
                 raw.and_then(|r| r.get(0..8)?.try_into().ok().map(u64::from_be_bytes))
             };
+            let cursor = meta("FILTER_SCRIPTS")?;
+            let registration = meta("HISTORY_REGISTRATION_V1")?;
+            // A record is reported only if the old keys of this same read
+            // still prove it (a stale one the open could not repair yet,
+            // for example after a failed commit, reads as unknown).
+            let registered = cursor.is_some();
+            let committed = Anchor::from_raw(cursor.clone(), registration.clone(), epoch.clone());
+            let record = meta(SYNC_RECORD)?
+                .as_deref()
+                .and_then(SyncRecord::decode)
+                .filter(|record| record.proven_by(&committed, registered));
             Ok(Observed {
-                record: meta(SYNC_RECORD)?.as_deref().and_then(SyncRecord::decode),
+                record,
                 // Temporary (sync diet step 2 compares these in the field;
                 // removed with the old keys): what FILTER_SCRIPTS and
                 // HISTORY_REGISTRATION_V1 say.
-                legacy_cursor: u64_at(meta("FILTER_SCRIPTS")?),
-                legacy_floor: u64_at(meta("HISTORY_REGISTRATION_V1")?),
+                legacy_cursor: u64_at(cursor),
+                legacy_floor: u64_at(registration),
                 script,
                 kind,
             })
@@ -391,5 +409,66 @@ mod tests {
         let all = sync_state(&store, None, None).unwrap();
         assert_eq!(all["scripts"][0]["synced_to"], json!("0xa"));
         assert_eq!(all["scripts"][0]["tip"], json!("0x0"));
+    }
+
+    /// A record the old keys no longer prove (a build without the record
+    /// moved the cursor, and no open has repaired it, here because the
+    /// repair's commit failed) is reported as unknown; a proven one, and an
+    /// unregistered one of the current epoch, keep their values.
+    #[test]
+    fn a_record_the_old_keys_no_longer_prove_is_reported_as_unknown() {
+        use crate::storage::{sync_record::SyncRecordStorage, BatchWriter, StorageBackend};
+        let (store, _dir) = crate::tests::utils::new_storage("sync-state-stale");
+        store.init_genesis_block(ckb_types::core::BlockBuilder::default().build().data());
+        let register = |arg: u8, block_number: u64, command| {
+            store.update_filter_scripts(
+                vec![ScriptStatus {
+                    script: script(arg),
+                    script_type: storage::ScriptType::Lock,
+                    block_number,
+                }],
+                command,
+            )
+        };
+        register(1, 10, SetScriptsCommand::Partial);
+        register(2, 20, SetScriptsCommand::Partial);
+        register(3, 30, SetScriptsCommand::Partial);
+        register(3, 30, SetScriptsCommand::Delete);
+        store.update_block_number(40);
+
+        // What a downgrade writes: the old cursor only, never the record.
+        let mut batch = StorageBackend::batch(&store);
+        batch.put(
+            &[
+                Key::Meta("FILTER_SCRIPTS").into_vec(),
+                crate::storage::sync_record::script_suffix(&script(1), &storage::ScriptType::Lock),
+            ]
+            .concat(),
+            &5u64.to_be_bytes(),
+        );
+        batch.commit().unwrap();
+        // The repair is not run here (an open whose commit failed leaves the
+        // same store): the stored record is still the stale one.
+        assert_eq!(
+            store
+                .sync_record(&script(1), &storage::ScriptType::Lock)
+                .map(|r| r.synced_to),
+            Some(40)
+        );
+
+        let state = sync_state(&store, None, None).unwrap();
+        let scripts = state["scripts"].as_array().unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0]["legacy_cursor"], json!("0x5"));
+        assert_eq!(scripts[0]["floor"], Value::Null);
+        assert_eq!(scripts[0]["synced_to"], Value::Null);
+        assert_eq!(scripts[0]["ready_for_send"], json!(false));
+        assert_eq!(scripts[1]["floor"], json!("0x14"));
+        assert_eq!(scripts[1]["synced_to"], json!("0x28"));
+        let gone = Some((script(3), storage::ScriptType::Lock));
+        let gone = sync_state(&store, None, gone).unwrap();
+        assert_eq!(gone["scripts"][0]["legacy_cursor"], Value::Null);
+        assert_eq!(gone["scripts"][0]["floor"], json!("0x1e"));
+        assert_eq!(gone["scripts"][0]["synced_to"], json!("0x1e"));
     }
 }
