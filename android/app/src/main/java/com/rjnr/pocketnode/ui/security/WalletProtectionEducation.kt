@@ -45,11 +45,20 @@ internal fun ProtectionNotice(title: String, message: String, error: Boolean = f
     }
 }
 
-/** Calm one-line note: removing the screen lock invalidates the Android Keystore wallet key. */
+/** Which copy to show. Passphrase-protected wallets keep their key; only device unlock stops. */
+enum class ScreenLockWarningKind(@androidx.annotation.StringRes val res: Int) {
+    PHRASE(R.string.screen_lock_warning_phrase),
+    PRIVATE_KEY(R.string.screen_lock_warning_key),
+    EITHER(R.string.screen_lock_warning_either),
+    /** Security settings: covers passphrase wallets and older device-only wallets. */
+    SETTINGS(R.string.screen_lock_warning_settings),
+}
+
+/** Calm note: removing the screen lock turns off device unlock; only older device-only wallets lose their key. */
 @Composable
-fun ScreenLockWarning(modifier: Modifier = Modifier) {
+fun ScreenLockWarning(kind: ScreenLockWarningKind, modifier: Modifier = Modifier) {
     Text(
-        stringResource(R.string.screen_lock_removal_warning),
+        stringResource(kind.res),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = modifier,

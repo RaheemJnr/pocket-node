@@ -37,28 +37,42 @@ class ScreenLockWarningTest {
     }).around(compose)
 
     // NamedStringsActivity resolves string resources to their names.
-    private val key = "screen_lock_removal_warning"
-    private val warning = "If you remove this phone's screen lock, Android deletes the wallet key on this phone. " +
-        "Adding a new fingerprint or face can do the same. " +
-        "Keep your recovery phrase safe: it is how you restore the wallet."
+    private val lead = "If you remove this phone's screen lock or add a new fingerprint or face, " +
+        "unlocking with them stops working for this wallet. Your wallet passphrase still opens it. Keep your "
+    private val tail = " safe in case you forget the passphrase."
+    private val copy = mapOf(
+        "screen_lock_warning_phrase" to lead + "recovery phrase" + tail,
+        "screen_lock_warning_key" to lead + "private key" + tail,
+        "screen_lock_warning_either" to lead + "recovery phrase or private key" + tail,
+        "screen_lock_warning_settings" to "Removing this phone's screen lock or adding a new fingerprint or face turns off device unlock. " +
+            "Wallets secured with a wallet passphrase still open with it. " +
+            "Older wallets not yet secured with a passphrase lose their key on this phone and need their recovery phrase or private key to restore.",
+    )
 
     @Test fun `warning copy is exact and has no em dash`() {
         val xml = java.io.File("src/main/res/values/strings.xml").readText()
-        val text = Regex("""<string name="$key">(.*?)</string>""").find(xml)!!.groupValues[1].replace("\\'", "'")
-        org.junit.Assert.assertEquals(warning, text)
-        org.junit.Assert.assertFalse(text.contains('\u2014'))
+        copy.forEach { (key, expected) ->
+            val text = Regex("""<string name="$key">(.*?)</string>""").find(xml)!!.groupValues[1].replace("\\'", "'")
+            org.junit.Assert.assertEquals(key, expected, text)
+            org.junit.Assert.assertFalse(text.contains('\u2014'))
+        }
+        org.junit.Assert.assertFalse(xml.contains("screen_lock_removal_warning"))
     }
 
-    @Test fun `backup step shows the warning`() {
-        val vm = mockk<MnemonicBackupViewModel>(relaxed = true).also { every { it.uiState } returns MutableStateFlow(MnemonicBackupUiState()) }
+    private fun backup(hasMnemonic: Boolean?, key: String) {
+        val vm = mockk<MnemonicBackupViewModel>(relaxed = true).also { every { it.uiState } returns MutableStateFlow(MnemonicBackupUiState(hasMnemonic = hasMnemonic)) }
         compose.setContent { MnemonicBackupScreen({}, {}, viewModel = vm) }
         compose.onNodeWithText(key).assertExists()
     }
 
+    @Test fun `backup step shows the phrase variant for a mnemonic wallet`() = backup(true, "screen_lock_warning_phrase")
+    @Test fun `backup step shows the key variant for a private key wallet`() = backup(false, "screen_lock_warning_key")
+    @Test fun `backup step shows the either variant when unknown`() = backup(null, "screen_lock_warning_either")
+
     @Test fun `import screen shows the warning`() {
         val vm = mockk<MnemonicImportViewModel>(relaxed = true).also { every { it.uiState } returns MutableStateFlow(MnemonicImportUiState()) }
         compose.setContent { MnemonicImportScreen({}, {}, viewModel = vm) }
-        compose.onNodeWithText(key).assertExists()
+        compose.onNodeWithText("screen_lock_warning_either").assertExists()
     }
 
     @Test fun `security settings overview shows the warning`() {
@@ -67,6 +81,6 @@ class ScreenLockWarningTest {
                 WalletProtectionSettings(SecuritySettingsUiState(), {}, {}, {}, { _, _ -> }, {}, section = ProtectionSection.OVERVIEW)
             }
         }
-        compose.onNodeWithText(key).assertExists()
+        compose.onNodeWithText("screen_lock_warning_settings").assertExists()
     }
 }
