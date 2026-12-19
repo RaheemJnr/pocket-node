@@ -1,3 +1,5 @@
+import java.util.zip.CRC32
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,6 +7,27 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.hilt.android)
     alias(libs.plugins.ksp)
+}
+
+// Test sharding for CI: -PtestShardIndex=i -PtestShardCount=n runs only the test classes whose
+// stable hash falls in shard i. Absent = no sharding. Inner classes (Foo$Bar) hash with Foo.
+// The salt was picked so the 4 CI shards carry similar load (a few classes with real-cost Argon2
+// tests dominate); change it only to rebalance, any value still covers every class exactly once.
+val TEST_SHARD_SALT = 142
+fun testShardOf(classFilePath: String, shardCount: Int): Int {
+    val topLevel = classFilePath.removeSuffix(".class").substringBefore('$')
+    val crc = CRC32().apply { update("$TEST_SHARD_SALT:$topLevel".toByteArray(Charsets.UTF_8)) }
+    return (crc.value % shardCount).toInt()
+}
+val testShardCount = (project.findProperty("testShardCount") as String?)?.toInt()
+val testShardIndex = (project.findProperty("testShardIndex") as String?)?.toInt()
+require((testShardCount == null) == (testShardIndex == null)) {
+    "Set both testShardIndex and testShardCount, or neither"
+}
+if (testShardCount != null && testShardIndex != null) {
+    require(testShardCount >= 1 && testShardIndex in 0 until testShardCount) {
+        "testShardIndex must be in 0 until testShardCount"
+    }
 }
 
 android {
@@ -93,6 +116,13 @@ android {
             // default heap during real-cost Argon2 tests. Each worker keeps its own default
             // heap, so run a few workers side by side (half the cores) instead of one.
             test.forkEvery = 25L
+            if (testShardCount != null && testShardIndex != null) {
+                // The exclude closure is not a task input, so record the shard for up-to-date checks.
+                test.inputs.property("testShard", "$testShardIndex/$testShardCount")
+                test.exclude { element ->
+                    !element.isDirectory && testShardOf(element.path, testShardCount) != testShardIndex
+                }
+            }
             // Merged app resources raise each Robolectric sandbox's footprint; the default
             // test heap ran out in a full run (WalletImportOperationsTest).
             test.maxHeapSize = "2g"
@@ -501,4 +531,25 @@ tasks.register<Exec>("cargoBuild") {
 
 tasks.named("preBuild") {
     dependsOn("cargoBuild")
+}
+
+// Lists the test classes each shard selects, to prove the split covers every class exactly once:
+//   ./gradlew :app:listTestShards -PshardsToList=3   (needs the debug unit test classes compiled)
+tasks.register("listTestShards") {
+    val shards = (project.findProperty("shardsToList") as String?)?.toInt() ?: 3
+    val compileTests = tasks.named("compileDebugUnitTestKotlin")
+    dependsOn(compileTests)
+    doLast {
+        val classes = compileTests.get().outputs.files.flatMap { dir ->
+            dir.walkTopDown().filter { it.isFile && it.name.endsWith(".class") }
+                .map { it.relativeTo(dir).invariantSeparatorsPath }.toList()
+        }
+        val byShard = classes.groupBy { testShardOf(it, shards) }
+        for (i in 0 until shards) {
+            val list = byShard[i].orEmpty()
+            println("SHARD $i: ${list.size} class files, ${list.map { it.substringBefore('$').removeSuffix(".class") }.toSortedSet().size} top-level")
+            list.sorted().forEach { println("SHARD_CLASS $i $it") }
+        }
+        println("TOTAL class files: ${classes.size}")
+    }
 }

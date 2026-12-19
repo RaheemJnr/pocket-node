@@ -29,7 +29,7 @@ import com.rjnr.pocketnode.data.auth.AuthMethod
 import com.rjnr.pocketnode.data.gateway.models.DaoAction
 import androidx.compose.ui.res.stringResource
 import com.rjnr.pocketnode.R
-import com.rjnr.pocketnode.core.format.formatCkbBalance
+import com.rjnr.pocketnode.core.format.formatCkbAmount
 import com.rjnr.pocketnode.core.locale.LocalAmountLocale
 import com.rjnr.pocketnode.data.gateway.models.DaoCellStatus
 import com.rjnr.pocketnode.data.gateway.models.DaoDeposit
@@ -389,7 +389,7 @@ fun DaoScreen(
 /** The in-flight banner's text; a deposit names its amount in the device locale. */
 @Composable
 internal fun daoPendingActionText(action: DaoAction): String = when (action) {
-    is DaoAction.Depositing -> stringResource(R.string.dao_depositing_ckb, formatCkbBalance(action.amount, LocalAmountLocale.current))
+    is DaoAction.Depositing -> stringResource(R.string.dao_depositing_ckb, formatCkbAmount(action.amount, LocalAmountLocale.current))
     is DaoAction.Withdrawing -> stringResource(R.string.dao_withdrawing_from_dao)
     is DaoAction.Unlocking -> stringResource(R.string.dao_unlocking_dao_deposit)
 }
@@ -402,8 +402,8 @@ internal fun DaoWithdrawDialog(deposit: DaoDeposit, onConfirm: () -> Unit, onDis
         title = { Text(stringResource(R.string.dao_withdraw_title)) },
         text = {
             Column {
-                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalance(deposit.capacity, LocalAmountLocale.current)))
-                Text(stringResource(R.string.dao_withdraw_earned, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalanceNeverUp(deposit.capacity, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_withdraw_earned, formatCkbBalanceNeverUp(deposit.compensation, LocalAmountLocale.current)))
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = stringResource(R.string.dao_your_funds_will_remain_locked),
@@ -434,9 +434,9 @@ internal fun DaoUnlockDialog(deposit: DaoDeposit, onConfirm: () -> Unit, onDismi
         title = { Text(stringResource(R.string.dao_unlock_title)) },
         text = {
             Column {
-                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalance(deposit.capacity, LocalAmountLocale.current)))
-                Text(stringResource(R.string.dao_unlock_compensation, formatCkbBalance(deposit.compensation, LocalAmountLocale.current)))
-                Text(stringResource(R.string.dao_unlock_total, formatCkbBalance(totalReceived, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_withdraw_deposit_amount, formatCkbBalanceNeverUp(deposit.capacity, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_unlock_compensation, formatCkbBalanceNeverUp(deposit.compensation, LocalAmountLocale.current)))
+                Text(stringResource(R.string.dao_unlock_total, formatCkbBalanceNeverUp(totalReceived, LocalAmountLocale.current)))
                 Text(stringResource(R.string.dao_unlock_fee))
             }
         },
