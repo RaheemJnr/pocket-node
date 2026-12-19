@@ -64,7 +64,6 @@ final class BackgroundSpikeTests: XCTestCase {
     private var logURL: URL!
 
     override func setUp() async throws {
-        try await super.setUp()
         logURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.rjnr.pocketnode.tests.bgspike-\(UUID().uuidString)")
             .appendingPathComponent("bg-spike.jsonl")
@@ -72,7 +71,6 @@ final class BackgroundSpikeTests: XCTestCase {
 
     override func tearDown() async throws {
         try? FileManager.default.removeItem(at: logURL.deletingLastPathComponent())
-        try await super.tearDown()
     }
 
     private func spike(_ probe: FakeProbe, window: Duration = .milliseconds(40)) -> BackgroundSpike {
