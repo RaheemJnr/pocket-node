@@ -5,6 +5,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import com.rjnr.pocketnode.R
 import androidx.compose.ui.unit.dp
 
 /** Guidance is not a migration flag or proof of a verified backup. */
@@ -41,4 +43,15 @@ internal fun ProtectionNotice(title: String, message: String, error: Boolean = f
             Text(message, style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+/** Calm one-line note: removing the screen lock invalidates the Android Keystore wallet key. */
+@Composable
+fun ScreenLockWarning(modifier: Modifier = Modifier) {
+    Text(
+        stringResource(R.string.screen_lock_removal_warning),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
+    )
 }

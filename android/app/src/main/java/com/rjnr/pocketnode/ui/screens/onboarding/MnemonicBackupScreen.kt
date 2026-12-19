@@ -132,6 +132,7 @@ fun MnemonicBackupScreen(
                         })
                     }
                 }
+                com.rjnr.pocketnode.ui.security.ScreenLockWarning()
                 ProtectionNotice("Keep it private", "Anyone with your recovery phrase or private key can access your funds.")
                 state.error?.let { ProtectionNotice("Backup did not complete", it, error = true) }
                 if (state.isLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
