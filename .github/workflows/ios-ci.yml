@@ -315,6 +315,15 @@ jobs:
           print(f"name={device['name']}")
           PY
 
+      # A cold simulator boot takes minutes on a fresh runner. Start it now so it
+      # overlaps the build; the test step waits for it to finish.
+      - name: Boot iOS Simulator (background)
+        env:
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        run: |
+          nohup xcrun simctl boot "$SIMULATOR_UDID" > "$RUNNER_TEMP/simulator-boot.log" 2>&1 &
+          echo "Booting $SIMULATOR_UDID in the background"
+
       # Ad-hoc signing ("-") with no team: simulator builds need no certificate,
       # but an unsigned test host has no entitlements and every Keychain call
       # fails with errSecMissingEntitlement (-34018), which is what the M2
@@ -358,6 +367,14 @@ jobs:
         run: |
           set -uo pipefail
           echo "Using simulator: $SIMULATOR_NAME ($SIMULATOR_UDID)"
+          # Wait for the background boot. If it never started, boot here instead.
+          boot_wait_start=$(date +%s)
+          if xcrun simctl list devices | grep -F "$SIMULATOR_UDID" | grep -q "(Shutdown)"; then
+            cat "$RUNNER_TEMP/simulator-boot.log" 2>/dev/null || true
+            xcrun simctl boot "$SIMULATOR_UDID"
+          fi
+          xcrun simctl bootstatus "$SIMULATOR_UDID" > /dev/null
+          echo "Simulator ready after waiting $(( $(date +%s) - boot_wait_start ))s"
           if [ -n "$SKIP_UI" ]; then echo "UI tests skipped on pull requests (run: gh workflow run ios-ci.yml --ref <branch>)"; fi
           mkdir -p build/logs
           log=build/logs/xcodebuild-test.log
