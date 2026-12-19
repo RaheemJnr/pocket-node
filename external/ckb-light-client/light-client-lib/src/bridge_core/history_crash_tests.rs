@@ -1033,3 +1033,73 @@ fn scoped_missing_invalidation_reopens_atomically_and_fences_old_ack() {
         );
     }
 }
+
+/// The sync record (SYNC_V1) and the legacy cursor share one commit: a crash
+/// on either side of it never leaves one ahead of the other.
+#[test]
+fn sync_record_and_cursor_commit_together() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::sync_record::SyncRecordStorage;
+    let cursor = |storage: &Storage, script: &packed::Script| {
+        storage
+            .get_filter_scripts()
+            .into_iter()
+            .find(|s| &s.script == script)
+            .map(|s| s.block_number)
+    };
+    let synced_to = |storage: &Storage, script: &packed::Script| {
+        storage
+            .sync_record(script, &ScriptType::Lock)
+            .map(|r| r.synced_to)
+    };
+    for after in [false, true] {
+        // Settled progress.
+        let (storage, dir) = crate::tests::utils::new_storage("sync-record-progress-crash");
+        let f = setup(&storage);
+        let id = ScanIdentity::registered(&storage, &f.script, ScriptType::Lock).unwrap();
+        storage
+            .install_scan_states([7; 16], vec![ScanState::settled(id.clone(), [7; 16], 0, 0)])
+            .unwrap();
+        assert_eq!(synced_to(&storage, &f.script), Some(0));
+        let crashing = CrashStorage {
+            inner: storage,
+            commits: Arc::new(AtomicUsize::new(0)),
+            stop: 1,
+            after,
+        };
+        crashing.assert_interrupted(|| {
+            crashing
+                .begin_scan_range(&id, [7; 16], 1, 12, [9; 32], vec![])
+                .unwrap();
+        });
+        drop(crashing);
+        let storage = Storage::new(dir.path().join("store.db"));
+        let expected = if after { 12 } else { 0 };
+        assert_eq!(cursor(&storage, &f.script), Some(expected));
+        assert_eq!(synced_to(&storage, &f.script), Some(expected));
+
+        // Registration of a new script.
+        let added = packed::Script::new_builder().args(vec![3u8].pack()).build();
+        let crashing = CrashStorage {
+            inner: storage,
+            commits: Arc::new(AtomicUsize::new(0)),
+            stop: 1,
+            after,
+        };
+        crashing.assert_interrupted(|| {
+            crashing.update_filter_scripts(
+                vec![ScriptStatus {
+                    script: added.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number: 40,
+                }],
+                SetScriptsCommand::Partial,
+            );
+        });
+        drop(crashing);
+        let storage = Storage::new(dir.path().join("store.db"));
+        let expected = after.then_some(40);
+        assert_eq!(cursor(&storage, &added), expected);
+        assert_eq!(synced_to(&storage, &added), expected);
+    }
+}

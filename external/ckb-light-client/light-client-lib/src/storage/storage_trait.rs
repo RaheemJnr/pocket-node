@@ -4,6 +4,7 @@
 // implementations. Storage backends only need to implement StorageBackend.
 
 use super::scan::{ScanIdentity, ScanStorage, SCAN_EPOCH, SCAN_STATE};
+use super::sync_record::{script_suffix, SyncRecordStorage};
 use std::collections::{HashMap, HashSet};
 
 use super::{
@@ -157,6 +158,8 @@ pub trait LightClientStorage: StorageBackend {
                 (key, ss.block_number)
             })
             .collect();
+        // Legacy cursors before this registration, for the sync record (SYNC_V1).
+        let previous_cursors = resulting.clone();
         let mut should_filter_genesis_block = false;
         let mut genesis_pending = Vec::new();
         let mut batch = self.batch();
@@ -224,12 +227,17 @@ pub trait LightClientStorage: StorageBackend {
                     batch.put(&key, &ss.block_number.to_be_bytes());
                     let mut registration_key = registration_prefix.clone();
                     registration_key.extend_from_slice(&key[key_prefix.len()..]);
-                    let mut registration = self
-                        .history_registration_start(&ss, &key)
-                        .to_be_bytes()
-                        .to_vec();
+                    let registration_floor = self.history_registration_start(&ss, &key);
+                    let mut registration = registration_floor.to_be_bytes().to_vec();
                     registration.extend_from_slice(&registration_nonce);
                     batch.put(&registration_key, &registration);
+                    self.stage_sync_register(
+                        &mut batch,
+                        &key[key_prefix.len()..],
+                        previous_cursors.get(&key).copied(),
+                        registration_floor,
+                        ss.block_number,
+                    );
                     self.stage_scoped_registration(
                         &mut batch,
                         &key[key_prefix.len()..],
@@ -293,12 +301,17 @@ pub trait LightClientStorage: StorageBackend {
                     batch.put(&key, &ss.block_number.to_be_bytes());
                     let mut registration_key = registration_prefix.clone();
                     registration_key.extend_from_slice(&key[key_prefix.len()..]);
-                    let mut registration = self
-                        .history_registration_start(&ss, &key)
-                        .to_be_bytes()
-                        .to_vec();
+                    let registration_floor = self.history_registration_start(&ss, &key);
+                    let mut registration = registration_floor.to_be_bytes().to_vec();
                     registration.extend_from_slice(&registration_nonce);
                     batch.put(&registration_key, &registration);
+                    self.stage_sync_register(
+                        &mut batch,
+                        &key[key_prefix.len()..],
+                        previous_cursors.get(&key).copied(),
+                        registration_floor,
+                        ss.block_number,
+                    );
                     self.stage_scoped_registration(
                         &mut batch,
                         &key[key_prefix.len()..],
@@ -749,6 +762,7 @@ pub trait LightClientStorage: StorageBackend {
     /// Update block number for filter scripts
     fn update_block_number(&self, block_number: BlockNumber) {
         let key_prefix = Key::Meta(FILTER_SCRIPTS_KEY).into_vec();
+        let key_prefix_len = key_prefix.len();
         let key_prefix_clone = key_prefix.clone();
         let results = self.collect_iterator(
             IteratorStart::From(key_prefix),
@@ -765,6 +779,13 @@ pub trait LightClientStorage: StorageBackend {
             );
             if stored_block_number < block_number {
                 batch.put(&kv.key, &block_number.to_be_bytes());
+                self.stage_sync_progress(
+                    &mut batch,
+                    &kv.key[key_prefix_len..],
+                    Some(stored_block_number),
+                    block_number,
+                    "filter progress",
+                );
             }
         }
         batch.commit().expect("batch commit should be ok");
@@ -841,8 +862,16 @@ pub trait LightClientStorage: StorageBackend {
         let mut batch = self.batch();
         let mut filtered = self.get_min_filtered_block_number().min(rewind_to);
         for mut status in self.get_filter_scripts() {
+            let previous = status.block_number;
             status.block_number = status.block_number.min(rewind_to);
             self.rewind_after_registration(&mut status, &mut batch, Some(indexing_frontier));
+            self.stage_sync_progress(
+                &mut batch,
+                &script_suffix(&status.script, &status.script_type),
+                Some(previous),
+                status.block_number,
+                "matched work discarded",
+            );
             filtered = filtered.min(status.block_number);
             let cursor_key = [
                 Key::Meta(FILTER_SCRIPTS_KEY).into_vec(),
@@ -935,6 +964,13 @@ pub trait LightClientStorage: StorageBackend {
             .into_iter()
             .filter(|status| status.block_number < end)
         {
+            self.stage_sync_progress(
+                &mut batch,
+                &script_suffix(&status.script, &status.script_type),
+                Some(status.block_number),
+                end,
+                "matched range indexed",
+            );
             let cursor_key = [
                 Key::Meta(FILTER_SCRIPTS_KEY).into_vec(),
                 status.script.as_slice().to_vec(),
@@ -1599,6 +1635,11 @@ pub trait LightClientStorage: StorageBackend {
     fn rollback_to_block(&self, to_number: BlockNumber) {
         let scripts = self.get_filter_scripts();
         let mut batch = self.batch();
+        // A scoped store's cursors are staged by stage_scoped_rollback below;
+        // only the legacy lane's cursor write is counted here.
+        let scoped_store = StorageBackend::get(self, Key::Meta(SCAN_EPOCH).into_vec())
+            .expect("read scan epoch")
+            .is_some();
 
         for ss in scripts {
             // A rescan can lower progress while later indexes still exist.
@@ -1617,6 +1658,15 @@ pub trait LightClientStorage: StorageBackend {
                     });
                     let value = to_number.to_be_bytes().to_vec();
                     batch.put(&key, &value);
+                    if !scoped_store {
+                        self.stage_sync_progress(
+                            &mut batch,
+                            &key[Key::Meta(FILTER_SCRIPTS_KEY).into_vec().len()..],
+                            Some(ss.block_number),
+                            to_number,
+                            "reorg rollback",
+                        );
+                    }
                 }
             }
         }
@@ -1624,6 +1674,7 @@ pub trait LightClientStorage: StorageBackend {
         // A dormant script's coverage cannot claim blocks the fork removed: lower
         // its record so a later registration rewinds over the fork.
         let dormant_prefix = Key::Meta("HISTORY_DORMANT_V1").into_vec();
+        let dormant_prefix_len = dormant_prefix.len();
         let starts = dormant_prefix.clone();
         let lowered = to_number.saturating_sub(1);
         for kv in self.collect_iterator(
@@ -1641,6 +1692,13 @@ pub trait LightClientStorage: StorageBackend {
                 .unwrap_or(u64::MAX);
             if recorded > lowered {
                 batch.put(&kv.key, &lowered.to_be_bytes());
+                self.stage_sync_progress(
+                    &mut batch,
+                    &kv.key[dormant_prefix_len..],
+                    Some(recorded),
+                    lowered,
+                    "reorg rollback (dormant)",
+                );
             }
         }
 

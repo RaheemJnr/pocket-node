@@ -21,6 +21,7 @@ mod db;
 pub use db::{Direction, IteratorMode};
 pub(crate) mod consumed_repair;
 pub(crate) mod scan;
+pub(crate) mod sync_record;
 mod storage_trait;
 
 // Re-export storage backend trait (low-level KV operations)

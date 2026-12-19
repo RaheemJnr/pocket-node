@@ -49,10 +49,19 @@ pub fn rpc_error_response(code: i64, message: &str) -> Result<String, BridgeErro
 
 /// Dispatch a read-only RPC method by name.
 ///
-/// Handles `get_peers`, `get_tip_header`, `get_genesis_block` and
-/// `get_scripts`; anything else comes back as a JSON-RPC "unknown method"
+/// Handles `get_verification_epoch`, `get_sync_state` (see `sync_state`),
+/// `get_peers`, `get_tip_header`, `get_genesis_block` and `get_scripts`;
+/// anything else comes back as a JSON-RPC "unknown method"
 /// error response.
 pub fn call_rpc(method: &str) -> Result<String, BridgeError> {
+    // A method string may also be a JSON request object carrying params
+    // (`{"method":"get_sync_state","params":[script]}`), so methods that take
+    // params need no change to the JNI or UniFFI signatures.
+    let (method, params) = match super::sync_state::split_request(method) {
+        Ok(request) => request,
+        Err(e) => return rpc_error_response(-32700, &format!("Invalid request: {e}")),
+    };
+    let method = method.as_str();
     // Get storage
     let swc = match STORAGE_WITH_DATA.get() {
         Some(s) => s,
@@ -65,6 +74,14 @@ pub fn call_rpc(method: &str) -> Result<String, BridgeError> {
     // Handle different RPC methods
     match method {
         "get_verification_epoch" => rpc_response(super::verification_epoch::read(swc.storage())?),
+        "get_sync_state" => match super::sync_state::parse_params(params.as_ref()) {
+            Ok(query) => rpc_response(super::sync_state::sync_state(
+                swc.storage(),
+                PEERS.get(),
+                query,
+            )),
+            Err(e) => rpc_error_response(-32602, &format!("Invalid params: {e}")),
+        },
         "get_peers" => {
             // Get network controller
             let net_ctrl = match NET_CONTROL.get() {

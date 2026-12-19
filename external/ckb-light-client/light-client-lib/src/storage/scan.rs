@@ -6,6 +6,7 @@ use super::{
     BatchWriter, IteratorDirection, IteratorStart, Key, LightClientStorage, ScriptType,
     StorageBackend,
 };
+use super::sync_record::SyncRecordStorage;
 use crate::error::{Error, Result};
 use ckb_types::{
     packed::{Block, Script},
@@ -144,6 +145,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
             }
             self.finish_scoped_genesis()?;
             self.scan_states()?;
+            self.backfill_sync_records()?;
             return Ok(());
         }
         let epoch = rand::random();
@@ -212,6 +214,11 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 through,
             );
             batch.put(&key("FILTER_SCRIPTS", &suffix), &through.to_be_bytes());
+            // The sync record follows the seeded coverage, except where the
+            // migration has none to give (unseeded, or a genesis restart).
+            if coverage.is_some() && !unseeded {
+                self.stage_sync_register(&mut batch, &suffix, Some(cursor), floor, through);
+            }
             batch.put(&key("HISTORY_REGISTRATION_V1", &suffix), &registration);
             batch.put(&key("HISTORY_SEGMENT_V1", &suffix), &registration);
             batch.put(
@@ -247,6 +254,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
         batch.commit()?;
         self.finish_scoped_genesis()?;
         self.scan_states()?;
+        self.backfill_sync_records()?;
         Ok(())
     }
 
@@ -394,6 +402,7 @@ pub(crate) trait ScanStorage: LightClientStorage {
         let epoch = rand::random();
         let through = removed_from.saturating_sub(1);
         for mut state in states {
+            let previous = state.settled;
             state.epoch = epoch;
             state.pending = None;
             state.settled = state.settled.min(through);
@@ -436,6 +445,13 @@ pub(crate) trait ScanStorage: LightClientStorage {
             batch.put(
                 &key("FILTER_SCRIPTS", &state.identity.suffix),
                 &state.settled.to_be_bytes(),
+            );
+            self.stage_sync_progress(
+                batch,
+                &state.identity.suffix,
+                Some(previous),
+                state.settled,
+                "reorg rollback",
             );
             batch.put(
                 &key(SCAN_STATE, &state.identity.suffix),
@@ -526,6 +542,13 @@ pub(crate) trait ScanStorage: LightClientStorage {
                 &key("FILTER_SCRIPTS", &state.identity.suffix),
                 &state.settled.to_be_bytes(),
             );
+            self.stage_sync_progress(
+                &mut batch,
+                &state.identity.suffix,
+                Some(cursor),
+                state.settled,
+                "scan state installed",
+            );
         }
         batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &epoch);
         batch.commit()
@@ -595,12 +618,20 @@ pub(crate) trait ScanStorage: LightClientStorage {
             anchor,
             matches,
         };
+        let previous = state.settled;
         if range.matches.is_empty() {
             state.settled = end;
         } else {
             state.pending = Some(range.clone());
         }
         let mut batch = self.batch();
+        self.stage_sync_progress(
+            &mut batch,
+            &identity.suffix,
+            Some(previous),
+            state.settled,
+            "filter progress",
+        );
         batch.put(
             &key(SCAN_STATE, &identity.suffix),
             &serde_json::to_vec(&state).map_err(Error::runtime)?,
@@ -675,9 +706,17 @@ pub(crate) trait ScanStorage: LightClientStorage {
         {
             return Err(invalid());
         }
+        let previous = state.settled;
         state.settled = pending.end;
         state.pending = None;
         let mut batch = self.batch();
+        self.stage_sync_progress(
+            &mut batch,
+            &identity.suffix,
+            Some(previous),
+            state.settled,
+            "scan range indexed",
+        );
         batch.put(
             &key(SCAN_STATE, &identity.suffix),
             &serde_json::to_vec(&state).map_err(Error::runtime)?,

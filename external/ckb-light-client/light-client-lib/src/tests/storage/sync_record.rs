@@ -1,0 +1,332 @@
+//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
+use super::{format_2_store, has_cell};
+use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
+use crate::storage::sync_record::{
+    script_suffix, sync_divergences, sync_record_key, SyncRecord, SyncRecordStorage, SYNC_RECORD,
+};
+use crate::storage::{
+    BatchWriter, IteratorDirection, IteratorStart, Key, LightClientStorage, ScriptStatus,
+    ScriptType, SetScriptsCommand, Storage, StorageBackend,
+};
+use crate::tests::utils::new_storage;
+use ckb_types::{
+    core::{BlockBuilder, EpochNumberWithFraction, TransactionBuilder},
+    packed::{CellOutput, Script},
+    prelude::*,
+};
+
+fn script(arg: u8) -> Script {
+    Script::new_builder().args(vec![arg].pack()).build()
+}
+
+fn status(script: &Script, block_number: u64) -> ScriptStatus {
+    ScriptStatus {
+        script: script.clone(),
+        script_type: ScriptType::Lock,
+        block_number,
+    }
+}
+
+fn record(store: &Storage, script: &Script) -> Option<(u64, u64)> {
+    store
+        .sync_record(script, &ScriptType::Lock)
+        .map(|r| (r.floor, r.synced_to))
+}
+
+fn cursor(store: &Storage, script: &Script) -> Option<u64> {
+    store
+        .get_filter_scripts()
+        .into_iter()
+        .find(|s| &s.script == script)
+        .map(|s| s.block_number)
+}
+
+fn epoch(store: &Storage) -> [u8; 16] {
+    StorageBackend::get(store, Key::Meta(SCAN_EPOCH).into_vec())
+        .unwrap()
+        .unwrap()
+        .as_slice()
+        .try_into()
+        .unwrap()
+}
+
+fn all_records(store: &Storage) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let prefix = Key::Meta(SYNC_RECORD).into_vec();
+    let starts = prefix.clone();
+    store
+        .collect_iterator(
+            IteratorStart::From(prefix),
+            IteratorDirection::Forward,
+            Box::new(move |key| key.starts_with(&starts)),
+            Box::new(|_, value| Some(value.to_vec())),
+            usize::MAX,
+        )
+        .into_iter()
+        .map(|kv| (kv.key, kv.value))
+        .collect()
+}
+
+/// Make a store look like one written before SYNC_V1 existed.
+fn drop_records(store: &Storage) {
+    let mut batch = StorageBackend::batch(store);
+    for (key, _) in all_records(store) {
+        batch.delete(&key);
+    }
+    batch.commit().unwrap();
+}
+
+/// A scoped (format 3) store with `script` registered at `start`.
+fn scoped_store(name: &str, script: &Script, start: u64) -> (Storage, tempfile::TempDir) {
+    let (store, dir) = new_storage(name);
+    store.init_genesis_block(BlockBuilder::default().build().data());
+    store.prepare_scoped_scans().unwrap();
+    store.update_filter_scripts(vec![status(script, start)], SetScriptsCommand::All);
+    (store, dir)
+}
+
+/// Settle an empty filter range up to `end`.
+fn advance(store: &Storage, script: &Script, end: u64) {
+    let id = ScanIdentity::registered(store, script, ScriptType::Lock).unwrap();
+    let settled = store.scan_state(&id).unwrap().unwrap().settled;
+    store
+        .begin_scan_range(&id, epoch(store), settled + 1, end, [9; 32], vec![])
+        .unwrap();
+}
+
+#[test]
+fn progress_moves_synced_to_forward_and_rewinds_leave_it() {
+    let lock = script(1);
+    let (store, _dir) = scoped_store("sync-forward-only", &lock, 10);
+    assert_eq!(record(&store, &lock), Some((10, 10)));
+    advance(&store, &lock, 50);
+    assert_eq!(record(&store, &lock), Some((10, 50)));
+    assert_eq!(cursor(&store, &lock), Some(50));
+
+    // Reorg rollback: the old code rewinds its cursor, the record stays.
+    let before = sync_divergences();
+    store.rollback_to_block(30);
+    assert_eq!(cursor(&store, &lock), Some(29));
+    assert_eq!(record(&store, &lock), Some((10, 50)));
+    assert_eq!(sync_divergences(), before + 1);
+
+    // Registration below the cursor (a rewind): record unchanged, counted.
+    store.update_filter_scripts(vec![status(&lock, 5)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(5));
+    assert_eq!(record(&store, &lock), Some((10, 50)));
+    assert_eq!(sync_divergences(), before + 2);
+
+    // Refiltering below synced_to is progress, not another divergence.
+    advance(&store, &lock, 40);
+    assert_eq!(record(&store, &lock), Some((10, 50)));
+    assert_eq!(sync_divergences(), before + 2);
+    advance(&store, &lock, 60);
+    assert_eq!(record(&store, &lock), Some((10, 60)));
+    assert_eq!(cursor(&store, &lock), Some(60));
+}
+
+#[test]
+fn legacy_lane_progress_and_rollback_follow_the_same_rule() {
+    let lock = script(2);
+    let (store, _dir) = new_storage("sync-legacy-lane");
+    store.init_genesis_block(BlockBuilder::default().build().data());
+    store.update_filter_scripts(vec![status(&lock, 10)], SetScriptsCommand::All);
+    assert_eq!(record(&store, &lock), Some((10, 10)));
+    store.update_block_number(100);
+    assert_eq!(record(&store, &lock), Some((10, 100)));
+    store.update_min_filtered_block_number(100);
+    let before = sync_divergences();
+    store.rollback_to_block(60);
+    assert_eq!(cursor(&store, &lock), Some(60));
+    assert_eq!(record(&store, &lock), Some((10, 100)));
+    assert_eq!(sync_divergences(), before + 1);
+}
+
+#[test]
+fn registration_keeps_an_existing_record_and_seeds_a_missing_one() {
+    let lock = script(3);
+    let (store, _dir) = scoped_store("sync-register", &lock, 100);
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    // Same script again with other start hints: the record wins.
+    let before = sync_divergences();
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert_eq!(sync_divergences(), before);
+    store.update_filter_scripts(vec![status(&lock, 900)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(900));
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+    assert_eq!(sync_divergences(), before + 1);
+    // 201..900 were never filtered: progress above the gap does not move it.
+    advance(&store, &lock, 950);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    // A script with no record is seeded from its registration.
+    let other = script(4);
+    store.update_filter_scripts(vec![status(&other, 42)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &other), Some((42, 42)));
+    let genesis = script(5);
+    store.update_filter_scripts(vec![status(&genesis, 0)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &genesis), Some((0, 0)));
+}
+
+#[test]
+fn rescan_resets_floor_and_synced_to() {
+    let lock = script(6);
+    let (store, _dir) = scoped_store("sync-rescan", &lock, 100);
+    advance(&store, &lock, 300);
+    store
+        .rescan_sync_record(&lock, &ScriptType::Lock, 7)
+        .unwrap();
+    assert_eq!(record(&store, &lock), Some((7, 7)));
+    // The record's rescan does not touch the old keys.
+    assert_eq!(cursor(&store, &lock), Some(300));
+}
+
+/// Unregistering (Delete, or an All replacement) keeps the script's cells and
+/// history, so its record stays. No removal path deletes a script's cells or
+/// transactions, so no path deletes a record.
+#[test]
+fn removal_keeps_the_record_because_the_data_stays() {
+    let lock = script(7);
+    let (store, _dir) = scoped_store("sync-removal", &lock, 100);
+    let tx = TransactionBuilder::default()
+        .output(
+            CellOutput::new_builder()
+                .capacity(1000u64)
+                .lock(lock.clone())
+                .build(),
+        )
+        .output_data(vec![0u8].pack())
+        .build();
+    store.filter_block(
+        BlockBuilder::default()
+            .epoch(EpochNumberWithFraction::new(0, 0, 100).full_value())
+            .number(150u64)
+            .transaction(tx)
+            .build()
+            .data(),
+    );
+    advance(&store, &lock, 200);
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::Delete);
+    assert_eq!(cursor(&store, &lock), None);
+    assert!(has_cell(&store, &lock, 150), "cells stay on removal");
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+
+    store.update_filter_scripts(vec![status(&lock, 200)], SetScriptsCommand::All);
+    let other = script(8);
+    store.update_filter_scripts(vec![status(&other, 10)], SetScriptsCommand::All);
+    assert_eq!(cursor(&store, &lock), None);
+    assert!(has_cell(&store, &lock, 150), "cells stay on replacement");
+    assert_eq!(record(&store, &lock), Some((100, 200)));
+}
+
+/// Format 3 (1.8.8 to 1.8.10): no records yet. Open backfills from
+/// SCAN_STATE_V2, skips unseeded scripts, and a second open changes nothing.
+#[test]
+fn backfill_format_3_store_and_second_open_is_a_no_op() {
+    let lock = script(9);
+    let unseeded = script(10);
+    let (store, _dir) = scoped_store("sync-backfill-3", &lock, 100);
+    store.update_filter_scripts(
+        vec![status(&lock, 100), status(&unseeded, 300)],
+        SetScriptsCommand::Partial,
+    );
+    advance(&store, &lock, 250);
+    drop_records(&store);
+    StorageBackend::put(
+        &store,
+        [
+            Key::Meta(HISTORY_UNSEEDED).into_vec(),
+            script_suffix(&unseeded, &ScriptType::Lock),
+        ]
+        .concat(),
+        vec![1],
+    )
+    .unwrap();
+
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 250)));
+    assert_eq!(record(&store, &unseeded), None, "the app seeds unseeded");
+    let first = all_records(&store);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(store.backfill_sync_records().unwrap(), 0);
+    assert_eq!(all_records(&store), first);
+
+    // Registering the unseeded script seeds its record.
+    store.update_filter_scripts(vec![status(&unseeded, 300)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &unseeded), Some((300, 300)));
+}
+
+/// Format 2 (1.8.7): the migration seeds the record from the 1.8.7
+/// registration and cursor; a script with no registration start is unseeded
+/// and gets none.
+#[test]
+fn backfill_format_2_store_follows_the_seeded_coverage() {
+    let (store, _dir, lock) = format_2_store("sync-backfill-2");
+    let unseeded = script(11);
+    store.update_filter_scripts(vec![status(&unseeded, 300)], SetScriptsCommand::Partial);
+    let mut batch = StorageBackend::batch(&store);
+    batch.delete(
+        &[
+            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
+            script_suffix(&unseeded, &ScriptType::Lock),
+        ]
+        .concat(),
+    );
+    batch.commit().unwrap();
+    drop_records(&store);
+
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &lock), Some((100, 500)));
+    assert_eq!(cursor(&store, &lock), Some(500));
+    assert_eq!(record(&store, &unseeded), None);
+    let first = all_records(&store);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(all_records(&store), first);
+}
+
+/// Format 1 (1.8.6): the 1 -> 2 upgrade moves the scripts aside and drops
+/// chain data, so there is nothing to backfill; the app's registration seeds
+/// the record.
+#[test]
+fn backfill_format_1_store_has_nothing_to_claim() {
+    let lock = script(12);
+    let (store, dir) = new_storage("sync-backfill-1");
+    let path = dir.path().join("store.db");
+    store.init_genesis_block(BlockBuilder::default().build().data());
+    store.update_filter_scripts(vec![status(&lock, 100)], SetScriptsCommand::All);
+    store.update_block_number(400);
+    drop_records(&store);
+    drop(store);
+    assert_eq!(
+        crate::bridge_core::store_version::ensure_store_version(&path).unwrap(),
+        crate::bridge_core::store_version::StoreVersionAction::Upgraded { from: 1, to: 3 }
+    );
+
+    let store = Storage::new(&path);
+    store.init_genesis_block(BlockBuilder::default().build().data());
+    store.prepare_scoped_scans().unwrap();
+    assert!(all_records(&store).is_empty());
+    store.update_filter_scripts(vec![status(&lock, 100)], SetScriptsCommand::All);
+    assert_eq!(record(&store, &lock), Some((100, 100)));
+}
+
+#[test]
+fn unreadable_record_reads_as_none_and_is_reseeded_on_open() {
+    let lock = script(13);
+    let (store, _dir) = scoped_store("sync-corrupt", &lock, 100);
+    let key = sync_record_key(&script_suffix(&lock, &ScriptType::Lock));
+    StorageBackend::put(&store, key, vec![9, 9]).unwrap();
+    assert_eq!(store.sync_record(&lock, &ScriptType::Lock), None);
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(
+        store.sync_record(&lock, &ScriptType::Lock),
+        Some(SyncRecord {
+            floor: 100,
+            synced_to: 100
+        })
+    );
+}
