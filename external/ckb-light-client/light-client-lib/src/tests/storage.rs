@@ -2048,4 +2048,5 @@ fn format_2_seed_keeps_a_corrupt_rewind_marker() {
     assert_eq!(rewind_marker(&store, &script), Some(corrupt));
 }
 
+mod legacy_seed;
 mod sync_record;
