@@ -357,6 +357,8 @@ jobs:
           fi
           # Where the build time goes (xcbeautify hides it).
           sed -n '/Build Timing Summary/,$p' "$log" | head -40
+          # The Kotlin framework script's Gradle output (also hidden by xcbeautify).
+          grep -E '^> Task |BUILD SUCCESSFUL in|actionable tasks|Configuration cache|Starting a Gradle Daemon|single-use Daemon' "$log" | grep -vE 'NO-SOURCE|SKIPPED' || true
 
       # Cold builds can leave less than ten minutes of the job budget. Bound
       # each test to two minutes and retain its structured diagnostics on failure.
