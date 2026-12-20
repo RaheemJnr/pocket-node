@@ -14,6 +14,8 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.toFromBlock
 import com.rjnr.pocketnode.data.sync.contract.SyncProgressTracker
+import com.rjnr.pocketnode.data.sync.state.SyncStateReader
+import com.rjnr.pocketnode.data.sync.state.SyncStateShadowCheck
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -73,7 +75,23 @@ class SyncEngine(
     private val queryContext: CoroutineContext = Dispatchers.Default,
 ) {
 
-    private val poller = SyncPoller(syncPreferences, logger, clock)
+    // The poller also runs the sync state shadow check (logs only, sync diet
+    // step 2b), off the same bridge and on the same query context as the
+    // chain reads below. Each platform's poll source decides whether it has
+    // inputs for it (SyncPollSource.syncStateCheckInputs).
+    private val poller = SyncPoller(
+        syncPreferences,
+        logger,
+        clock,
+        SyncStateShadowCheck(
+            reader = SyncStateReader(lightClient, logger, queryContext),
+            api = lightClient,
+            json = json,
+            logger = logger,
+            clock = clock,
+            queryContext = queryContext,
+        ),
+    )
 
     // --- Poller surface (see SyncPoller for the semantics of each) ---
 

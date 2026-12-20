@@ -11,6 +11,7 @@ import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.sync.SyncEngine
+import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.sync.contract.SyncServiceCommands
 import com.rjnr.pocketnode.data.migration.WalletMigrationHelper
 import com.rjnr.pocketnode.data.transaction.PrivateKeySigner
@@ -131,6 +132,26 @@ class GatewayRepository @Inject constructor(
     }
 
     override fun hasWalletInfo(): Boolean = _walletInfo.value != null
+
+    /**
+     * Inputs for the sync state shadow check (logs only): the coordinator's
+     * args-to-wallet map, as the progress fan-out reads it, and this network's
+     * saved progress. Read without the registration lock.
+     */
+    override suspend fun syncStateCheckInputs(): SyncStateCheckInputs = SyncStateCheckInputs(
+        walletIdForArgs = { args ->
+            syncCoordinator.getWalletIdForScript(args) ?: syncCoordinator.getWalletIdForScript(args.lowercase())
+        },
+        progress = syncProgressDao.getAllForNetwork(currentNetwork.name).map {
+            com.rjnr.pocketnode.data.storage.SyncProgressRecord(
+                walletId = it.walletId,
+                network = it.network,
+                lightStartBlockNumber = it.lightStartBlockNumber,
+                localSavedBlockNumber = it.localSavedBlockNumber,
+                updatedAt = it.updatedAt,
+            )
+        },
+    )
 
     override fun activeWalletAndNetworkOrNull(): Pair<String, String>? {
         val id = activeWalletId

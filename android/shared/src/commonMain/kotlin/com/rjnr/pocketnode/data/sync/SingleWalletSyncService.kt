@@ -19,6 +19,7 @@ import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
+import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.wallet.SubAccountReconciler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -549,6 +550,22 @@ class SingleWalletSyncService(
     private val progressRecordingSource: SyncPollSource = object : SyncPollSource {
 
         override fun hasWalletInfo(): Boolean = activeSlot != null
+
+        /**
+         * The sync state shadow check's inputs: the same args-to-wallet
+         * mapping and wallet filter as [recordProgressLocked], and the saved
+         * progress for the active network. Read without the registration lock.
+         */
+        override suspend fun syncStateCheckInputs(): SyncStateCheckInputs? {
+            val network = activeSlot?.network ?: return null
+            return SyncStateCheckInputs(
+                walletIdForArgs = { args ->
+                    (coordinator.getWalletIdForScript(args) ?: coordinator.getWalletIdForScript(args.lowercase()))
+                        ?.takeIf { it.isNotEmpty() && directory.contains(it) }
+                },
+                progress = syncProgressStore.getAllForNetwork(network.name),
+            )
+        }
 
         override suspend fun getAccountStatus(): Result<AccountStatusResponse> = runCatching {
             val slot = activeSlot ?: throw Exception("No wallet")
