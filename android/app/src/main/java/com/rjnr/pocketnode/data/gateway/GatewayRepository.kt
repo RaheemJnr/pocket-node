@@ -835,6 +835,9 @@ class GatewayRepository @Inject constructor(
                 LightClientNative.CMD_SET_SCRIPTS_ALL,
                 currentNetwork,
                 forActiveWallet = walletId,
+                // An explicit resync is the user's new sync start: the one
+                // case its light start may move up (sync diet step 3a).
+                exactStartWalletIds = if (forceResync) setOf(walletId) else emptySet(),
                 // The moment the light client took the set (non-suspending,
                 // before any bookkeeping write that may throw or be
                 // cancelled): the prefs must describe what it now runs (#539).

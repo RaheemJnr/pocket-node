@@ -22,6 +22,8 @@ import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.sync.SyncEngine
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.SyncState
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.MnemonicManager
@@ -30,6 +32,8 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.spyk
+import io.mockk.verify
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -211,6 +215,7 @@ class RegistrationLockTest {
         walletMigrationHelper: WalletMigrationHelper = mockk(relaxed = true),
         awaitStartup: Boolean = true,
         decorateCoordinator: (SyncCoordinator) -> SyncCoordinator = { it },
+        syncEngine: SyncEngine = SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO),
     ): CompletableDeferred<Unit> {
         coordinator = decorateCoordinator(newCoordinator(RoomSyncProgressStore(coordinatorDao), coordinatorLogger))
         val startupReachedNode = CompletableDeferred<Unit>()
@@ -222,7 +227,7 @@ class RegistrationLockTest {
             syncCoordinator = coordinator,
             keyManager = keyManager,
             lightClient = lightClient,
-            syncEngine = SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO),
+            syncEngine = syncEngine,
             json = json,
             syncProgressDao = repositoryDao,
             walletMigrationHelper = walletMigrationHelper,
@@ -577,14 +582,13 @@ class RegistrationLockTest {
     }
 
     /**
-     * Pins the column semantics the #559 restore hint export relies on (#561
-     * review F1): `lightStartBlockNumber` is the block the LAST registration
-     * started from, rewritten to the resume block on every registration, not
-     * the wallet's historical coverage. The exporter must therefore take the
-     * lower of it and the mode-derived start.
+     * Sync diet step 3a: `lightStartBlockNumber` is the wallet's start intent.
+     * Before 3a every registration rewrote it to the block it resumed from
+     * (#561 review F1), so it climbed on each launch. Now a re-registration
+     * from the saved point leaves it where the explicit resync put it.
      */
     @Test
-    fun `a re-registration rewrites lightStartBlockNumber to the resume block`() = runBlocking {
+    fun `a re-registration keeps lightStartBlockNumber at the resync start`() = runBlocking {
         build()
         walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
@@ -594,8 +598,73 @@ class RegistrationLockTest {
 
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
 
-        assertEquals(10_000_000L, db.syncProgressDao().get(ACTIVE, network.name)!!.lightStartBlockNumber)
+        assertEquals(5_000_000L, db.syncProgressDao().get(ACTIVE, network.name)!!.lightStartBlockNumber)
+        assertEquals("it resumed from the saved point", 10_000_000L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals(5_000_000L, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
+    }
+
+    @Test
+    fun `an ACTIVE_ONLY resync to a later start still raises lightStartBlockNumber`() = runBlocking {
+        build()
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        repository.resyncAccount(SyncMode.CUSTOM, 5_000_000L).getOrThrow()
+        reportedScripts = statusesJson(activeScript to 6_000_000L)
+        repository.getAccountStatus().getOrThrow()
+        // The light client reads back the new start (no clamp to the old scan).
+        reportedScripts = statusesJson(activeScript to 15_000_000L)
+
+        repository.resyncAccount(SyncMode.CUSTOM, 15_000_000L).getOrThrow()
+
+        assertEquals(15_000_000L, db.syncProgressDao().get(ACTIVE, network.name)!!.lightStartBlockNumber)
+    }
+
+    @Test
+    fun `an ALL_WALLETS resync to a later start still raises lightStartBlockNumber`() = runBlocking {
+        build()
+        walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
+        repository.resyncAccount(SyncMode.CUSTOM, 5_000_000L).getOrThrow()
+
+        repository.resyncAccount(SyncMode.CUSTOM, 15_000_000L).getOrThrow()
+
+        assertEquals(15_000_000L, db.syncProgressDao().get(ACTIVE, network.name)!!.lightStartBlockNumber)
+        assertEquals(OTHER_PROGRESS, db.syncProgressDao().get(OTHER, network.name)!!.lightStartBlockNumber)
+    }
+
+    private fun recordFor(engine: SyncEngine, script: Script, floor: Long) =
+        engine.syncStateCache.recordSuccess(
+            SyncState(
+                scripts = listOf(
+                    ScriptSyncState(script.codeHash, script.hashType, script.args, "lock", floor, floor, tip, true, floor, floor),
+                ),
+                divergences = emptyMap(),
+            ),
+            readAtMs = 0L,
+        )
+
+    @Test
+    fun `a wallet switch seeds the progress baseline from a lower sync record`() = runBlocking {
+        val engine = spyk(SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO))
+        build(syncEngine = engine)
+        recordFor(engine, otherScript, floor = 4_999_999L)
+
+        repository.onActiveWalletChanged(db.walletDao().getById(OTHER)!!)
+
+        verify { engine.seedStartHeight(5_000_000L) }
+        verify(exactly = 0) { engine.seedStartHeight(OTHER_PROGRESS) }
+    }
+
+    @Test
+    fun `a wallet switch seeds the saved start when the record is higher or unknown`() = runBlocking {
+        val engine = spyk(SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO))
+        build(syncEngine = engine)
+
+        repository.onActiveWalletChanged(db.walletDao().getById(OTHER)!!)
+        verify(exactly = 1) { engine.seedStartHeight(OTHER_PROGRESS) }
+
+        recordFor(engine, otherScript, floor = OTHER_PROGRESS + 100)
+        repository.onActiveWalletChanged(db.walletDao().getById(ACTIVE)!!)
+        repository.onActiveWalletChanged(db.walletDao().getById(OTHER)!!)
+        verify(exactly = 2) { engine.seedStartHeight(OTHER_PROGRESS) }
     }
 
     // ------------------------------------------------------------------
