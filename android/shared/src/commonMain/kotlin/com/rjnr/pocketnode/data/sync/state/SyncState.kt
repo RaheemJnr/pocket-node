@@ -1,8 +1,5 @@
 package com.rjnr.pocketnode.data.sync.state
 
-import com.rjnr.pocketnode.core.crypto.Blake2b
-import com.rjnr.pocketnode.core.crypto.hexToByteArray
-import com.rjnr.pocketnode.core.crypto.toHexStringNoPrefix
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -22,8 +19,8 @@ import kotlinx.serialization.json.longOrNull
  * prove (unseeded, never registered, or a record the old keys no longer back).
  * [readyForSend] is null when the light client could not take its read guards.
  *
- * [toString] leaves out the script: an entry must never reach a log line with
- * its args.
+ * [toString] leaves out the script (code hash, hash type, args): an entry
+ * must never reach a log line with anything that leads back to an address.
  */
 data class ScriptSyncState(
     val codeHash: String,
@@ -39,8 +36,7 @@ data class ScriptSyncState(
     val legacyFloor: Long?,
 ) {
     override fun toString(): String =
-        "ScriptSyncState(script=${scriptHashPrefix(codeHash, hashType, args) ?: "?"}, " +
-            "scriptType=$scriptType, floor=$floor, syncedTo=$syncedTo, tip=$tip, " +
+        "ScriptSyncState(scriptType=$scriptType, floor=$floor, syncedTo=$syncedTo, tip=$tip, " +
             "readyForSend=$readyForSend, legacyCursor=$legacyCursor, legacyFloor=$legacyFloor)"
 }
 
@@ -181,49 +177,4 @@ object SyncStateParser {
 
     private fun JsonObject.string(key: String): String? =
         (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-}
-
-/**
- * The first 8 hex characters of the CKB script hash (Blake2b-256 of the
- * molecule `Script`), for log lines: enough to tell scripts apart, never the
- * address or the args. Null when the script does not decode.
- */
-fun scriptHashPrefix(codeHash: String, hashType: String, args: String): String? = try {
-    val code = codeHash.hexToByteArray()
-    val argBytes = args.hexToByteArray()
-    val type: Byte? = when (hashType) {
-        "data" -> 0
-        "type" -> 1
-        "data1" -> 2
-        "data2" -> 4
-        else -> null
-    }
-    if (code.size != 32 || type == null) {
-        null
-    } else {
-        // Molecule table: total size, three field offsets, then code_hash
-        // (Byte32), hash_type (byte) and args (Bytes: u32 length + data).
-        val header = 4 * 4
-        val total = header + 32 + 1 + 4 + argBytes.size
-        val out = ByteArray(total)
-        var at = 0
-        fun u32(v: Int) {
-            out[at] = (v and 0xFF).toByte()
-            out[at + 1] = ((v shr 8) and 0xFF).toByte()
-            out[at + 2] = ((v shr 16) and 0xFF).toByte()
-            out[at + 3] = ((v shr 24) and 0xFF).toByte()
-            at += 4
-        }
-        u32(total)
-        u32(header)
-        u32(header + 32)
-        u32(header + 33)
-        code.copyInto(out, at); at += 32
-        out[at] = type; at += 1
-        u32(argBytes.size)
-        argBytes.copyInto(out, at)
-        Blake2b.digest(out).toHexStringNoPrefix().take(8)
-    }
-} catch (e: Exception) {
-    null
 }

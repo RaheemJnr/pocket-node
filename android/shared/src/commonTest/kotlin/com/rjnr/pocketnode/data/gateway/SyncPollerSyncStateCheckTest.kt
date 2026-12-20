@@ -74,14 +74,39 @@ class SyncPollerSyncStateCheckTest {
         val source = Source()
         rig.poller.start(backgroundScope, source)
         runCurrent()
-        assertEquals(1, rig.api.callsTo("callRpc").size, "the first tick checks")
+        assertEquals(0, rig.api.callsTo("callRpc").size, "the first tick does not check")
+
+        with(rig) { repeat(5) { tick() } }
+        assertEquals(0, rig.api.callsTo("callRpc").size, "50 s after start: none yet")
+
+        with(rig) { tick() }
+        assertEquals(1, rig.api.callsTo("callRpc").size, "60 s after start")
 
         with(rig) { repeat(5) { tick() } }
         assertEquals(1, rig.api.callsTo("callRpc").size, "50 s later: still one")
 
         with(rig) { tick() }
         assertEquals(2, rig.api.callsTo("callRpc").size, "60 s after the first")
-        assertTrue(source.pollCount >= 7)
+        assertTrue(source.pollCount >= 13)
+    }
+
+    @Test
+    fun `a clock that goes backwards does not stop the check`() = runTest {
+        val rig = Rig()
+        rig.poller.start(backgroundScope, Source())
+        runCurrent()
+        with(rig) { repeat(6) { tick() } }
+        assertEquals(1, rig.api.callsTo("callRpc").size)
+
+        // The wall clock steps back ten minutes (NTP, or the user).
+        rig.clock.now -= 10 * 60 * 1_000L
+        with(rig) { tick() }
+        assertEquals(2, rig.api.callsTo("callRpc").size, "runs now instead of in ten minutes")
+
+        with(rig) { repeat(5) { tick() } }
+        assertEquals(2, rig.api.callsTo("callRpc").size, "and the interval restarts from the new time")
+        with(rig) { tick() }
+        assertEquals(3, rig.api.callsTo("callRpc").size)
     }
 
     @Test
@@ -120,6 +145,7 @@ class SyncPollerSyncStateCheckTest {
         val rig = Rig()
         rig.poller.start(backgroundScope, Source())
         runCurrent()
+        with(rig) { repeat(6) { tick() } }
         rig.poller.stop()
         with(rig) { repeat(20) { tick() } }
         assertEquals(1, rig.api.callsTo("callRpc").size)

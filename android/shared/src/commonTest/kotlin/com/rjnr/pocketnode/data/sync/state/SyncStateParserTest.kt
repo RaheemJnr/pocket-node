@@ -121,14 +121,4 @@ class SyncStateParserTest {
         assertFalse(ARGS_A.removePrefix("0x") in entry.toString())
         assertFalse(CODE_HASH.removePrefix("0x") in entry.toString())
     }
-
-    @Test
-    fun `script hash prefix is 8 hex characters and null for a bad script`() {
-        val prefix = scriptHashPrefix(CODE_HASH, "type", ARGS_A)!!
-        assertEquals(8, prefix.length)
-        assertTrue(prefix.all { it in '0'..'9' || it in 'a'..'f' })
-        assertNull(scriptHashPrefix("0x1234", "type", ARGS_A))
-        assertNull(scriptHashPrefix(CODE_HASH, "nope", ARGS_A))
-        assertNull(scriptHashPrefix(CODE_HASH, "type", "0xzz"))
-    }
 }

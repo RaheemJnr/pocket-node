@@ -11,6 +11,7 @@ import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.sync.SyncEngine
+import com.rjnr.pocketnode.data.storage.toRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.sync.contract.SyncServiceCommands
 import com.rjnr.pocketnode.data.migration.WalletMigrationHelper
@@ -142,15 +143,7 @@ class GatewayRepository @Inject constructor(
         walletIdForArgs = { args ->
             syncCoordinator.getWalletIdForScript(args) ?: syncCoordinator.getWalletIdForScript(args.lowercase())
         },
-        progress = syncProgressDao.getAllForNetwork(currentNetwork.name).map {
-            com.rjnr.pocketnode.data.storage.SyncProgressRecord(
-                walletId = it.walletId,
-                network = it.network,
-                lightStartBlockNumber = it.lightStartBlockNumber,
-                localSavedBlockNumber = it.localSavedBlockNumber,
-                updatedAt = it.updatedAt,
-            )
-        },
+        progress = syncProgressDao.getAllForNetwork(currentNetwork.name).map { it.toRecord() },
     )
 
     override fun activeWalletAndNetworkOrNull(): Pair<String, String>? {

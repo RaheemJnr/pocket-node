@@ -148,8 +148,9 @@ class SyncPoller(
     @Volatile
     private var lastSyncedAtWrittenMs = 0L
 
-    // The sync state shadow check: the last start (wall clock) and the one in flight.
-    private var lastSyncStateCheckMs: Long? = null
+    // The sync state shadow check: the last start (wall clock, set by start()
+    // so the first check waits a full interval) and the one in flight.
+    private var lastSyncStateCheckMs = 0L
     private var syncStateCheckJob: Job? = null
 
     /**
@@ -183,6 +184,9 @@ class SyncPoller(
         if (syncPollingJob?.isActive == true) return
 
         val generation = ++syncPollingGeneration
+        // No shadow check on the first tick: startup is the light client's
+        // busiest moment, and the check is never urgent.
+        lastSyncStateCheckMs = clock.nowMs()
 
         syncPollingJob = scope.launch {
             logger.d(TAG, "Starting centralized sync polling")
@@ -297,7 +301,9 @@ class SyncPoller(
 
     /**
      * Start the sync state shadow check beside the poll, at most once every
-     * [SYNC_STATE_CHECK_INTERVAL_MS] by [clock], while a wallet is loaded and
+     * [SYNC_STATE_CHECK_INTERVAL_MS] by [clock] (the first one an interval
+     * after [start]; a clock that went backwards runs it at once instead of
+     * waiting for the clock to catch up), while a wallet is loaded and
      * no check is still running. It runs as a child of the poll loop [loop],
      * so it never delays a tick and [stop] cancels it, and outside every lock
      * the tick takes. The check needs the node running and its inputs from
@@ -312,7 +318,7 @@ class SyncPoller(
             if (syncStateCheckJob?.isActive == true) return
             val now = clock.nowMs()
             val last = lastSyncStateCheckMs
-            if (last != null && now - last < SYNC_STATE_CHECK_INTERVAL_MS) return
+            if (now >= last && now - last < SYNC_STATE_CHECK_INTERVAL_MS) return
             if (!source.hasWalletInfo()) return
             lastSyncStateCheckMs = now
             syncStateCheckJob = loop.launch {

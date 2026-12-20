@@ -51,23 +51,35 @@ class SyncStateShadowCheckTest {
 
         suspend fun run() = check.check { SyncStateCheckInputs({ wallets[it] }, progress) }
 
+        /** Answer the same way and check [times] times, a minute apart. */
+        suspend fun runTimes(
+            times: Int,
+            rpc: String = SyncStateJson.response(SyncStateJson.entry(ARGS_A)),
+            scripts: String = SyncStateJson.scripts(ARGS_A to 1_000L),
+            tipAgeMs: Long = 0,
+        ) = repeat(times) {
+            answer(rpc = rpc, scripts = scripts, tipAgeMs = tipAgeMs)
+            run()
+            clock.advance(60_000)
+        }
+
         fun disagreements() = logger.containing("sync state disagrees")
     }
+
+    private val ahead = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002))
+    private val notReady = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = false))
 
     @Test
     fun `no disagreement line when the record matches`() = runTest {
         val rig = Rig()
-        rig.answer()
-        rig.run()
+        rig.runTimes(3)
         assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
-        assertEquals(1, rig.api.callsTo("callRpc").size)
     }
 
     @Test
     fun `record ahead of the cursor`() = runTest {
         val rig = Rig()
-        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002)))
-        rig.run()
+        rig.runTimes(SyncStateShadowCheck.AHEAD_CHECKS, rpc = ahead)
         val line = rig.disagreements().single().msg
         assertTrue("wallet=wallet-a" in line && "kind=record_ahead" in line && "cursor=1000" in line, line)
     }
@@ -116,61 +128,78 @@ class SyncStateShadowCheckTest {
     @Test
     fun `ready disagrees says which side was ready and logs again when the side flips`() = runTest {
         val rig = Rig()
-        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = false)))
-        rig.run()
+        rig.runTimes(SyncStateShadowCheck.READY_CHECKS, rpc = notReady)
         assertEquals(1, rig.disagreements().size, rig.logger.lines.toString())
         assertTrue("kind=ready_disagrees ready=app_ready" in rig.disagreements().single().msg)
 
         // Stale tip: the app rule says not ready, the record says ready.
-        rig.answer(tipAgeMs = 11 * 60 * 1_000L)
-        rig.run()
+        rig.runTimes(SyncStateShadowCheck.READY_CHECKS, tipAgeMs = 11 * 60 * 1_000L)
         assertEquals(2, rig.disagreements().size)
         assertTrue("kind=ready_disagrees ready=record_ready" in rig.disagreements().last().msg)
     }
 
     @Test
+    fun `ready disagreement is logged only after three checks in a row and flips are counted`() = runTest {
+        val rig = Rig()
+        // Disagree, disagree, agree, disagree, disagree: never three in a row.
+        rig.runTimes(2, rpc = notReady)
+        rig.runTimes(1)
+        rig.runTimes(2, rpc = notReady)
+        assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
+        rig.runTimes(1, rpc = notReady)
+        assertEquals(1, rig.disagreements().size)
+
+        rig.clock.advance(SyncStateShadowCheck.SUMMARY_INTERVAL_MS)
+        rig.runTimes(1)
+        val summary = rig.logger.containing("summary").last().msg
+        // The first summary came with the first check; since then the
+        // comparison changed disagree -> agree -> disagree -> agree.
+        assertTrue("ready_flips=3" in summary, summary)
+    }
+
+    @Test
+    fun `record ahead is logged only after two checks in a row`() = runTest {
+        val rig = Rig()
+        rig.runTimes(1, rpc = ahead)
+        rig.runTimes(1)
+        rig.runTimes(1, rpc = ahead)
+        assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
+        rig.runTimes(1, rpc = ahead)
+        assertTrue("kind=record_ahead" in rig.disagreements().single().msg)
+    }
+
+    @Test
     fun `an unknown ready on either side is not compared`() = runTest {
         val rig = Rig()
-        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = null)))
-        rig.run()
-        rig.answer(tip = 1_005, scripts = "garbage")
-        rig.run()
+        rig.runTimes(3, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = null)))
+        rig.runTimes(3, rpc = notReady, scripts = "garbage")
         assertFalse(rig.disagreements().any { "ready_disagrees" in it.msg }, rig.logger.lines.toString())
     }
 
     @Test
     fun `a repeated disagreement logs once and clears once and logs again when it returns`() = runTest {
         val rig = Rig()
-        val ahead = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002))
-        repeat(3) {
-            rig.answer(rpc = ahead)
-            rig.run()
-            rig.clock.advance(60_000)
-        }
+        rig.runTimes(4, rpc = ahead)
         assertEquals(1, rig.disagreements().size)
 
-        rig.answer()
-        rig.run()
-        rig.answer()
-        rig.run()
+        rig.runTimes(2)
         assertEquals(1, rig.logger.containing("agrees again").size)
 
-        rig.answer(rpc = ahead)
-        rig.run()
+        rig.runTimes(SyncStateShadowCheck.AHEAD_CHECKS, rpc = ahead)
         assertEquals(2, rig.disagreements().size)
     }
 
     @Test
     fun `scripts with no wallet are skipped`() = runTest {
         val rig = Rig()
-        rig.answer(
+        rig.runTimes(
+            3,
             rpc = SyncStateJson.response(
                 SyncStateJson.entry(ARGS_A),
                 SyncStateJson.entry(ARGS_CANDIDATE, syncedTo = 5_000),
             ),
             scripts = SyncStateJson.scripts(ARGS_A to 1_000L, ARGS_CANDIDATE to 10L),
         )
-        rig.run()
         assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
     }
 
@@ -193,27 +222,45 @@ class SyncStateShadowCheckTest {
     }
 
     @Test
-    fun `summary at most once an hour`() = runTest {
+    fun `summary at most once an hour with the call time`() = runTest {
         val rig = Rig()
+        // Each get_sync_state call takes 40 ms on the wall clock.
+        val slow = object : FakeLightClientApi() {
+            override fun callRpc(method: String): String? {
+                rig.clock.advance(40)
+                return super.callRpc(method)
+            }
+        }.apply {
+            statusCode = 1
+            enqueue("callRpc", SyncStateJson.response(SyncStateJson.entry(ARGS_A)))
+            enqueue("getScripts", SyncStateJson.scripts(ARGS_A to 1_000L))
+        }
+        val check = SyncStateShadowCheck(
+            SyncStateReader(slow, rig.logger, EmptyCoroutineContext), slow,
+            Json { ignoreUnknownKeys = true }, rig.logger, rig.clock, EmptyCoroutineContext,
+        )
         repeat(3) {
-            rig.answer()
-            rig.run()
+            check.check { SyncStateCheckInputs({ rig.wallets[it] }, rig.progress) }
             rig.clock.advance(60_000)
         }
         assertEquals(1, rig.logger.containing("summary").size)
-        rig.clock.advance(60 * 60 * 1_000L)
-        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002)))
-        rig.run()
+        assertTrue("rpc_ms=40/40/40" in rig.logger.containing("summary").single().msg)
+
+        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 1_000))
+        rig.clock.advance(SyncStateShadowCheck.SUMMARY_INTERVAL_MS)
+        check.check { SyncStateCheckInputs({ rig.wallets[it] }, rig.progress) }
         val summaries = rig.logger.containing("summary")
         assertEquals(2, summaries.size)
-        assertTrue("checks=4" in summaries.last().msg && "record_ahead=1" in summaries.last().msg, summaries.last().msg)
+        val last = summaries.last().msg
+        assertTrue("checks=4" in last && "floor_mismatch=1" in last && "rpc_ms=40/40/40" in last, last)
     }
 
     @Test
-    fun `no address or args or code hash in any line`() = runTest {
+    fun `no address or args or script hash in any line`() = runTest {
         val rig = Rig()
         rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 5_000), rig.row("wallet-b", start = 1, saved = 1))
-        rig.answer(
+        rig.runTimes(
+            3,
             rpc = SyncStateJson.response(
                 SyncStateJson.entry(ARGS_A, syncedTo = 1_002, ready = false),
                 SyncStateJson.entry(ARGS_B, syncedTo = null, floor = null),
@@ -221,14 +268,13 @@ class SyncStateShadowCheckTest {
             ),
             scripts = SyncStateJson.scripts(ARGS_A to 1_000L, ARGS_B to 900L),
         )
-        rig.run()
         rig.answer(rpc = SyncStateJson.error(-32603))
         rig.run()
         rig.answer(rpc = "garbage")
         rig.run()
-        assertTrue(rig.disagreements().size >= 4, rig.logger.lines.toString())
+        assertTrue(rig.disagreements().size >= 5, rig.logger.lines.toString())
         val forbidden = listOf(ARGS_A, ARGS_B, CODE_HASH).flatMap { listOf(it, it.removePrefix("0x"), it.removePrefix("0x").take(16)) } +
-            listOf("ckb1", "ckt1")
+            listOf("ckb1", "ckt1", "script=", "hash=")
         for (line in rig.logger.lines) {
             for (bad in forbidden) assertFalse(bad in line.msg, "leaked '$bad' in: ${line.msg}")
         }
@@ -256,6 +302,20 @@ class SyncStateShadowCheckTest {
         rig.answer(rpc = null.toString())
         repeat(2) { rig.run() }
         assertEquals(3, rig.logger.lines.count { it.level == 'w' })
+    }
+
+    @Test
+    fun `the same failure is not logged again after a success until an hour has passed`() = runTest {
+        val rig = Rig()
+        val failure = SyncStateJson.error(-32603)
+        rig.runTimes(1, rpc = failure)
+        rig.runTimes(1)
+        rig.runTimes(1, rpc = failure)
+        assertEquals(1, rig.logger.lines.count { it.level == 'w' }, rig.logger.lines.toString())
+
+        rig.clock.advance(SyncStateShadowCheck.FAILURE_REPEAT_MS)
+        rig.runTimes(1, rpc = failure)
+        assertEquals(2, rig.logger.lines.count { it.level == 'w' })
     }
 
     @Test
