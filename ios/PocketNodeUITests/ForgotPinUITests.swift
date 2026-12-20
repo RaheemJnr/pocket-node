@@ -1,9 +1,10 @@
 import XCTest
 
 /// Forgot PIN end to end on a simulator, offline: a wallet behind a PIN,
-/// the lock screen's "Forgot PIN?", the iPhone's owner check (a simulator
-/// has no passcode, so it goes straight on, as an iPhone with none does),
-/// the confirmation, and Welcome without a relaunch. Then a relaunch stays on
+/// the lock screen's "Forgot PIN?", the iPhone's owner check (answered
+/// "passed" by the Debug-only `POCKETNODE_UITEST_OWNER_CHECK` switch: the
+/// iOS 27 simulator fails it at once; `ForgotPinViewModelTests` covers each
+/// answer), the confirmation, and Welcome without a relaunch. Then a relaunch stays on
 /// Welcome, and a new wallet made afterwards survives three launches: the
 /// install marker was kept, so no launch wipes it as a fresh install.
 @MainActor
@@ -35,7 +36,7 @@ final class ForgotPinUITests: XCTestCase {
         app.terminate()
 
         // A cold launch: the wallet is behind the lock.
-        let locked = launch()
+        let locked = launch(ownerCheckPasses: true)
         let forgot = locked.buttons["lock.forgotPin"]
         XCTAssertTrue(forgot.waitForExistence(timeout: 20))
         capture(locked, named: "82-lock-forgot-pin")
@@ -46,19 +47,11 @@ final class ForgotPinUITests: XCTestCase {
         capture(locked, named: "82-forgot-pin-sheet")
         erase.tap()
 
-        // The iPhone's own owner check. The simulator shows the system
-        // "Enter iPhone Passcode" sheet, which takes any passcode.
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let passcode = springboard.secureTextFields["Passcode field"]
-        if passcode.waitForExistence(timeout: 10) {
-            captureScreen(named: "82-forgot-pin-owner-check")
-            passcode.typeText("1234\n")
-        }
-
+        // The owner check passes through the test switch, so the
+        // confirmation follows.
         let confirm = locked.alerts.buttons["forgotPin.confirm"].firstMatch
         if !confirm.waitForExistence(timeout: 10) {
             captureScreen(named: "82-forgot-pin-no-confirm")
-            print("SPRINGBOARD \(springboard.debugDescription)")
             print("HIERARCHY \(locked.debugDescription)")
         }
         XCTAssertTrue(confirm.exists, "the confirmation follows the owner check")
@@ -88,9 +81,12 @@ final class ForgotPinUITests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func launch() -> XCUIApplication {
+    private func launch(ownerCheckPasses: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
+        if ownerCheckPasses {
+            app.launchEnvironment["POCKETNODE_UITEST_OWNER_CHECK"] = "pass"
+        }
         app.launch()
         return app
     }
