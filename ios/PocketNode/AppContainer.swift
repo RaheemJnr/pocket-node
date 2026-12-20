@@ -519,6 +519,14 @@ final class AppContainer {
                 self?.notificationPoster.removeAll()
             }
         )
+        #if DEBUG
+        // UI tests only: the iOS 27 simulator fails the owner check at once
+        // instead of showing a passcode sheet, so `ForgotPinUITests` answers
+        // it here. Debug builds only; a Release build always asks the iPhone.
+        if ProcessInfo.processInfo.environment["POCKETNODE_UITEST_OWNER_CHECK"] == "pass" {
+            return ForgotPinViewModel(reset: reset, authenticateOwner: { _ in .passed }, onFinished: onFinished)
+        }
+        #endif
         return ForgotPinViewModel(reset: reset, onFinished: onFinished)
     }
 
