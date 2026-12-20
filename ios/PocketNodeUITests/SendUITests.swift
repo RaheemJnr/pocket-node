@@ -114,9 +114,9 @@ final class SendUITests: XCTestCase {
     /// What a well-formed send does on a wallet with nothing in it.
     ///
     /// The review sheet is deliberately NOT reached: `validate()` measures the
-    /// amount against the balance the sync layer last read, which on a node
-    /// with no peers is zero, so the form stops at "Insufficient balance"
-    /// before any cell is selected. The CTA's "Preparing transaction..." is the
+    /// amount only against a live balance, which a node with no peers never
+    /// has, so the form stops at "Updating balance..." (or, had a live read
+    /// of zero landed, "Insufficient balance") before any cell is selected. The CTA's "Preparing transaction..." is the
     /// other state this path can show, and it only appears once validation has
     /// passed, so asserting the alert is asserting that nothing was priced.
     func testAValidSendOnAnEmptyWalletStopsAtInsufficientBalance() throws {
@@ -132,7 +132,11 @@ final class SendUITests: XCTestCase {
             app.staticTexts["sendFailure.message"].firstMatch.waitForExistence(timeout: 20),
             "no outcome at all from a send on an empty wallet"
         )
-        M3UITest.assertLabel("sendFailure.message", equals: "Insufficient balance", in: app)
+        let message = app.staticTexts["sendFailure.message"].firstMatch.label
+        XCTAssertTrue(
+            ["Updating balance...", "Insufficient balance"].contains(message),
+            "refused for the balance, not anything else: \(message)"
+        )
         XCTAssertFalse(
             app.staticTexts["review.total"].firstMatch.exists,
             "the review sheet should never open without cells to fund it"

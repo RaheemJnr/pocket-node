@@ -363,6 +363,14 @@ final class SendViewModel {
     /// The balance the sync layer last read, reserved coins included.
     var balanceShannons: Int64 { service.availableShannons }
 
+    /// True once the balance is a verified read for this wallet. Until then
+    /// the form shows the last known figure, but Send and MAX wait, like
+    /// Android: a cached figure may allow an amount the coins do not.
+    var isBalanceLive: Bool { service.balanceIsLive }
+
+    /// The Available row's figure is the last known one, not a fresh read.
+    var isShowingLastKnownBalance: Bool { service.availableIsCached }
+
     /// What this form may spend: the balance less any coins an unconfirmed
     /// send has reserved. Until the cell selection has been asked this is the
     /// balance, and a reading for another wallet or network is ignored.
@@ -788,6 +796,11 @@ final class SendViewModel {
     func setMaxAmount() async {
         // Not while a send is signing: that is a change to the payment.
         guard !sendInFlight else { return }
+        // A last known balance can be higher than the coins: wait for a live one.
+        guard isBalanceLive else {
+            alert = .validation(SendCopy.balanceUpdating, title: SendCopy.notReadyTitle)
+            return
+        }
         invalidateDraft()
         // Everything is reserved by a send that has not confirmed: MAX would
         // fill 0 and the form would then call that "below the minimum".
@@ -1109,6 +1122,14 @@ final class SendViewModel {
         }
         if shannons < SendCopyKt.MIN_CELL_SHANNONS {
             alert = .validation(SendCopy.minimumTransfer, title: SendCopy.checkAmountTitle, tips: [.minimumOutput])
+            return nil
+        }
+        // The amount is measured only against a live balance: a last known
+        // figure can allow what the coins do not, or refuse what they allow.
+        // After the checks that need no balance, so a typo is still named
+        // while the node catches up.
+        guard isBalanceLive else {
+            alert = .validation(SendCopy.balanceUpdating, title: SendCopy.notReadyTitle)
             return nil
         }
         if shannons > availableShannons {
