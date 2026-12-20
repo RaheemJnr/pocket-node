@@ -376,7 +376,17 @@ jobs:
           boot_wait_start=$(date +%s)
           if xcrun simctl list devices | grep -F "$SIMULATOR_UDID" | grep -q "(Shutdown)"; then
             cat "$RUNNER_TEMP/simulator-boot.log" 2>/dev/null || true
-            xcrun simctl boot "$SIMULATOR_UDID"
+            # The background boot can win the race after the check above;
+            # accept only that refusal and fail on any other boot error.
+            if ! boot_out=$(xcrun simctl boot "$SIMULATOR_UDID" 2>&1); then
+              case "$boot_out" in
+                *"current state: Booted"*|*"current state: Booting"*)
+                  echo "Boot already under way: $boot_out" ;;
+                *)
+                  echo "$boot_out"
+                  exit 1 ;;
+              esac
+            fi
           fi
           xcrun simctl bootstatus "$SIMULATOR_UDID" > /dev/null
           echo "Simulator ready after waiting $(( $(date +%s) - boot_wait_start ))s"
