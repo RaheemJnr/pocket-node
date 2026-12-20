@@ -29,7 +29,7 @@ class SyncRecordStartsTest {
     // The two uses share one rule; each case runs for both.
 
     @Test
-    fun `a record below the light start wins, for both uses`() {
+    fun `a record below the light start wins for both uses`() {
         read(SyncStateJson.entry(ARGS_A, floor = 99))
         for (use in SyncRecordStarts.Use.entries) {
             assertEquals(100L, rule(use)(ARGS_A, 5_000L), "floor 99 covers from 100 ($use)")
@@ -38,7 +38,7 @@ class SyncRecordStartsTest {
     }
 
     @Test
-    fun `a record above the light start never claims more, for both uses`() {
+    fun `a record above the light start never claims more for both uses`() {
         read(SyncStateJson.entry(ARGS_A, floor = 9_000))
         for (use in SyncRecordStarts.Use.entries) {
             assertEquals(5_000L, rule(use)(ARGS_A, 5_000L), use.label)
