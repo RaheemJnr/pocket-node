@@ -75,10 +75,13 @@ pub fn call_rpc(method: &str) -> Result<String, BridgeError> {
     match method {
         "get_verification_epoch" => rpc_response(super::verification_epoch::read(swc.storage())?),
         "get_sync_state" => match super::sync_state::parse_params(params.as_ref()) {
-            Ok(query) => match super::sync_state::sync_state(swc.storage(), PEERS.get(), query) {
-                Ok(state) => rpc_response(state),
-                Err(e) => rpc_error_response(-32603, &e),
-            },
+            Ok(query) => {
+                match super::sync_state::sync_state(swc.storage(), PEERS.get(), is_running(), query)
+                {
+                    Ok(state) => rpc_response(state),
+                    Err(e) => rpc_error_response(-32603, &e),
+                }
+            }
             Err(e) => rpc_error_response(-32602, &format!("Invalid params: {e}")),
         },
         "get_peers" => {
