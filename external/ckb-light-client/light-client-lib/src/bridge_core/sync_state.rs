@@ -6,6 +6,7 @@
 //! - `{"method":"get_sync_state","params":[script]}` or
 //!   `{"method":"get_sync_state","params":[script,"type"]}`: one script, by the
 //!   same Script JSON `get_scripts` returns; the kind defaults to `"lock"`.
+//!   More than two params is invalid (-32602).
 //!
 //! Result: `{ "scripts": [...], "divergences": { kind: count } }`.
 //! - `scripts`: one object per script:
@@ -17,9 +18,11 @@
 //!
 //! A record is reported only while its anchor matches the old keys read in
 //! the same hold (`SyncRecord::proven_by`: cursor, registration and epoch for
-//! a registered script, the epoch for one that is not). Otherwise `floor` and
-//! `synced_to` are null, as for no record; `ready_for_send` does not depend on
-//! the record. The RPC never writes.
+//! a registered script; for one that is not, the `unregistered` mark this
+//! build sets when it unregisters a script, and the epoch). Otherwise `floor`
+//! and `synced_to` are null, as for no record; `ready_for_send` does not
+//! depend on the record, and is false whenever the client is not in
+//! STATE_RUNNING. The RPC never writes.
 //!
 //! Consistency: the script list, the tip, each record, the old keys and
 //! `ready_for_send` are read under one hold of the store's connection lock
@@ -43,6 +46,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 /// Parse the optional params of `get_sync_state`: `[script]` or `[script, kind]`.
+/// Anything longer is rejected rather than read as its first two entries.
 pub(crate) fn parse_params(
     params: Option<&Value>,
 ) -> Result<Option<(packed::Script, storage::ScriptType)>, String> {
@@ -50,6 +54,9 @@ pub(crate) fn parse_params(
         return Ok(None);
     };
     let list = params.as_array().ok_or("params must be an array")?;
+    if list.len() > 2 {
+        return Err("expected [script] or [script, script_type]".into());
+    }
     let Some(script) = list.first() else {
         return Ok(None);
     };
@@ -201,15 +208,19 @@ fn cell_prefix(script: &packed::Script, kind: u8) -> Vec<u8> {
 /// SCOPED_FILTER_LAG) for each script's own cell prefix, all under one
 /// acquisition of the matched-work guard and the chain snapshot and one hold
 /// of the connection lock.
-/// `ready_for_send` is `Some(false)` when the node is not running or a script
-/// is not ready; `None` (unknown) for every script when the guards could not
-/// be taken, in which case the observation is still one consistent read.
+/// `ready_for_send` is `Some(false)` when the node is not running (no peers,
+/// or `running` is false: `get_cells` rejects a client outside
+/// STATE_RUNNING even when its peers exist, as after `init` or `stop`) or a
+/// script is not ready; `None` (unknown) for every script only when the
+/// guards could not be taken, in which case the observation is still one
+/// consistent read.
 fn observe_with_readiness(
     storage: &Storage,
     peers: Option<&Arc<Peers>>,
+    running: bool,
     query: Option<(&packed::Script, &storage::ScriptType)>,
 ) -> Result<Observation, String> {
-    let Some(peers) = peers else {
+    let Some(peers) = peers.filter(|_| running) else {
         return observe(storage, query, |_, observed| {
             Ok(vec![Some(false); observed.len()])
         });
@@ -235,28 +246,36 @@ fn readiness(
     chain: &ChainSnapshot,
     observed: &[Observed],
 ) -> Result<Vec<Option<bool>>, String> {
-    use super::history::{cells_ready_in, is_read_failure, registered_scripts};
+    use super::history::{cells_ready_in, registered_scripts};
+    readiness_from(registered_scripts(conn), observed, |o, scripts| {
+        cells_ready_in(conn, &cell_prefix(&o.script, o.kind), chain, Some(scripts))
+    })
+}
+
+/// The registered scripts listing (`listing`, loaded once) and each script's
+/// readiness `check` against it. A listing that is not usable (over its cap)
+/// makes every script not ready (`Some(false)`, what each check would have
+/// reported) without running any check, so the full list is never re-read
+/// per script. A failed store read, of the listing or in a check, is an
+/// error.
+fn readiness_from(
+    listing: Result<Vec<(Vec<u8>, Vec<u8>)>, BridgeError>,
+    observed: &[Observed],
+    mut check: impl FnMut(&Observed, &[(Vec<u8>, Vec<u8>)]) -> Result<u64, BridgeError>,
+) -> Result<Vec<Option<bool>>, String> {
+    use super::history::is_read_failure;
     let failed = |error: BridgeError| error.to_string();
-    // A listing that is merely not usable (over its cap) is left to each
-    // check, which then reports not ready as before.
-    let scripts = match registered_scripts(conn) {
-        Ok(scripts) => Some(scripts),
+    let scripts = match listing {
+        Ok(scripts) => scripts,
         Err(error) if is_read_failure(&error) => return Err(failed(error)),
-        Err(_) => None,
+        Err(_) => return Ok(vec![Some(false); observed.len()]),
     };
     observed
         .iter()
-        .map(|o| {
-            match cells_ready_in(
-                conn,
-                &cell_prefix(&o.script, o.kind),
-                chain,
-                scripts.as_deref(),
-            ) {
-                Ok(_) => Ok(Some(true)),
-                Err(error) if is_read_failure(&error) => Err(failed(error)),
-                Err(_) => Ok(Some(false)),
-            }
+        .map(|o| match check(o, &scripts) {
+            Ok(_) => Ok(Some(true)),
+            Err(error) if is_read_failure(&error) => Err(failed(error)),
+            Err(_) => Ok(Some(false)),
         })
         .collect()
 }
@@ -277,10 +296,12 @@ fn entry(observed: Observed, tip: u64, ready: Option<bool>) -> Value {
 }
 
 /// Sync state for one script, or for every registered script. A failed
-/// store read is an error, never an empty or zero state.
+/// store read is an error, never an empty or zero state. `running`: the
+/// client is in STATE_RUNNING; otherwise no script is ready for send.
 pub(crate) fn sync_state(
     storage: &Storage,
     peers: Option<&Arc<Peers>>,
+    running: bool,
     query: Option<(packed::Script, storage::ScriptType)>,
 ) -> Result<Value, String> {
     let divergences: serde_json::Map<String, Value> = divergence_counts()
@@ -288,7 +309,7 @@ pub(crate) fn sync_state(
         .map(|(kind, count)| (kind.name().to_owned(), json!(count)))
         .collect();
     let (tip, observed, ready) =
-        observe_with_readiness(storage, peers, query.as_ref().map(|(s, k)| (s, k)))?;
+        observe_with_readiness(storage, peers, running, query.as_ref().map(|(s, k)| (s, k)))?;
     Ok(json!({
         "scripts": observed
             .into_iter()
@@ -337,7 +358,7 @@ mod tests {
             }],
             SetScriptsCommand::All,
         );
-        let all = sync_state(&store, None, None).unwrap();
+        let all = sync_state(&store, None, false, None).unwrap();
         let mut top: Vec<_> = all.as_object().unwrap().keys().cloned().collect();
         top.sort();
         assert_eq!(top, ["divergences", "scripts"]);
@@ -393,11 +414,11 @@ mod tests {
         .to_string();
         let (name, params) = split_request(&request).unwrap();
         assert_eq!(name, "get_sync_state");
-        let one = sync_state(&store, None, parse_params(params.as_ref()).unwrap()).unwrap();
+        let one = sync_state(&store, None, false, parse_params(params.as_ref()).unwrap()).unwrap();
         assert_eq!(one["scripts"].as_array().unwrap().len(), 1);
         assert_eq!(one["scripts"][0]["synced_to"], json!("0xa"));
         let other = parse_params(Some(&json!([JsonScript::from(script(2)), "type"]))).unwrap();
-        let unknown = sync_state(&store, None, other).unwrap();
+        let unknown = sync_state(&store, None, false, other).unwrap();
         assert_eq!(unknown["scripts"][0]["floor"], Value::Null);
         assert_eq!(unknown["scripts"][0]["legacy_cursor"], Value::Null);
         assert_eq!(unknown["scripts"][0]["script_type"], json!("type"));
@@ -435,11 +456,11 @@ mod tests {
         };
         // Every read now fails as SQL, as a real I/O or corruption error would.
         rename("kv", "kv_hidden");
-        assert!(sync_state(&store, None, None).is_err());
+        assert!(sync_state(&store, None, false, None).is_err());
         let one = Some((script(1), storage::ScriptType::Lock));
-        assert!(sync_state(&store, None, one).is_err());
+        assert!(sync_state(&store, None, false, one).is_err());
         rename("kv_hidden", "kv");
-        let all = sync_state(&store, None, None).unwrap();
+        let all = sync_state(&store, None, false, None).unwrap();
         assert_eq!(all["scripts"][0]["synced_to"], json!("0xa"));
         assert_eq!(all["scripts"][0]["tip"], json!("0x0"));
     }
@@ -489,7 +510,7 @@ mod tests {
             Some(40)
         );
 
-        let state = sync_state(&store, None, None).unwrap();
+        let state = sync_state(&store, None, false, None).unwrap();
         let scripts = state["scripts"].as_array().unwrap();
         assert_eq!(scripts.len(), 2);
         assert_eq!(scripts[0]["legacy_cursor"], json!("0x5"));
@@ -499,7 +520,7 @@ mod tests {
         assert_eq!(scripts[1]["floor"], json!("0x14"));
         assert_eq!(scripts[1]["synced_to"], json!("0x28"));
         let gone = Some((script(3), storage::ScriptType::Lock));
-        let gone = sync_state(&store, None, gone).unwrap();
+        let gone = sync_state(&store, None, false, gone).unwrap();
         assert_eq!(gone["scripts"][0]["legacy_cursor"], Value::Null);
         assert_eq!(gone["scripts"][0]["floor"], json!("0x1e"));
         assert_eq!(gone["scripts"][0]["synced_to"], json!("0x1e"));
@@ -537,5 +558,84 @@ mod tests {
             ready
         });
         assert!(failed.is_err());
+    }
+
+    /// Peers exist from `init` on and after `stop`, but `get_cells` serves
+    /// only a client in STATE_RUNNING: outside it no script is ready for
+    /// send (false, not unknown).
+    #[test]
+    fn a_client_outside_state_running_is_never_ready_for_send() {
+        let (store, _dir) = crate::tests::utils::new_storage("sync-state-not-running");
+        store.init_genesis_block(ckb_types::core::BlockBuilder::default().build().data());
+        store.update_filter_scripts(
+            vec![ScriptStatus {
+                script: script(1),
+                script_type: storage::ScriptType::Lock,
+                block_number: 10,
+            }],
+            SetScriptsCommand::All,
+        );
+        let peers = Arc::new(Peers::new(1, 2000, store.get_last_check_point(), 0));
+        let all = sync_state(&store, Some(&peers), false, None).unwrap();
+        assert_eq!(all["scripts"][0]["ready_for_send"], json!(false));
+        let one = Some((script(1), storage::ScriptType::Lock));
+        let one = sync_state(&store, Some(&peers), false, one).unwrap();
+        assert_eq!(one["scripts"][0]["ready_for_send"], json!(false));
+        // The record itself is still reported.
+        assert_eq!(one["scripts"][0]["synced_to"], json!("0xa"));
+    }
+
+    /// `[script, kind, extra]` is invalid params, not `[script, kind]`.
+    #[test]
+    fn more_than_two_params_are_rejected() {
+        let script = JsonScript::from(script(1));
+        assert!(parse_params(Some(&json!([script.clone()]))).is_ok());
+        assert!(parse_params(Some(&json!([script.clone(), "type"]))).is_ok());
+        assert!(parse_params(Some(&json!([script.clone(), "type", 0]))).is_err());
+        assert!(parse_params(Some(&json!([script, "lock", Value::Null]))).is_err());
+    }
+
+    /// A registration listing over its cap is loaded once and makes every
+    /// script not ready without running any per-script check (which would
+    /// re-read the whole list); a usable listing runs one check per script;
+    /// a failed listing read is an error.
+    #[test]
+    fn an_over_cap_listing_makes_every_script_not_ready_without_rereading() {
+        let observed: Vec<Observed> = (1..=3)
+            .map(|arg| Observed {
+                script: script(arg),
+                kind: 0,
+                record: None,
+                legacy_cursor: None,
+                legacy_floor: None,
+            })
+            .collect();
+        let mut checks = 0;
+        let over_cap = Err(BridgeError::Storage(
+            "authoritative history unavailable".into(),
+        ));
+        let ready = readiness_from(over_cap, &observed, |_, _| {
+            checks += 1;
+            Ok(1)
+        })
+        .unwrap();
+        assert_eq!(ready, vec![Some(false); 3]);
+        assert_eq!(checks, 0, "no per-script check, so no re-read");
+
+        let mut seen = Vec::new();
+        let ready = readiness_from(Ok(vec![(vec![7], vec![])]), &observed, |o, scripts| {
+            seen.push(scripts.len());
+            if o.script == script(2) {
+                Err(BridgeError::Storage("not ready".into()))
+            } else {
+                Ok(1)
+            }
+        })
+        .unwrap();
+        assert_eq!(ready, vec![Some(true), Some(false), Some(true)]);
+        assert_eq!(seen, vec![1, 1, 1], "the one listing is shared");
+
+        let failed = Err(BridgeError::Storage("storage read failed: disk".into()));
+        assert!(readiness_from(failed, &observed, |_, _| Ok(1)).is_err());
     }
 }

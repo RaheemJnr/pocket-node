@@ -19020,6 +19020,35 @@
         }
       }
     },
+    "send.balance_updating" : {
+      "comment" : "Send screen: the message for Send or MAX while the balance shown is the last known one and a verified read has not landed yet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Updating balance..."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Actualizando saldo..."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Обновление баланса..."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在更新余额..."
+          }
+        }
+      }
+    },
     "send.change_not_possible" : {
       "comment" : "Dialog body when the change would be under 61 CKB. The argument is the largest amount that still leaves valid change, already formatted",
       "localizations" : {

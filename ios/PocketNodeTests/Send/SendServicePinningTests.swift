@@ -397,6 +397,28 @@ final class SendServicePinningTests: XCTestCase {
         XCTAssertEqual(send.availableShannons, 0, "A's balance is not B's")
     }
 
+    /// A cached figure is shown but is not live; a verified read is.
+    func testTheBalanceIsLiveOnlyAfterAVerifiedReadForTheActiveWallet() throws {
+        guard case .loaded(let list, _) = store.loadState() else { return XCTFail() }
+        sync.activate(list: list)
+        XCTAssertFalse(send.balanceIsLive, "nothing read yet")
+        XCTAssertFalse(send.availableIsCached)
+
+        sync.publish(BalanceResponse(address: addressA, capacity: "0x64", capacityCkb: "0", asOfBlock: "0x1"), isCached: true)
+        XCTAssertEqual(send.availableShannons, 100, "the last known figure is still there to show")
+        XCTAssertTrue(send.availableIsCached)
+        XCTAssertFalse(send.balanceIsLive)
+
+        sync.publish(BalanceResponse(address: addressA, capacity: "0x64", capacityCkb: "0", asOfBlock: "0x1"), isCached: false)
+        XCTAssertTrue(send.balanceIsLive)
+        XCTAssertFalse(send.availableIsCached)
+
+        try store.setActive("w2", now: 5)
+
+        XCTAssertFalse(send.balanceIsLive, "A's live read is not B's")
+        XCTAssertFalse(send.availableIsCached)
+    }
+
     // MARK: - Status
 
     func testAStatusForAnotherWalletIsHidden() {

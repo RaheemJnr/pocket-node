@@ -165,17 +165,27 @@ struct SendView: View {
     // MARK: - Available
 
     private var availableRow: some View {
-        HStack {
-            Text(SendCopy.available)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-            // i18n-allow: an amount and the CKB ticker
-            Text(verbatim: "\(model.availableText) CKB")
-                .fontWeight(.medium)
-                .monospacedDigit()
-                .accessibilityIdentifier("send.available")
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack {
+                Text(SendCopy.available)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                // i18n-allow: an amount and the CKB ticker
+                Text(verbatim: "\(model.availableText) CKB")
+                    .fontWeight(.medium)
+                    .monospacedDigit()
+                    .accessibilityIdentifier("send.available")
+            }
+            .font(.subheadline)
+            // The figure is never hidden; it only says where it came from.
+            if model.isShowingLastKnownBalance {
+                Text(HomeCopy.lastKnownBalance)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("send.availableCached")
+            }
         }
-        .font(.subheadline)
     }
 
     // MARK: - Recipient
@@ -448,10 +458,11 @@ struct SendView: View {
         Task {
             // The balance arrives from the sync layer some seconds after the
             // screen does, and submitting before it lands is refused as
-            // "Insufficient balance" against a balance of zero. A real user
-            // cannot type that fast; this wait is what stands in for the
-            // seconds they would have taken.
-            for _ in 0..<120 where model.availableShannons == 0 {
+            // "Insufficient balance" against a balance of zero, and before it
+            // is live as "Updating balance...". A real user cannot type that
+            // fast; this wait is what stands in for the seconds they would
+            // have taken.
+            for _ in 0..<120 where model.availableShannons == 0 || !model.isBalanceLive {
                 try? await Task.sleep(for: .milliseconds(500))
             }
             // The balance shown can be the last known one, read before the node

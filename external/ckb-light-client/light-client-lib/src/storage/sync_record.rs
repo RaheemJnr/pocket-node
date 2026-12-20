@@ -44,10 +44,20 @@
 //! registered or not, in the same batch (`stage_sync_epoch`). A build without
 //! this record (a downgrade) changes those keys without touching the record;
 //! at the next open the anchor no longer matches and the record is rebuilt
-//! from the old keys (`stale_rebuilt`). A record of a script that is no
-//! longer registered has no old keys to rebuild from: it is kept only while
-//! its epoch matches, and otherwise deleted (reads as unknown), so a rollback
-//! an older build made never leaves it claiming removed blocks.
+//! from the old keys (`stale_rebuilt`).
+//!
+//! A record of a script that is no longer registered has no old keys to
+//! rebuild from. It is kept only if this build unregistered the script: the
+//! unregister checks the record against the full anchor while the old keys
+//! still exist and marks it `unregistered` in the same batch. After that only
+//! the epoch can be checked, so it is kept while its epoch matches and
+//! otherwise deleted (reads as unknown): a rollback an older build made never
+//! leaves it claiming removed blocks. An unregistered record without the mark
+//! was left by an older build that unregistered the script without touching
+//! the record, possibly after rewinding it and removing rows without changing
+//! the epoch, so nothing proves it and it is withheld. A registered script
+//! whose record still carries the mark was registered again by an older
+//! build: its record is not proven either.
 //!
 //! A record is reported (`get_sync_state`) only while `SyncRecord::proven_by`
 //! holds against the old keys committed at the same moment; otherwise it is
@@ -73,7 +83,7 @@
 //!
 //! Value: byte 0 is the version (3), then `floor`, `synced_to`, a flag byte
 //! (bit 0: anchor cursor present, bit 1: `resume_gap`, bit 2: anchor epoch
-//! present), the anchor cursor (u64, big-endian), the anchor epoch (16 bytes,
+//! present, bit 3: `unregistered`), the anchor cursor (u64, big-endian), the anchor epoch (16 bytes,
 //! zero when absent), then the anchor registration length (one byte, 0 for
 //! none) and its bytes. A value of another version reads as no record and is
 //! rebuilt at the next open. Older builds never read the key, so a downgrade
@@ -180,20 +190,27 @@ pub struct SyncRecord {
     /// may then start from `synced_to + 1`. Every other write clears it, so a
     /// registration one above the record never counts as contiguous.
     pub resume_gap: bool,
+    /// This build unregistered the script, with the record proven by its full
+    /// anchor in that batch (`stage_sync_unregister`). Cleared by every write
+    /// of a registered script. Without it an unregistered record is never
+    /// proven.
+    pub unregistered: bool,
 }
 
 impl SyncRecord {
     /// The one rule for whether the committed old keys (`committed`) still
     /// prove this record. A registered script: the whole anchor (cursor,
-    /// registration, epoch) must match, or something moved the old keys
-    /// without the record. A script that is not registered has no old keys
-    /// left: only a matching epoch shows that no rollback happened since the
-    /// record was written. A record that is not proven reads as unknown.
+    /// registration, epoch) must match and the record must not be marked
+    /// `unregistered`, or something moved the old keys without the record.
+    /// A script that is not registered has no old keys left: the record must
+    /// be marked `unregistered` (this build checked the full anchor when it
+    /// unregistered the script), and only a matching epoch shows that no
+    /// rollback happened since. A record that is not proven reads as unknown.
     pub(crate) fn proven_by(&self, committed: &Anchor, registered: bool) -> bool {
         if registered {
-            self.anchor == *committed
+            !self.unregistered && self.anchor == *committed
         } else {
-            self.anchor.epoch == committed.epoch
+            self.unregistered && self.anchor.epoch == committed.epoch
         }
     }
 
@@ -201,7 +218,8 @@ impl SyncRecord {
         let registration = self.anchor.registration.as_deref().unwrap_or(&[]);
         let flags = u8::from(self.anchor.cursor.is_some())
             | (u8::from(self.resume_gap) << 1)
-            | (u8::from(self.anchor.epoch.is_some()) << 2);
+            | (u8::from(self.anchor.epoch.is_some()) << 2)
+            | (u8::from(self.unregistered) << 3);
         [
             vec![VERSION],
             self.floor.to_be_bytes().to_vec(),
@@ -216,7 +234,7 @@ impl SyncRecord {
     }
 
     pub(crate) fn decode(raw: &[u8]) -> Option<Self> {
-        if raw.len() < HEADER || raw[0] != VERSION || raw[17] > 7 {
+        if raw.len() < HEADER || raw[0] != VERSION || raw[17] > 15 {
             return None;
         }
         let floor = u64::from_be_bytes(raw[1..9].try_into().ok()?);
@@ -236,6 +254,7 @@ impl SyncRecord {
                 epoch: (raw[17] & 4 == 4).then_some(epoch),
             },
             resume_gap: raw[17] & 2 == 2,
+            unregistered: raw[17] & 8 == 8,
         })
     }
 }
@@ -304,7 +323,7 @@ pub(crate) struct SyncStage {
 }
 
 impl SyncStage {
-    fn put(&mut self, suffix: &[u8], record: SyncRecord) {
+    pub(crate) fn put(&mut self, suffix: &[u8], record: SyncRecord) {
         self.records.insert(suffix.to_vec(), Some(record));
     }
 
@@ -459,22 +478,36 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// A script about to lose its old keys (unregistered by `Delete`, or left
     /// out of an `All` registration): its record is checked against the full
     /// anchor while those keys still exist, in the same batch. A proven
-    /// record is kept across an ordinary unregister; an unproven one is
-    /// withheld, since afterwards only its epoch could be checked.
+    /// record is kept across an ordinary unregister and marked
+    /// `unregistered`, the only proof an unregistered record can carry; an
+    /// unproven one is withheld, since afterwards only its epoch could be
+    /// checked. A record staged earlier in this batch is trusted and marked.
     fn stage_sync_unregister(&self, stage: &mut SyncStage, suffix: &[u8]) {
-        if stage.records.contains_key(suffix) {
+        if let Some(staged) = stage.records.get_mut(suffix) {
+            if let Some(record) = staged {
+                record.unregistered = true;
+            }
             return;
         }
         let stored = super::StorageBackend::get(self, sync_record_key(suffix));
         if matches!(stored, Ok(None)) {
             return;
         }
-        if self.proven_sync_record(stage, suffix).is_none() {
-            log::warn!(
-                "sync record for script {} not proven by its old keys at unregister; withheld",
-                hash_prefix(suffix)
-            );
-            stage.withhold(suffix);
+        match self.proven_sync_record(stage, suffix) {
+            Some(record) => stage.put(
+                suffix,
+                SyncRecord {
+                    unregistered: true,
+                    ..record
+                },
+            ),
+            None => {
+                log::warn!(
+                    "sync record for script {} not proven by its old keys at unregister; withheld",
+                    hash_prefix(suffix)
+                );
+                stage.withhold(suffix);
+            }
         }
     }
 
@@ -563,6 +596,7 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
                 synced_to,
                 anchor,
                 resume_gap,
+                unregistered: false,
             },
         );
     }
@@ -796,8 +830,17 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             kept_through,
             &record,
         );
+        // Still unregistered: the mark and the anchor are kept.
         match lowered(&record, kept_through) {
-            Some(values) => self.put_sync_record(stage, suffix, values, record.anchor),
+            Some((floor, synced_to)) => stage.put(
+                suffix,
+                SyncRecord {
+                    floor,
+                    synced_to,
+                    resume_gap: false,
+                    ..record
+                },
+            ),
             None => stage.withhold(suffix),
         }
     }
@@ -898,7 +941,8 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     ///   one is deleted; the app seeds them by registering), as do scripts
     ///   whose keys cannot be read or whose scan state is invalid.
     ///
-    /// For each record of a script that is not registered: kept while its
+    /// For each record of a script that is not registered: kept while it is
+    /// marked `unregistered` (this build unregistered the script) and its
     /// epoch matches the current one (no rollback since it was written);
     /// otherwise deleted, since nothing left proves what it covers. An
     /// unreadable one is deleted too.
@@ -981,32 +1025,35 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
             }
             self.put_sync_record(&mut stage, &suffix, (state.floor, state.settled), anchor);
         }
-        // Not registered: no old keys to rebuild from. Only the epoch shows
-        // that no rollback happened since the record was written.
-        if epoch.is_some() {
-            let unregistered = Anchor {
-                cursor: None,
-                registration: None,
-                epoch,
-            };
-            for (suffix, raw) in records {
-                if registered.contains(&suffix) {
-                    continue;
+        // Not registered: no old keys to rebuild from. Only the mark shows
+        // that this build unregistered the script with the record proven,
+        // and only the epoch that no rollback happened since.
+        let unregistered = Anchor {
+            cursor: None,
+            registration: None,
+            epoch,
+        };
+        for (suffix, raw) in records {
+            if registered.contains(&suffix) {
+                continue;
+            }
+            match SyncRecord::decode(&raw) {
+                Some(record) if record.proven_by(&unregistered, false) => {}
+                Some(record) => {
+                    stage.diverged(
+                        Divergence::StaleRebuilt,
+                        &suffix,
+                        if record.unregistered {
+                            "unregistered record from before a rollback, withheld"
+                        } else {
+                            "record of a script an older build unregistered, withheld"
+                        },
+                        0,
+                        &record,
+                    );
+                    stage.withhold(&suffix);
                 }
-                match SyncRecord::decode(&raw) {
-                    Some(record) if record.proven_by(&unregistered, false) => {}
-                    Some(record) => {
-                        stage.diverged(
-                            Divergence::StaleRebuilt,
-                            &suffix,
-                            "unregistered record from before a rollback, withheld",
-                            0,
-                            &record,
-                        );
-                        stage.withhold(&suffix);
-                    }
-                    None => stage.withhold(&suffix),
-                }
+                None => stage.withhold(&suffix),
             }
         }
         let written = stage.records.len();

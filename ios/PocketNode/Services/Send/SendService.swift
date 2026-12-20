@@ -188,8 +188,17 @@ protocol SendServicing: AnyObject {
     /// against.
     var network: NetworkType { get }
 
-    /// Spendable balance in shannons, as the sync layer last read it.
+    /// Spendable balance in shannons, as the sync layer last read it. Can be
+    /// the last known figure: see ``balanceIsLive``.
     var availableShannons: Int64 { get }
+
+    /// True only when ``availableShannons`` is a verified read for this
+    /// wallet, not the cached figure shown while the cell walk catches up.
+    /// Validation, MAX and Send wait for it; the figure is shown either way.
+    var balanceIsLive: Bool { get }
+
+    /// True while ``availableShannons`` is the cached, last known figure.
+    var availableIsCached: Bool { get }
 
     /// The form's fee line: a guess at 1 input, before a plan exists.
     func estimateFee(inputCount: Int, recipientAddresses: [String], includeChange: Bool) -> Int64
@@ -437,8 +446,15 @@ final class SendService: SendServicing {
     /// from: right after a wallet change the sync layer still holds the
     /// previous wallet's reading.
     var availableShannons: Int64 {
-        if let active = sync.activeWalletId, active != walletStore.load()?.id { return 0 }
-        return sync.balance.shannons
+        syncHoldsActiveWallet ? sync.balance.shannons : 0
+    }
+
+    var balanceIsLive: Bool { syncHoldsActiveWallet && sync.balance.hasValue && !sync.balance.isCached }
+    var availableIsCached: Bool { syncHoldsActiveWallet && sync.balance.hasValue && sync.balance.isCached }
+
+    private var syncHoldsActiveWallet: Bool {
+        if let active = sync.activeWalletId, active != walletStore.load()?.id { return false }
+        return true
     }
 
     // MARK: - Pricing
