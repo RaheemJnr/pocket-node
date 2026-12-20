@@ -88,6 +88,14 @@ targets:
       - name: Build PocketNodeCore (KMP)
         basedOnDependencyAnalysis: false
         script: |
+          # CI restores a framework it built from identical inputs and sets
+          # POCKETNODE_PREBUILT_CORE=1 only on an exact cache hit. Without the
+          # variable, or if the framework is missing, Gradle builds it as usual.
+          fw="$SRCROOT/../android/shared/build/xcode-frameworks/$CONFIGURATION/$SDK_NAME/PocketNodeCore.framework"
+          if [ "${POCKETNODE_PREBUILT_CORE:-}" = "1" ] && [ -f "$fw/PocketNodeCore" ] && [ -f "$fw/Modules/module.modulemap" ]; then
+            echo "POCKETNODE_PREBUILT_CORE=1: using the restored PocketNodeCore framework, skipping Gradle"
+            exit 0
+          fi
           cd "$SRCROOT/../android" && ./gradlew :shared:embedAndSignAppleFrameworkForXcode
 
   PocketNodeTests:
