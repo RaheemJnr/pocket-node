@@ -92,6 +92,22 @@ pub trait StorageBackend: Send + Sync {
     /// usable. No-op for backends without a lock that can poison.
     fn clear_lock_poison(&self) {}
 
+    /// Whether any key starting with `prefix` is exactly `len` bytes long.
+    /// Backends that can stop at the first such key do (SQLite); the default
+    /// walks the prefix with the fallible iterator.
+    fn has_key_with_len(&self, prefix: &[u8], len: usize) -> Result<bool> {
+        let starts = prefix.to_vec();
+        Ok(!self
+            .try_collect_iterator(
+                IteratorStart::From(prefix.to_vec()),
+                IteratorDirection::Forward,
+                Box::new(move |key| key.starts_with(&starts)),
+                Box::new(move |key, _| (key.len() == len).then(Vec::new)),
+                1,
+            )?
+            .is_empty())
+    }
+
     /// Like [`collect_iterator`](Self::collect_iterator) but reports a read
     /// failure instead of panicking or returning a short result, and never
     /// panics while holding the backend's connection lock (so a failure cannot

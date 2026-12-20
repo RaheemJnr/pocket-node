@@ -21,16 +21,26 @@ const SCOPED_FILTER_LAG: u64 = 100;
 fn unavailable() -> BridgeError {
     BridgeError::Storage("authoritative history unavailable".into())
 }
+const READ_FAILED: &str = "storage read failed";
+/// A failed store read or write, as opposed to data that is not ready.
+/// Callers that only ask "ready or not" still see an error either way.
+fn read_failed(error: rusqlite::Error) -> BridgeError {
+    BridgeError::Storage(format!("{READ_FAILED}: {error}"))
+}
+/// Whether `error` is a failed store read rather than a not-ready answer.
+pub(crate) fn is_read_failure(error: &BridgeError) -> bool {
+    matches!(error, BridgeError::Storage(message) if message.starts_with(READ_FAILED))
+}
 fn read(conn: &Connection, key: Vec<u8>) -> Result<Vec<u8>, BridgeError> {
     conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
         .optional()
-        .map_err(|_| unavailable())?
+        .map_err(read_failed)?
         .ok_or_else(unavailable)
 }
 fn optional_read(conn: &Connection, key: Vec<u8>) -> Result<Option<Vec<u8>>, BridgeError> {
     conn.query_row("SELECT value FROM kv WHERE key=?1", [key], |row| row.get(0))
         .optional()
-        .map_err(|_| unavailable())
+        .map_err(read_failed)
 }
 fn scoped_state(
     conn: &Connection,
@@ -64,6 +74,28 @@ fn scoped_cells_ready(
     tip: u64,
     markers: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<u64, BridgeError> {
+    scoped_cells_ready_with(conn, prefix, tip, markers, None)
+}
+/// Every registered script (the FILTER_SCRIPTS rows) for readiness checks, so
+/// a caller checking many prefixes under one hold loads it once.
+pub(crate) fn registered_scripts(
+    conn: &Connection,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, BridgeError> {
+    prefixed(
+        conn,
+        &Key::Meta("FILTER_SCRIPTS").into_vec(),
+        MAX_INTERACTIONS,
+    )
+}
+/// [`scoped_cells_ready`] with the registered scripts already loaded under
+/// the same hold (`None`: load them here).
+fn scoped_cells_ready_with(
+    conn: &Connection,
+    prefix: &[u8],
+    tip: u64,
+    markers: &[(Vec<u8>, Vec<u8>)],
+    scripts: Option<&[(Vec<u8>, Vec<u8>)]>,
+) -> Result<u64, BridgeError> {
     let kind = match prefix.first() {
         Some(p) if *p == KeyPrefix::CellLockScript as u8 => 0,
         Some(p) if *p == KeyPrefix::CellTypeScript as u8 => 1,
@@ -71,7 +103,15 @@ fn scoped_cells_ready(
     };
     let scripts_prefix = Key::Meta("FILTER_SCRIPTS").into_vec();
     let mut covered = BTreeMap::new();
-    for (key, _) in prefixed(conn, &scripts_prefix, MAX_INTERACTIONS)? {
+    let loaded;
+    let scripts = match scripts {
+        Some(scripts) => scripts,
+        None => {
+            loaded = registered_scripts(conn)?;
+            &loaded
+        }
+    };
+    for (key, _) in scripts {
         let suffix = key.get(scripts_prefix.len()..).ok_or_else(unavailable)?;
         if suffix.last() != Some(&kind) {
             continue;
@@ -113,15 +153,15 @@ fn scoped_cells_ready(
         } else {
             "SELECT key FROM kv WHERE key>=?1 AND key<?2 ORDER BY key LIMIT ?3"
         };
-        let mut stmt = conn.prepare(sql).map_err(|_| unavailable())?;
+        let mut stmt = conn.prepare(sql).map_err(read_failed)?;
         let keys = stmt
             .query_map(
                 rusqlite::params![lower, upper, HISTORY_SCAN_CHUNK as i64],
                 |row| row.get::<_, Vec<u8>>(0),
             )
-            .map_err(|_| unavailable())?
+            .map_err(read_failed)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| unavailable())?;
+            .map_err(read_failed)?;
         let count = keys.len();
         for key in keys {
             let exact = key
@@ -188,15 +228,13 @@ fn prefixed(
     *upper.last_mut().ok_or_else(unavailable)? += 1;
     let mut stmt = conn
         .prepare("SELECT key,value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT ?3")
-        .map_err(|_| unavailable())?;
+        .map_err(read_failed)?;
     let rows = stmt
         .query_map(rusqlite::params![prefix, upper, (cap + 1) as i64], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
-        .map_err(|_| unavailable())?;
-    let result = rows
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| unavailable())?;
+        .map_err(read_failed)?;
+    let result = rows.collect::<Result<Vec<_>, _>>().map_err(read_failed)?;
     if result.len() > cap {
         return Err(unavailable());
     }
@@ -275,6 +313,20 @@ pub(crate) fn cells_ready(
     chain: &ChainSnapshot,
 ) -> Result<u64, BridgeError> {
     let conn = storage.conn.lock().map_err(|_| unavailable())?;
+    cells_ready_in(&conn, cell_prefix, chain, None)
+}
+
+/// [`cells_ready`] on a connection the caller already holds locked, so it can
+/// share one observation with other reads. Never locks the connection itself.
+/// `scripts`: [`registered_scripts`] loaded once under the same hold, or
+/// `None` to load them here. A failed store read is an error for which
+/// [`is_read_failure`] holds; any other error means not ready.
+pub(crate) fn cells_ready_in(
+    conn: &Connection,
+    cell_prefix: &[u8],
+    chain: &ChainSnapshot,
+    scripts: Option<&[(Vec<u8>, Vec<u8>)]>,
+) -> Result<u64, BridgeError> {
     let marker_prefix = [Key::Meta("CELL_REWIND_V1").into_vec(), cell_prefix.to_vec()].concat();
     let markers = prefixed(&conn, &marker_prefix, MAX_INTERACTIONS)?;
     // A process may have indexed only part of a retained matched range.
@@ -296,7 +348,7 @@ pub(crate) fn cells_ready(
     )?
     .is_some()
     {
-        return scoped_cells_ready(&conn, cell_prefix, tip, &markers);
+        return scoped_cells_ready_with(conn, cell_prefix, tip, &markers, scripts);
     }
     // Fresh/reset stores have no rewind markers, but genesis is not a verified empty wallet.
     if markers.is_empty() {
@@ -355,7 +407,7 @@ pub(crate) fn cells_ready(
         // Completion is durable: later reorgs again have a coherent undo index.
         // Clear here to avoid forcing another rewind after normal wallet switching.
         conn.execute("DELETE FROM kv WHERE key = ?1", [key])
-            .map_err(|_| unavailable())?;
+            .map_err(read_failed)?;
     }
     Ok(tip)
 }
