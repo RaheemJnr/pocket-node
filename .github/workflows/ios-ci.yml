@@ -321,7 +321,7 @@ jobs:
         env:
           SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
         run: |
-          nohup sh -c 'xcrun simctl boot "$0" && xcrun simctl bootstatus "$0" > /dev/null && date -u +%H:%M:%S > "$1"' \
+          nohup sh -c 'xcrun simctl boot "$0"; xcrun simctl bootstatus "$0" > /dev/null && date -u +%H:%M:%S > "$1"' \
             "$SIMULATOR_UDID" "$RUNNER_TEMP/simulator-booted-at" > "$RUNNER_TEMP/simulator-boot.log" 2>&1 &
           echo "Booting $SIMULATOR_UDID in the background from $(date -u +%H:%M:%S)"
 
