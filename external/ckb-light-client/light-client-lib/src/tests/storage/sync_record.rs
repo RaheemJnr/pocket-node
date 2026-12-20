@@ -956,13 +956,9 @@ fn a_reorg_withholds_an_unregistered_record_with_a_stale_epoch() {
     let suffix = script_suffix(&kept, &ScriptType::Lock);
     let mut current = store.sync_record(&kept, &ScriptType::Lock).unwrap();
     current.anchor.epoch = Some(new_epoch);
+    // Staged as is, so it keeps the `unregistered` mark this build set.
     let mut stage = crate::storage::sync_record::SyncStage::default();
-    store.put_sync_record(
-        &mut stage,
-        &suffix,
-        (current.floor, current.synced_to),
-        current.anchor,
-    );
+    stage.put(&suffix, current);
     let mut batch = StorageBackend::batch(&store);
     batch.put(&Key::Meta(SCAN_EPOCH).into_vec(), &new_epoch);
     stage.commit(batch).unwrap();
@@ -1167,4 +1163,146 @@ fn history_existence_check_counts_only_exact_rows() {
     StorageBackend::put(&store, neighbor, vec![0]).unwrap();
     assert!(!store.script_has_any_rows(&short, &ScriptType::Lock));
     assert!(store.script_has_any_rows(&long, &ScriptType::Lock));
+}
+
+/// What an older build leaves when it rewinds `lock` to 120 (dropping rows
+/// above it) and then unregisters it, all without touching the record or the
+/// scan epoch.
+fn older_build_rewinds_and_unregisters(store: &Storage, lock: &Script) {
+    use crate::storage::scan::SCAN_STATE;
+    let suffix = script_suffix(lock, &ScriptType::Lock);
+    let mut batch = StorageBackend::batch(store);
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix.clone()].concat(),
+        &120u64.to_be_bytes(),
+    );
+    batch.commit().unwrap();
+    let mut batch = StorageBackend::batch(store);
+    for name in ["FILTER_SCRIPTS", "HISTORY_REGISTRATION_V1", SCAN_STATE] {
+        batch.delete(&[Key::Meta(name).into_vec(), suffix.clone()].concat());
+    }
+    batch.commit().unwrap();
+}
+
+/// #669 item 2: an unregistered record is proven only if this build
+/// unregistered the script (the record then carries the `unregistered` mark,
+/// set after checking the full anchor). One an older build unregistered,
+/// here after rewinding it without changing the epoch, is not proven: it is
+/// never carried into a new registration and the next open withholds it. A
+/// marked record whose script an older build registered again is not proven
+/// either.
+#[test]
+fn an_unregistered_record_is_proven_only_if_this_build_unregistered_it() {
+    use crate::storage::sync_record::SyncStage;
+    let lock = script(38);
+    let kept = script(39);
+    let gone = script(40);
+    let (store, _dir) = scoped_store("sync-unregister-older-build", &lock, 100);
+    for other in [&kept, &gone] {
+        store.update_filter_scripts(vec![status(other, 100)], SetScriptsCommand::Partial);
+    }
+    for script in [&lock, &kept, &gone] {
+        advance(&store, script, 200);
+    }
+    let suffix = |script: &Script| script_suffix(script, &ScriptType::Lock);
+    let proven = |script: &Script| {
+        store
+            .proven_sync_record(&SyncStage::default(), &suffix(script))
+            .is_some()
+    };
+    let marked = |script: &Script| {
+        store
+            .sync_record(script, &ScriptType::Lock)
+            .unwrap()
+            .unregistered
+    };
+    let before_epoch = epoch(&store);
+
+    // This build unregisters `kept`: proven by its full anchor, marked.
+    store.update_filter_scripts(vec![status(&kept, 200)], SetScriptsCommand::Delete);
+    assert_eq!(record(&store, &kept), Some((100, 200)));
+    assert!(marked(&kept));
+    assert!(proven(&kept));
+
+    // An older build unregisters `lock` after rewinding it: same epoch, the
+    // stored record still says (100, 200), but nothing proves it.
+    older_build_rewinds_and_unregisters(&store, &lock);
+    assert_eq!(epoch(&store), before_epoch);
+    assert_eq!(record(&store, &lock), Some((100, 200)), "stored, unmarked");
+    assert!(!marked(&lock));
+    assert!(!proven(&lock));
+
+    // Registering it again does not carry (100, 200) forward.
+    let before = counts();
+    store.update_filter_scripts(vec![status(&lock, 120)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((120, 120)));
+    assert_eq!(counts(), before, "seeded as if there were no record");
+
+    // An open withholds an unmarked unregistered record and keeps a marked one.
+    older_build_rewinds_and_unregisters(&store, &gone);
+    assert_eq!(record(&store, &gone), Some((100, 200)));
+    let before = counts();
+    store.prepare_scoped_scans().unwrap();
+    assert_eq!(record(&store, &gone), None, "unmarked: withheld");
+    assert_eq!(record(&store, &kept), Some((100, 200)), "marked: kept");
+    assert_eq!(counts(), [before[0], before[1], before[2], before[3] + 1]);
+
+    // A marked record whose script an older build registered again, even
+    // with the very keys of its anchor, is not proven.
+    let anchor = store.sync_record(&kept, &ScriptType::Lock).unwrap().anchor;
+    let mut batch = StorageBackend::batch(&store);
+    batch.put(
+        &[Key::Meta("FILTER_SCRIPTS").into_vec(), suffix(&kept)].concat(),
+        &anchor.cursor.unwrap().to_be_bytes(),
+    );
+    batch.put(
+        &[
+            Key::Meta("HISTORY_REGISTRATION_V1").into_vec(),
+            suffix(&kept),
+        ]
+        .concat(),
+        &anchor.registration.unwrap(),
+    );
+    batch.commit().unwrap();
+    assert!(!proven(&kept));
+}
+
+/// #669 item 3: the cell-row check matches exact rows only (a longer-args
+/// neighbour's row does not count) through the bounded exact-length query,
+/// and a read error counts as rows instead of panicking or reading as none.
+#[test]
+fn cell_row_check_is_exact_and_a_read_error_counts_as_rows() {
+    use crate::storage::KeyPrefix;
+    let (store, _dir) = new_storage("sync-cell-rows-exact");
+    let short = Script::new_builder().args(vec![5u8].pack()).build();
+    let long = Script::new_builder().args(vec![5u8, 6].pack()).build();
+    let row = |script: &Script, tail: u8| {
+        [
+            vec![KeyPrefix::CellLockScript as u8],
+            crate::storage::extract_raw_data(script),
+            vec![tail; 16],
+        ]
+        .concat()
+    };
+    for tail in 0..3 {
+        StorageBackend::put(&store, row(&long, tail), vec![0]).unwrap();
+    }
+    assert!(!store.script_has_cell_rows(&short, &ScriptType::Lock));
+    assert!(store.script_has_cell_rows(&long, &ScriptType::Lock));
+    StorageBackend::put(&store, row(&short, 0xff), vec![0]).unwrap();
+    assert!(store.script_has_cell_rows(&short, &ScriptType::Lock));
+
+    let rename = |from: &str, to: &str| {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("kv", "kv_hidden");
+    let other = script(41);
+    assert!(store.script_has_cell_rows(&other, &ScriptType::Lock));
+    rename("kv_hidden", "kv");
+    assert!(!store.script_has_cell_rows(&other, &ScriptType::Lock));
 }

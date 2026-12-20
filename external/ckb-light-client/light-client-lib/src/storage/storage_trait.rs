@@ -510,6 +510,10 @@ pub trait LightClientStorage: StorageBackend {
 
     /// Whether the script still has any kept live-cell row. Exact match on the
     /// full script: a longer script sharing the raw prefix does not count.
+    /// Stops at the first exact row, never collecting a longer-args
+    /// neighbour's rows. A read error counts as rows: the answer that never
+    /// lets a registration start above the scanned point and keeps the sync
+    /// record behind.
     fn script_has_cell_rows(&self, script: &Script, kind: &ScriptType) -> bool {
         let prefix = [
             vec![match kind {
@@ -521,16 +525,11 @@ pub trait LightClientStorage: StorageBackend {
         .concat();
         // height(8) + tx index(4) + output index(4)
         let row_len = prefix.len() + 16;
-        let starts = prefix.clone();
-        !self
-            .collect_iterator(
-                IteratorStart::From(prefix),
-                IteratorDirection::Forward,
-                Box::new(move |key| key.starts_with(&starts)),
-                Box::new(move |key, _| (key.len() == row_len).then(|| key.to_vec())),
-                1,
-            )
-            .is_empty()
+        self.has_key_with_len(&prefix, row_len)
+            .unwrap_or_else(|error| {
+                log::warn!("cell row check failed ({error}); counted as rows");
+                true
+            })
     }
 
     /// The block of the lowest live-cell row the script keeps (exact script match).
