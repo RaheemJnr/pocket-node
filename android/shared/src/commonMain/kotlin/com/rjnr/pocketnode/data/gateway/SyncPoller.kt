@@ -6,6 +6,8 @@ import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.SystemClock
 import com.rjnr.pocketnode.data.gateway.models.AccountStatusResponse
 import com.rjnr.pocketnode.data.sync.contract.SyncProgressTracker
+import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
+import com.rjnr.pocketnode.data.sync.state.SyncStateShadowCheck
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -52,6 +54,12 @@ interface SyncPollSource {
 
     /** Tip + per-script sync state for the active wallet. */
     suspend fun getAccountStatus(): Result<AccountStatusResponse>
+
+    /**
+     * The wallet matching and saved progress the sync state shadow check
+     * compares against (logs only). Null, the default, runs no check.
+     */
+    suspend fun syncStateCheckInputs(): SyncStateCheckInputs? = null
 }
 
 /**
@@ -95,6 +103,12 @@ class SyncPoller(
     private val syncPreferences: SyncPreferences,
     private val logger: Logger,
     private val clock: Clock = SystemClock,
+    /**
+     * Compares the light client's sync record with the app's values and
+     * logs disagreements (sync diet step 2b). Null runs none. See
+     * [maybeCheckSyncState] for when it runs.
+     */
+    private val syncStateCheck: SyncStateShadowCheck? = null,
 ) {
 
     private val _tipFlow = MutableStateFlow(0L)
@@ -134,6 +148,11 @@ class SyncPoller(
     @Volatile
     private var lastSyncedAtWrittenMs = 0L
 
+    // The sync state shadow check: the last start (wall clock, set by start()
+    // so the first check waits a full interval) and the one in flight.
+    private var lastSyncStateCheckMs = 0L
+    private var syncStateCheckJob: Job? = null
+
     /**
      * Drop the previous wallet's sync samples. Called on a wallet switch
      * before the new wallet's baseline is read.
@@ -165,6 +184,9 @@ class SyncPoller(
         if (syncPollingJob?.isActive == true) return
 
         val generation = ++syncPollingGeneration
+        // No shadow check on the first tick: startup is the light client's
+        // busiest moment, and the check is never urgent.
+        lastSyncStateCheckMs = clock.nowMs()
 
         syncPollingJob = scope.launch {
             logger.d(TAG, "Starting centralized sync polling")
@@ -182,6 +204,7 @@ class SyncPoller(
                 } catch (e: Throwable) {
                     logger.e(TAG, "syncPoll iteration failed; continuing", e)
                 }
+                maybeCheckSyncState(this, source)
                 // Synced cadence is 10s (was 30s): balance only refreshes off
                 // this poll, so a confirmed incoming tx could lag up to ~30s
                 // after "Synced" (#355/#356). The poll is cheap local JNI
@@ -277,6 +300,42 @@ class SyncPoller(
     }
 
     /**
+     * Start the sync state shadow check beside the poll, at most once every
+     * [SYNC_STATE_CHECK_INTERVAL_MS] by [clock] (the first one an interval
+     * after [start]; a clock that went backwards runs it at once instead of
+     * waiting for the clock to catch up), while a wallet is loaded and
+     * no check is still running. It runs as a child of the poll loop [loop],
+     * so it never delays a tick and [stop] cancels it, and outside every lock
+     * the tick takes. The check needs the node running and its inputs from
+     * [source] (see [SyncStateShadowCheck.check]); it never throws, and this
+     * wrapper catches anything that slips through, so the loop cannot fail on
+     * it.
+     */
+    private fun maybeCheckSyncState(loop: CoroutineScope, source: SyncPollSource) {
+        val check = syncStateCheck ?: return
+        try {
+            if (check.isDisabled) return
+            if (syncStateCheckJob?.isActive == true) return
+            val now = clock.nowMs()
+            val last = lastSyncStateCheckMs
+            if (now >= last && now - last < SYNC_STATE_CHECK_INTERVAL_MS) return
+            if (!source.hasWalletInfo()) return
+            lastSyncStateCheckMs = now
+            syncStateCheckJob = loop.launch {
+                try {
+                    check.check { source.syncStateCheckInputs() }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    logger.w(TAG, "sync state check failed: ${e::class.simpleName}")
+                }
+            }
+        } catch (e: Throwable) {
+            logger.w(TAG, "sync state check not started: ${e::class.simpleName}")
+        }
+    }
+
+    /**
      * Stop centralized sync polling. Resets tracker state.
      */
     fun stop() {
@@ -298,5 +357,8 @@ class SyncPoller(
 
     companion object {
         private const val TAG = "SyncPoller"
+
+        /** The sync state shadow check runs at most once a minute. */
+        const val SYNC_STATE_CHECK_INTERVAL_MS = 60_000L
     }
 }

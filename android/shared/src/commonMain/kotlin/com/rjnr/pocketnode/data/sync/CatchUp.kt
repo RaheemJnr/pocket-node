@@ -141,7 +141,7 @@ class CatchUp(
                             val allRegistered = scriptArgs == null ||
                                 targets.map { it.script.args }.toSet().containsAll(scriptArgs)
                             if (tip != null && tipFresh && allRegistered &&
-                                blocks.all { abs(tip.first - it) <= WITHIN_BLOCKS }
+                                blocks.all { isScriptCaughtUp(tip.first, it) }
                             ) {
                                 outcome = Outcome.CAUGHT_UP
                                 return@withTimeoutOrNull
@@ -212,6 +212,14 @@ class CatchUp(
          */
         internal fun isTipFresh(nowMs: Long, tipTimestampMs: Long): Boolean =
             abs(nowMs - tipTimestampMs) <= FRESH_TIP_MS
+
+        /**
+         * The one per-script caught-up rule: the script's synced-to block is within 10 blocks
+         * of the tip, in either direction. The sync state shadow check compares the light
+         * client's `ready_for_send` against it.
+         */
+        internal fun isScriptCaughtUp(tipNumber: Long, scriptBlock: Long): Boolean =
+            abs(tipNumber - scriptBlock) <= WITHIN_BLOCKS
 
         private const val TAG = "CatchUp"
         private const val MARGIN_MS = 2_000L

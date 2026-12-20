@@ -31,7 +31,7 @@ class RoomSyncProgressStore @Inject constructor(
     ): Int = dao.updateLocalSaved(walletId, network, block, ts)
 }
 
-private fun SyncProgressEntity.toRecord() = SyncProgressRecord(
+internal fun SyncProgressEntity.toRecord() = SyncProgressRecord(
     walletId = walletId,
     network = network,
     lightStartBlockNumber = lightStartBlockNumber,
