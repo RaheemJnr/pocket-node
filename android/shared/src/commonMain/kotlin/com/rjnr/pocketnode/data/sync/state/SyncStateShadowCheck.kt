@@ -142,19 +142,23 @@ class SyncStateShadowCheck(
             val given = inputs() ?: return
             val running = withContext(queryContext) { api.status() } == STATUS_RUNNING
             if (!running) return
+            // Taken before the read: a registration that invalidates the
+            // cache while this read is in flight makes it publish nothing.
+            val generation = cache?.generation ?: 0L
             val startMs = clock.nowMs()
             val result = reader.read()
             recordRpcTime(clock.nowMs() - startMs)
             when (result) {
-                is SyncStateResult.Ok -> cache?.recordSuccess(result.state, clock.nowMs())
+                is SyncStateResult.Ok -> cache?.recordSuccess(result.state, clock.nowMs(), generation)
                 is SyncStateResult.RpcError -> cache?.recordFailure(
                     if (result.code == SyncStateParser.METHOD_NOT_FOUND) {
                         SyncStateCache.FAILURE_METHOD_MISSING
                     } else {
                         SyncStateCache.FAILURE_RPC_ERROR
                     },
+                    generation,
                 )
-                is SyncStateResult.Unavailable -> cache?.recordFailure(SyncStateCache.FAILURE_UNAVAILABLE)
+                is SyncStateResult.Unavailable -> cache?.recordFailure(SyncStateCache.FAILURE_UNAVAILABLE, generation)
             }
             when (result) {
                 is SyncStateResult.Ok -> {

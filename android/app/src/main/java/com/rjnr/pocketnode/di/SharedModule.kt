@@ -537,6 +537,7 @@ object SharedModule {
         json: Json,
         logger: Logger,
         database: com.rjnr.pocketnode.data.database.AppDatabase,
+        syncEngine: SyncEngine,
     ): SyncCoordinator = SyncCoordinator(
         walletRegistry,
         syncProgressStore,
@@ -548,6 +549,7 @@ object SharedModule {
         logger,
         queryContext = Dispatchers.IO,
         historyRecovery = database.historyRecovery(),
+        syncStateCache = syncEngine.syncStateCache,
     )
 
     // --- Preference domains (#461) ---

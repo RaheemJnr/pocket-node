@@ -119,4 +119,34 @@ class SyncRecordStartsTest {
         assertEquals(1L, cache.latest?.readAtMs)
         assertFalse(fallbacks().isNotEmpty())
     }
+    @Test
+    fun `an invalidated cache falls back to the light start until the next clean read`() {
+        read(SyncStateJson.entry(ARGS_A, floor = 99))
+        cache.invalidate()
+
+        assertNull(cache.latest)
+        assertEquals(900L, starts.baselineStart("wallet-a", ARGS_A, 900L), "the new start, not the reseeded record")
+        assertTrue(fallbacks().single().msg.contains("reason=no_read_yet"))
+
+        read(SyncStateJson.entry(ARGS_A, floor = 899))
+        assertEquals(900L, starts.coverageStart("wallet-a", ARGS_A, 900L))
+    }
+
+    @Test
+    fun `a read that started before an invalidation publishes nothing`() {
+        read(SyncStateJson.entry(ARGS_A, floor = 99))
+        val ok = assertIs<SyncStateResult.Ok>(
+            SyncStateParser.parseEnvelope(SyncStateJson.response(SyncStateJson.entry(ARGS_A, floor = 99))),
+        )
+        val before = cache.generation
+        cache.invalidate()
+
+        assertFalse(cache.recordSuccess(ok.state, readAtMs = 2L, generation = before))
+        assertFalse(cache.recordFailure(SyncStateCache.FAILURE_RPC_ERROR, generation = before))
+        assertNull(cache.latest, "the superseded record stays dropped")
+        assertNull(cache.lastFailure)
+
+        assertTrue(cache.recordSuccess(ok.state, readAtMs = 3L, generation = cache.generation))
+        assertEquals(3L, cache.latest?.readAtMs)
+    }
 }

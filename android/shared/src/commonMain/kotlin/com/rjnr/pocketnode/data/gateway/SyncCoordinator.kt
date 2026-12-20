@@ -231,6 +231,10 @@ class SyncCoordinator(
     private val clock: Clock = SystemClock,
     private val queryContext: CoroutineContext = Dispatchers.Default,
     private val historyRecovery: com.rjnr.pocketnode.data.storage.HistoryRecoveryRoomDao? = null,
+    // The engine's cache of the last sync record read: dropped when a
+    // registration sets a wallet's start exactly, since the light client may
+    // reseed that wallet's record (see SyncStateCache.invalidate).
+    private val syncStateCache: com.rjnr.pocketnode.data.sync.state.SyncStateCache? = null,
 ) {
 
     // The three light-client calls this class makes. [LightClientApi] is
@@ -779,6 +783,12 @@ class SyncCoordinator(
                     )
                 )
             }
+        }
+        // A start the user just changed may reseed the wallet's sync record:
+        // the cached read is superseded, so readers fall back to the light
+        // start written above until the next clean read.
+        if (effectiveWalletIds.any { it.isNotEmpty() && it in exactStartWalletIds }) {
+            syncStateCache?.invalidate()
         }
         // ALL replaces the entire registered set; PARTIAL adds to it.
         scriptArgsToWalletId = if (cmd == CMD_SET_SCRIPTS_ALL) {

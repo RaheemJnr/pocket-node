@@ -13,12 +13,19 @@ import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
+import com.rjnr.pocketnode.data.sync.state.SyncStateJson
+import com.rjnr.pocketnode.data.sync.state.SyncStateParser
+import com.rjnr.pocketnode.data.sync.state.SyncStateResult
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 /**
  * Sync diet step 3a: `sync_progress.lightStartBlockNumber` is the wallet's
@@ -50,6 +57,7 @@ class SyncCoordinatorLightStartTest {
         .enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         .enqueueFlag("setScripts", true)
     private val rows = FakeSyncProgressStore()
+    private val cache = SyncStateCache()
     private val directory = SyncWalletDirectory()
 
     private val coordinator = SyncCoordinator(
@@ -63,6 +71,7 @@ class SyncCoordinatorLightStartTest {
         logger = NoopLogger,
         clock = FakeClock(),
         queryContext = Dispatchers.Unconfined,
+        syncStateCache = cache,
     )
 
     private fun context(
@@ -148,5 +157,32 @@ class SyncCoordinatorLightStartTest {
 
         assertEquals(30_000L, lightStart("A"))
         assertEquals(2_000L, lightStart("B"))
+    }
+    private fun cacheARead() {
+        val ok = assertIs<SyncStateResult.Ok>(
+            SyncStateParser.parseEnvelope(SyncStateJson.response(SyncStateJson.entry(argsFor(1), floor = 99))),
+        )
+        cache.recordSuccess(ok.state, readAtMs = 1L)
+    }
+
+    private fun register(exact: Set<String>) = runTest {
+        val statuses = listOf(JniScriptStatus(script(1), "lock", "0x" + 30_000L.toString(16)))
+        coordinator.withRegistrationLock {
+            setScriptsLocked(statuses, listOf("A"), SyncCoordinator.CMD_SET_SCRIPTS_ALL, network, exactStartWalletIds = exact)
+        }
+    }
+
+    @Test
+    fun `an exact start drops the cached sync record the light client may reseed`() {
+        cacheARead()
+        register(exact = setOf("A"))
+        assertNull(cache.latest)
+    }
+
+    @Test
+    fun `an ordinary registration keeps the cached sync record`() {
+        cacheARead()
+        register(exact = emptySet())
+        assertNotNull(cache.latest)
     }
 }

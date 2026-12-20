@@ -557,6 +557,16 @@ final class SyncService: SyncStatusProviding {
         )
         self.balanceCacheStore = balanceStore
 
+        // Built first: the coordinator drops the engine's cached sync record
+        // when a registration sets a wallet's start exactly.
+        let engine = SyncEngine(
+            lightClient: api,
+            syncPreferences: preferences,
+            json: runtime.json,
+            logger: log,
+            clock: SystemClock.shared,
+            queryContext: io.ioContext
+        )
         let coordinator = SyncCoordinator(
             walletRegistry: directory,
             syncProgressStore: progressStore,
@@ -568,15 +578,8 @@ final class SyncService: SyncStatusProviding {
             logger: log,
             clock: SystemClock.shared,
             queryContext: io.ioContext,
-            historyRecovery: database.historyRecovery()
-        )
-        let engine = SyncEngine(
-            lightClient: api,
-            syncPreferences: preferences,
-            json: runtime.json,
-            logger: log,
-            clock: SystemClock.shared,
-            queryContext: io.ioContext
+            historyRecovery: database.historyRecovery(),
+            syncStateCache: engine.syncStateCache
         )
         self.coordinator = coordinator
         self.engine = engine

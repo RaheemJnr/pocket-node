@@ -1,7 +1,8 @@
 package com.rjnr.pocketnode.data.sync.state
 
 import com.rjnr.pocketnode.data.gateway.models.Script
-import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * The last `get_sync_state` answer that read cleanly, and when it was read
@@ -13,37 +14,65 @@ import kotlin.concurrent.Volatile
  * was already read. One instance per process, which is also one network: a
  * network switch restarts the process.
  *
- * Plain values behind `@Volatile` references, replaced wholesale, so a reader
- * on any thread sees one whole read, never half of two.
+ * A registration that sets a wallet's start exactly (the user chose a new
+ * start) can make the light client reseed that wallet's record, so the
+ * registration calls [invalidate]: the cached read is dropped and the
+ * generation moves on. A read that started before the invalidation passes
+ * the generation it saw to [recordSuccess] or [recordFailure], which then
+ * publish nothing, so an in-flight read can never bring the superseded
+ * record back.
+ *
+ * One immutable snapshot behind an atomic reference, replaced wholesale, so a
+ * reader on any thread sees one whole read, never half of two.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class SyncStateCache {
 
     /** One clean read: [state] as the light client answered it at [readAtMs]. */
     class Entry(val state: SyncState, val readAtMs: Long)
 
-    @Volatile
-    private var entry: Entry? = null
+    private class Snapshot(val generation: Long, val entry: Entry?, val failure: String?)
 
-    @Volatile
-    private var failure: String? = null
+    private val snapshot = AtomicReference(Snapshot(0L, null, null))
 
-    /** The last clean read, or null before the first one. */
-    val latest: Entry? get() = entry
+    /** The last clean read, or null before the first one or since [invalidate]. */
+    val latest: Entry? get() = snapshot.load().entry
 
     /**
      * Why the last read failed, when the last read failed: a short label
      * ([FAILURE_METHOD_MISSING], [FAILURE_RPC_ERROR], [FAILURE_UNAVAILABLE]),
-     * never input text. Null once a read succeeds again.
+     * never input text. Null once a read succeeds again, and after [invalidate].
      */
-    val lastFailure: String? get() = failure
+    val lastFailure: String? get() = snapshot.load().failure
 
-    fun recordSuccess(state: SyncState, readAtMs: Long) {
-        entry = Entry(state, readAtMs)
-        failure = null
+    /** Read this before starting a read and pass it to [recordSuccess] or [recordFailure]. */
+    val generation: Long get() = snapshot.load().generation
+
+    /** Publishes a clean read; false when [invalidate] ran since [generation] was taken. */
+    fun recordSuccess(state: SyncState, readAtMs: Long, generation: Long = this.generation): Boolean =
+        publish(generation) { Snapshot(it.generation, Entry(state, readAtMs), null) }
+
+    /** Records why a read failed, keeping the last clean read; false when superseded. */
+    fun recordFailure(reason: String, generation: Long = this.generation): Boolean =
+        publish(generation) { Snapshot(it.generation, it.entry, reason) }
+
+    /**
+     * Drops the cached read and starts a new generation, so every reader
+     * falls back to the saved light start until the next clean read.
+     */
+    fun invalidate() {
+        while (true) {
+            val current = snapshot.load()
+            if (snapshot.compareAndSet(current, Snapshot(current.generation + 1, null, null))) return
+        }
     }
 
-    fun recordFailure(reason: String) {
-        failure = reason
+    private inline fun publish(generation: Long, next: (Snapshot) -> Snapshot): Boolean {
+        while (true) {
+            val current = snapshot.load()
+            if (current.generation != generation) return false
+            if (snapshot.compareAndSet(current, next(current))) return true
+        }
     }
 
     /**
@@ -53,7 +82,7 @@ class SyncStateCache {
      * in it.
      */
     fun lockRecord(scriptArgs: String): ScriptSyncState? =
-        entry?.state?.scripts?.firstOrNull {
+        latest?.state?.scripts?.firstOrNull {
             it.scriptType == "lock" &&
                 it.codeHash.equals(Script.SECP256K1_CODE_HASH, ignoreCase = true) &&
                 it.hashType == "type" &&
