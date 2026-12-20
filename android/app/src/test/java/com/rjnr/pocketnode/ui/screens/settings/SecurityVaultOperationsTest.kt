@@ -25,12 +25,12 @@ class SecurityVaultOperationsTest {
             assertTrue(f.store.verifyPassphrase("new independent wallet passphrase".toCharArray()))
         }
     }
-    @Test fun `forgotten reset cancelled before credentials preserves active profile`() = walletOperationTest {
+    @Test fun `forgotten reset with no device wrap explains recovery and preserves active profile`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)
             val original = f.store.get("a")
             val result = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao()).reset(f.activity, null)
-            assertTrue(UiMessageText.resolve(result.message!!).contains("Cancelled")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
+            assertTrue(UiMessageText.resolve(result.message!!).contains("import each wallet")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
         }
     }
     @Test fun `explicit device enrollment without device lock preserves phrase access`() = walletOperationTest {
@@ -67,7 +67,7 @@ class SecurityVaultOperationsTest {
             assertArrayEquals(originalB, WalletEnvelopeCodec.encode(f.store.get("b")!!))
             assertTrue(UiMessageText.resolve(operations.walletNames().first { it.walletId == "b" }.message!!).contains("Previous passphrase"))
             f.phrase("a replacement independent phrase"); f.phrase("yet another independent phrase")
-            assertTrue(UiMessageText.resolve(operations.change(f.activity).message!!).contains("recover those wallets first"))
+            assertTrue(UiMessageText.resolve(operations.change(f.activity).message!!).contains("Recover those wallets first"))
             assertArrayEquals(originalB, WalletEnvelopeCodec.encode(f.store.get("b")!!))
         }
     }

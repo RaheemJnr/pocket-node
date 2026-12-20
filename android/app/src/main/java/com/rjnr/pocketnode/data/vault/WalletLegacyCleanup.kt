@@ -51,11 +51,15 @@ class WalletLegacyCleanup(
             fun preserved(material: KeyMaterial): Boolean = addresses(material.privateKey) == identity &&
                 (material.mnemonic == null || material.mnemonic == verifiedMaterial.mnemonic)
             // The scoped target's weak copies must also preserve their actual seed capability.
-            if (witnessed[walletId]?.filterNotNull()?.any { !preserved(it.material) } == true) return@withContext false
+            if (witnessed[walletId]?.filterNotNull()?.mapNotNull { it.material }?.any { !preserved(it) } == true) return@withContext false
+            // A copy no PIN opened has no proof; keep it (and so this namespace) rather than delete it.
+            if (witnessed[walletId].orEmpty().any { it != null && it.material == null }) return@withContext false
             if (witnessed.any { (id, copies) -> backup.cleanupSnapshot(id) != copies.map { it?.fingerprint } }) return@withContext false
-            val defaultWitness = witnessed["default"].orEmpty().filterNotNull()
-            val witnessedDefault = defaultWitness.isNotEmpty() && defaultWitness.all { preserved(it.material) }
-            val differentDefault = defaultWitness.isNotEmpty() && defaultWitness.all { addresses(it.material.privateKey) != identity }
+            val defaultCopies = witnessed["default"].orEmpty().filterNotNull()
+            val defaultWitness = defaultCopies.mapNotNull { it.material }
+            val allDefaultProven = defaultWitness.size == defaultCopies.size
+            val witnessedDefault = defaultWitness.isNotEmpty() && allDefaultProven && defaultWitness.all { preserved(it) }
+            val differentDefault = defaultWitness.isNotEmpty() && allDefaultProven && defaultWitness.all { addresses(it.privateKey) != identity }
 
             val scopedArchive = vaults.legacy(walletId)?.source()
             if (scopedArchive?.kdfVersion == 2 && sourceAuthorization?.source != scopedArchive) {
