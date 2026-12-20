@@ -35,7 +35,12 @@ jobs:
   # Runs beside `ios` so the two longest steps overlap. Two macOS jobs per run
   # at most: the free plan allows five at once.
   shared-ios-tests:
-    runs-on: macos-15
+    # The same Xcode as local development (27.2), so code that builds and
+    # passes locally also builds and passes here. The xcode-27 image carries
+    # several Xcode 27 releases; DEVELOPER_DIR pins the one in use.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 45
 
     steps:
@@ -125,7 +130,13 @@ jobs:
           retention-days: 7
 
   ios:
-    runs-on: macos-15
+    # The same Xcode as local development (27.2), so code that builds and
+    # passes locally also builds and passes here. The xcode-27 image carries
+    # several Xcode 27 releases; DEVELOPER_DIR pins the one in use.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      PREFERRED_IOS_RUNTIME: '27.2'
     # A Cargo.lock or toolchain change misses the light client cache and the
     # Cargo cache, and a job that times out never saves one, so every retry is
     # cold: the xcframework build alone then takes about 19 minutes. Leave room
@@ -321,6 +332,21 @@ jobs:
 
           if not candidates:
               sys.exit("no available iOS simulators found")
+
+          def version_of(runtime):
+              tail = runtime.rsplit(".", 1)[-1].split()[-1]
+              return ".".join(p for p in tail.replace("-", ".").split(".") if p.isdigit())
+
+          # The runtime that matches the selected Xcode's SDK, when present: a
+          # newer runtime on the image can need a newer Xcode.
+          import os
+          wanted = os.environ.get("PREFERRED_IOS_RUNTIME", "")
+          matching = [c for c in candidates if version_of(c[0]) == wanted]
+          if matching:
+              candidates = matching
+          iphones = [c for c in candidates if c[1]["name"].startswith("iPhone")]
+          if iphones:
+              candidates = iphones
 
           # Prefer an exact "iPhone 16" match; fall back to any available
           # iOS simulator so the workflow survives runner image churn.
