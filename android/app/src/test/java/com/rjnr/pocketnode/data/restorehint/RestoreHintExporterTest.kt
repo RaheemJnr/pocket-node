@@ -16,6 +16,12 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.LightClientReadOnly
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
+import com.rjnr.pocketnode.data.gateway.models.Script
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
+import com.rjnr.pocketnode.data.sync.state.SyncState
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
+import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.WalletKeyReader
 import com.rjnr.pocketnode.data.wallet.WalletPreferences
@@ -81,7 +87,26 @@ class RestoreHintExporterTest {
         lightClient = lightClient,
         walletKeyReader = walletKeyReader,
         json = Json { ignoreUnknownKeys = true },
-        logger = NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate())
+        logger = NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate(),
+        recordStarts = recordStarts)
+
+    private val syncStateCache = SyncStateCache()
+    private val recordStarts = SyncRecordStarts(syncStateCache, NoopLogger)
+
+    private val rawArgs = "0x" + "ab".repeat(20)
+    private val rawAddress = AddressUtils.encode(
+        Script("0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8", "type", rawArgs),
+        network,
+    )
+
+    /** A clean sync record read for the lock script with [rawArgs], with [floor]. */
+    private fun record(floor: Long) = syncStateCache.recordSuccess(
+        SyncState(
+            listOf(ScriptSyncState("0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8", "type", rawArgs, "lock", floor, floor, 0L, true, floor, floor)),
+            emptyMap(),
+        ),
+        readAtMs = 0L,
+    )
 
     private fun wallet(id: String, type: String = KeyManager.WALLET_TYPE_MNEMONIC, parent: String? = null, index: Int = 0, active: Boolean = false) =
         WalletEntity(
@@ -152,6 +177,32 @@ class RestoreHintExporterTest {
             ),
             payload,
         )
+    }
+
+    @Test
+    fun `coverage drops to the sync record when it starts below the saved light start`() = runTest {
+        val root = wallet("raw", type = KeyManager.WALLET_TYPE_RAW_KEY, active = true).copy(testnetAddress = rawAddress)
+        db.walletDao().insert(root)
+        progress("raw", 18_000_000L) // climbed with each launch before sync diet 3a
+        prefs.setSyncMode(SyncMode.RECENT, network, "raw")
+        record(floor = 16_239_999L) // covers from 16,240,000
+
+        val payload = exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L)
+
+        assertEquals(16_240_000L, payload.accounts.single().coverageStart)
+    }
+
+    @Test
+    fun `coverage keeps the saved light start without a record or with a higher one`() = runTest {
+        val root = wallet("raw", type = KeyManager.WALLET_TYPE_RAW_KEY, active = true).copy(testnetAddress = rawAddress)
+        db.walletDao().insert(root)
+        progress("raw", 17_000_000L)
+        prefs.setSyncMode(SyncMode.RECENT, network, "raw")
+
+        assertEquals(17_000_000L, exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L).accounts.single().coverageStart)
+
+        record(floor = 17_500_000L)
+        assertEquals(17_000_000L, exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L).accounts.single().coverageStart)
     }
 
     @Test
@@ -313,7 +364,8 @@ class RestoreHintExporterTest {
         coEvery { walletKeyReader.readKeyMaterial(activity, "raw", any(), any()) } returns
             WalletKeyReader.MaterialResult.Success(key, null, "raw_key", false)
         val exporter = RestoreHintExporter(wallets, db.syncProgressDao(), db.transactionDao(), db.subAccountCandidateDao(),
-            prefs, lightClient, walletKeyReader, Json { ignoreUnknownKeys = true }, NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate())
+            prefs, lightClient, walletKeyReader, Json { ignoreUnknownKeys = true }, NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate(),
+            recordStarts = recordStarts)
         val running = launch { exporter.export(activity, network) }
         entered.await(); controller.pause().stop(); controller.start().resume(); runCurrent()
         try { assertTrue(running.isCancelled); running.join(); assertTrue(key.all { it == 0.toByte() }) }

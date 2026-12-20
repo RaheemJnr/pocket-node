@@ -1915,12 +1915,19 @@ extension SyncService: RestoreHintSources {
         return RestoreHintTip(height: height, hash: hash)
     }
 
+    /// The saved light start, lowered to the light client's sync record when
+    /// the shared core has one for this wallet (sync diet step 3a).
     func restoreHintLightStart(walletId: String) async -> Int64? {
         guard verificationReady else { return nil }
         do {
             let rows = try await progressStore.getAllForNetwork(network: network.name)
             guard verificationReady else { return nil }
-            return rows.first { $0.walletId == walletId }?.lightStartBlockNumber
+            let lightStart = rows.first { $0.walletId == walletId }?.lightStartBlockNumber
+            return service.coverageStartFor(
+                walletId: walletId,
+                network: network,
+                lightStart: lightStart.map { KotlinLong(longLong: $0) }
+            )?.int64Value
         } catch {
             logger.error("restore hint: sync progress unreadable: \(error.localizedDescription, privacy: .public)")
             return nil

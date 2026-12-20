@@ -21,6 +21,7 @@ import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.wallet.SubAccountReconciler
+import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -243,11 +244,36 @@ class SingleWalletSyncService(
     suspend fun prepareActiveWallet() {
         val slot = activeSlot ?: return
         engine.resetTracker()
-        val start = syncProgressStore.getAllForNetwork(slot.network.name)
+        val lightStart = syncProgressStore.getAllForNetwork(slot.network.name)
             .firstOrNull { it.walletId == slot.walletId }
-            ?.lightStartBlockNumber ?: 0L
+            ?.lightStartBlockNumber
+        // The lower of the light client's sync record and the saved start when
+        // the record is known, the saved start alone otherwise (sync diet 3a).
+        val start = engine.recordStarts.baselineStart(slot.walletId, slot.wallet.scriptArgs, lightStart) ?: 0L
         if (start > 0L) engine.seedStartHeight(start)
         engine.resetProgressState()
+    }
+
+    /**
+     * The first block a restore hint may claim [walletId] was scanned from on
+     * [network], given its saved [lightStart] (null with no row): the lower of
+     * that and the light client's sync record when the record is known, the
+     * saved start alone otherwise. A wallet not in the list, or a network other
+     * than the active wallet's (the light client only runs one), answers
+     * [lightStart]. Non-suspending and never throws: Swift calls it.
+     */
+    fun coverageStartFor(walletId: String, network: NetworkType, lightStart: Long?): Long? {
+        val slot = activeSlot
+        val args = when {
+            slot == null || slot.network != network -> null
+            slot.walletId == walletId -> slot.wallet.scriptArgs
+            else -> directory.current().wallets.firstOrNull { it.walletId == walletId }?.let { wallet ->
+                runCatching {
+                    WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress }).args
+                }.getOrNull()
+            }
+        }
+        return engine.recordStarts.coverageStart(walletId, args, lightStart)
     }
 
     /**

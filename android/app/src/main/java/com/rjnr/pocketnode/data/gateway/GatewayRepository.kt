@@ -365,11 +365,14 @@ class GatewayRepository @Inject constructor(
         syncEngine.resetTracker()
         // Seed the percentage baseline with the registered light-client start
         // block so the first sample doesn't anchor the math to a transient
-        // syncedToBlock=0 reading during peer warm-up (#150).
+        // syncedToBlock=0 reading during peer warm-up (#150). The lower of the
+        // light client's sync record and the saved start, when the record is
+        // known; the saved start alone otherwise (sync diet step 3a).
         val lightStart = syncProgressDao.get(wallet.walletId, currentNetwork.name)
-            ?.lightStartBlockNumber ?: 0L
-        if (lightStart > 0) {
-            syncEngine.seedStartHeight(lightStart)
+            ?.lightStartBlockNumber
+        val baseline = syncEngine.recordStarts.baselineStart(wallet.walletId, info.script.args, lightStart) ?: 0L
+        if (baseline > 0) {
+            syncEngine.seedStartHeight(baseline)
         }
         syncEngine.resetProgressState()
 

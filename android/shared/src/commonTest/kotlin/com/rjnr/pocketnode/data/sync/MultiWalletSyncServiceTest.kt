@@ -22,6 +22,8 @@ import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.SyncState
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.parity.M3ParityFixtures
 import kotlinx.coroutines.Dispatchers
@@ -720,6 +722,58 @@ class MultiWalletSyncServiceTest {
         polling.close()
     }
 
+    /** A clean `get_sync_state` read in [engine]'s cache with one lock record per (args, floor). */
+    private fun recordIn(engine: SyncEngine, vararg floors: Pair<String, Long?>) {
+        val state = SyncState(
+            scripts = floors.map { (args, floor) ->
+                ScriptSyncState(codeHash, "type", args, "lock", floor, floor, tip, true, floor, floor)
+            },
+            divergences = emptyMap(),
+        )
+        engine.syncStateCache.recordSuccess(state, clock.nowMs())
+    }
+
+    @Test
+    fun `prepareActiveWallet measures progress from the record when it starts lower`() = runTest {
+        // The saved start climbed to 9000; the record covers B from 1000.
+        row("B", lightStart = 9_000L, localSaved = 9_000L)
+        val halfway = 1_000L + (tip - 1_000L) / 2
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val engine = SyncEngine(fake, preferences, json, NoopLogger, clock, dispatcher)
+        recordIn(engine, argsB to 999L)
+        val polling = pollingService(dispatcher, engine)
+        polling.setWallets(listOf(recordA, recordB), activeB, "B", network)
+        fake.enqueue("getScripts", scriptsJson(status(argsB, halfway)))
+
+        polling.prepareActiveWallet()
+        polling.startPolling()
+        advanceTimeBy(10)
+        val percentage = polling.syncProgress.value.percentage
+        polling.stopPolling()
+
+        assertEquals(50.0, percentage, 0.01, "measured from the record's start, block 1000")
+        polling.close()
+    }
+
+    @Test
+    fun `coverageStartFor takes the lower of the record and the saved start`() = runTest {
+        val engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined)
+        val svc = pollingService(Dispatchers.Unconfined, engine)
+        svc.setWallets(listOf(recordA, recordB), activeA, "A", network)
+
+        // No record yet: the saved start, or nothing.
+        assertEquals(5_000L, svc.coverageStartFor("A", network, 5_000L))
+        assertNull(svc.coverageStartFor("A", network, null))
+
+        recordIn(engine, argsA to 99L, argsB to 7_000L)
+        assertEquals(100L, svc.coverageStartFor("A", network, 5_000L), "active wallet, record lower")
+        assertEquals(5_000L, svc.coverageStartFor("B", network, 5_000L), "inactive wallet, record higher")
+        assertEquals(7_001L, svc.coverageStartFor("B", network, null), "the record alone with no row")
+        assertEquals(5_000L, svc.coverageStartFor("A", NetworkType.MAINNET, 5_000L), "another network never reads the record")
+        assertEquals(5_000L, svc.coverageStartFor("nobody", network, 5_000L))
+        svc.close()
+    }
+
     // MARK: - Start block parity
 
     @Test
@@ -840,10 +894,13 @@ class MultiWalletSyncServiceTest {
     }
 
     /** A service whose poll loop and bridge reads run on [dispatcher]. */
-    private fun pollingService(dispatcher: kotlinx.coroutines.CoroutineDispatcher): SingleWalletSyncService =
+    private fun pollingService(
+        dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+        engine: SyncEngine = SyncEngine(fake, preferences, json, NoopLogger, clock, dispatcher),
+    ): SingleWalletSyncService =
         SingleWalletSyncService(
             coordinator = coordinator,
-            engine = SyncEngine(fake, preferences, json, NoopLogger, clock, dispatcher),
+            engine = engine,
             syncProgressStore = store,
             directory = directory,
             syncPreferences = preferences,

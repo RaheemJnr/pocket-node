@@ -63,6 +63,7 @@ import com.rjnr.pocketnode.data.sync.LightClientInputConflictProbe
 import com.rjnr.pocketnode.data.sync.LightClientRebroadcaster
 import com.rjnr.pocketnode.data.sync.LifecycleProvider
 import com.rjnr.pocketnode.data.sync.SyncEngine
+import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
 import com.rjnr.pocketnode.data.sync.TransactionStatusGateway
 import com.rjnr.pocketnode.data.transaction.TransactionBuilder
 import com.rjnr.pocketnode.data.validation.NetworkValidator
@@ -142,6 +143,15 @@ object SharedModule {
         logger,
         queryContext = Dispatchers.IO,
     )
+
+    /**
+     * The progress baseline and restore hint coverage rule over the engine's
+     * cached sync record (sync diet step 3a). The engine's own instance, so
+     * the cache the poll fills is the one this reads.
+     */
+    @Provides
+    @Singleton
+    fun provideSyncRecordStarts(syncEngine: SyncEngine): SyncRecordStarts = syncEngine.recordStarts
 
     // --- Storage seams ---
     // Four narrow interfaces over the app's Room DAOs, so the shared sync code

@@ -52,6 +52,19 @@ class SyncStateParserTest {
     }
 
     @Test
+    fun `coveredFrom is the block after the floor`() {
+        fun coveredFrom(floor: Long?) = assertIs<SyncStateResult.Ok>(
+            SyncStateParser.parseEnvelope(SyncStateJson.response(SyncStateJson.entry(ARGS_A, floor = floor))),
+        ).state.scripts.single().coveredFrom
+
+        assertNull(coveredFrom(null), "no floor, no coverage claim")
+        assertEquals(1L, coveredFrom(0L), "floor 0 covers from block 1")
+        assertEquals(18_000_001L, coveredFrom(18_000_000L))
+        assertEquals(Long.MAX_VALUE, coveredFrom(Long.MAX_VALUE - 1))
+        assertEquals(Long.MAX_VALUE, coveredFrom(Long.MAX_VALUE), "the largest floor does not wrap")
+    }
+
+    @Test
     fun `an empty script list and no divergences parse`() {
         val ok = assertIs<SyncStateResult.Ok>(
             SyncStateParser.parseEnvelope("""{"jsonrpc":"2.0","id":1,"result":{"scripts":[]}}"""),

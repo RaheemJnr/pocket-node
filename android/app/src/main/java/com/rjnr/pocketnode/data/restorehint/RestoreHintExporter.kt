@@ -14,6 +14,8 @@ import com.rjnr.pocketnode.data.gateway.LightClientReadOnly
 import com.rjnr.pocketnode.data.gateway.historicalStartBlock
 import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
+import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
+import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.WalletKeyReader
 import kotlinx.coroutines.CancellationException
@@ -44,6 +46,7 @@ class RestoreHintExporter @Inject constructor(
     private val json: Json,
     private val logger: Logger,
     private val verificationCacheGate: com.rjnr.pocketnode.data.gateway.VerificationCacheGate,
+    private val recordStarts: SyncRecordStarts,
 ) {
 
     sealed interface ExportResult {
@@ -119,11 +122,15 @@ class RestoreHintExporter @Inject constructor(
      * The payload for [root] on [network], read from Room and the per-wallet
      * sync prefs.
      *
-     * Coverage is NOT just `sync_progress.lightStartBlockNumber`: every
-     * registration rewrites that column to the block it resumed from, so
-     * after a restart it sits near the tip. Each account's coverage is the
-     * lower of that column and the start its own sync mode implies
-     * ([historicalStartBlock], FULL_HISTORY = 0). A sub-account with no mode
+     * Coverage is NOT just `sync_progress.lightStartBlockNumber`: registrations
+     * before sync diet step 3a rewrote that column to the block they resumed
+     * from, so on an upgraded install it can sit near the tip. Each account's
+     * coverage is the lower of that column (itself lowered to the light
+     * client's sync record when the record is known, [SyncRecordStarts]) and
+     * the start its own sync mode implies ([historicalStartBlock],
+     * FULL_HISTORY = 0). The record is the one the sync poll last read
+     * ([SyncStateCache][com.rjnr.pocketnode.data.sync.state.SyncStateCache]),
+     * so the export makes no light client call of its own. A sub-account with no mode
      * of its own falls back to its root's mode-derived start, and a root with
      * none to 0. Heights are then rounded down to
      * [RestoreHintFormat.HEIGHT_GRANULARITY]; every step only moves a start
@@ -187,7 +194,13 @@ class RestoreHintExporter @Inject constructor(
         tipHeight: Long,
         fallbackModeStart: Long,
     ): RestoreHintAccount {
-        val registeredFrom = syncProgressDao.get(wallet.walletId, network.name)?.lightStartBlockNumber
+        val lightStart = syncProgressDao.get(wallet.walletId, network.name)?.lightStartBlockNumber
+        // The record is matched by the wallet's lock args; an address that
+        // does not decode simply has no record (the saved start stands).
+        val scriptArgs = runCatching {
+            WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress }).args
+        }.getOrNull()
+        val registeredFrom = recordStarts.coverageStart(wallet.walletId, scriptArgs, lightStart)
         val modeStart = modeDerivedStart(wallet.walletId, network, tipHeight) ?: fallbackModeStart
         val coverage = minOf(registeredFrom ?: Long.MAX_VALUE, modeStart).coerceAtLeast(0L)
         return RestoreHintAccount(
