@@ -35,29 +35,38 @@ class SyncStateCheckInputs(
  * step 2b). Logs only: nothing the user sees, no balance, progress or send
  * decision reads from here.
  *
- * Inputs per wallet's primary lock script: the record (`synced_to`, `floor`,
- * `ready_for_send`), the light client cursor (`get_scripts` block number), the
- * app's saved block (`sync_progress.localSavedBlockNumber`, ignored when 0) and
- * light start (`sync_progress.lightStartBlockNumber`). The labels:
- *  - [RECORD_AHEAD]: `synced_to` is above the cursor. The record is read before
- *    the cursor and the cursor normally only moves up, but a registration
- *    rewind moves it down, so a check that lands during a re-registration can
- *    see this with nothing wrong. Logged only after [AHEAD_CHECKS]
- *    consecutive checks.
- *  - [RECORD_MISSING]: `synced_to` is null (no record the light client can
- *    prove, or the script is not in the record list) while the cursor is above
- *    0 or the app has a saved block.
+ * Inputs per wallet's primary lock script, from one `get_sync_state` read
+ * (one hold of the light client store, so they describe one state): the
+ * record (`synced_to`, `floor`, `ready_for_send`, `tip`) and `legacy_cursor`,
+ * the script's cursor (what `get_scripts` reports as its block number). From
+ * the app: the saved block (`sync_progress.localSavedBlockNumber`, ignored
+ * when 0) and light start (`sync_progress.lightStartBlockNumber`). The only
+ * separate reads are the tip header (for its timestamp) and `get_scripts`
+ * (only to notice a registered script the record list does not have).
+ *
+ * Each kind is decided only when its inputs were read; otherwise it keeps its
+ * previous state and streak, so a failed or partial read never clears a
+ * disagreement or logs "agrees again". The labels:
+ *  - [RECORD_AHEAD]: `synced_to` is above `legacy_cursor`. Needs both.
+ *    Logged only after [AHEAD_CHECKS] consecutive checks.
+ *  - [RECORD_MISSING]: `synced_to` is null while `legacy_cursor` is above 0 or
+ *    the app has a saved block, or the script is registered (in `get_scripts`)
+ *    but not in the record list. That last case compares two reads, and a
+ *    script registered or dropped between them looks the same, so this kind is
+ *    logged only after [MISSING_CHECKS] consecutive checks.
  *  - [RECORD_BEHIND]: `synced_to` is more than [BEHIND_WINDOW] blocks below
- *    max(cursor, saved block). The saved block is the highest cursor the app
- *    has seen, so this also fires after a rewind the record followed.
- *  - [FLOOR_MISMATCH]: `floor` differs from the light start. Expected where
- *    the light client clamped a requested start or kept an earlier one and
- *    the app still holds the start it asked for.
+ *    max(`legacy_cursor`, saved block). Needs both record values. The saved
+ *    block is the highest cursor the app has seen, so this also fires after a
+ *    rewind the record followed.
+ *  - [FLOOR_MISMATCH]: `floor` differs from the light start. Needs both.
+ *    Expected where the light client clamped a requested start or kept an
+ *    earlier one and the app still holds the start it asked for.
  *  - [READY_DISAGREES]: `ready_for_send` differs from the shared caught-up rule
- *    ([CatchUp]: tip header within 10 minutes of now and the cursor within 10
- *    blocks of the tip); the line says which side said ready. The two rules
- *    differ near the tip by design (Rust also waits for matched blocks, the
- *    app rule also needs a fresh tip), so it is logged only after
+ *    ([CatchUp]: tip header within 10 minutes of now and `legacy_cursor`
+ *    within 10 blocks of the record's `tip`); the line says which side said
+ *    ready. Needs `ready_for_send`, `legacy_cursor` and a readable tip header.
+ *    The two rules differ near the tip by design (Rust also waits for matched
+ *    blocks, the app rule also needs a fresh tip), so it is logged only after
  *    [READY_CHECKS] consecutive checks, and every change of the comparison is
  *    counted in the summary as `ready_flips` instead of logged.
  * It also logs each Rust divergence counter that went up since the last check.
@@ -126,8 +135,6 @@ class SyncStateShadowCheck(
             val given = inputs() ?: return
             val running = withContext(queryContext) { api.status() } == STATUS_RUNNING
             if (!running) return
-            // The record first, then the cursor; see RECORD_AHEAD for when the
-            // cursor can still move down in between.
             val startMs = clock.nowMs()
             val result = reader.read()
             recordRpcTime(clock.nowMs() - startMs)
@@ -175,7 +182,6 @@ class SyncStateShadowCheck(
         checks++
         val now = clock.nowMs()
         val rows = inputs.progress.associateBy { it.walletId }
-        val tipFresh = tip != null && CatchUp.isTipFresh(now, tip.second)
 
         // Every lock script either side knows, keyed by the full script.
         val records = state.scripts.filter { it.scriptType == "lock" }
@@ -189,18 +195,26 @@ class SyncStateShadowCheck(
             val args = record?.args ?: status!!.script.args
             val walletId = inputs.walletIdForArgs(args)?.takeIf { it.isNotEmpty() } ?: continue
             if (!seen.add(walletId)) continue
-            val cursor = status?.blockNumber?.let { SyncStateParser.parseHexText(it) }
             val row = rows[walletId]
             val saved = row?.localSavedBlockNumber?.takeIf { it > 0 }
-            val appReady = if (tip != null && cursor != null) tipFresh && CatchUp.isScriptCaughtUp(tip.first, cursor) else null
+            val cursor = record?.legacyCursor
+            val appReady = if (record != null && tip != null && cursor != null) {
+                CatchUp.isTipFresh(now, tip.second) && CatchUp.isScriptCaughtUp(record.tip, cursor)
+            } else {
+                null
+            }
             countReadyFlip(walletId, record?.readyForSend, appReady)
-            val found = disagreements(record, cursor, saved, row, appReady)
-            report(walletId, found, record, cursor, saved, row, appReady)
+            val decided = decide(record, saved, row, appReady)
+            report(walletId, decided, record, saved, row, appReady)
         }
-        // Wallets not compared this time (unregistered, or gone) drop their state quietly.
-        pending.keys.retainAll(seen)
-        logged.keys.retainAll(seen)
-        readyComparison.keys.retainAll(seen)
+        // Wallets not compared this time (unregistered, or gone) drop their
+        // state quietly, but only when the registered list was read: a failed
+        // get_scripts read leaves a wallet known only from it undecided.
+        if (cursors != null) {
+            pending.keys.retainAll(seen)
+            logged.keys.retainAll(seen)
+            readyComparison.keys.retainAll(seen)
+        }
         lastCompared = seen.size
 
         for ((kind, count) in state.divergences) {
@@ -237,44 +251,64 @@ class SyncStateShadowCheck(
         if (before != null && before != current) readyFlips++
     }
 
-    /** Kind to the detail whose change is worth a new line. */
-    private fun disagreements(
+    /**
+     * Each kind whose inputs were read: null when it agrees, otherwise the
+     * detail whose change is worth a new line. A kind that could not be
+     * decided is absent.
+     */
+    private fun decide(
         record: ScriptSyncState?,
-        cursor: Long?,
         saved: Long?,
         row: SyncProgressRecord?,
         appReady: Boolean?,
-    ): Map<String, String> {
-        val found = mutableMapOf<String, String>()
-        val syncedTo = record?.syncedTo
-        if (syncedTo == null) {
-            if ((cursor ?: 0L) > 0L || saved != null) found[RECORD_MISSING] = ""
-        } else {
-            if (cursor != null && syncedTo > cursor) found[RECORD_AHEAD] = ""
-            val reference = maxOf(cursor ?: 0L, saved ?: 0L)
-            if (reference - syncedTo > BEHIND_WINDOW) found[RECORD_BEHIND] = ""
+    ): Map<String, String?> {
+        val decided = mutableMapOf<String, String?>()
+        if (record == null) {
+            // Registered (get_scripts) but not in the record list.
+            decided[RECORD_MISSING] = ""
+            return decided
         }
-        val floor = record?.floor
-        if (floor != null && row != null && floor != row.lightStartBlockNumber) found[FLOOR_MISMATCH] = ""
-        val ready = record?.readyForSend
-        if (ready != null && appReady != null && ready != appReady) {
-            found[READY_DISAGREES] = if (ready) "record_ready" else "app_ready"
+        val syncedTo = record.syncedTo
+        val cursor = record.legacyCursor
+        decided[RECORD_MISSING] = if (syncedTo == null && ((cursor ?: 0L) > 0L || saved != null)) "" else null
+        if (syncedTo != null && cursor != null) {
+            decided[RECORD_AHEAD] = if (syncedTo > cursor) "" else null
+            decided[RECORD_BEHIND] = if (maxOf(cursor, saved ?: 0L) - syncedTo > BEHIND_WINDOW) "" else null
         }
-        return found
+        val floor = record.floor
+        if (floor != null && row != null) {
+            decided[FLOOR_MISMATCH] = if (floor != row.lightStartBlockNumber) "" else null
+        }
+        val ready = record.readyForSend
+        if (ready != null && appReady != null) {
+            decided[READY_DISAGREES] = when {
+                ready == appReady -> null
+                ready -> "record_ready"
+                else -> "app_ready"
+            }
+        }
+        return decided
     }
 
     private fun report(
         walletId: String,
-        found: Map<String, String>,
+        decided: Map<String, String?>,
         record: ScriptSyncState?,
-        cursor: Long?,
         saved: Long?,
         row: SyncProgressRecord?,
         appReady: Boolean?,
     ) {
         val streaks = pending.getOrPut(walletId) { mutableMapOf() }
         val shown = logged.getOrPut(walletId) { mutableMapOf() }
-        for ((kind, detail) in found) {
+        for ((kind, detail) in decided) {
+            if (detail == null) {
+                // Read and agreeing: the only way a kind clears.
+                streaks.remove(kind)
+                if (shown.remove(kind) != null) {
+                    logger.i(TAG, "sync state agrees again wallet=$walletId kind=$kind")
+                }
+                continue
+            }
             val before = streaks[kind]
             val count = if (before != null && before.detail == detail) before.count + 1 else 1
             streaks[kind] = Streak(detail, count)
@@ -284,21 +318,17 @@ class SyncStateShadowCheck(
             logger.i(
                 TAG,
                 "sync state disagrees wallet=$walletId kind=$kind$side " +
-                    "synced_to=${record?.syncedTo} cursor=$cursor saved=$saved floor=${record?.floor} " +
+                    "synced_to=${record?.syncedTo} cursor=${record?.legacyCursor} saved=$saved floor=${record?.floor} " +
                     "light_start=${row?.lightStartBlockNumber} record_ready=${record?.readyForSend} app_ready=$appReady",
             )
         }
-        streaks.keys.retainAll(found.keys)
-        val cleared = shown.keys.filter { it !in found }
-        for (kind in cleared) {
-            shown.remove(kind)
-            logger.i(TAG, "sync state agrees again wallet=$walletId kind=$kind")
-        }
+        // Undecided kinds keep their streak and logged state as they were.
     }
 
     private fun checksBeforeLogging(kind: String): Int = when (kind) {
         READY_DISAGREES -> READY_CHECKS
         RECORD_AHEAD -> AHEAD_CHECKS
+        RECORD_MISSING -> MISSING_CHECKS
         else -> 1
     }
 
@@ -346,6 +376,9 @@ class SyncStateShadowCheck(
 
         /** Consecutive checks a record ahead of the cursor must hold before it is logged. */
         const val AHEAD_CHECKS = 2
+
+        /** Consecutive checks a missing record must hold before it is logged. */
+        const val MISSING_CHECKS = 2
 
         /** At most one summary line an hour. */
         const val SUMMARY_INTERVAL_MS = 60 * 60 * 1_000L

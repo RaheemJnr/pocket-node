@@ -41,12 +41,13 @@ class SyncStateShadowCheckTest {
             scripts: String = SyncStateJson.scripts(ARGS_A to 1_000L),
             tip: Long = 1_005,
             tipAgeMs: Long = 0,
+            tipHeader: Boolean = true,
         ) {
             api.reset()
             api.statusCode = 1
             api.enqueue("callRpc", rpc)
             api.enqueue("getScripts", scripts)
-            api.enqueue("getTipHeader", SyncStateJson.tipHeader(tip, clock.now - tipAgeMs))
+            if (tipHeader) api.enqueue("getTipHeader", SyncStateJson.tipHeader(tip, clock.now - tipAgeMs))
         }
 
         suspend fun run() = check.check { SyncStateCheckInputs({ wallets[it] }, progress) }
@@ -57,8 +58,9 @@ class SyncStateShadowCheckTest {
             rpc: String = SyncStateJson.response(SyncStateJson.entry(ARGS_A)),
             scripts: String = SyncStateJson.scripts(ARGS_A to 1_000L),
             tipAgeMs: Long = 0,
+            tipHeader: Boolean = true,
         ) = repeat(times) {
-            answer(rpc = rpc, scripts = scripts, tipAgeMs = tipAgeMs)
+            answer(rpc = rpc, scripts = scripts, tipAgeMs = tipAgeMs, tipHeader = tipHeader)
             run()
             clock.advance(60_000)
         }
@@ -66,7 +68,7 @@ class SyncStateShadowCheckTest {
         fun disagreements() = logger.containing("sync state disagrees")
     }
 
-    private val ahead = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002))
+    private val ahead = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000))
     private val notReady = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = false))
 
     @Test
@@ -87,16 +89,19 @@ class SyncStateShadowCheckTest {
     @Test
     fun `record missing while the app has a block`() = runTest {
         val rig = Rig()
-        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
-        rig.run()
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
+        assertTrue(rig.disagreements().isEmpty(), "needs ${SyncStateShadowCheck.MISSING_CHECKS} checks")
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
         assertTrue("kind=record_missing" in rig.disagreements().single().msg)
     }
 
     @Test
     fun `a script missing from the record list is record missing too`() = runTest {
         val rig = Rig()
-        rig.answer(rpc = SyncStateJson.response())
-        rig.run()
+        // Once could be a script registered between the two reads.
+        rig.runTimes(1, rpc = SyncStateJson.response())
+        assertTrue(rig.disagreements().isEmpty())
+        rig.runTimes(1, rpc = SyncStateJson.response())
         assertTrue("kind=record_missing" in rig.disagreements().single().msg)
     }
 
@@ -172,7 +177,8 @@ class SyncStateShadowCheckTest {
     fun `an unknown ready on either side is not compared`() = runTest {
         val rig = Rig()
         rig.runTimes(3, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = null)))
-        rig.runTimes(3, rpc = notReady, scripts = "garbage")
+        rig.runTimes(3, rpc = notReady, tipHeader = false)
+        rig.runTimes(3, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = false, legacyCursor = null)))
         assertFalse(rig.disagreements().any { "ready_disagrees" in it.msg }, rig.logger.lines.toString())
     }
 
@@ -201,6 +207,61 @@ class SyncStateShadowCheckTest {
             scripts = SyncStateJson.scripts(ARGS_A to 1_000L, ARGS_CANDIDATE to 10L),
         )
         assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
+    }
+
+    @Test
+    fun `a cursor that moved between the two reads makes no disagreement`() = runTest {
+        val rig = Rig()
+        // get_scripts, read after get_sync_state, sees a rewind and then
+        // forward progress; the record agrees with its own legacy_cursor.
+        rig.runTimes(3, scripts = SyncStateJson.scripts(ARGS_A to 500L))
+        rig.runTimes(3, scripts = SyncStateJson.scripts(ARGS_A to 3_000L))
+        assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
+    }
+
+    @Test
+    fun `unavailable inputs neither clear a disagreement nor log it again`() = runTest {
+        val rig = Rig()
+        rig.runTimes(SyncStateShadowCheck.READY_CHECKS, rpc = notReady)
+        rig.runTimes(SyncStateShadowCheck.AHEAD_CHECKS, rpc = SyncStateJson.response(
+            SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000, ready = false),
+        ))
+        assertEquals(2, rig.disagreements().size, rig.logger.lines.toString())
+
+        // No tip header: ready is undecided.
+        rig.runTimes(2, rpc = SyncStateJson.response(
+            SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000, ready = false),
+        ), tipHeader = false)
+        // No legacy cursor: ahead and ready are undecided.
+        rig.runTimes(2, rpc = SyncStateJson.response(
+            SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = null, ready = false),
+        ))
+        // No ready_for_send.
+        rig.runTimes(2, rpc = SyncStateJson.response(
+            SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000, ready = null),
+        ))
+        // Wallet in neither list and get_scripts unreadable.
+        rig.runTimes(2, rpc = SyncStateJson.response(), scripts = "garbage")
+        assertTrue(rig.logger.containing("agrees again").isEmpty(), rig.logger.lines.toString())
+
+        // The next valid read that still disagrees adds nothing.
+        rig.runTimes(1, rpc = SyncStateJson.response(
+            SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000, ready = false),
+        ))
+        assertEquals(2, rig.disagreements().size, rig.logger.lines.toString())
+        assertTrue(rig.logger.containing("agrees again").isEmpty())
+    }
+
+    @Test
+    fun `a read that agrees clears the disagreement`() = runTest {
+        val rig = Rig()
+        rig.runTimes(SyncStateShadowCheck.READY_CHECKS, rpc = notReady)
+        rig.runTimes(1, tipHeader = false)
+        assertTrue(rig.logger.containing("agrees again").isEmpty())
+        rig.runTimes(1)
+        val cleared = rig.logger.containing("agrees again")
+        assertEquals(1, cleared.size)
+        assertTrue("kind=ready_disagrees" in cleared.single().msg)
     }
 
     @Test
@@ -262,7 +323,7 @@ class SyncStateShadowCheckTest {
         rig.runTimes(
             3,
             rpc = SyncStateJson.response(
-                SyncStateJson.entry(ARGS_A, syncedTo = 1_002, ready = false),
+                SyncStateJson.entry(ARGS_A, syncedTo = 1_002, ready = false, legacyCursor = 1_000),
                 SyncStateJson.entry(ARGS_B, syncedTo = null, floor = null),
                 divergences = mapOf("stale_rebuilt" to 3),
             ),
