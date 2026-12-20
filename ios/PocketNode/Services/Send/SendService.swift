@@ -553,6 +553,7 @@ final class SendService: SendServicing {
         currentTurn = turn
         sendingWalletId = snap.id
         poller.markBuilding()
+        republish()
         recordBalanceAtSend()
 
         // The bundle is confined to this scope on purpose. It carries the
@@ -615,7 +616,7 @@ final class SendService: SendServicing {
             privateKey.zeroOut()
         }
 
-        if ownsPoller(turn) { poller.markBroadcasting() }
+        if ownsPoller(turn) { poller.markBroadcasting(); republish() }
         do {
             guard stillCurrent().boolValue, !Task.isCancelled else {
                 resetPoller(turn)
@@ -625,7 +626,7 @@ final class SendService: SendServicing {
             let onSigned = Self.lastUse(signer: signer, then: release)
             let hash = try await broadcast(context, review, signer, onSigned, isCurrent)
             txWallets[hash] = snap.id
-            if ownsPoller(turn) { poller.start(txHash: hash) }
+            if ownsPoller(turn) { poller.start(txHash: hash); republish() }
             return .success(hash)
         } catch {
             return failed(turn, wallet: snap.id, Self.sendFailure(error))
@@ -643,7 +644,7 @@ final class SendService: SendServicing {
     private func ownsPoller(_ turn: UUID) -> Bool { currentTurn == turn }
 
     private func resetPoller(_ turn: UUID) {
-        if ownsPoller(turn) { poller.reset() }
+        if ownsPoller(turn) { poller.reset(); republish() }
     }
 
     /// Fails the poller if this send still owns it; otherwise records the
@@ -651,6 +652,7 @@ final class SendService: SendServicing {
     private func failed(_ turn: UUID, wallet: String, _ error: SendError) -> Result<String, SendError> {
         if ownsPoller(turn) {
             poller.markFailed()
+            republish()
         } else {
             lateFailures[wallet] = error
         }
@@ -745,11 +747,12 @@ final class SendService: SendServicing {
         sendingWalletId = snap.id
         txWallets[txHash] = snap.id
         poller.markBroadcasting()
+        republish()
         recordBalanceAtSend()
         do {
             let hash = try await pipeline.retryBroadcastOrThrow(ctx: context, txHash: txHash)
             txWallets[hash] = snap.id
-            if ownsPoller(turn) { poller.start(txHash: hash) }
+            if ownsPoller(turn) { poller.start(txHash: hash); republish() }
             return .success(hash)
         } catch {
             return failed(turn, wallet: snap.id, Self.sendFailure(error))
@@ -758,6 +761,7 @@ final class SendService: SendServicing {
 
     func dismissStatus() {
         poller.reset()
+        republish()
     }
 
     /// Hides a status that belongs to another wallet. The poll keeps running:
@@ -794,17 +798,37 @@ final class SendService: SendServicing {
         let flow = poller.state
         observation = Task { @MainActor [weak self] in
             for await progress in flow {
-                guard self != nil else { return }
-                var next = SendStatus(progress)
-                next.walletId = self.flatMap { me in next.txHash.flatMap { me.txWallets[$0] } ?? me.sendingWalletId }
-                self?.status = Self.visibleStatus(next, activeId: self?.walletStore.load()?.id)
-                self?.forgetIfSettled(next)
-                if next.txHash != nil, !next.isSettled {
-                    self?.startBalanceTicker()
-                } else {
-                    self?.stopBalanceTicker(finalRead: next.isSettled)
-                }
+                guard let self else { return }
+                self.mirror(progress)
             }
+        }
+    }
+
+    /// Publishes the poller's current progress now, in the same main-actor
+    /// turn that changed it.
+    ///
+    /// The poller's flow is a StateFlow: it drops a value equal to the last
+    /// one a collector saw, and a collector that is slow to wake sees only the
+    /// newest value. Wallet A's send leaves the poller at "broadcasting"; the
+    /// user switches to B, ``dismissStatusIfNot(_:)`` blanks `status`, and B's
+    /// send goes "building" then "broadcasting" with only a key load between.
+    /// If the collector has not run in between, the flow's value is equal to
+    /// the one it already delivered for A, so B's status is never delivered
+    /// and the screen shows idle while B's send is in flight. Reading the
+    /// value here does not depend on the collector.
+    private func republish() {
+        mirror(poller.state.value)
+    }
+
+    private func mirror(_ progress: SendProgress) {
+        var next = SendStatus(progress)
+        next.walletId = next.txHash.flatMap { txWallets[$0] } ?? sendingWalletId
+        status = Self.visibleStatus(next, activeId: walletStore.load()?.id)
+        forgetIfSettled(next)
+        if next.txHash != nil, !next.isSettled {
+            startBalanceTicker()
+        } else {
+            stopBalanceTicker(finalRead: next.isSettled)
         }
     }
 
