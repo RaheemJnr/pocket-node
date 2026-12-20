@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.sync.state
 
+import com.rjnr.pocketnode.data.gateway.models.Script
 import kotlin.concurrent.Volatile
 
 /**
@@ -46,13 +47,17 @@ class SyncStateCache {
     }
 
     /**
-     * The record for the lock script with [scriptArgs] (case-insensitive) in
+     * The record for the wallet's secp256k1-blake160 lock with [scriptArgs]
+     * (case-insensitive; same code hash and hash type, as the shadow check keys it) in
      * the last clean read, or null when there is no read or the script is not
      * in it.
      */
     fun lockRecord(scriptArgs: String): ScriptSyncState? =
         entry?.state?.scripts?.firstOrNull {
-            it.scriptType == "lock" && it.args.equals(scriptArgs, ignoreCase = true)
+            it.scriptType == "lock" &&
+                it.codeHash.equals(Script.SECP256K1_CODE_HASH, ignoreCase = true) &&
+                it.hashType == "type" &&
+                it.args.equals(scriptArgs, ignoreCase = true)
         }
 
     companion object {

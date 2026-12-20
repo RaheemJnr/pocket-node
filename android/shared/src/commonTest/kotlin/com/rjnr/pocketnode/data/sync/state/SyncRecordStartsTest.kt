@@ -54,6 +54,13 @@ class SyncRecordStartsTest {
     }
 
     @Test
+    fun `a lock with the same args but another code hash is not the wallet's record`() {
+        read(SyncStateJson.entry(ARGS_A, floor = 99).replace(SyncStateJson.CODE_HASH, "0x" + "11".repeat(32)))
+        assertEquals(5_000L, starts.coverageStart("wallet-a", ARGS_A, 5_000L))
+        assertTrue(fallbacks().any { "reason=script_missing" in it.msg })
+    }
+
+    @Test
     fun `the args match whatever their case`() {
         read(SyncStateJson.entry(ARGS_A, floor = 99))
         assertEquals(100L, starts.coverageStart("wallet-a", ARGS_A.uppercase().replace("0X", "0x"), 5_000L))
