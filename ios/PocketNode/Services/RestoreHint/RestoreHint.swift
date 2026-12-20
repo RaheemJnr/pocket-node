@@ -297,9 +297,10 @@ enum RestoreHintFile {
 /// Android wallet with no sub-accounts exports.
 enum RestoreHintPayloadBuilder {
     /// - Parameters:
-    ///   - lightStart: `sync_progress.lightStartBlockNumber`, or nil with no row.
-    ///     Every registration rewrites it to the block it resumed from, so it is
-    ///     never used alone.
+    ///   - lightStart: `sync_progress.lightStartBlockNumber` (lowered to the
+    ///     light client's sync record when known), or nil with no row.
+    ///     Registrations before sync diet step 3a rewrote it to the block they
+    ///     resumed from, so it is never used alone.
     ///   - mode: the wallet's saved sync mode, or nil when it never chose one.
     ///   - blockNumbers: the wallet's cached transaction block numbers (hex).
     static func build(

@@ -275,6 +275,8 @@ class SyncCoordinatorContextHooksTest {
         val failing = object : SyncProgressStore by rows {
             override suspend fun updateLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int =
                 throw IllegalStateException("disk full")
+            override suspend fun lowerLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int =
+                throw IllegalStateException("disk full")
         }
         var afterCalls = 0
 

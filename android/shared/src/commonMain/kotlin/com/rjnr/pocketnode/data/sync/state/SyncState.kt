@@ -35,6 +35,16 @@ data class ScriptSyncState(
     val legacyCursor: Long?,
     val legacyFloor: Long?,
 ) {
+    /**
+     * The first block the record covers: a floor of X means blocks X+1 and up
+     * were scanned, so this is `floor + 1`, or null with no floor. This is the
+     * only place the floor is turned into a coverage start; callers decide on
+     * this, never on the raw [floor]. A floor of `Long.MAX_VALUE` (never seen
+     * in practice) stays at that value rather than wrapping.
+     */
+    val coveredFrom: Long?
+        get() = floor?.let { if (it == Long.MAX_VALUE) it else it + 1 }
+
     override fun toString(): String =
         "ScriptSyncState(scriptType=$scriptType, floor=$floor, syncedTo=$syncedTo, tip=$tip, " +
             "readyForSend=$readyForSend, legacyCursor=$legacyCursor, legacyFloor=$legacyFloor)"

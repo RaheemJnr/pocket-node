@@ -95,6 +95,13 @@ class SyncStateShadowCheck(
     private val logger: Logger,
     private val clock: Clock,
     private val queryContext: CoroutineContext = Dispatchers.Default,
+    /**
+     * Where each read lands for the code that acts on the record (progress
+     * baseline, restore hint coverage; see [SyncRecordStarts]): a clean read
+     * replaces the cached one, a failed read only records why. Null keeps
+     * the check logs-only, as in tests that do not care.
+     */
+    private val cache: SyncStateCache? = null,
 ) {
 
     /** A disagreement seen on [count] consecutive checks with the same [detail]. */
@@ -135,9 +142,24 @@ class SyncStateShadowCheck(
             val given = inputs() ?: return
             val running = withContext(queryContext) { api.status() } == STATUS_RUNNING
             if (!running) return
+            // Taken before the read: a registration that invalidates the
+            // cache while this read is in flight makes it publish nothing.
+            val generation = cache?.generation ?: 0L
             val startMs = clock.nowMs()
             val result = reader.read()
             recordRpcTime(clock.nowMs() - startMs)
+            when (result) {
+                is SyncStateResult.Ok -> cache?.recordSuccess(result.state, clock.nowMs(), generation)
+                is SyncStateResult.RpcError -> cache?.recordFailure(
+                    if (result.code == SyncStateParser.METHOD_NOT_FOUND) {
+                        SyncStateCache.FAILURE_METHOD_MISSING
+                    } else {
+                        SyncStateCache.FAILURE_RPC_ERROR
+                    },
+                    generation,
+                )
+                is SyncStateResult.Unavailable -> cache?.recordFailure(SyncStateCache.FAILURE_UNAVAILABLE, generation)
+            }
             when (result) {
                 is SyncStateResult.Ok -> {
                     val (scriptsJson, tipJson) = withContext(queryContext) {

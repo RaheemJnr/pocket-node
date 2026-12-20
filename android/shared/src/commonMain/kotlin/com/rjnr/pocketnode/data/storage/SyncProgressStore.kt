@@ -47,6 +47,25 @@ interface SyncProgressStore {
     ): Int
 
     /**
+     * [updateLightStart] that never raises the start: the row keeps the lower
+     * of its own `lightStartBlockNumber` and [lightStart], in one statement.
+     * Returns rows matched, 0 meaning no row exists yet and the caller falls
+     * back to [upsert].
+     *
+     * The light start is the wallet's start intent: where its history begins,
+     * not where a session resumed. An ordinary re-registration resumes from the
+     * saved point and must not move it up; only the user's explicit change of
+     * sync start writes a higher one, through [updateLightStart] (sync diet
+     * step 3a).
+     */
+    suspend fun lowerLightStart(
+        walletId: String,
+        network: String,
+        lightStart: Long,
+        ts: Long,
+    ): Int
+
+    /**
      * The mirror of [updateLightStart]: an atomic update of the progress only,
      * preserving `lightStartBlockNumber`. Returns rows affected, 0 meaning no
      * row exists yet and the caller falls back to [upsert].

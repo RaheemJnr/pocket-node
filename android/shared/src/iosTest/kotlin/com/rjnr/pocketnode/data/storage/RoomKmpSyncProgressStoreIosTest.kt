@@ -92,6 +92,21 @@ class RoomKmpSyncProgressStoreIosTest {
     }
 
     @Test
+    fun `lowerLightStart keeps the lower start and leaves the processed block alone`() = runTest {
+        assertEquals(0, store.lowerLightStart("nobody", "TESTNET", 500L, 7L), "no row, no insert")
+        store.upsert(record(lightStart = 1_000L, localSaved = 2_000L))
+
+        assertEquals(1, store.lowerLightStart("wallet-a", "TESTNET", 1_500L, 7L))
+        assertEquals(1_000L, store.getAllForNetwork("TESTNET").single().lightStartBlockNumber, "never raised")
+
+        assertEquals(1, store.lowerLightStart("wallet-a", "TESTNET", 400L, 8L))
+        val row = store.getAllForNetwork("TESTNET").single()
+        assertEquals(400L, row.lightStartBlockNumber)
+        assertEquals(2_000L, row.localSavedBlockNumber)
+        assertEquals(8L, row.updatedAt)
+    }
+
+    @Test
     fun `updateLightStart touches only the wallet and network it names`() = runTest {
         store.upsert(record(network = "TESTNET"))
         store.upsert(record(network = "MAINNET"))

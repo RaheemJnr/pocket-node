@@ -36,6 +36,15 @@ interface SyncProgressRoomDao {
     suspend fun updateLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int
 
     /**
+     * [updateLightStart] that keeps the lower start: `MIN(current, :lightStart)`.
+     * Returns rows matched (0 = no row, caller falls back to [upsert]).
+     *
+     * Character for character the Android `SyncProgressDao.lowerLightStart`.
+     */
+    @Query("UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, :lightStart), updatedAt = :ts WHERE walletId = :walletId AND network = :network")
+    suspend fun lowerLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int
+
+    /**
      * Atomic update of progress only, preserving `lightStartBlockNumber`.
      * Returns rows affected (0 = no row, caller falls back to [upsert]).
      *

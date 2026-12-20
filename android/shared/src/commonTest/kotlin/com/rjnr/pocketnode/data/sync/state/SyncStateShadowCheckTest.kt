@@ -21,6 +21,7 @@ class SyncStateShadowCheckTest {
         val clock = FakeClock()
         val api = FakeLightClientApi().apply { statusCode = 1 }
         val logger = RecordingLogger()
+        val cache = SyncStateCache()
         val check = SyncStateShadowCheck(
             reader = SyncStateReader(api, logger, EmptyCoroutineContext),
             api = api,
@@ -28,6 +29,7 @@ class SyncStateShadowCheckTest {
             logger = logger,
             clock = clock,
             queryContext = EmptyCoroutineContext,
+            cache = cache,
         )
         val wallets = mutableMapOf(ARGS_A to "wallet-a", ARGS_B to "wallet-b")
         var progress = listOf(row("wallet-a", start = 100, saved = 1_000))
@@ -70,6 +72,36 @@ class SyncStateShadowCheckTest {
 
     private val ahead = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 1_002, legacyCursor = 1_000))
     private val notReady = SyncStateJson.response(SyncStateJson.entry(ARGS_A, ready = false))
+
+    @Test
+    fun `each clean read lands in the cache and a failed one keeps it`() = runTest {
+        val rig = Rig()
+        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, floor = 77)))
+        rig.run()
+        val first = rig.cache.latest
+        assertEquals(78L, rig.cache.lockRecord(ARGS_A)?.coveredFrom)
+        assertEquals(rig.clock.now, first?.readAtMs)
+
+        rig.clock.advance(60_000)
+        rig.answer(rpc = SyncStateJson.error(-32603))
+        rig.run()
+        assertTrue(rig.cache.latest === first, "an RPC error does not take the record away")
+        assertEquals(SyncStateCache.FAILURE_RPC_ERROR, rig.cache.lastFailure)
+
+        rig.answer(rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, floor = 50)))
+        rig.run()
+        assertEquals(51L, rig.cache.lockRecord(ARGS_A)?.coveredFrom)
+        assertEquals(null, rig.cache.lastFailure)
+    }
+
+    @Test
+    fun `an old native library is recorded as the cache's failure`() = runTest {
+        val rig = Rig()
+        rig.answer(rpc = SyncStateJson.error(SyncStateParser.METHOD_NOT_FOUND))
+        rig.run()
+        assertEquals(null, rig.cache.latest)
+        assertEquals(SyncStateCache.FAILURE_METHOD_MISSING, rig.cache.lastFailure)
+    }
 
     @Test
     fun `no disagreement line when the record matches`() = runTest {

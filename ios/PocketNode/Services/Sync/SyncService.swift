@@ -557,6 +557,16 @@ final class SyncService: SyncStatusProviding {
         )
         self.balanceCacheStore = balanceStore
 
+        // Built first: the coordinator drops the engine's cached sync record
+        // when a registration sets a wallet's start exactly.
+        let engine = SyncEngine(
+            lightClient: api,
+            syncPreferences: preferences,
+            json: runtime.json,
+            logger: log,
+            clock: SystemClock.shared,
+            queryContext: io.ioContext
+        )
         let coordinator = SyncCoordinator(
             walletRegistry: directory,
             syncProgressStore: progressStore,
@@ -568,15 +578,8 @@ final class SyncService: SyncStatusProviding {
             logger: log,
             clock: SystemClock.shared,
             queryContext: io.ioContext,
-            historyRecovery: database.historyRecovery()
-        )
-        let engine = SyncEngine(
-            lightClient: api,
-            syncPreferences: preferences,
-            json: runtime.json,
-            logger: log,
-            clock: SystemClock.shared,
-            queryContext: io.ioContext
+            historyRecovery: database.historyRecovery(),
+            syncStateCache: engine.syncStateCache
         )
         self.coordinator = coordinator
         self.engine = engine
@@ -1915,12 +1918,19 @@ extension SyncService: RestoreHintSources {
         return RestoreHintTip(height: height, hash: hash)
     }
 
+    /// The saved light start, lowered to the light client's sync record when
+    /// the shared core has one for this wallet (sync diet step 3a).
     func restoreHintLightStart(walletId: String) async -> Int64? {
         guard verificationReady else { return nil }
         do {
             let rows = try await progressStore.getAllForNetwork(network: network.name)
             guard verificationReady else { return nil }
-            return rows.first { $0.walletId == walletId }?.lightStartBlockNumber
+            let lightStart = rows.first { $0.walletId == walletId }?.lightStartBlockNumber
+            return service.coverageStartFor(
+                walletId: walletId,
+                network: network,
+                lightStart: lightStart.map { KotlinLong(longLong: $0) }
+            )?.int64Value
         } catch {
             logger.error("restore hint: sync progress unreadable: \(error.localizedDescription, privacy: .public)")
             return nil

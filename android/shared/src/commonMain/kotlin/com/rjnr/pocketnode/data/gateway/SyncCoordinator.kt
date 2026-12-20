@@ -231,6 +231,10 @@ class SyncCoordinator(
     private val clock: Clock = SystemClock,
     private val queryContext: CoroutineContext = Dispatchers.Default,
     private val historyRecovery: com.rjnr.pocketnode.data.storage.HistoryRecoveryRoomDao? = null,
+    // The engine's cache of the last sync record read: dropped when a
+    // registration sets a wallet's start exactly, since the light client may
+    // reseed that wallet's record (see SyncStateCache.invalidate).
+    private val syncStateCache: com.rjnr.pocketnode.data.sync.state.SyncStateCache? = null,
 ) {
 
     // The three light-client calls this class makes. [LightClientApi] is
@@ -354,7 +358,9 @@ class SyncCoordinator(
          * A (syncMode, customHeight) to use for a wallet instead of its
          * stored prefs, or null for the prefs. A resync passes its new
          * choice here so it can write the prefs only once the set is
-         * certain to land (#431).
+         * certain to land (#431). A wallet named here is also the only one
+         * whose saved light start this registration may raise; every other
+         * wallet's may only go down (sync diet step 3a).
          */
         val syncModeOverride: (walletId: String) -> Pair<SyncMode, Long?>? = { null },
         /**
@@ -478,7 +484,9 @@ class SyncCoordinator(
          * read-back of what the light client reports per script args (null when
          * unreadable) right after [onLanded], before any fallible bookkeeping,
          * so a caller can record the effective start even if a later write
-         * throws ([effectiveRegisteredStart]).
+         * throws ([effectiveRegisteredStart]). [exactStartWalletIds] are the
+         * wallets whose sync start the user explicitly changed: only their
+         * light start may move up (see [setScriptsAndRecordLocked]).
          */
         suspend fun setScriptsLocked(
             statuses: List<JniScriptStatus>,
@@ -489,10 +497,12 @@ class SyncCoordinator(
             onLanded: () -> Unit = {},
             requireActiveInLandedSet: Boolean = false,
             onReported: (Map<String, Long>?) -> Unit = {},
+            exactStartWalletIds: Set<String> = emptySet(),
         ): Boolean = setScriptsAndRecordLocked(
             statuses, walletIds, cmd, network, allowRewind = false,
             onLanded = onLanded, forActiveWallet = forActiveWallet,
             requireActiveInLandedSet = requireActiveInLandedSet, onReported = onReported,
+            exactStartWalletIds = exactStartWalletIds,
         )
     }
 
@@ -617,6 +627,7 @@ class SyncCoordinator(
         forActiveWallet: String? = null,
         requireActiveInLandedSet: Boolean = false,
         onReported: (Map<String, Long>?) -> Unit = {},
+        exactStartWalletIds: Set<String> = emptySet(),
     ): Boolean {
         require(statuses.size == walletIds.size) {
             "setScriptsAndRecord: statuses (${statuses.size}) and walletIds (${walletIds.size}) must be parallel"
@@ -693,6 +704,14 @@ class SyncCoordinator(
         }
         // The set has landed: from here on a failure must not be treated as
         // "nothing registered" (no rollback, #539).
+        //
+        // A start the user just changed may reseed the wallet's sync record,
+        // so the cached read is superseded now, before the callback or any
+        // bookkeeping below can throw: readers fall back to the light start
+        // until the next clean read.
+        if (walletIds.any { it.isNotEmpty() && it in exactStartWalletIds }) {
+            syncStateCache?.invalidate()
+        }
         onLanded()
         // One read-back of what the light client really runs (it may clamp a
         // start above a wallet's scanned point), handed out before anything
@@ -750,9 +769,17 @@ class SyncCoordinator(
             // Atomic UPDATE preserves localSavedBlockNumber under concurrent writes
             // from the sync poll's setWalletSyncBlock. Falls through to upsert only
             // when no row exists yet (no race possible — nothing to overwrite).
-            val rowsUpdated = syncProgressStore.updateLightStart(
-                walletId, network.name, startBlock, now
-            )
+            //
+            // The light start is the wallet's start intent, so an ordinary
+            // registration (which resumes from the saved point) may only
+            // lower it; writing the resume block made it climb on every
+            // launch. Only a wallet whose start the user just changed
+            // (exactStartWalletIds) gets the exact, possibly higher, value.
+            val rowsUpdated = if (walletId in exactStartWalletIds) {
+                syncProgressStore.updateLightStart(walletId, network.name, startBlock, now)
+            } else {
+                syncProgressStore.lowerLightStart(walletId, network.name, startBlock, now)
+            }
             if (rowsUpdated == 0) {
                 syncProgressStore.upsert(
                     SyncProgressRecord(
@@ -1244,6 +1271,10 @@ class SyncCoordinator(
             own.second.blockNumber.removePrefix("0x").toLongOrNull(16)?.let { own.first to it }
         }.toMap()
         val ownWalletIds = perWallet.map { it.first }.filter { it.isNotEmpty() }.toSet()
+        // A wallet named by syncModeOverride is the user's explicit new sync
+        // start (a resync, or iOS's mode choice): the only light start this
+        // registration may raise.
+        val exactStartWalletIds = ownWalletIds.filter { ctx.syncModeOverride(it) != null }.toSet()
         logger.d(TAG, "Setting ${scriptStatuses.size} wallet scripts on the light client")
         var landed = false
         try {
@@ -1255,6 +1286,7 @@ class SyncCoordinator(
                 scriptStatuses, walletIds, CMD_SET_SCRIPTS_ALL, ctx.network,
                 forActiveWallet = activeWalletId,
                 requireActiveInLandedSet = ctx.requireActiveInLandedSet,
+                exactStartWalletIds = exactStartWalletIds,
                 // At the moment the set lands, before any bookkeeping write
                 // that may throw or be cancelled (#539).
                 onLanded = {

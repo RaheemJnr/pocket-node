@@ -117,6 +117,27 @@ class SyncProgressDaoTest {
     }
 
     @Test
+    fun `lowerLightStart returns 0 when row absent`() = runTest {
+        assertEquals(0, dao.lowerLightStart("missing", "MAINNET", 999L, 1L))
+    }
+
+    @Test
+    fun `lowerLightStart never raises the start and preserves localSavedBlockNumber`() = runTest {
+        dao.upsert(row(light = 100L, local = 500L, ts = 1L))
+
+        assertEquals(1, dao.lowerLightStart("w-1", "MAINNET", 999L, 5L))
+        var r = dao.get("w-1", "MAINNET")!!
+        assertEquals(100L, r.lightStartBlockNumber)    // a later resume point does not move it
+        assertEquals(500L, r.localSavedBlockNumber)
+        assertEquals(5L, r.updatedAt)
+
+        assertEquals(1, dao.lowerLightStart("w-1", "MAINNET", 40L, 6L))
+        r = dao.get("w-1", "MAINNET")!!
+        assertEquals(40L, r.lightStartBlockNumber)     // an earlier start lowers it
+        assertEquals(500L, r.localSavedBlockNumber)
+    }
+
+    @Test
     fun `deleteForWallet removes all networks for that walletId`() = runTest {
         dao.upsert(row(network = "MAINNET"))
         dao.upsert(row(network = "TESTNET"))

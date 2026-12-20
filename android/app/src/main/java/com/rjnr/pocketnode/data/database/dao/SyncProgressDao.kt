@@ -36,6 +36,14 @@ interface SyncProgressDao {
     @Query("UPDATE sync_progress SET lightStartBlockNumber = :lightStart, updatedAt = :ts WHERE walletId = :walletId AND network = :network")
     suspend fun updateLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int
 
+    /**
+     * [updateLightStart] that never raises the start: keeps
+     * `MIN(lightStartBlockNumber, :lightStart)` (sync diet step 3a). Returns
+     * rows matched (0 = no row, caller falls back to upsert).
+     */
+    @Query("UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, :lightStart), updatedAt = :ts WHERE walletId = :walletId AND network = :network")
+    suspend fun lowerLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int
+
     @Query("DELETE FROM sync_progress WHERE walletId = :walletId")
     suspend fun deleteForWallet(walletId: String)
 }

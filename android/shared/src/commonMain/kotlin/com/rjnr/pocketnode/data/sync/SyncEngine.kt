@@ -14,6 +14,8 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.toFromBlock
 import com.rjnr.pocketnode.data.sync.contract.SyncProgressTracker
+import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
 import com.rjnr.pocketnode.data.sync.state.SyncStateReader
 import com.rjnr.pocketnode.data.sync.state.SyncStateShadowCheck
 import kotlinx.coroutines.CoroutineScope
@@ -75,10 +77,26 @@ class SyncEngine(
     private val queryContext: CoroutineContext = Dispatchers.Default,
 ) {
 
+    /**
+     * The last clean `get_sync_state` read, which the shadow check below
+     * fills on every check (sync diet step 3a). Built here rather than
+     * passed in so iOS, which constructs the engine from Swift, needs no
+     * wiring of its own.
+     */
+    val syncStateCache: SyncStateCache = SyncStateCache()
+
+    /**
+     * The progress baseline and restore hint coverage rule over
+     * [syncStateCache]: the lower of the record's start and the saved light
+     * start. One per engine, so its once-per-wallet fallback log is too.
+     */
+    val recordStarts: SyncRecordStarts = SyncRecordStarts(syncStateCache, logger)
+
     // The poller also runs the sync state shadow check (logs only, sync diet
-    // step 2b), off the same bridge and on the same query context as the
-    // chain reads below. Each platform's poll source decides whether it has
-    // inputs for it (SyncPollSource.syncStateCheckInputs).
+    // step 2b, and the cache above since 3a), off the same bridge and on the
+    // same query context as the chain reads below. Each platform's poll
+    // source decides whether it has inputs for it
+    // (SyncPollSource.syncStateCheckInputs).
     private val poller = SyncPoller(
         syncPreferences,
         logger,
@@ -90,6 +108,7 @@ class SyncEngine(
             logger = logger,
             clock = clock,
             queryContext = queryContext,
+            cache = syncStateCache,
         ),
     )
 

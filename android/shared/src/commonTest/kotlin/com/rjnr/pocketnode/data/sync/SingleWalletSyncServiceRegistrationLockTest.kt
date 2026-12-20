@@ -136,6 +136,19 @@ class SingleWalletSyncServiceRegistrationLockTest {
             }
             return inner.updateLightStart(walletId, network, lightStart, ts)
         }
+
+        override suspend fun lowerLightStart(
+            walletId: String,
+            network: String,
+            lightStart: Long,
+            ts: Long,
+        ): Int {
+            if (failUpdateLightStart) {
+                failUpdateLightStart = false
+                throw IllegalStateException("disk full")
+            }
+            return inner.lowerLightStart(walletId, network, lightStart, ts)
+        }
     }
 
     private fun activate() {
