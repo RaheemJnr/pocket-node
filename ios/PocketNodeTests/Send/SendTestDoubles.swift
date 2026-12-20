@@ -18,6 +18,8 @@ final class FakeSendService: SendServicing {
     var fromAddress: String? = SendFixtures.testnetAddress
     var network: NetworkType = NetworkType.testnet
     var availableShannons: Int64 = 1_000 * SendFixtures.ckb
+    var balanceIsLive = true
+    var availableIsCached = false
 
     /// What ``preview(from:recipients:)`` answers, or throws.
     var previewFee: Int64 = 100_000

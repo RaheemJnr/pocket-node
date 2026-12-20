@@ -188,6 +188,9 @@ enum SendCopy {
     static var notEnoughToSend: String {
         String(localized: "send.not_enough_to_send", defaultValue: "Not enough to send. A transfer needs at least 61 CKB.", comment: "Shown when the most this wallet can send is under the 61 CKB minimum")
     }
+    static var balanceUpdating: String {
+        String(localized: "send.balance_updating", defaultValue: "Updating balance...", comment: "Send screen: the message for Send or MAX while the balance shown is the last known one and a verified read has not landed yet")
+    }
     static var notReadyTitle: String {
         String(localized: "send.not_ready_title", defaultValue: "Not ready yet", comment: "Dialog title when the wallet is not ready to send. Nothing was sent")
     }
