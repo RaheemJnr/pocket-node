@@ -4,6 +4,7 @@ import com.rjnr.pocketnode.data.crypto.writeBackup
 
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.wallet.*
+import com.rjnr.pocketnode.data.vault.assertCleanupPending
 import com.rjnr.pocketnode.data.vault.*
 import com.rjnr.pocketnode.ui.security.RecoverySecretDialog
 import io.mockk.*
@@ -123,7 +124,7 @@ class RecoveryNoLockConsentTest {
             coEvery { input.request(f.activity, true) } returns f.material.privateKey.toCharArray()
             val ops = operations(f, input)
             assertTrue(ops.wallets().single().hasBackup)
-            f.phrase(); assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", f.material))
+            f.phrase(); assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", f.material))
             assertTrue(ops.wallets().single().cleanupPending)
             f.phrase()
             val result = ops.external(f.activity, "a", true) as RecoveredKeyRestorer.RekeyResult.Done
@@ -135,7 +136,7 @@ class RecoveryNoLockConsentTest {
     @Test fun `pending cleanup without health marker cannot report complete`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); backup(f); f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", f.material))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", f.material))
             assertTrue(f.recovery.unverifiedWalletIds().isEmpty())
             assertFalse(operations(f).complete())
             assertTrue(f.backup.hasBackup("a"))
@@ -150,7 +151,7 @@ class RecoveryNoLockConsentTest {
                 com.rjnr.pocketnode.data.auth.AuthManager.CipherAuthResult.Success(secondArg())
             }
             f.cleanupOk = false; f.phrase()
-            assertTrue(f.reader.readKeyMaterial(f.activity, "a", "Read", "Auth") is WalletKeyReader.MaterialResult.NotAvailable)
+            assertTrue(f.reader.readKeyMaterial(f.activity, "a", "Read", "Auth") is WalletKeyReader.MaterialResult.Success) // key released, cleanup pending
             val source = f.db.walletVaultDao().legacy("a")
             val ops = operations(f); val status = ops.wallets().single()
             assertTrue(status.hasLegacyArchive); assertTrue(status.cleanupPending); assertFalse(status.hasBackup)
@@ -237,7 +238,7 @@ class RecoveryNoLockConsentTest {
             val material = com.rjnr.pocketnode.data.crypto.KeyMaterial(keyHex, words, "mnemonic", true)
             f.v2.writeNewV2Row("a", com.rjnr.pocketnode.data.crypto.WalletKeyBundle(keyHex, words), f.encryption.newEncryptCipherV2(), "mnemonic", true).getOrThrow()
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", material))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", material))
             val archive = f.db.walletVaultDao().legacy("a")!!
             f.recovery.clear()
             if (opaque) f.backup.writeBackup("a", material, "111111".toCharArray())

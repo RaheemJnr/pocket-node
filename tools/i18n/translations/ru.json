@@ -2136,7 +2136,6 @@
   "security_vault_operations_legacy_cleanup_must_finish_in": "Перед подключением нужно завершить очистку старых данных в восстановлении кошелька.",
   "security_vault_operations_device_enrollment_did_not_complete": "Подключение устройства не завершено. Сначала используйте парольную фразу кошелька или восстановите прежний профиль.",
   "security_vault_operations_cancelled_previous_passphrase_protection_is": "Отменено. Прежняя защита парольной фразой сохранена.",
-  "security_vault_operations_passphrase_update_did_not_complete": "Обновление парольной фразы не завершено. Проверьте текущую парольную фразу. Невосстановленные кошельки после предыдущего сброса блокируют смену известной парольной фразы; сначала восстановите эти кошельки.",
   "security_vault_operations_passphrase_updated": "Парольная фраза обновлена",
   "security_vault_operations_not_reset_previous_protection_preserved": "Сброс не выполнен. Прежняя защита сохранена; требуется восстановление",
   "security_vault_operations_not_changed": "Без изменений",
@@ -2344,6 +2343,11 @@
   "wallet_sub_account_default_name": "Субаккаунт %1$d",
   "common_network_mainnet_in_sentence": "mainnet",
   "common_network_testnet_in_sentence": "testnet",
-  "wallet_manager_verify_to_restore_subaccounts": "Подтвердите личность, чтобы восстановить найденные субаккаунты."
+  "wallet_manager_verify_to_restore_subaccounts": "Подтвердите личность, чтобы восстановить найденные субаккаунты.",
+  "security_vault_operations_passphrase_reset_needs_recovery": "Блокировка экрана этого телефона не связана ни с одним из ваших кошельков, поэтому сбросить парольную фразу здесь нельзя. Ничего не изменено. Чтобы вернуть доступ, восстановите каждый кошелёк в разделе восстановления по фразе восстановления или закрытому ключу.",
+  "security_vault_operations_passphrase_reset_did_not_complete": "Сброс парольной фразы не завершён. Текущая парольная фраза не изменена.",
+  "security_vault_operations_passphrase_change_wrong_passphrase": "Это не текущая парольная фраза кошелька. Ничего не изменено.",
+  "security_vault_operations_passphrase_change_unrecovered_wallets": "Некоторые кошельки всё ещё ждут восстановления после прежнего сброса. Сначала восстановите их, затем смените парольную фразу.",
+  "security_vault_operations_passphrase_change_did_not_complete": "Смена парольной фразы не завершена. Текущая парольная фраза не изменена. Попробуйте ещё раз."
  }
 }

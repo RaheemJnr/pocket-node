@@ -52,7 +52,7 @@ class WalletDefaultCleanupOwnershipTest {
         WalletVaultIntegrationFixture().use { f ->
             active(f, id = "default"); val file = weak(f); val original = file.readBytes()
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.read(f.activity, "default", "Unlock", "Authenticate"))
+            assertCleanupPending(f.coordinator.read(f.activity, "default", "Unlock", "Authenticate"))
             assertArrayEquals(original, file.readBytes())
             assertTrue(f.store.pendingLegacyCleanup().contains("default"))
         }
@@ -68,7 +68,7 @@ class WalletDefaultCleanupOwnershipTest {
             val file = File(f.context.cacheDir, "integration-backups/default.enc"); val original = file.readBytes()
             f.phrase()
             val raw = seed.copy(mnemonic = null, walletType = "raw_key")
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "default", raw))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "default", raw))
             assertEquals(source, f.db.walletVaultDao().legacy("default")?.source())
             assertArrayEquals(original, file.readBytes())
             assertEquals(3, f.db.keyMaterialDao().getKdfVersion("default"))
@@ -82,7 +82,7 @@ class WalletDefaultCleanupOwnershipTest {
             f.backup.writeBackup("default", seed, "111111".toCharArray())
             val file = File(f.context.cacheDir, "integration-backups/default.enc")
             f.phrase()
-            assertTrue(f.reader.readKeyMaterial(f.activity, "default", "Unlock", "Authenticate") is WalletKeyReader.MaterialResult.NotAvailable)
+            assertTrue(f.reader.readKeyMaterial(f.activity, "default", "Unlock", "Authenticate") is WalletKeyReader.MaterialResult.Success) // key released, cleanup pending
             assertTrue(file.exists())
             f.phrase("111111"); f.phrase()
             val result = LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt,

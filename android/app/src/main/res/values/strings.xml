@@ -1381,7 +1381,11 @@
     <string name="security_vault_operations_legacy_cleanup_must_finish_in">Legacy cleanup must finish in wallet recovery before enrollment.</string>
     <string name="security_vault_operations_device_enrollment_did_not_complete">Device enrollment did not complete. Use the wallet passphrase or recover the previous profile first.</string>
     <string name="security_vault_operations_cancelled_previous_passphrase_protection_is">Cancelled. Previous passphrase protection is preserved.</string>
-    <string name="security_vault_operations_passphrase_update_did_not_complete">Passphrase update did not complete. Verify your current passphrase. Unrecovered wallets from a previous reset block a known-passphrase change; recover those wallets first.</string>
+    <string name="security_vault_operations_passphrase_reset_needs_recovery">This phone\'s screen lock is not linked to any of your wallets, so the passphrase cannot be reset here. Nothing was changed. To get back in, recover each wallet from Recovery with its recovery phrase or private key.</string>
+    <string name="security_vault_operations_passphrase_reset_did_not_complete">Passphrase reset did not complete. Your current passphrase is unchanged.</string>
+    <string name="security_vault_operations_passphrase_change_wrong_passphrase">That is not your current wallet passphrase. Nothing was changed.</string>
+    <string name="security_vault_operations_passphrase_change_unrecovered_wallets">Some wallets are still waiting for recovery after an earlier reset. Recover those wallets first, then change your passphrase.</string>
+    <string name="security_vault_operations_passphrase_change_did_not_complete">Passphrase change did not complete. Your current passphrase is unchanged. Try again.</string>
     <string name="security_vault_operations_passphrase_updated">Passphrase updated</string>
     <string name="security_vault_operations_not_reset_previous_protection_preserved">Not reset. Previous protection preserved; recovery required</string>
     <string name="security_vault_operations_not_changed">Not changed</string>

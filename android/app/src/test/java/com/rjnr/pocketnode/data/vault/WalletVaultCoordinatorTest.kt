@@ -47,6 +47,7 @@ class WalletVaultCoordinatorTest {
     private var unwrapResult: DeviceVaultResult<ByteArray>? = null
     private var wrapCount = 0
     private var chooseWrap = false
+    private var deviceLock = false
     private var wrapCancelled = false
     private var onWrap: suspend () -> Unit = {}
     private var onUnwrap: suspend () -> Unit = {}
@@ -63,7 +64,7 @@ class WalletVaultCoordinatorTest {
         override suspend fun requestLegacyPin(activity: FragmentActivity, title: String, message: String): CharArray? = error("App PIN must never be used")
     }
     private val device = object : VaultDeviceAuthentication {
-        override fun unavailableReason(): String? = if (chooseWrap) null else "no-device-lock"
+        override fun unavailableReason(): String? = if (chooseWrap || deviceLock) null else "no-device-lock"
         override fun availablePromptModes() = deviceModes
         override suspend fun wrap(activity: FragmentActivity, envelope: WalletEnvelope, dataKey: ByteArray, mode: VaultDevicePromptMode): DeviceVaultResult<DeviceKeyWrap> {
             wrapCount++
@@ -98,6 +99,9 @@ class WalletVaultCoordinatorTest {
         })
     }
     @After fun close() { db.close(); issued.forEach { it.fill('\u0000') }; deviceKeys.values.forEach { it.fill(0) } }
+    private fun assertPending(result: VaultAccessResult) {
+        assertTrue("expected the key with cleanup pending, was $result", result is VaultAccessResult.Success && result.cleanupPending)
+    }
     private fun phrase(value: String? = pass) { credentials += value?.toCharArray() }
     private fun proposed(id: String): com.rjnr.pocketnode.data.wallet.WalletRepository.Creation {
         val info = WalletDerivation.walletInfo(key)
@@ -135,6 +139,7 @@ class WalletVaultCoordinatorTest {
             envelope, pass.toCharArray(), expectedWallet = wallet)
         store.markLegacyCleanupComplete("seed", 0)
         phrase(next)
+        deviceLock = true
         assertTrue(coordinator.resetPassphrase(activity) is VaultMaintenanceResult.Completed)
     }
 
@@ -320,10 +325,10 @@ class WalletVaultCoordinatorTest {
         db.walletDao().delete("a"); phrase()
         assertTrue(coordinator.read(activity, "a", "Read", "Auth") is VaultAccessResult.Unavailable)
     }
-    @Test fun `cleanup failure preserves archived source and hides material until retry`() = operationTest {
+    @Test fun `cleanup failure preserves archived source and keeps cleanup pending while releasing the verified key`() = operationTest {
         wallet(); val source = KeyMaterialEntity("a", byteArrayOf(8), null, byteArrayOf(7), "raw_key", true, 1, 2)
         db.keyMaterialDao().upsert(source); cleanupOk = false; phrase()
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.protectLegacy(activity, "a", material, source.iv))
+        assertPending(coordinator.protectLegacy(activity, "a", material, source.iv))
         assertEquals(source, db.walletVaultDao().legacy("a")!!.source())
         cleanupOk = true; phrase()
         assertTrue(coordinator.read(activity, "a", "Read", "Auth") is VaultAccessResult.Success)
@@ -340,7 +345,7 @@ class WalletVaultCoordinatorTest {
     }
     @Test fun `cleanup IO failure is retryable without exposing material`() = operationTest {
         wallet(); phrase(); cleanupThrows = true
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.recoverExisting(activity, "a", material))
+        assertPending(coordinator.recoverExisting(activity, "a", material))
         assertTrue(store.pendingLegacyCleanup().contains("a")); assertNotNull(store.get("a"))
         cleanupThrows = false; phrase()
         assertTrue(coordinator.read(activity, "a", "Read", "Auth") is VaultAccessResult.Success)
@@ -366,7 +371,7 @@ class WalletVaultCoordinatorTest {
         assertNull(store.get("a")!!.deviceWrap)
     }
     @Test fun `forgotten reset authenticates each wallet and preserves inaccessible bytes`() = operationTest {
-        active("a", true); active("b"); val old = WalletEnvelopeCodec.encode(store.get("b")!!); phrase(next)
+        active("a", true); active("b"); chooseWrap = true; val old = WalletEnvelopeCodec.encode(store.get("b")!!); phrase(next)
         val result = coordinator.resetPassphrase(activity) as VaultMaintenanceResult.Completed
         assertEquals(setOf("a"), result.completedWalletIds); assertEquals(setOf("b"), result.unrecoveredWalletIds)
         assertArrayEquals(old, WalletEnvelopeCodec.encode(store.get("b")!!))
@@ -422,20 +427,23 @@ class WalletVaultCoordinatorTest {
         assertEquals(1L, current.generation); assertNull(current.deviceWrap)
         assertTrue(store.verifyPassphrase(next.toCharArray()))
     }
-    @Test fun `reenrollment refuses unchecked cleanup or mismatched wallet metadata`() = operationTest {
+    @Test fun `reenrollment is not blocked by pending cleanup but refuses mismatched wallet metadata`() = operationTest {
         wallet(); phrase(); cleanupOk = false
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.recoverExisting(activity, "a", material))
+        assertPending(coordinator.recoverExisting(activity, "a", material))
         chooseWrap = true; phrase()
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.enrollDevice(activity, "a"))
-        assertNull(store.get("a")!!.deviceWrap)
+        // An unfinished legacy cleanup no longer blocks device enrolment; the cleanup stays pending.
+        assertTrue(coordinator.enrollDevice(activity, "a") is VaultAccessResult.Success)
+        assertNotNull(store.get("a")!!.deviceWrap); assertTrue(store.pendingLegacyCleanup().contains("a"))
         cleanupOk = true
+        val wrapped = WalletEnvelopeCodec.encode(store.get("a")!!)
         val row = db.walletDao().getById("a")!!
         db.walletDao().update(row.copy(mainnetAddress = "wrong")); phrase()
         assertTrue(coordinator.enrollDevice(activity, "a") is VaultAccessResult.Unavailable)
-        assertNull(store.get("a")!!.deviceWrap)
+        assertArrayEquals(wrapped, WalletEnvelopeCodec.encode(store.get("a")!!))
     }
     @Test fun `reenrollment never releases an old profile wallet even when reset reused its phrase`() = operationTest {
         active("a", true); active("b"); phrase()
+        deviceLock = true
         val reset = coordinator.resetPassphrase(activity) as VaultMaintenanceResult.Completed
         assertEquals(setOf("b"), reset.unrecoveredWalletIds)
         chooseWrap = true; phrase()
@@ -519,8 +527,8 @@ class WalletVaultCoordinatorTest {
             assertNull(store.get("a")!!.deviceWrap)
         } finally { running.cancelAndJoin() }
     }
-    @Test fun `background during pending biometric reset cancels and wipes new passphrase`() = operationTest {
-        active(deviceWrap = true); phrase(next)
+    @Test fun `background during pending biometric reset cancels before any new passphrase is requested`() = operationTest {
+        active(deviceWrap = true); chooseWrap = true; phrase(next)
         val started = CompletableDeferred<Unit>()
         onUnwrap = { started.complete(Unit); awaitCancellation() }
         val running = launch { coordinator.resetPassphrase(activity) }
@@ -528,19 +536,56 @@ class WalletVaultCoordinatorTest {
             started.await(); activityController.pause().stop(); yield()
             withTimeout(1_000) { running.join() }
             assertTrue(running.isCancelled)
-            assertTrue(issued.all { chars -> chars.all { it == '\u0000' } })
+            assertTrue("the new passphrase is never asked for before device authentication", issued.isEmpty())
             assertTrue(store.verifyPassphrase(pass.toCharArray())); assertFalse(store.verifyPassphrase(next.toCharArray()))
         } finally { running.cancelAndJoin() }
     }
+    @Test fun `forgotten reset runs the device prompt before asking for the new passphrase`() = operationTest {
+        active(deviceWrap = true); chooseWrap = true; phrase(next)
+        var issuedAtUnwrap = -1
+        onUnwrap = { issuedAtUnwrap = issued.size }
+        assertTrue(coordinator.resetPassphrase(activity) is VaultMaintenanceResult.Completed)
+        assertEquals(0, issuedAtUnwrap); assertEquals(1, issued.size)
+    }
+    @Test fun `forgotten reset with no device wrap never asks for a new passphrase`() = operationTest {
+        active("a"); chooseWrap = true; phrase(next)
+        assertEquals(VaultMaintenanceResult.NoDeviceReset, coordinator.resetPassphrase(activity))
+        assertTrue(issued.isEmpty()); assertTrue(store.verifyPassphrase(pass.toCharArray()))
+    }
+    @Test fun `forgotten reset without a usable screen lock never asks for a new passphrase`() = operationTest {
+        active(deviceWrap = true); chooseWrap = false; phrase(next)
+        assertEquals(VaultMaintenanceResult.NoDeviceReset, coordinator.resetPassphrase(activity))
+        assertTrue(issued.isEmpty()); assertTrue(store.verifyPassphrase(pass.toCharArray()))
+    }
+    @Test fun `forgotten reset where the device key cannot be used reports no device reset before the new passphrase`() = operationTest {
+        active(deviceWrap = true); chooseWrap = true; phrase(next)
+        unwrapResult = DeviceVaultResult.Unavailable("missing-key")
+        assertEquals(VaultMaintenanceResult.NoDeviceReset, coordinator.resetPassphrase(activity))
+        assertTrue(issued.isEmpty()); assertTrue(store.verifyPassphrase(pass.toCharArray()))
+    }
+    @Test fun `change passphrase tells a wrong current passphrase from other failures`() = operationTest {
+        active("a"); phrase("not the passphrase")
+        val result = coordinator.changePassphrase(activity) as VaultMaintenanceResult.Unavailable
+        assertEquals(VaultMaintenanceFailure.WRONG_PASSPHRASE, result.cause)
+        assertTrue(store.verifyPassphrase(pass.toCharArray()))
+    }
+    @Test fun `change passphrase names wallets left unrecovered by an earlier reset before asking anything`() = operationTest {
+        active("a", true); active("b"); chooseWrap = true; phrase(next)
+        coordinator.resetPassphrase(activity) as VaultMaintenanceResult.Completed
+        issued.clear(); phrase(next); phrase("another long wallet phrase")
+        val result = coordinator.changePassphrase(activity) as VaultMaintenanceResult.Unavailable
+        assertEquals(VaultMaintenanceFailure.UNRECOVERED_WALLETS, result.cause)
+        assertTrue(issued.isEmpty())
+    }
     @Test fun `phrase only read bypasses available device UI but still checks cleanup and metadata`() = operationTest {
         wallet(); cleanupOk = false; phrase()
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.recoverExisting(activity, "a", material))
+        assertPending(coordinator.recoverExisting(activity, "a", material))
         val envelope = store.get("a")!!
         deviceKeys["a"] = crypto.unwrapDataKey(envelope, "a", pass.toCharArray())
         store.updateDeviceWrap("a", envelope.generation, DeviceKeyWrap("test-a", ByteArray(48), ByteArray(12)))
         onUnwrap = { error("Device UI must not run for explicit passphrase route") }
         phrase()
-        assertEquals(VaultAccessResult.CleanupRequired, coordinator.read(activity, "a", "Read", "Auth", VaultReadPreference.PASSPHRASE))
+        assertPending(coordinator.read(activity, "a", "Read", "Auth", VaultReadPreference.PASSPHRASE))
         cleanupOk = true; phrase()
         assertTrue(coordinator.read(activity, "a", "Read", "Auth", VaultReadPreference.PASSPHRASE) is VaultAccessResult.Success)
         assertTrue(store.pendingLegacyCleanup().isEmpty())
@@ -549,6 +594,7 @@ class WalletVaultCoordinatorTest {
     }
     @Test fun `phrase only read migrates retained old profile before release`() = operationTest {
         active("a", true); active("b", true); deviceKeys.remove("b"); phrase(next)
+        deviceLock = true
         val reset = coordinator.resetPassphrase(activity) as VaultMaintenanceResult.Completed
         assertEquals(setOf("b"), reset.unrecoveredWalletIds)
         onUnwrap = { error("Device UI must not run for explicit passphrase route") }

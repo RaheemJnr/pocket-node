@@ -18,7 +18,8 @@ import kotlin.coroutines.ContinuationInterceptor
 import org.robolectric.Robolectric
 
 /** Real Room, production-cost crypto and coordinator; native UI/hardware are doubles. */
-class WalletVaultIntegrationFixture(existingDatabase: AppDatabase? = null, encryptionOverride: KeystoreEncryptionManager? = null) : AutoCloseable {
+class WalletVaultIntegrationFixture(existingDatabase: AppDatabase? = null, encryptionOverride: KeystoreEncryptionManager? = null,
+    deviceOverride: VaultDeviceAuthentication? = null) : AutoCloseable {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val db = existingDatabase ?: Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
     val activityController = Robolectric.buildActivity(FragmentActivity::class.java).setup()
@@ -46,7 +47,7 @@ class WalletVaultIntegrationFixture(existingDatabase: AppDatabase? = null, encry
         override suspend fun choose(activity: FragmentActivity, title: String, message: String, positiveLabel: String, negativeLabel: String): Boolean? { onChoice?.invoke(); return if (choices.isEmpty()) false else choices.removeFirst() }
         override suspend fun notify(activity: FragmentActivity, title: String, message: String) {}
     }
-    val device = object : VaultDeviceAuthentication {
+    val device = deviceOverride ?: object : VaultDeviceAuthentication {
         override fun unavailableReason() = "no-device-lock"
         override suspend fun wrap(activity: FragmentActivity, envelope: WalletEnvelope, dataKey: ByteArray, mode: VaultDevicePromptMode): DeviceVaultResult<DeviceKeyWrap> = DeviceVaultResult.Unavailable("no-device-lock")
         override suspend fun unwrap(activity: FragmentActivity, envelope: WalletEnvelope, title: String, subtitle: String, mode: VaultDevicePromptMode): DeviceVaultResult<ByteArray> = DeviceVaultResult.Unavailable("missing-key")

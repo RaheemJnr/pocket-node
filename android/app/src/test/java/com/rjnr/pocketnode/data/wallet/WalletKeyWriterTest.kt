@@ -103,7 +103,7 @@ class WalletKeyWriterTest {
         oldBackup.writeBytes(original)
         f.phrase()
         val result = f.coordinator.recoverExisting(activity, "w-2", f.material)
-        assertTrue(result is com.rjnr.pocketnode.data.vault.VaultAccessResult.CleanupRequired)
+        com.rjnr.pocketnode.data.vault.assertCleanupPending(result)
         assertEquals(3, keyMaterialDao.getByWalletId("w-2")!!.kdfVersion)
         org.junit.Assert.assertArrayEquals(original, oldBackup.readBytes())
         assertTrue("w-2" in f.store.pendingLegacyCleanup())

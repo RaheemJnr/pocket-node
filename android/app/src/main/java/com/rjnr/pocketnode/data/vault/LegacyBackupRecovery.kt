@@ -42,22 +42,22 @@ class LegacyBackupRecovery @Inject constructor(
                 val scoped = legacySources.getValue(walletId)
                 val v2Sources = listOfNotNull(scoped.first, scoped.second).distinct().filter { it.kdfVersion == 2 }
                 if (!hasBackup && (!allowArchive || original == null || scoped.second?.kdfVersion !in 1..2)) return@run unavailable(allowArchive, activity)
-                val copies: Map<String, List<LegacyBackupProof.Copy?>>? = if (hasBackup) {
+                val copies: Map<String, List<LegacyBackupProof.Copy?>> = if (hasBackup) {
                     val pin = prompt.requestLegacyPin(activity, activity.getString(R.string.legacy_backup_recovery_old_backup_pin_for, wallet.name),
                         activity.getString(R.string.legacy_backup_recovery_enter_the_app_pin_used))
                         ?: return@run VaultAccessResult.Cancelled
                     try {
                         withContext(Dispatchers.IO) {
+                            // Each copy is tried on its own: a copy this PIN opens is proof for that copy, and a
+                            // copy it cannot open is kept without proof instead of failing the others.
                             captured.mapValues { (_, values) -> values.map { bytes -> bytes?.let {
-                                val material = backup.readCapturedBackup(it, pin) ?: return@withContext null
-                                LegacyBackupProof.Copy(LegacyBackupProof.fingerprint(it), material)
+                                LegacyBackupProof.Copy(LegacyBackupProof.fingerprint(it), backup.readCapturedBackup(it, pin))
                             } } }
                         }
                     } finally { pin.fill('\u0000') }
                 } else captured.mapValues { (_, values) -> values.map { null } }
-                if (copies == null) return@run unavailable(allowArchive, activity)
                 val backups = withContext(Dispatchers.IO) {
-                    copies.values.flatten().filterNotNull().map { it.material }.filter { validator.validate(it, wallet) }
+                    copies.values.flatten().filterNotNull().mapNotNull { it.material }.filter { validator.validate(it, wallet) }
                 }
                 if (hasBackup && backups.isEmpty() && !allowArchive) return@run unavailable(allowArchive, activity)
                 val authenticated = mutableMapOf<com.rjnr.pocketnode.data.database.entity.KeyMaterialEntity, com.rjnr.pocketnode.data.crypto.KeyMaterial>()

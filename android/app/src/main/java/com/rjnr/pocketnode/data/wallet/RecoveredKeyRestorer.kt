@@ -162,6 +162,7 @@ class RecoveredKeyRestorer @Inject constructor(
             if (keyMaterialDao.getKdfVersion(walletId) == 3) {
                 when (val existing = coordinator.readForRecovery(activity, walletId)) {
                     is VaultAccessResult.Success -> {
+                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
                         return Outcome.Restored
                     }
@@ -176,9 +177,11 @@ class RecoveredKeyRestorer @Inject constructor(
                         when (prompt.choose(activity, activity.getString(R.string.recovered_key_restorer_preserve_existing_recovery_phrase),
                             activity.getString(R.string.recovered_key_restorer_the_device_route_is_unavailable),
                             activity.getString(R.string.recovery_use_wallet_passphrase), activity.getString(R.string.recovered_key_restorer_recover_spending_only))) {
-                            true -> return when (coordinator.read(activity, walletId, activity.getString(R.string.recovered_key_restorer_recover_existing_seed), activity.getString(R.string.recovered_key_restorer_enter_its_wallet_passphrase),
+                            true -> return when (val read = coordinator.read(activity, walletId, activity.getString(R.string.recovered_key_restorer_recover_existing_seed), activity.getString(R.string.recovered_key_restorer_enter_its_wallet_passphrase),
                                 VaultReadPreference.PASSPHRASE)) {
-                                is VaultAccessResult.Success -> { recoveryState.removeUnverified(walletId); Outcome.Restored }
+                                is VaultAccessResult.Success -> {
+                                    if (read.cleanupPending) Outcome.CleanupRequired else { recoveryState.removeUnverified(walletId); Outcome.Restored }
+                                }
                                 VaultAccessResult.Cancelled -> Outcome.Cancelled
                                 VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
                                 else -> Outcome.Failed(activity.getString(R.string.recovered_key_restorer_passphrase_authentication_or_cleanup_did))
@@ -202,6 +205,7 @@ class RecoveredKeyRestorer @Inject constructor(
                 is WalletKeyReader.MaterialResult.Success -> {
                     try {
                         // The reader validates both addresses and completes verified protection/cleanup.
+                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
                         return Outcome.Restored
                     } finally { existing.privateKey.fill(0) }
@@ -215,12 +219,15 @@ class RecoveredKeyRestorer @Inject constructor(
                 else -> return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_seed_authentication_did_not))
             }
         }
-        return when (acknowledgment?.let { coordinator.recoverWithAcknowledgedSource(activity, walletId, normalized, it) }
+        return when (val recovered = acknowledgment?.let { coordinator.recoverWithAcknowledgedSource(activity, walletId, normalized, it) }
             ?: authentication?.let { coordinator.recoverWithAuthenticatedSource(activity, walletId, normalized, it) }
             ?: coordinator.recoverExisting(activity, walletId, normalized)) {
             is VaultAccessResult.Success -> {
-                recoveryState.removeUnverified(walletId)
-                Outcome.Restored
+                // The key is usable, but Recovery keeps listing the wallet until the old copies are retired with proof.
+                if (recovered.cleanupPending) Outcome.CleanupRequired else {
+                    recoveryState.removeUnverified(walletId)
+                    Outcome.Restored
+                }
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired ->

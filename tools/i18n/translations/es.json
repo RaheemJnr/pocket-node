@@ -2092,7 +2092,6 @@
   "security_vault_operations_legacy_cleanup_must_finish_in": "La limpieza de datos heredados debe terminar en la recuperación de billetera antes del registro.",
   "security_vault_operations_device_enrollment_did_not_complete": "El registro del dispositivo no se completó. Usa la frase de contraseña de la billetera o recupera primero el perfil anterior.",
   "security_vault_operations_cancelled_previous_passphrase_protection_is": "Cancelado. La protección con la frase de contraseña anterior se conserva.",
-  "security_vault_operations_passphrase_update_did_not_complete": "La actualización de la frase de contraseña no se completó. Verifica tu frase de contraseña actual. Las billeteras no recuperadas de un restablecimiento anterior bloquean el cambio con frase de contraseña conocida; recupera primero esas billeteras.",
   "security_vault_operations_passphrase_updated": "Frase de contraseña actualizada",
   "security_vault_operations_not_reset_previous_protection_preserved": "No se restableció. La protección anterior se conserva; se requiere recuperación",
   "security_vault_operations_not_changed": "Sin cambios",
@@ -2295,6 +2294,11 @@
   "wallet_sub_account_default_name": "Subcuenta %1$d",
   "common_network_mainnet_in_sentence": "Mainnet",
   "common_network_testnet_in_sentence": "Testnet",
-  "wallet_manager_verify_to_restore_subaccounts": "Verifica tu identidad para restaurar las subcuentas encontradas."
+  "wallet_manager_verify_to_restore_subaccounts": "Verifica tu identidad para restaurar las subcuentas encontradas.",
+  "security_vault_operations_passphrase_reset_needs_recovery": "El bloqueo de pantalla de este teléfono no está vinculado a ninguna de tus billeteras, así que la frase de contraseña no se puede restablecer aquí. No se cambió nada. Para volver a entrar, recupera cada billetera desde Recuperación con su frase de recuperación o su clave privada.",
+  "security_vault_operations_passphrase_reset_did_not_complete": "El restablecimiento de la frase de contraseña no se completó. Tu frase de contraseña actual no ha cambiado.",
+  "security_vault_operations_passphrase_change_wrong_passphrase": "Esa no es la frase de contraseña actual de tu billetera. No se cambió nada.",
+  "security_vault_operations_passphrase_change_unrecovered_wallets": "Algunas billeteras siguen esperando su recuperación tras un restablecimiento anterior. Recupéralas primero y después cambia tu frase de contraseña.",
+  "security_vault_operations_passphrase_change_did_not_complete": "El cambio de la frase de contraseña no se completó. Tu frase de contraseña actual no ha cambiado. Inténtalo de nuevo."
  }
 }

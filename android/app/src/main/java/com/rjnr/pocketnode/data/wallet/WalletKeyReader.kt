@@ -62,6 +62,8 @@ class WalletKeyReader @Inject constructor(
             val walletType: String,
             val mnemonicBackedUp: Boolean,
             val backupWitness: WalletBackupWitness? = null,
+            /** The passphrase envelope is verified, but retiring the old legacy copies still needs proof. */
+            val cleanupPending: Boolean = false,
         ) : MaterialResult() {
             override fun toString() = "WalletKeyReader.MaterialSuccess([redacted])"
         }
@@ -103,7 +105,7 @@ class WalletKeyReader @Inject constructor(
                 val material = access.material
                 val backedUp = keyMaterialDao.getMnemonicBackedUp(walletId) ?: material.mnemonicBackedUp
                 MaterialResult.Success(material.privateKey.hexToByteArray(), material.mnemonic, material.walletType,
-                    backedUp, access.backupWitness)
+                    backedUp, access.backupWitness, access.cleanupPending)
             }
             VaultAccessResult.Cancelled -> MaterialResult.Cancelled
             VaultAccessResult.CleanupRequired -> MaterialResult.NotAvailable(activity.getString(R.string.recovery_wallet_protection_is_saved_but))

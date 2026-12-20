@@ -2017,7 +2017,6 @@
   "security_vault_operations_legacy_cleanup_must_finish_in": "注册前必须先在钱包恢复中完成旧版数据清理。",
   "security_vault_operations_device_enrollment_did_not_complete": "设备注册未完成。请先使用钱包密码短语或恢复之前的配置。",
   "security_vault_operations_cancelled_previous_passphrase_protection_is": "已取消。之前的密码短语保护保持不变。",
-  "security_vault_operations_passphrase_update_did_not_complete": "密码短语更新未完成。请验证您当前的密码短语。之前重置中未恢复的钱包会阻止已知密码短语的更改；请先恢复这些钱包。",
   "security_vault_operations_passphrase_updated": "密码短语已更新",
   "security_vault_operations_not_reset_previous_protection_preserved": "未重置。之前的保护保持不变；需要恢复",
   "security_vault_operations_not_changed": "未更改",
@@ -2210,6 +2209,11 @@
   "wallet_sub_account_default_name": "子账户 %1$d",
   "common_network_mainnet_in_sentence": "主网",
   "common_network_testnet_in_sentence": "测试网",
-  "wallet_manager_verify_to_restore_subaccounts": "验证身份以恢复已发现的子账户。"
+  "wallet_manager_verify_to_restore_subaccounts": "验证身份以恢复已发现的子账户。",
+  "security_vault_operations_passphrase_reset_needs_recovery": "此手机的屏幕锁没有关联到你的任何钱包，因此无法在这里重置口令。未做任何更改。要重新进入，请在“恢复”中用助记词或私钥逐个恢复钱包。",
+  "security_vault_operations_passphrase_reset_did_not_complete": "口令重置未完成。当前口令保持不变。",
+  "security_vault_operations_passphrase_change_wrong_passphrase": "这不是钱包当前的口令。未做任何更改。",
+  "security_vault_operations_passphrase_change_unrecovered_wallets": "有些钱包在之前的重置后仍等待恢复。请先恢复这些钱包，再更改口令。",
+  "security_vault_operations_passphrase_change_did_not_complete": "口令更改未完成。当前口令保持不变。请重试。"
  }
 }
