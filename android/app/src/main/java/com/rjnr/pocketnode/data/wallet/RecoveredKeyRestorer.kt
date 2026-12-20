@@ -68,6 +68,17 @@ class RecoveredKeyRestorer @Inject constructor(
         }
     }
 
+    /**
+     * Wallets whose keys cannot be used, for startup routing and completion. A wallet whose only open item is a
+     * pending legacy cleanup has a committed, verified passphrase envelope and works, so it is not counted here;
+     * Recovery still lists it. A health marker on such a wallet still counts.
+     */
+    suspend fun startupMissingWallets(): List<WalletEntity> {
+        val pending = vaultDao.pendingCleanup().toSet()
+        val unverified = recoveryState.unverifiedWalletIds()
+        return missingWallets().filter { it.walletId !in pending || it.walletId in unverified }
+    }
+
     suspend fun walletIds(): Set<String> = walletDao.getAll().map { it.walletId }.toSet()
 
     /** The Recovery screen is showing: keep it until recovery is complete. */
@@ -94,7 +105,7 @@ class RecoveredKeyRestorer @Inject constructor(
             logger.i(TAG, "Nothing to recover: marker cleared")
             return true
         }
-        if (missingWallets().isNotEmpty()) return false
+        if (startupMissingWallets().isNotEmpty()) return false
         recoveryState.clear()
         @Suppress("DEPRECATION")
         keyManager.resetCorruptionFlag()
@@ -161,6 +172,7 @@ class RecoveredKeyRestorer @Inject constructor(
             if (keyMaterialDao.getKdfVersion(walletId) == 3) {
                 when (val existing = coordinator.readForRecovery(activity, walletId)) {
                     is VaultAccessResult.Success -> {
+                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
                         return Outcome.Restored
                     }
@@ -175,9 +187,11 @@ class RecoveredKeyRestorer @Inject constructor(
                         when (prompt.choose(activity, "Preserve existing recovery phrase",
                             "The device route is unavailable. Your independent wallet passphrase may still recover the seed. External-key-only recovery cannot restore an inaccessible seed or other accounts.",
                             "Use wallet passphrase", "Recover spending only")) {
-                            true -> return when (coordinator.read(activity, walletId, "Recover existing seed", "Enter its wallet passphrase",
+                            true -> return when (val read = coordinator.read(activity, walletId, "Recover existing seed", "Enter its wallet passphrase",
                                 VaultReadPreference.PASSPHRASE)) {
-                                is VaultAccessResult.Success -> { recoveryState.removeUnverified(walletId); Outcome.Restored }
+                                is VaultAccessResult.Success -> {
+                                    if (read.cleanupPending) Outcome.CleanupRequired else { recoveryState.removeUnverified(walletId); Outcome.Restored }
+                                }
                                 VaultAccessResult.Cancelled -> Outcome.Cancelled
                                 VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
                                 else -> Outcome.Failed("Passphrase authentication or cleanup did not complete. Nothing was replaced.")
@@ -201,6 +215,7 @@ class RecoveredKeyRestorer @Inject constructor(
                 is WalletKeyReader.MaterialResult.Success -> {
                     try {
                         // The reader validates both addresses and completes verified protection/cleanup.
+                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
                         return Outcome.Restored
                     } finally { existing.privateKey.fill(0) }
@@ -214,12 +229,15 @@ class RecoveredKeyRestorer @Inject constructor(
                 else -> return Outcome.Failed("Existing seed authentication did not complete. Retry or resolve legacy backup cleanup; nothing was replaced.")
             }
         }
-        return when (acknowledgment?.let { coordinator.recoverWithAcknowledgedSource(activity, walletId, normalized, it) }
+        return when (val recovered = acknowledgment?.let { coordinator.recoverWithAcknowledgedSource(activity, walletId, normalized, it) }
             ?: authentication?.let { coordinator.recoverWithAuthenticatedSource(activity, walletId, normalized, it) }
             ?: coordinator.recoverExisting(activity, walletId, normalized)) {
             is VaultAccessResult.Success -> {
-                recoveryState.removeUnverified(walletId)
-                Outcome.Restored
+                // The key is usable, but Recovery keeps listing the wallet until the old copies are retired with proof.
+                if (recovered.cleanupPending) Outcome.CleanupRequired else {
+                    recoveryState.removeUnverified(walletId)
+                    Outcome.Restored
+                }
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired ->

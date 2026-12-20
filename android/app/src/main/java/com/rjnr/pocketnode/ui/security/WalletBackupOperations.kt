@@ -32,6 +32,11 @@ class WalletBackupOperations @Inject constructor(
         return@owned try {
             when (val material = reader.readKeyMaterial(activity, walletId, "View recovery material", "Authenticate this wallet")) {
                 is WalletKeyReader.MaterialResult.Success -> {
+                    if (verify && material.cleanupPending) {
+                        // The backup witness needs a finished legacy cleanup, so verification cannot be recorded yet.
+                        material.privateKey.fill(0)
+                        return@owned Outcome.Failed("This wallet works, but its old backup copies are still being kept, so the backup cannot be marked verified yet. Enter the old backup PIN in Recovery first, then verify again.")
+                    }
                     val hasMnemonic = !material.mnemonic.isNullOrBlank()
                     val secret = try {
                         if (hasMnemonic) material.mnemonic!!.toCharArray()

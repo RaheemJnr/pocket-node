@@ -33,7 +33,7 @@ class WalletBootstrapCleanupIntegrationTest {
             val unrelated = File(weak.parentFile, "other.enc").apply { writeText("unrelated") }
             assertTrue(weak.exists())
             f.phrase()
-            assertTrue(f.reader.readPrivateKey(f.activity, id, "Sign", "Authenticate") is WalletKeyReader.Result.NotAvailable)
+            assertTrue(f.reader.readPrivateKey(f.activity, id, "Sign", "Authenticate") is WalletKeyReader.Result.Success) // key released; cleanup stays pending
             assertTrue(weak.exists())
             f.phrase("111111"); f.phrase()
             assertTrue(LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt,
@@ -55,7 +55,7 @@ class WalletBootstrapCleanupIntegrationTest {
             f.backup.writeBackup("default", f.material, "111111".toCharArray())
             val weak = File(f.context.cacheDir, "integration-backups/default.enc")
             f.phrase()
-            assertTrue(f.reader.readPrivateKey(f.activity, "historical", "Sign", "Authenticate") is WalletKeyReader.Result.NotAvailable)
+            assertTrue(f.reader.readPrivateKey(f.activity, "historical", "Sign", "Authenticate") is WalletKeyReader.Result.Success) // key released; cleanup stays pending
             assertTrue(weak.exists())
             f.phrase("111111"); f.phrase()
             assertTrue(LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt,

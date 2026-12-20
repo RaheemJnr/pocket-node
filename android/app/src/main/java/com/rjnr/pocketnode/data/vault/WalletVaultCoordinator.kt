@@ -57,7 +57,9 @@ class WalletVaultCoordinator(
                 envelope = replacement
             } finally { current.fill('\u0000') }
         }
-        if (!finishCleanup(walletId, envelope.generation, material)) VaultAccessResult.CleanupRequired
+        // The verified passphrase envelope is enough to release the key. A cleanup that still lacks proof stays
+        // pending (the legacy copies are kept) but must never lock the owner out of their own wallet.
+        if (!finishCleanup(walletId, envelope.generation, material)) VaultAccessResult.Success(material, cleanupPending = true)
         else VaultAccessResult.Success(material, backupWitness(backupWallet, backupMarker, backupRow, backupProfile, envelope, material))
     }
 
@@ -183,13 +185,15 @@ class WalletVaultCoordinator(
             val committedRow = db.walletVaultDao().get(id) ?: throw VaultFailure()
             val backupMarker = db.keyMaterialDao().getByWalletId(id)
             val backupProfile = db.walletVaultDao().profile()
-            if (creation == null && !finishCleanup(id, committed.generation, verified, proof?.let { BoundLegacyBackupProof(it, committedRow) },
-                    when {
-                        mode == Enrollment.LEGACY -> source?.let { BoundLegacySourceProof(it, committedRow, LegacySourceAuthority.AUTHENTICATED) }
-                        acknowledgment != null -> BoundLegacySourceProof(acknowledgment.source, committedRow, LegacySourceAuthority.ACKNOWLEDGED_INACCESSIBLE)
-                        authentication != null -> BoundLegacySourceProof(authentication.source, committedRow, LegacySourceAuthority.AUTHENTICATED)
-                        else -> null
-                    })) return@access VaultAccessResult.CleanupRequired
+            val cleanupDone = creation != null || finishCleanup(id, committed.generation, verified, proof?.let { BoundLegacyBackupProof(it, committedRow) },
+                when {
+                    mode == Enrollment.LEGACY -> source?.let { BoundLegacySourceProof(it, committedRow, LegacySourceAuthority.AUTHENTICATED) }
+                    acknowledgment != null -> BoundLegacySourceProof(acknowledgment.source, committedRow, LegacySourceAuthority.ACKNOWLEDGED_INACCESSIBLE)
+                    authentication != null -> BoundLegacySourceProof(authentication.source, committedRow, LegacySourceAuthority.AUTHENTICATED)
+                    else -> null
+                })
+            // Only an operation whose whole purpose is retiring the legacy copies reports the pending cleanup as a stop.
+            val cleanupIsTheOperation = proof != null || acknowledgment != null || authentication != null || mode == Enrollment.INTERNAL_CLEANUP
             var backupEnvelope = committed
             if (device.unavailableReason() == null && prompt.choose(activity, "Use device authentication?",
                     "Your wallet passphrase remains required for recovery. Device authentication is optional.", "Enable", "Passphrase only") == true) {
@@ -207,7 +211,9 @@ class WalletVaultCoordinator(
                     }
                 } finally { ownedKey?.fill(0) }
             }
-            VaultAccessResult.Success(verified, backupWitness(wallet, backupMarker, committedRow.copy(envelope = WalletEnvelopeCodec.encode(backupEnvelope)), backupProfile, backupEnvelope, verified))
+            if (!cleanupDone && cleanupIsTheOperation) VaultAccessResult.CleanupRequired
+            else if (!cleanupDone) VaultAccessResult.Success(verified, cleanupPending = true)
+            else VaultAccessResult.Success(verified, backupWitness(wallet, backupMarker, committedRow.copy(envelope = WalletEnvelopeCodec.encode(backupEnvelope)), backupProfile, backupEnvelope, verified))
         } finally { phrase.fill('\u0000') }
     }
 
@@ -221,7 +227,7 @@ class WalletVaultCoordinator(
             if (!store.verifyPassphrase(phrase)) throw VaultFailure()
             val material = decrypt(envelope, phrase)
             validateExisting(walletId, material)
-            if (!finishCleanup(walletId, envelope.generation, material)) return@access VaultAccessResult.CleanupRequired
+            val cleanupDone = finishCleanup(walletId, envelope.generation, material) // a pending cleanup never blocks enrolment
             device.unavailableReason()?.let { return@access VaultAccessResult.Unavailable(it) }
             withContext(Dispatchers.IO) { ownedKey = crypto.unwrapDataKey(envelope, walletId, phrase) }
             val key = ownedKey ?: throw VaultFailure()
@@ -229,7 +235,7 @@ class WalletVaultCoordinator(
             when (val result = authenticateDevice(session, promptMode) { mode -> device.wrap(activity, envelope, key, mode) }) {
                 is DeviceVaultResult.Success -> {
                     store.updateDeviceWrap(walletId, envelope.generation, result.value)
-                    VaultAccessResult.Success(material)
+                    VaultAccessResult.Success(material, cleanupPending = !cleanupDone)
                 }
                 DeviceVaultResult.Cancelled -> VaultAccessResult.Cancelled
                 is DeviceVaultResult.Unavailable -> VaultAccessResult.Unavailable(result.reason)
@@ -238,9 +244,11 @@ class WalletVaultCoordinator(
     }
 
     suspend fun changePassphrase(activity: FragmentActivity): VaultMaintenanceResult = maintenance(activity) { _ ->
+        // A previous forgotten-passphrase reset can leave wallets under an older passphrase; rotation cannot cover them.
+        if (store.snapshot().unrecoveredWalletIds.isNotEmpty()) return@maintenance unavailable(VaultMaintenanceFailure.UNRECOVERED_WALLETS)
         val old = credential(activity, false) ?: return@maintenance VaultMaintenanceResult.Cancelled
         try {
-            if (!store.verifyPassphrase(old)) throw VaultFailure()
+            if (!store.verifyPassphrase(old)) return@maintenance unavailable(VaultMaintenanceFailure.WRONG_PASSPHRASE)
             val next = credential(activity, true) ?: return@maintenance VaultMaintenanceResult.Cancelled
             try {
                 checkPhrase(next)
@@ -253,32 +261,39 @@ class WalletVaultCoordinator(
         } finally { old.fill('\u0000') }
     }
 
+    /**
+     * Device authentication runs first, for every wallet that has a device wrap. The new passphrase is only requested
+     * once at least one wallet has been authenticated, so a phone that cannot reset anything never asks for it.
+     */
     suspend fun resetPassphrase(activity: FragmentActivity, promptMode: VaultDevicePromptMode? = null): VaultMaintenanceResult = maintenance(activity) { session ->
         val snapshot = store.snapshot()
         if (snapshot.profile == null) throw VaultFailure()
         val wallets = snapshot.envelopes.associate { it.walletId to (db.walletDao().getById(it.walletId) ?: throw VaultFailure()) }
+        val resettable = snapshot.envelopes.filter { it.deviceWrap != null }
+        if (resettable.isEmpty() || device.unavailableReason() != null) return@maintenance VaultMaintenanceResult.NoDeviceReset
         if (prompt.choose(activity, "Reset forgotten wallet passphrase",
                 "Each wallet requires fresh device authentication. Inaccessible wallets keep their old protection and need their previous passphrase or recovery phrase/private key.",
                 "Continue", "Cancel") != true) return@maintenance VaultMaintenanceResult.Cancelled
+        val authenticated = mutableListOf<Pair<WalletEnvelope, KeyMaterial>>()
+        for (envelope in resettable) {
+            when (val result = authenticateDevice(session, promptMode, discard = { value: DeviceVaultResult<ByteArray> ->
+                if (value is DeviceVaultResult.Success) value.value.fill(0)
+            }) { mode -> device.unwrap(activity, envelope, "Authenticate wallet", "Reset this wallet's passphrase", mode) }) {
+                is DeviceVaultResult.Success -> {
+                    val material = decryptDevice(envelope, result.value)
+                    if (!validate(material, wallets.getValue(envelope.walletId))) throw VaultFailure()
+                    authenticated += envelope to material
+                }
+                DeviceVaultResult.Cancelled -> return@maintenance VaultMaintenanceResult.Cancelled
+                is DeviceVaultResult.Unavailable -> Unit
+            }
+        }
+        // Every prompt failed (for example a biometric lockout): that is a failure, not "no wallet can be reset by device".
+        if (authenticated.isEmpty()) return@maintenance unavailable(VaultMaintenanceFailure.GENERIC)
         val next = credential(activity, true) ?: return@maintenance VaultMaintenanceResult.Cancelled
         try {
             checkPhrase(next)
-            val replacements = mutableListOf<WalletEnvelope>()
-            for (envelope in snapshot.envelopes) {
-                if (envelope.deviceWrap == null) continue
-                when (val result = authenticateDevice(session, promptMode, discard = { value: DeviceVaultResult<ByteArray> ->
-                    if (value is DeviceVaultResult.Success) value.value.fill(0)
-                }) { mode -> device.unwrap(activity, envelope, "Authenticate wallet", "Reset this wallet's passphrase", mode) }) {
-                    is DeviceVaultResult.Success -> {
-                        val material = decryptDevice(envelope, result.value)
-                        if (!validate(material, wallets.getValue(envelope.walletId))) throw VaultFailure()
-                        replacements += create(envelope.walletId, nextGeneration(envelope), material, next)
-                    }
-                    DeviceVaultResult.Cancelled -> return@maintenance VaultMaintenanceResult.Cancelled
-                    is DeviceVaultResult.Unavailable -> Unit
-                }
-            }
-            if (replacements.isEmpty()) throw VaultFailure()
+            val replacements = authenticated.map { (envelope, material) -> create(envelope.walletId, nextGeneration(envelope), material, next) }
             store.replaceAfterAuthenticatedReset(snapshot, replacements, next, wallets)
             val completed = replacements.map { it.walletId }.toSet()
             val unrecovered = store.snapshot().unrecoveredWalletIds
@@ -393,6 +408,8 @@ class WalletVaultCoordinator(
       catch (_: WalletEnvelopeAuthenticationException) { VaultAccessResult.Unavailable("Passphrase or encrypted wrap authentication failed", VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY) }
       catch (_: VaultFailure) { VaultAccessResult.Unavailable("Wallet identity verification failed", VaultFailureKind.VERIFICATION_FAILED) }
       catch (_: Exception) { VaultAccessResult.Unavailable("Wallet authentication or verification failed") }
+    private fun unavailable(cause: VaultMaintenanceFailure) =
+        VaultMaintenanceResult.Unavailable("Wallet passphrase operation could not be completed", cause)
     private suspend fun maintenance(activity: FragmentActivity, block: suspend (VaultOperationSession) -> VaultMaintenanceResult): VaultMaintenanceResult = try {
         VaultOperationSession.run(activity, block)
     } catch (e: CancellationException) { throw e }

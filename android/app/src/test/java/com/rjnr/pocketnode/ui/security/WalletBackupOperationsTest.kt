@@ -43,6 +43,21 @@ class WalletBackupOperationsTest {
         } finally { Dispatchers.resetMain() }
     }
 
+    @Test fun `a wallet with legacy cleanup pending explains why the backup cannot be verified and shows no secret`() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        try {
+            val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+            coEvery { wallets.getById("chosen") } returns wallet
+            val bytes = ByteArray(32) { 2 }
+            coEvery { reader.readKeyMaterial(activity, "chosen", any(), any()) } returns WalletKeyReader.MaterialResult.Success(bytes, "abandon ".repeat(11) + "about", "mnemonic", false, null, true)
+            val result = operations().show(activity, "chosen", true)
+            assertEquals(WalletBackupOperations.Outcome.Failed("This wallet works, but its old backup copies are still being kept, so the backup cannot be marked verified yet. Enter the old backup PIN in Recovery first, then verify again."), result)
+            assertArrayEquals(ByteArray(32), bytes)
+            coVerify(exactly = 0) { dialog.show(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { wallets.markVerifiedMnemonicBackup(any()) }
+        } finally { Dispatchers.resetMain() }
+    }
+
     @Test fun `background or reauth while backup marking is suspended cancels the operation`() = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         try {

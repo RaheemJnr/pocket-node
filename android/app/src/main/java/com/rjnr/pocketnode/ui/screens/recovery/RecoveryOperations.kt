@@ -54,7 +54,10 @@ class RecoveryOperations @Inject constructor(
     suspend fun unlock(activity: FragmentActivity, id: String, preference: VaultReadPreference): RecoveredKeyRestorer.Outcome {
         // Reader's ordinary authenticated route owns health-marker removal.
         return when (val result = vault.read(activity, id, "Recover wallet access", "Authenticate this wallet", preference)) {
-            is VaultAccessResult.Success -> {
+            is VaultAccessResult.Success -> if (result.cleanupPending) {
+                // The key works, but the wallet stays listed until the old backup copies are retired with proof.
+                RecoveredKeyRestorer.Outcome.CleanupRequired
+            } else {
                 recoveryState.removeUnverified(id)
                 RecoveredKeyRestorer.Outcome.Restored
             }
