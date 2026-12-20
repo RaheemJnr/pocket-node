@@ -29,6 +29,7 @@ pub mod lifecycle;
 pub mod query;
 pub mod rpc;
 pub mod store_version;
+pub(crate) mod sync_state;
 pub mod verification_epoch;
 pub mod types;
 
