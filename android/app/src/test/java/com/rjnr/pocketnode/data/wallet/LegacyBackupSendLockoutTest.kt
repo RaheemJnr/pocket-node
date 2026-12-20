@@ -142,6 +142,24 @@ class LegacyBackupSendLockoutTest {
         }
     }
 
+    @Test fun `a wrong old PIN stops at once and writes nothing`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            legacyV1WithPinBackup(f)
+            f.phrase(); assertKey(f, "first send")
+            val generation = f.db.walletVaultDao().get("a")!!.generation
+            val resolver = LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt,
+                WalletSecretValidator(MnemonicManager()), f.keyManager, f.reader, f.legacy)
+            for (resume in listOf(false, true)) {
+                f.phrase("222222"); f.phrase() // a passphrase that must stay unconsumed
+                val result = if (resume) resolver.resumeCleanup(f.activity, "a") else resolver.recover(f.activity, "a")
+                assertTrue("resume=$resume was $result", result is VaultAccessResult.Unavailable)
+                assertEquals(generation, f.db.walletVaultDao().get("a")!!.generation)
+                f.credentials.clear()
+            }
+            assertLegacyCopiesKept(f)
+        }
+    }
+
     @Test fun `a backup copy no PIN opens does not block recovery from the copy that opens and is kept`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             legacyV1WithPinBackup(f)

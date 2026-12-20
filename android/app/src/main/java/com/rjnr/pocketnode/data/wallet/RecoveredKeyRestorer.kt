@@ -69,6 +69,17 @@ class RecoveredKeyRestorer @Inject constructor(
         }
     }
 
+    /**
+     * Wallets whose keys cannot be used, for startup routing and completion. A wallet whose only open item is a
+     * pending legacy cleanup has a committed, verified passphrase envelope and works, so it is not counted here;
+     * Recovery still lists it. A health marker on such a wallet still counts.
+     */
+    suspend fun startupMissingWallets(): List<WalletEntity> {
+        val pending = vaultDao.pendingCleanup().toSet()
+        val unverified = recoveryState.unverifiedWalletIds()
+        return missingWallets().filter { it.walletId !in pending || it.walletId in unverified }
+    }
+
     suspend fun walletIds(): Set<String> = walletDao.getAll().map { it.walletId }.toSet()
 
     /** The Recovery screen is showing: keep it until recovery is complete. */
@@ -95,7 +106,7 @@ class RecoveredKeyRestorer @Inject constructor(
             logger.i(TAG, "Nothing to recover: marker cleared")
             return true
         }
-        if (missingWallets().isNotEmpty()) return false
+        if (startupMissingWallets().isNotEmpty()) return false
         recoveryState.clear()
         @Suppress("DEPRECATION")
         keyManager.resetCorruptionFlag()

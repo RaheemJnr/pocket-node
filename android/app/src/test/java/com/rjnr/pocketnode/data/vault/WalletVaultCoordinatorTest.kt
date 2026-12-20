@@ -343,7 +343,7 @@ class WalletVaultCoordinatorTest {
         assertEquals(replacement, db.keyMaterialDao().getByWalletId("a"))
         assertNull(store.get("a"))
     }
-    @Test fun `cleanup IO failure is retryable without exposing material`() = operationTest {
+    @Test fun `cleanup IO failure keeps cleanup pending, releases the verified key and is retryable`() = operationTest {
         wallet(); phrase(); cleanupThrows = true
         assertPending(coordinator.recoverExisting(activity, "a", material))
         assertTrue(store.pendingLegacyCleanup().contains("a")); assertNotNull(store.get("a"))
@@ -557,10 +557,11 @@ class WalletVaultCoordinatorTest {
         assertEquals(VaultMaintenanceResult.NoDeviceReset, coordinator.resetPassphrase(activity))
         assertTrue(issued.isEmpty()); assertTrue(store.verifyPassphrase(pass.toCharArray()))
     }
-    @Test fun `forgotten reset where the device key cannot be used reports no device reset before the new passphrase`() = operationTest {
+    @Test fun `forgotten reset where every device prompt fails is a failure not no-device-reset and asks for no passphrase`() = operationTest {
         active(deviceWrap = true); chooseWrap = true; phrase(next)
-        unwrapResult = DeviceVaultResult.Unavailable("missing-key")
-        assertEquals(VaultMaintenanceResult.NoDeviceReset, coordinator.resetPassphrase(activity))
+        unwrapResult = DeviceVaultResult.Unavailable("lockout")
+        val result = coordinator.resetPassphrase(activity)
+        assertTrue("was $result", result is VaultMaintenanceResult.Unavailable && result.cause == VaultMaintenanceFailure.GENERIC)
         assertTrue(issued.isEmpty()); assertTrue(store.verifyPassphrase(pass.toCharArray()))
     }
     @Test fun `change passphrase tells a wrong current passphrase from other failures`() = operationTest {

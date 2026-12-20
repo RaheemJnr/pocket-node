@@ -154,7 +154,7 @@ class MainActivity : FragmentActivity(), com.rjnr.pocketnode.ui.security.WalletS
                 hasWallet = cachedHasWallet,
                 hasPin = hasPin,
                 walletRowCount = { walletRepository.walletCount() },
-                missingWalletCount = { recoveredKeyRestorer.missingWallets().size },
+                missingWalletCount = { recoveredKeyRestorer.startupMissingWallets().size },
                 markIncomplete = { recoveredKeyRestorer.markIncomplete() },
                 completeIfDone = { recoveredKeyRestorer.completeIfDone() },
             )

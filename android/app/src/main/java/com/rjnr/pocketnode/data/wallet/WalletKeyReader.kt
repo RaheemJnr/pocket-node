@@ -101,7 +101,7 @@ class WalletKeyReader @Inject constructor(
         }
         return when (access) {
             is VaultAccessResult.Success -> {
-                recovery.removeUnverified(walletId)
+                if (!access.cleanupPending) recovery.removeUnverified(walletId)
                 val material = access.material
                 val backedUp = keyMaterialDao.getMnemonicBackedUp(walletId) ?: material.mnemonicBackedUp
                 MaterialResult.Success(material.privateKey.hexToByteArray(), material.mnemonic, material.walletType,

@@ -56,6 +56,8 @@ class LegacyBackupRecovery @Inject constructor(
                         }
                     } finally { pin.fill('\u0000') }
                 } else captured.mapValues { (_, values) -> values.map { null } }
+                // A PIN that opens no copy at all is a wrong PIN: stop here instead of carrying on to other prompts.
+                if (hasBackup && copies.values.flatten().filterNotNull().all { it.material == null }) return@run unavailable(allowArchive, activity)
                 val backups = withContext(Dispatchers.IO) {
                     copies.values.flatten().filterNotNull().mapNotNull { it.material }.filter { validator.validate(it, wallet) }
                 }

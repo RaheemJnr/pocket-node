@@ -2133,7 +2133,7 @@
   "recovery_recovery_did_not_complete_saved": "La recuperación no se completó. Los datos guardados de la billetera se conservan; vuelve a intentar la autenticación.",
   "recovery_access_restored_and_verified": "Acceso restaurado y verificado.",
   "recovery_cancelled_saved_recovery_data_is": "Cancelado. Los datos de recuperación guardados se conservan.",
-  "recovery_wallet_protection_is_saved_but": "La protección de la billetera está guardada, pero esta billetera sigue bloqueada por fuentes heredadas conservadas. Reintenta en la recuperación de billetera si alguna fuente se vuelve legible. Las fuentes ilegibles o en conflicto pueden impedir la limpieza indefinidamente. Conserva todas las frases de recuperación y copias de seguridad; esta pantalla no puede descartar una fuente desconocida.",
+  "recovery_wallet_protection_is_saved_but": "Esta billetera funciona y puede enviar. Sus copias de respaldo antiguas se conservan hasta que introduzcas el PIN del respaldo antiguo en Recuperación. Conserva todas las frases de recuperación y respaldos.",
   "recovery_this_recovery_secret_does_not": "Este secreto de recuperación no corresponde a esta billetera. No se reemplazó nada.",
   "recovery_no_usable_backup_keep_this": "No hay ninguna copia de seguridad utilizable. Mantén esta billetera en solo lectura o usa tu secreto de recuperación externo.",
   "recovery_wallet_no_longer_exists": "La billetera ya no existe.",
@@ -2295,10 +2295,11 @@
   "common_network_mainnet_in_sentence": "Mainnet",
   "common_network_testnet_in_sentence": "Testnet",
   "wallet_manager_verify_to_restore_subaccounts": "Verifica tu identidad para restaurar las subcuentas encontradas.",
-  "security_vault_operations_passphrase_reset_needs_recovery": "El bloqueo de pantalla de este teléfono no está vinculado a ninguna de tus billeteras, así que la frase de contraseña no se puede restablecer aquí. No se cambió nada. Para volver a entrar, recupera cada billetera desde Recuperación con su frase de recuperación o su clave privada.",
-  "security_vault_operations_passphrase_reset_did_not_complete": "El restablecimiento de la frase de contraseña no se completó. Tu frase de contraseña actual no ha cambiado.",
+  "security_vault_operations_passphrase_reset_needs_recovery": "El bloqueo de pantalla de este teléfono no está vinculado a ninguna de tus billeteras, así que la frase de contraseña no se puede restablecer aquí. No se cambió nada. Para definir una nueva frase de contraseña, importa de nuevo cada billetera con su frase de recuperación o su clave privada.",
+  "security_vault_operations_passphrase_reset_did_not_complete": "El restablecimiento de la frase de contraseña no se completó. Inténtalo de nuevo. Si sigue fallando, comprueba qué frase de contraseña abre ahora tu billetera.",
   "security_vault_operations_passphrase_change_wrong_passphrase": "Esa no es la frase de contraseña actual de tu billetera. No se cambió nada.",
   "security_vault_operations_passphrase_change_unrecovered_wallets": "Algunas billeteras siguen esperando su recuperación tras un restablecimiento anterior. Recupéralas primero y después cambia tu frase de contraseña.",
-  "security_vault_operations_passphrase_change_did_not_complete": "El cambio de la frase de contraseña no se completó. Tu frase de contraseña actual no ha cambiado. Inténtalo de nuevo."
+  "security_vault_operations_passphrase_change_did_not_complete": "El cambio de la frase de contraseña no se completó. Inténtalo de nuevo. Si sigue fallando, comprueba qué frase de contraseña abre ahora tu billetera.",
+  "wallet_backup_operations_finish_backup_cleanup_first": "Esta billetera funciona, pero todavía se conservan sus copias de respaldo antiguas, así que el respaldo aún no se puede marcar como verificado. Primero introduce el PIN del respaldo antiguo en Recuperación y luego verifica de nuevo."
  }
 }

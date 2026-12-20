@@ -228,7 +228,7 @@ class WalletVaultCoordinator(
             if (!store.verifyPassphrase(phrase)) throw VaultFailure()
             val material = decrypt(envelope, phrase)
             validateExisting(walletId, material)
-            finishCleanup(walletId, envelope.generation, material) // best effort; a pending cleanup never blocks enrolment
+            val cleanupDone = finishCleanup(walletId, envelope.generation, material) // a pending cleanup never blocks enrolment
             device.unavailableReason()?.let { return@access VaultAccessResult.Unavailable(it) }
             withContext(Dispatchers.IO) { ownedKey = crypto.unwrapDataKey(envelope, walletId, phrase) }
             val key = ownedKey ?: throw VaultFailure()
@@ -236,7 +236,7 @@ class WalletVaultCoordinator(
             when (val result = authenticateDevice(session, promptMode) { mode -> device.wrap(activity, envelope, key, mode) }) {
                 is DeviceVaultResult.Success -> {
                     store.updateDeviceWrap(walletId, envelope.generation, result.value)
-                    VaultAccessResult.Success(material)
+                    VaultAccessResult.Success(material, cleanupPending = !cleanupDone)
                 }
                 DeviceVaultResult.Cancelled -> VaultAccessResult.Cancelled
                 is DeviceVaultResult.Unavailable -> VaultAccessResult.Unavailable(result.reason)
@@ -289,7 +289,8 @@ class WalletVaultCoordinator(
                 is DeviceVaultResult.Unavailable -> Unit
             }
         }
-        if (authenticated.isEmpty()) return@maintenance VaultMaintenanceResult.NoDeviceReset
+        // Every prompt failed (for example a biometric lockout): that is a failure, not "no wallet can be reset by device".
+        if (authenticated.isEmpty()) return@maintenance unavailable(activity, VaultMaintenanceFailure.GENERIC)
         val next = credential(activity, true) ?: return@maintenance VaultMaintenanceResult.Cancelled
         try {
             checkPhrase(next)

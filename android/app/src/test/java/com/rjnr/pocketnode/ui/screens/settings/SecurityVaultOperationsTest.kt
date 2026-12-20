@@ -30,7 +30,7 @@ class SecurityVaultOperationsTest {
             f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)
             val original = f.store.get("a")
             val result = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao()).reset(f.activity, null)
-            assertTrue(UiMessageText.resolve(result.message!!).contains("recover each wallet")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
+            assertTrue(UiMessageText.resolve(result.message!!).contains("import each wallet")); assertArrayEquals(WalletEnvelopeCodec.encode(original!!), WalletEnvelopeCodec.encode(f.store.get("a")!!))
         }
     }
     @Test fun `explicit device enrollment without device lock preserves phrase access`() = walletOperationTest {
