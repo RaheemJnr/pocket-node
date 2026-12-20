@@ -33,6 +33,11 @@ class WalletBackupOperations @Inject constructor(
         return@owned try {
             when (val material = reader.readKeyMaterial(activity, walletId, activity.getString(R.string.wallet_settings_view_recovery_material), activity.getString(R.string.wallet_backup_operations_authenticate_this_wallet))) {
                 is WalletKeyReader.MaterialResult.Success -> {
+                    if (verify && material.cleanupPending) {
+                        // The backup witness needs a finished legacy cleanup, so verification cannot be recorded yet.
+                        material.privateKey.fill(0)
+                        return@owned Outcome.Failed(activity.getString(R.string.wallet_backup_operations_finish_backup_cleanup_first))
+                    }
                     val hasMnemonic = !material.mnemonic.isNullOrBlank()
                     val secret = try {
                         if (hasMnemonic) material.mnemonic!!.toCharArray()

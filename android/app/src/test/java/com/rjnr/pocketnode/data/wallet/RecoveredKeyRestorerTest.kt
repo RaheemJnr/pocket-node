@@ -251,7 +251,7 @@ class RecoveredKeyRestorerTest {
             assertEquals(phraseKeyHex, saved.privateKey)
             assertEquals(phrase, saved.mnemonic)
         } finally { plaintext.fill(0); passphrase.fill('\u0000') }
-        assertEquals(com.rjnr.pocketnode.data.vault.VaultAccessResult.CleanupRequired,
+        com.rjnr.pocketnode.data.vault.assertCleanupPending(
             fixture.coordinator.read(activity, "w1", "Read", "Read"))
         assertEquals(original, db.walletVaultDao().legacy("w1")?.source())
         assertFalse(restorer.completeIfDone())
@@ -679,7 +679,7 @@ class RecoveredKeyRestorerTest {
         insertWallet("w1", phraseKeyHex)
         v1Helper.migrateWallet("w1", phraseKeyHex, phrase, "mnemonic", true)
         fixture.cleanupOk = false
-        assertTrue(restorer.restore(activity, "w1", material(mnemonic = null), false) is RecoveredKeyRestorer.Outcome.Failed)
+        assertTrue(restorer.restore(activity, "w1", material(mnemonic = null), false) == RecoveredKeyRestorer.Outcome.CleanupRequired)
         fixture.cleanupOk = true
         val read = fixture.coordinator.read(activity, "w1", "Read", "Read") as com.rjnr.pocketnode.data.vault.VaultAccessResult.Success
         assertEquals(phrase, read.material.mnemonic)
@@ -850,7 +850,7 @@ class RecoveredKeyRestorerTest {
         val source = keyMaterialDao.getByWalletId("w1")!!
         // Activation commits, then cleanup cannot complete; a restart loses the ephemeral proof.
         fixture.cleanupOk = false
-        assertEquals(com.rjnr.pocketnode.data.vault.VaultAccessResult.CleanupRequired,
+        com.rjnr.pocketnode.data.vault.assertCleanupPending(
             fixture.coordinator.protectLegacy(activity, "w1", material(mnemonic = if (oldSeed) phrase else null), source.iv))
         fixture.cleanupOk = true
         val original = db.walletVaultDao().get("w1")!!
@@ -925,7 +925,7 @@ class RecoveredKeyRestorerTest {
         val source = keyMaterialDao.getByWalletId("w1")!!
         if (archived) {
             fixture.cleanupOk = false
-            assertEquals(com.rjnr.pocketnode.data.vault.VaultAccessResult.CleanupRequired,
+            com.rjnr.pocketnode.data.vault.assertCleanupPending(
                 fixture.coordinator.protectLegacy(activity, "w1", material(), source.iv))
             fixture.cleanupOk = true
         }

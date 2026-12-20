@@ -23,8 +23,8 @@ class SecurityVaultOperations @Inject constructor(
             if (status == null) UiMessage.Resource(R.string.security_vault_operations_protection_status_unavailable_choose_authentication)
             else if (it.walletId in unrecovered) UiMessage.Resource(R.string.security_vault_operations_previous_passphrase_or_external_recovery) else null) }
     }
-    suspend fun change(activity: FragmentActivity): VaultSettingsResult = summarize(coordinator.changePassphrase(activity))
-    suspend fun reset(activity: FragmentActivity, mode: VaultDevicePromptMode?): VaultSettingsResult = summarize(coordinator.resetPassphrase(activity, mode))
+    suspend fun change(activity: FragmentActivity): VaultSettingsResult = summarize(coordinator.changePassphrase(activity), reset = false)
+    suspend fun reset(activity: FragmentActivity, mode: VaultDevicePromptMode?): VaultSettingsResult = summarize(coordinator.resetPassphrase(activity, mode), reset = true)
     suspend fun enroll(activity: FragmentActivity, id: String, mode: VaultDevicePromptMode?): VaultSettingsResult {
         val message = when (coordinator.enrollDevice(activity, id, mode)) {
             is VaultAccessResult.Success -> UiMessage.Resource(R.string.security_vault_operations_device_authentication_enrolled_wallet_passphrase)
@@ -34,9 +34,15 @@ class SecurityVaultOperations @Inject constructor(
         }
         return VaultSettingsResult(message)
     }
-    private suspend fun summarize(result: VaultMaintenanceResult): VaultSettingsResult = when (result) {
+    private suspend fun summarize(result: VaultMaintenanceResult, reset: Boolean): VaultSettingsResult = when (result) {
         VaultMaintenanceResult.Cancelled -> VaultSettingsResult(UiMessage.Resource(R.string.security_vault_operations_cancelled_previous_passphrase_protection_is))
-        is VaultMaintenanceResult.Unavailable -> VaultSettingsResult(UiMessage.Resource(R.string.security_vault_operations_passphrase_update_did_not_complete))
+        VaultMaintenanceResult.NoDeviceReset -> VaultSettingsResult(UiMessage.Resource(R.string.security_vault_operations_passphrase_reset_needs_recovery))
+        is VaultMaintenanceResult.Unavailable -> VaultSettingsResult(UiMessage.Resource(when {
+            reset -> R.string.security_vault_operations_passphrase_reset_did_not_complete
+            result.cause == VaultMaintenanceFailure.WRONG_PASSPHRASE -> R.string.security_vault_operations_passphrase_change_wrong_passphrase
+            result.cause == VaultMaintenanceFailure.UNRECOVERED_WALLETS -> R.string.security_vault_operations_passphrase_change_unrecovered_wallets
+            else -> R.string.security_vault_operations_passphrase_change_did_not_complete
+        }))
         is VaultMaintenanceResult.Completed -> VaultSettingsResult(
             UiMessage.Plural(R.plurals.security_vault_operations_updated_wallets, result.completedWalletIds.size, listOf(result.completedWalletIds.size, result.unrecoveredWalletIds.size)),
             wallets.getAll().map { WalletSecurityStatus(it.walletId, it.name, when (it.walletId) {

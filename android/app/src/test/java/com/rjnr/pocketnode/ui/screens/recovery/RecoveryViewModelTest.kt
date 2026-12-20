@@ -66,7 +66,7 @@ class RecoveryViewModelTest {
         vm.recoverExternal(activity, "a", true); advanceUntilIdle()
         coVerify(exactly = 1) { operations.external(activity, "a", true) }
         assertEquals(0, vm.uiState.value.restoredWalletCount)
-        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("blocked"))
+        assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("works"))
         assertTrue(UiMessageText.resolve(vm.uiState.value.outcomes.getValue("a")).contains("Keep"))
         coEvery { operations.cleanup(activity, "a") } returns RecoveredKeyRestorer.Outcome.Cancelled
         vm.resumeCleanup(activity, "a"); advanceUntilIdle()

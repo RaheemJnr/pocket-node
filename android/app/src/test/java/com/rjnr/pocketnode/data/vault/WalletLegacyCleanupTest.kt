@@ -94,7 +94,7 @@ class WalletLegacyCleanupTest {
 
             f.cleanupOk = false
             f.phrase()
-            assertTrue(f.reader.readKeyMaterial(f.activity, "b", "Read", "Read") is WalletKeyReader.MaterialResult.NotAvailable)
+            assertTrue(f.reader.readKeyMaterial(f.activity, "b", "Read", "Read") is WalletKeyReader.MaterialResult.Success) // key released, cleanup pending
             assertEquals(sibling, f.db.walletVaultDao().legacy("b")?.source())
             assertTrue(f.store.pendingLegacyCleanup().contains("b"))
             assertTrue(f.v2.finalize().isSuccess)

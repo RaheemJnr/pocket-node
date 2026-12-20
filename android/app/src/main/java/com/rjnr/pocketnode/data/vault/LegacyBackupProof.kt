@@ -16,7 +16,8 @@ class LegacyBackupProof internal constructor(
     internal var copies: Map<String, List<Copy?>>,
     internal val recoveryAuthority: LegacyRecoveryAuthority,
 ) : AutoCloseable {
-    internal class Copy(val fingerprint: String, val material: KeyMaterial)
+    /** [material] is null for a present copy that the entered PIN could not open: kept, never deleted. */
+    internal class Copy(val fingerprint: String, val material: KeyMaterial?)
     internal var authenticatedSources: Map<KeyMaterialEntity, KeyMaterial> = emptyMap()
     internal var acknowledgedInaccessibleSources: Set<LegacySourceAcknowledgment> = emptySet()
     internal var preferenceSources: Map<String, List<String?>> = emptyMap()

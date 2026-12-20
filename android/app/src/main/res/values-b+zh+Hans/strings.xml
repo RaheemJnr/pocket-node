@@ -1146,6 +1146,7 @@
     <string name="update_progress_banner_downloading_update_2">正在下载更新  %1$d%%</string>
     <string name="wallet_backup_operations_authenticate_this_wallet">验证此钱包</string>
     <string name="wallet_backup_operations_wallet_protection_changed_authenticate_and">钱包保护已更改。请验证身份并再次验证您的备份。</string>
+    <string name="wallet_backup_operations_finish_backup_cleanup_first">此钱包可正常使用，但旧的备份副本仍被保留，因此暂时无法将备份标记为已验证。请先在“恢复”中输入旧备份 PIN 码，然后再次验证。</string>
     <string name="wallet_backup_operations_could_not_authenticate_this_wallet">无法验证此钱包。如果仍无法访问，请使用钱包恢复。</string>
     <string name="wallet_backup_operations_could_not_complete_wallet_backup">无法完成钱包备份，请重试。</string>
     <string name="wallet_import_operations_could_not_protect_the_imported">无法保护导入的钱包。请验证身份后重试。</string>
@@ -1167,7 +1168,11 @@
     <string name="security_vault_operations_legacy_cleanup_must_finish_in">注册前必须先在钱包恢复中完成旧版数据清理。</string>
     <string name="security_vault_operations_device_enrollment_did_not_complete">设备注册未完成。请先使用钱包密码短语或恢复之前的配置。</string>
     <string name="security_vault_operations_cancelled_previous_passphrase_protection_is">已取消。之前的密码短语保护保持不变。</string>
-    <string name="security_vault_operations_passphrase_update_did_not_complete">密码短语更新未完成。请验证您当前的密码短语。之前重置中未恢复的钱包会阻止已知密码短语的更改；请先恢复这些钱包。</string>
+    <string name="security_vault_operations_passphrase_reset_needs_recovery">此手机的屏幕锁没有关联到你的任何钱包，因此无法在这里重置密码短语。未做任何更改。要设置新的密码短语，请用助记词或私钥重新导入每个钱包。</string>
+    <string name="security_vault_operations_passphrase_reset_did_not_complete">密码短语重置未完成。请重试。如果仍然失败，请确认当前是哪个密码短语可以打开你的钱包。</string>
+    <string name="security_vault_operations_passphrase_change_wrong_passphrase">这不是钱包当前的密码短语。未做任何更改。</string>
+    <string name="security_vault_operations_passphrase_change_unrecovered_wallets">有些钱包在之前的重置后仍等待恢复。请先恢复这些钱包，再更改密码短语。</string>
+    <string name="security_vault_operations_passphrase_change_did_not_complete">密码短语更改未完成。请重试。如果仍然失败，请确认当前是哪个密码短语可以打开你的钱包。</string>
     <string name="security_vault_operations_passphrase_updated">密码短语已更新</string>
     <string name="security_vault_operations_not_reset_previous_protection_preserved">未重置。之前的保护保持不变；需要恢复</string>
     <string name="security_vault_operations_not_changed">未更改</string>
@@ -1209,7 +1214,7 @@
     <string name="recovery_recovery_did_not_complete_saved">恢复未完成。已保存的钱包数据已保留；请重新验证身份。</string>
     <string name="recovery_access_restored_and_verified">访问已恢复并验证。</string>
     <string name="recovery_cancelled_saved_recovery_data_is">已取消。已保存的恢复数据已保留。</string>
-    <string name="recovery_wallet_protection_is_saved_but">钱包保护已保存，但此钱包仍被保留的旧版来源阻止。如果某个来源变为可读，请在钱包恢复中重试。不可读或冲突的来源可能会无限期阻止清理。请保留所有助记词和备份；此页面无法丢弃未知来源。</string>
+    <string name="recovery_wallet_protection_is_saved_but">此钱包可正常使用并可发送。旧的备份副本会一直保留，直到你在“恢复”中输入旧备份 PIN 码。请保留所有助记词和备份。</string>
     <string name="recovery_this_recovery_secret_does_not">此恢复凭据与此钱包不匹配。未替换任何内容。</string>
     <string name="recovery_no_usable_backup_keep_this">没有可用的备份。请将此钱包保持为只读，或使用您的外部恢复凭据。</string>
     <string name="recovery_wallet_no_longer_exists">钱包已不存在。</string>

@@ -72,13 +72,14 @@ class LegacyBackupRecoveryTest {
             assertArrayEquals(bytes, file.readBytes())
         }
     }
-    @Test fun `unreadable interrupted copy blocks retirement of the authenticated committed copy`() = walletOperationTest {
+    @Test fun `unreadable interrupted copy does not block recovery but keeps every copy and the pending cleanup`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); val file = fixture(f); val bytes = file.readBytes()
             val pending = File(file.path + ".tmp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-            f.phrase("111111")
-            assertTrue(resolver(f).recover(f.activity, "a") is VaultAccessResult.Unavailable)
-            assertArrayEquals(bytes, file.readBytes()); assertTrue(pending.exists()); assertNull(f.store.get("a"))
+            f.phrase("111111"); f.phrase()
+            assertEquals(VaultAccessResult.CleanupRequired, resolver(f).recover(f.activity, "a"))
+            assertArrayEquals(bytes, file.readBytes()); assertTrue(pending.exists())
+            assertNotNull(f.store.get("a")); assertTrue("a" in f.store.pendingLegacyCleanup())
         }
     }
     @Test fun `authenticated default of different ownership does not block scoped wallet recovery`() = walletOperationTest {
@@ -102,7 +103,7 @@ class LegacyBackupRecoveryTest {
     @Test fun `scoped opaque seed backup is not deleted by raw external recovery`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); val file = fixture(f, "a"); val bytes = file.readBytes(); f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", f.material))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", f.material))
             assertArrayEquals(bytes, file.readBytes()); assertTrue("a" in f.store.pendingLegacyCleanup())
         }
     }
@@ -118,7 +119,7 @@ class LegacyBackupRecoveryTest {
                 mainnetAddress = info.mainnetAddress, testnetAddress = info.testnetAddress))
             f.backup.writeBackup("a", seed, "111111".toCharArray())
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
             f.phrase("111111"); f.phrase()
             val result = resolver(f).recover(f.activity, "a") as VaultAccessResult.Success
             assertEquals(words, result.material.mnemonic)
@@ -266,7 +267,7 @@ class LegacyBackupRecoveryTest {
             val file = if (interrupted) File(committed.path + ".tmp").also { assertTrue(committed.renameTo(it)) } else committed
             val bytes = file.readBytes()
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
             assertArrayEquals(bytes, file.readBytes())
             assertNotNull(f.db.walletVaultDao().legacy("a"))
             f.phrase("111111"); f.phrase()
@@ -367,7 +368,7 @@ class LegacyBackupRecoveryTest {
                 f.encryption.newEncryptCipherV2(), "mnemonic", true).getOrThrow()
             val source = f.db.keyMaterialDao().getByWalletId("a")
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", seed.copy(mnemonic = null, walletType = "raw_key")))
             assertEquals(source, f.db.walletVaultDao().legacy("a")?.source())
         }
     }
@@ -399,7 +400,7 @@ class LegacyBackupRecoveryTest {
                 }
             }
             f.cleanupOk = false; f.phrase()
-            assertTrue(f.reader.readKeyMaterial(f.activity, "a", "Read", "Authenticate") is WalletKeyReader.MaterialResult.NotAvailable)
+            assertTrue(f.reader.readKeyMaterial(f.activity, "a", "Read", "Authenticate") is WalletKeyReader.MaterialResult.Success) // key released, cleanup pending
             val active = f.db.walletVaultDao().get("a")!!
             assertEquals(source, f.db.walletVaultDao().legacy("a")?.source())
             f.cleanupOk = true
@@ -438,7 +439,7 @@ class LegacyBackupRecoveryTest {
                 f.legacy.migrateWallet(id, raw.privateKey, null, "raw_key", false)
                 val source = f.db.keyMaterialDao().getByWalletId(id)!!
                 f.phrase()
-                assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.protectLegacy(f.activity, id, raw, source.iv))
+                assertCleanupPending(f.coordinator.protectLegacy(f.activity, id, raw, source.iv))
                 f.phrase()
             }
             val result = if (fromBackup) resolver(f).recover(f.activity, id) else resolver(f).resumeCleanup(f.activity, id)
@@ -491,7 +492,7 @@ class LegacyBackupRecoveryTest {
                 f.encryption.newEncryptCipherV2(), "mnemonic", true).getOrThrow()
             if (archiveOnly) {
                 f.phrase()
-                assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.recoverExisting(f.activity, id, seed.copy(mnemonic = null, walletType = "raw_key")))
+                assertCleanupPending(f.coordinator.recoverExisting(f.activity, id, seed.copy(mnemonic = null, walletType = "raw_key")))
             } else {
                 f.backup.writeBackup(id, seed.copy(mnemonic = null, walletType = "raw_key"), "111111".toCharArray())
                 f.phrase("111111")
@@ -527,7 +528,7 @@ class LegacyBackupRecoveryTest {
             val source = f.db.keyMaterialDao().getByWalletId(id)!!
             assertNull("First-time V1 protection starts without an old profile", f.db.walletVaultDao().profile())
             f.phrase()
-            assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.protectLegacy(f.activity, id, raw, source.iv))
+            assertCleanupPending(f.coordinator.protectLegacy(f.activity, id, raw, source.iv))
             val before = f.db.walletVaultDao().get(id)!!
             val profile = f.db.walletVaultDao().profile()!!
             val file = File(f.context.filesDir.parentFile, "shared_prefs/ckb_wallet_keys_$id.xml")
@@ -629,7 +630,7 @@ class LegacyBackupRecoveryTest {
                 assertTrue(f.store.pendingLegacyCleanup().contains("a"))
                 // A new authenticated V3 read cannot discard the still-unreadable archive.
                 f.phrase()
-                assertEquals(VaultAccessResult.CleanupRequired, f.coordinator.read(f.activity, "a", "Read", "Read"))
+                assertCleanupPending(f.coordinator.read(f.activity, "a", "Read", "Read"))
                 assertArrayEquals(captured, File(context.cacheDir, "integration-backups/a.enc").readBytes())
                 readable = true
                 assertEquals(words, f.legacy.legacySourceForVaultCleanup(retained!!)!!.mnemonic)

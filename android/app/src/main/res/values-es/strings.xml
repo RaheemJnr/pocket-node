@@ -1206,6 +1206,7 @@
     <string name="update_progress_banner_downloading_update_2">Descargando actualización  %1$d%%</string>
     <string name="wallet_backup_operations_authenticate_this_wallet">Autentica esta billetera</string>
     <string name="wallet_backup_operations_wallet_protection_changed_authenticate_and">La protección de la billetera cambió. Autentícate y vuelve a verificar tu copia de seguridad.</string>
+    <string name="wallet_backup_operations_finish_backup_cleanup_first">Esta billetera funciona, pero todavía se conservan sus copias de respaldo antiguas, así que el respaldo aún no se puede marcar como verificado. Primero introduce el PIN del respaldo antiguo en Recuperación y luego verifica de nuevo.</string>
     <string name="wallet_backup_operations_could_not_authenticate_this_wallet">No se pudo autenticar esta billetera. Usa la recuperación de billetera si el acceso sigue sin estar disponible.</string>
     <string name="wallet_backup_operations_could_not_complete_wallet_backup">No se pudo completar la copia de seguridad de la billetera. Inténtalo de nuevo.</string>
     <string name="wallet_import_operations_could_not_protect_the_imported">No se pudo proteger la billetera importada. Autentícate e inténtalo de nuevo.</string>
@@ -1227,7 +1228,11 @@
     <string name="security_vault_operations_legacy_cleanup_must_finish_in">La limpieza de datos heredados debe terminar en la recuperación de billetera antes del registro.</string>
     <string name="security_vault_operations_device_enrollment_did_not_complete">El registro del dispositivo no se completó. Usa la frase de contraseña de la billetera o recupera primero el perfil anterior.</string>
     <string name="security_vault_operations_cancelled_previous_passphrase_protection_is">Cancelado. La protección con la frase de contraseña anterior se conserva.</string>
-    <string name="security_vault_operations_passphrase_update_did_not_complete">La actualización de la frase de contraseña no se completó. Verifica tu frase de contraseña actual. Las billeteras no recuperadas de un restablecimiento anterior bloquean el cambio con frase de contraseña conocida; recupera primero esas billeteras.</string>
+    <string name="security_vault_operations_passphrase_reset_needs_recovery">El bloqueo de pantalla de este teléfono no está vinculado a ninguna de tus billeteras, así que la frase de contraseña no se puede restablecer aquí. No se cambió nada. Para definir una nueva frase de contraseña, importa de nuevo cada billetera con su frase de recuperación o su clave privada.</string>
+    <string name="security_vault_operations_passphrase_reset_did_not_complete">El restablecimiento de la frase de contraseña no se completó. Inténtalo de nuevo. Si sigue fallando, comprueba qué frase de contraseña abre ahora tu billetera.</string>
+    <string name="security_vault_operations_passphrase_change_wrong_passphrase">Esa no es la frase de contraseña actual de tu billetera. No se cambió nada.</string>
+    <string name="security_vault_operations_passphrase_change_unrecovered_wallets">Algunas billeteras siguen esperando su recuperación tras un restablecimiento anterior. Recupéralas primero y después cambia tu frase de contraseña.</string>
+    <string name="security_vault_operations_passphrase_change_did_not_complete">El cambio de la frase de contraseña no se completó. Inténtalo de nuevo. Si sigue fallando, comprueba qué frase de contraseña abre ahora tu billetera.</string>
     <string name="security_vault_operations_passphrase_updated">Frase de contraseña actualizada</string>
     <string name="security_vault_operations_not_reset_previous_protection_preserved">No se restableció. La protección anterior se conserva; se requiere recuperación</string>
     <string name="security_vault_operations_not_changed">Sin cambios</string>
@@ -1269,7 +1274,7 @@
     <string name="recovery_recovery_did_not_complete_saved">La recuperación no se completó. Los datos guardados de la billetera se conservan; vuelve a intentar la autenticación.</string>
     <string name="recovery_access_restored_and_verified">Acceso restaurado y verificado.</string>
     <string name="recovery_cancelled_saved_recovery_data_is">Cancelado. Los datos de recuperación guardados se conservan.</string>
-    <string name="recovery_wallet_protection_is_saved_but">La protección de la billetera está guardada, pero esta billetera sigue bloqueada por fuentes heredadas conservadas. Reintenta en la recuperación de billetera si alguna fuente se vuelve legible. Las fuentes ilegibles o en conflicto pueden impedir la limpieza indefinidamente. Conserva todas las frases de recuperación y copias de seguridad; esta pantalla no puede descartar una fuente desconocida.</string>
+    <string name="recovery_wallet_protection_is_saved_but">Esta billetera funciona y puede enviar. Sus copias de respaldo antiguas se conservan hasta que introduzcas el PIN del respaldo antiguo en Recuperación. Conserva todas las frases de recuperación y respaldos.</string>
     <string name="recovery_this_recovery_secret_does_not">Este secreto de recuperación no corresponde a esta billetera. No se reemplazó nada.</string>
     <string name="recovery_no_usable_backup_keep_this">No hay ninguna copia de seguridad utilizable. Mantén esta billetera en solo lectura o usa tu secreto de recuperación externo.</string>
     <string name="recovery_wallet_no_longer_exists">La billetera ya no existe.</string>
