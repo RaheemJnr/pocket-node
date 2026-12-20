@@ -185,4 +185,15 @@ class SyncCoordinatorLightStartTest {
         register(exact = emptySet())
         assertNotNull(cache.latest)
     }
+    @Test
+    fun `the cached sync record is dropped even when bookkeeping fails after the set lands`() {
+        cacheARead()
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        rows.failUpdateLightStart = IllegalStateException("disk full")
+
+        runCatching { register(exact = setOf("A")) }
+
+        assertEquals(1, fake.callsTo("setScripts").size, "the set landed")
+        assertNull(cache.latest, "invalidated before the failing write")
+    }
 }

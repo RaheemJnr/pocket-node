@@ -704,6 +704,14 @@ class SyncCoordinator(
         }
         // The set has landed: from here on a failure must not be treated as
         // "nothing registered" (no rollback, #539).
+        //
+        // A start the user just changed may reseed the wallet's sync record,
+        // so the cached read is superseded now, before the callback or any
+        // bookkeeping below can throw: readers fall back to the light start
+        // until the next clean read.
+        if (walletIds.any { it.isNotEmpty() && it in exactStartWalletIds }) {
+            syncStateCache?.invalidate()
+        }
         onLanded()
         // One read-back of what the light client really runs (it may clamp a
         // start above a wallet's scanned point), handed out before anything
@@ -783,12 +791,6 @@ class SyncCoordinator(
                     )
                 )
             }
-        }
-        // A start the user just changed may reseed the wallet's sync record:
-        // the cached read is superseded, so readers fall back to the light
-        // start written above until the next clean read.
-        if (effectiveWalletIds.any { it.isNotEmpty() && it in exactStartWalletIds }) {
-            syncStateCache?.invalidate()
         }
         // ALL replaces the entire registered set; PARTIAL adds to it.
         scriptArgsToWalletId = if (cmd == CMD_SET_SCRIPTS_ALL) {
