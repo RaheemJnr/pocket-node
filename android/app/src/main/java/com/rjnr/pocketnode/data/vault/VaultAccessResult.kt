@@ -12,7 +12,7 @@ sealed interface VaultAccessResult {
         override fun toString() = "VaultAccessResult.Success([redacted])"
     }
     data object Cancelled : VaultAccessResult
-    data class Unavailable(val reason: String, val kind: VaultFailureKind = VaultFailureKind.UNKNOWN) : VaultAccessResult
+    data class Unavailable(val cause: WalletAccessCause, val kind: VaultFailureKind = VaultFailureKind.UNKNOWN) : VaultAccessResult
     data object NoVault : VaultAccessResult
     data object CleanupRequired : VaultAccessResult
 }

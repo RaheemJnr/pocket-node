@@ -419,6 +419,29 @@ class WalletVaultCoordinatorTest {
         assertEquals(VaultAccessResult.Cancelled, coordinator.enrollDevice(activity, "a"))
         assertArrayEquals(prior, WalletEnvelopeCodec.encode(store.get("a")!!))
     }
+    @Test fun `a wrong passphrase on enrol is WRONG_PASSPHRASE`() = operationTest {
+        active(deviceWrap = true); chooseWrap = true
+        phrase("incorrect long wallet phrase")
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WRONG_PASSPHRASE, result.cause)
+    }
+    @Test fun `entered material for another wallet is WALLET_MISMATCH`() = operationTest {
+        wallet(); phrase()
+        val other = material.copy(privateKey = "00".repeat(31) + "02")
+        val result = coordinator.recoverExisting(activity, "a", other) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_MISMATCH, result.cause)
+    }
+    @Test fun `a concurrent change is WALLET_CHANGED`() = operationTest {
+        active(); chooseWrap = true; phrase()
+        onWrap = { store.rotate(pass.toCharArray(), next.toCharArray()) }
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_CHANGED, result.cause)
+    }
+    @Test fun `a lost phone key with a passphrase behind it is DEVICE_KEY_LOST`() = operationTest {
+        active(deviceWrap = true); deviceKeys.clear(); unwrapResult = DeviceVaultResult.Unavailable("missing-device-key"); phrase()
+        val result = coordinator.readForRecovery(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.DEVICE_KEY_LOST, result.cause)
+    }
     @Test fun `reenrollment generation CAS cannot overwrite concurrent rotation`() = operationTest {
         active(); chooseWrap = true; phrase()
         onWrap = { store.rotate(pass.toCharArray(), next.toCharArray()) }

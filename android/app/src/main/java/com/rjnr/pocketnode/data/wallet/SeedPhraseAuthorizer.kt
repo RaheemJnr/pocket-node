@@ -56,7 +56,7 @@ class SeedPhraseAuthorizer @Inject constructor(
             is WalletKeyReader.MaterialResult.Cancelled -> SeedResult.Cancelled
             is WalletKeyReader.MaterialResult.KeyInvalidated -> SeedResult.KeyInvalidated
             is WalletKeyReader.MaterialResult.AuthError -> SeedResult.Failed(material.message.toString())
-            is WalletKeyReader.MaterialResult.NotAvailable -> SeedResult.Failed(material.reason)
+            is WalletKeyReader.MaterialResult.NotAvailable -> SeedResult.Failed(material.cause.name)
         }
     }
 }

@@ -305,7 +305,7 @@ class WalletSettingsViewModel @Inject constructor(
                     is WalletKeyReader.MaterialResult.AuthError ->
                         _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_auth_cancelled)) }
                     is WalletKeyReader.MaterialResult.NotAvailable ->
-                        _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_parent, listOf(readResult.reason))) }
+                        _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_parent, listOf(readResult.cause.name))) }
                     is WalletKeyReader.MaterialResult.KeyInvalidated ->
                         _uiState.update {
                             it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_biometric_changed_parent))

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.data.vault.WalletAccessCause
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -84,8 +85,8 @@ class SeedPhraseAuthorizerTest {
     @Test
     fun `not-available carries its reason into Failed`() {
         val r = SeedPhraseAuthorizer.toSeedResult(
-            WalletKeyReader.MaterialResult.NotAvailable("no key_material row")
+            WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.NO_WAY_IN)
         )
-        assertEquals("no key_material row", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
+        assertEquals("NO_WAY_IN", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
     }
 }

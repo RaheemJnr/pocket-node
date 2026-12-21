@@ -101,7 +101,7 @@ class RestoreHintExporter @Inject constructor(
             is WalletKeyReader.MaterialResult.Cancelled -> return@owned ExportResult.Cancelled
             is WalletKeyReader.MaterialResult.KeyInvalidated -> return@owned ExportResult.KeyInvalidated
             is WalletKeyReader.MaterialResult.AuthError -> return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_auth_error, material.errorCode))
-            is WalletKeyReader.MaterialResult.NotAvailable -> return@owned ExportResult.Failed(material.reason)
+            is WalletKeyReader.MaterialResult.NotAvailable -> return@owned ExportResult.Failed(material.cause.name)
         }
 
         return@owned try {

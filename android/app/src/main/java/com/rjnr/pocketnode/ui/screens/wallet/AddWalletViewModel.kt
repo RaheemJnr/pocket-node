@@ -437,7 +437,7 @@ class AddWalletViewModel @Inject constructor(
                             _uiState.update {
                                 it.copy(
                                     isLoading = false,
-                                    error = UiMessage.Resource(R.string.vm_error_cannot_read_parent, listOf(readResult.reason)),
+                                    error = UiMessage.Resource(R.string.vm_error_cannot_read_parent, listOf(readResult.cause.name)),
                                 )
                             }
                             return@owned

@@ -464,7 +464,7 @@ class DaoViewModel @Inject constructor(
                 }
             is WalletKeyReader.Result.NotAvailable ->
                 _uiState.update {
-                    it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_wallet_key, listOf(read.reason)), pendingAction = clearedIfCurrent(pendingAction))
+                    it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_wallet_key, listOf(read.cause.name)), pendingAction = clearedIfCurrent(pendingAction))
                 }
             is WalletKeyReader.Result.KeyInvalidated ->
                 _uiState.update {
