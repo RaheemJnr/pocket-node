@@ -1043,19 +1043,54 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `the timer retry does not run from the background`() {
+    fun `the timer retry runs in the foreground, stops in the background and resumes`() {
         recoveryLifetime.onStarted()
         val vm = newViewModel()
         vm.started()
-        recoveryLifetime.onStopped(changingConfigurations = false)
-        settle()
         fakeNow += 200_000L
-        val before = balanceReads.get()
+        val first = balanceReads.get()
 
         scheduler.advanceTimeBy(16_000L)
         settle()
+        assertTrue("foreground: the timer retries (was $first, now ${balanceReads.get()})", balanceReads.get() > first)
 
-        assertEquals(before, balanceReads.get())
+        recoveryLifetime.onStopped(changingConfigurations = false)
+        settle()
+        fakeNow += 200_000L
+        val backgrounded = balanceReads.get()
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+        assertEquals("background: no read", backgrounded, balanceReads.get())
+
+        recoveryLifetime.onStarted()
+        settle()
+        fakeNow += 200_000L
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+        assertTrue("foreground again: the timer resumes", balanceReads.get() > backgrounded)
+        androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
+        scheduler.runCurrent()
+    }
+
+    @Test
+    fun `the timer does nothing once the figure is live`() {
+        every { ledgerLight.getCellsCapacity(any()) } returns
+            """{"block_hash":"0x${"11".repeat(32)}","block_number":"0x20","capacity":"0x5f5e100"}"""
+        every { ledgerLight.getCells(any(), any(), any(), any()) } returns """{"objects":[],"last_cursor":""}"""
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.isBalanceLive }
+        assertTrue("the start-up read made the figure live", vm.uiState.value.isBalanceLive)
+        val reads = balanceReads.get()
+
+        repeat(5) {
+            fakeNow += 200_000L
+            scheduler.advanceTimeBy(16_000L)
+            settle()
+        }
+
+        assertEquals("a live figure is not re-read by the timer", reads, balanceReads.get())
         androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
         scheduler.runCurrent()
     }

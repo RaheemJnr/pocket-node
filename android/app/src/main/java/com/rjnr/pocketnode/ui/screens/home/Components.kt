@@ -70,7 +70,6 @@ fun WalletBalanceCard(
     balanceShannons: Long,
     /** Fiat value in cents ([com.rjnr.pocketnode.core.format.fiatCents]), null while there is no price. */
     hasBalance: Boolean = true,
-    // A read failed and there is no saved figure; otherwise a missing figure is still loading.
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
     fiatCents: Long?,
