@@ -92,7 +92,9 @@ class WalletKeyReader @Inject constructor(
         }
         return when (access) {
             is VaultAccessResult.Success -> {
-                if (!access.cleanupPending) recovery.removeUnverified(walletId)
+                // The key was read and verified, so the wallet works. Old backup copies that still wait for
+                // cleanup keep it listed in Recovery, but they must not send the app there at every start.
+                recovery.removeUnverified(walletId)
                 val material = access.material
                 val backedUp = keyMaterialDao.getMnemonicBackedUp(walletId) ?: material.mnemonicBackedUp
                 MaterialResult.Success(material.privateKey.hexToByteArray(), material.mnemonic, material.walletType,

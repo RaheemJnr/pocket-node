@@ -14,6 +14,11 @@ sealed interface VaultAccessResult {
     data object Cancelled : VaultAccessResult
     data class Unavailable(val reason: String, val kind: VaultFailureKind = VaultFailureKind.UNKNOWN) : VaultAccessResult
     data object NoVault : VaultAccessResult
+    /**
+     * The operation's whole purpose was retiring legacy copies and that part did not finish. It is only returned
+     * after the passphrase envelope was committed, read back and verified, so the wallet works; the legacy copies
+     * are kept and the vault row stays cleanup pending.
+     */
     data object CleanupRequired : VaultAccessResult
 }
 
