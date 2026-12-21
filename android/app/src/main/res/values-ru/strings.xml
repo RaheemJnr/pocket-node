@@ -1426,7 +1426,6 @@
     <string name="wallet_vault_coordinator_wallet_identity_verification_failed">Ошибка проверки подлинности кошелька</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">Не удалось завершить операцию с парольной фразой кошелька</string>
     <string name="home_balance_loading">Загрузка баланса...</string>
-    <string name="home_balance_unavailable">Баланс недоступен</string>
     <string name="send_balance_last_known">Последний известный, обновляется...</string>
     <string name="send_balance_updating">Обновление баланса...</string>
     <string name="home_light_client_reset">Данные лёгкого клиента были сброшены, так как их не удалось прочитать. Ваша история восстанавливается.</string>

@@ -65,9 +65,6 @@ class CacheManager @Inject constructor(
         }
     }
 
-    /** Changes only when the verification gate closes for a chain-cache handoff. */
-    fun handoffTicket(): Long = verificationCacheGate.lifecycleRevision()
-
     // --- Transaction cache ---
 
     suspend fun cacheTransactions(records: List<TransactionRecord>, network: String, walletId: String = "") {
