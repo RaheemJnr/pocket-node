@@ -32,12 +32,11 @@ class DaoRecoveryLifetime @Inject constructor() {
     }
 
     /**
-     * A new native store generation (the light client wiped its evidence, or
-     * set an unreadable store aside) replaced the chain data cached for
-     * [network]. Called by [VerificationCacheGate] once its handoff has
-     * deleted that network's cached balances. Unlike [invalidate] (wallet
-     * switch, backgrounding, an ordinary gate close), the last saved balance
-     * can no longer be trusted and must not stay on screen.
+     * The chain-cache handshake for [network] failed, so a saved balance on
+     * screen came from a store this run could not verify. Called by
+     * [VerificationCacheGate] when reconcile fails. Unlike [invalidate] (wallet
+     * switch, backgrounding, an ordinary gate close, a successful handoff that
+     * keeps balance_cache), the saved balance must not stay on screen.
      */
     @Synchronized fun cacheReset(network: String) {
         revision++

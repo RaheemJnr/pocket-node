@@ -717,7 +717,6 @@ fun HomeScreenUI(
                 WalletBalanceCard(
                     balanceShannons = uiState.balanceShannons,
                     hasBalance = uiState.hasBalance,
-                    balanceUnavailable = uiState.balanceReadFailed,
                     isBalanceUpdating = uiState.hasBalance && !uiState.isBalanceLive,
                     fiatCents = uiState.fiatCents,
                     isFiatEnabled = uiState.isFiatShown,
