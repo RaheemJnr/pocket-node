@@ -133,6 +133,64 @@ class RecoveryNoLockConsentTest {
             assertEquals(RecoveredKeyRestorer.Outcome.Restored, ops.backup(f.activity, "a"))
         }
     }
+    @Test fun `external recovery that leaves old backup cleanup pending opens Home at the next start and stays listed`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet(); backup(f)
+            val input = mockk<RecoverySecretDialog>()
+            coEvery { input.request(f.activity, true) } returns f.material.privateKey.toCharArray()
+            val ops = operations(f, input)
+            f.phrase()
+            val result = ops.external(f.activity, "a", true) as RecoveredKeyRestorer.RekeyResult.Done
+            assertEquals(RecoveredKeyRestorer.Outcome.CleanupRequired, result.outcomes["a"])
+            assertNotNull(f.store.get("a"))
+            assertTrue("the recovered wallet works, so it carries no health marker", f.recovery.unverifiedWalletIds().isEmpty())
+            val restorer = RecoveredKeyRestorer(f.db.walletDao(), f.db.keyMaterialDao(), f.reader, f.keyManager,
+                MnemonicManager(), f.recovery, f.backup, NoopLogger, f.coordinator, f.prompt,
+                LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt, WalletSecretValidator(MnemonicManager()), f.keyManager, f.reader, f.legacy), f.db.walletVaultDao())
+            assertTrue(restorer.startupMissingWallets().isEmpty())
+            val route = com.rjnr.pocketnode.StartupRouter.route(corruptionFlag = false, markerSet = restorer.isMarkedIncomplete(),
+                hasWallet = true, hasPin = true, walletRowCount = { 1 }, missingWalletCount = { restorer.startupMissingWallets().size },
+                markIncomplete = { restorer.markIncomplete() }, completeIfDone = { restorer.completeIfDone() })
+            assertEquals(com.rjnr.pocketnode.StartupRouter.Route.AUTH, route.route)
+            assertTrue(ops.wallets().single().cleanupPending); assertTrue(f.backup.hasBackup("a"))
+            assertFalse("Recovery itself still has the old backup to finish", ops.complete())
+        }
+    }
+    @Test fun `one recovered cleanup pending wallet does not hide another wallet that still lacks keys`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet("a"); f.wallet("b"); backup(f)
+            val input = mockk<RecoverySecretDialog>()
+            coEvery { input.request(f.activity, true) } returns f.material.privateKey.toCharArray()
+            val ops = operations(f, input)
+            f.phrase()
+            val result = ops.external(f.activity, "a", true) as RecoveredKeyRestorer.RekeyResult.Done
+            assertEquals(RecoveredKeyRestorer.Outcome.CleanupRequired, result.outcomes["a"])
+            assertFalse("a" in f.recovery.unverifiedWalletIds())
+            val restorer = RecoveredKeyRestorer(f.db.walletDao(), f.db.keyMaterialDao(), f.reader, f.keyManager,
+                MnemonicManager(), f.recovery, f.backup, NoopLogger, f.coordinator, f.prompt,
+                LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt, WalletSecretValidator(MnemonicManager()), f.keyManager, f.reader, f.legacy), f.db.walletVaultDao())
+            assertEquals(listOf("b"), restorer.startupMissingWallets().map { it.walletId })
+            assertFalse(restorer.completeIfDone()); assertTrue(restorer.isMarkedIncomplete())
+            val route = com.rjnr.pocketnode.StartupRouter.route(corruptionFlag = false, markerSet = restorer.isMarkedIncomplete(),
+                hasWallet = true, hasPin = true, walletRowCount = { 2 }, missingWalletCount = { restorer.startupMissingWallets().size },
+                markIncomplete = { restorer.markIncomplete() }, completeIfDone = { restorer.completeIfDone() })
+            assertEquals(com.rjnr.pocketnode.StartupRouter.Route.RECOVERY, route.route)
+        }
+    }
+    @Test fun `a wrong recovery secret on a working cleanup pending wallet does not survive the next verified read`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet(); backup(f); f.phrase()
+            assertCleanupPending(f.coordinator.recoverExisting(f.activity, "a", f.material))
+            val input = mockk<RecoverySecretDialog>()
+            coEvery { input.request(f.activity, true) } returns "11".repeat(32).toCharArray()
+            val ops = operations(f, input)
+            assertTrue(ops.external(f.activity, "a", true) is RecoveredKeyRestorer.RekeyResult.NotThisWallet)
+            assertTrue("a" in f.recovery.unverifiedWalletIds())
+            f.phrase()
+            assertTrue(f.reader.readPrivateKey(f.activity, "a", "Send", "Verify") is WalletKeyReader.Result.Success)
+            assertTrue(f.recovery.unverifiedWalletIds().isEmpty())
+        }
+    }
     @Test fun `pending cleanup without health marker cannot report complete`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); backup(f); f.phrase()
@@ -143,17 +201,17 @@ class RecoveryNoLockConsentTest {
         }
     }
 
-    @Test fun `unlock on a cleanup pending wallet keeps it listed and the marker, and startup does not treat it as missing`() = walletOperationTest {
+    @Test fun `a verified read of a cleanup pending wallet clears the health marker, keeps it listed, and startup does not treat it as missing`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); f.legacy.migrateWallet("a", f.material.privateKey, null, "raw_key", false)
             backup(f)
             f.recovery.addUnverified("a"); f.phrase()
             assertTrue(f.reader.readPrivateKey(f.activity, "a", "Send", "Verify") is WalletKeyReader.Result.Success)
-            assertTrue("marker kept while cleanup is pending", "a" in f.recovery.unverifiedWalletIds())
-            f.recovery.removeUnverified("a")
+            assertFalse("a send that read the key proves the wallet works", "a" in f.recovery.unverifiedWalletIds())
             val ops = operations(f)
-            f.phrase()
+            f.recovery.addUnverified("a"); f.phrase()
             assertEquals(RecoveredKeyRestorer.Outcome.CleanupRequired, ops.unlock(f.activity, "a", VaultReadPreference.PASSPHRASE))
+            assertFalse("Use wallet passphrase in Recovery proves the wallet works", "a" in f.recovery.unverifiedWalletIds())
             assertEquals(listOf("a"), ops.wallets().map { it.walletId })
             assertTrue(ops.wallets().single().cleanupPending)
             val restorer = RecoveredKeyRestorer(f.db.walletDao(), f.db.keyMaterialDao(), f.reader, f.keyManager,
