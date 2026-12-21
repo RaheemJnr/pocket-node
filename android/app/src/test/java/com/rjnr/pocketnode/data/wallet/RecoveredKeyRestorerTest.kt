@@ -254,7 +254,14 @@ class RecoveredKeyRestorerTest {
         com.rjnr.pocketnode.data.vault.assertCleanupPending(
             fixture.coordinator.read(activity, "w1", "Read", "Read"))
         assertEquals(original, db.walletVaultDao().legacy("w1")?.source())
-        assertFalse(restorer.completeIfDone())
+        // The wallet works with its verified key, so startup opens Home; the unrelated archive stays preserved
+        // and keeps the wallet listed in Recovery until it is authenticated.
+        assertFalse("w1" in state.unverifiedWalletIds())
+        assertEquals(listOf("w1"), restorer.missingWallets().map { it.walletId })
+        assertTrue(restorer.startupMissingWallets().isEmpty())
+        assertTrue(restorer.completeIfDone())
+        assertEquals(original, db.walletVaultDao().legacy("w1")?.source())
+        assertTrue(db.walletVaultDao().get("w1")!!.cleanupPending)
     }
 
     @Test
@@ -300,11 +307,15 @@ class RecoveredKeyRestorerTest {
     }
 
     @Test
-    fun `pending cleanup keeps verified row unhealthy until authenticated retry completes`() = walletOperationTest {
+    fun `recovery that leaves cleanup pending clears the health marker, stays listed and lets startup open Home`() = walletOperationTest {
         insertWallet("w1", phraseKeyHex); fixture.cleanupOk = false
         assertEquals(RecoveredKeyRestorer.Outcome.CleanupRequired, restorer.restore(activity, "w1", material(), true))
-        assertEquals(3, keyMaterialDao.getKdfVersion("w1")); assertFalse(restorer.completeIfDone())
-        assertTrue("w1" in state.unverifiedWalletIds())
+        assertEquals(3, keyMaterialDao.getKdfVersion("w1"))
+        // The recovered key was written, read back and verified: the wallet works, only the old copies are left.
+        assertFalse("w1" in state.unverifiedWalletIds())
+        assertEquals(listOf("w1"), restorer.missingWallets().map { it.walletId })
+        assertTrue(restorer.startupMissingWallets().isEmpty())
+        assertTrue(restorer.completeIfDone()); assertFalse(state.isIncomplete())
         fixture.cleanupOk = true
         assertEquals(RecoveredKeyRestorer.Outcome.Restored, restorer.restore(activity, "w1", material(), true))
         assertTrue(restorer.missingWallets().isEmpty())
@@ -884,7 +895,12 @@ class RecoveredKeyRestorerTest {
                 assertEquals(source, db.walletVaultDao().legacy("w1")!!.source())
                 val after = fixture.backup.captureCopies("w1")
                 copies.zip(after).forEach { (a, b) -> assertArrayEquals(a, b) }
-                assertTrue("w1" in db.walletVaultDao().pendingCleanup()); assertFalse(fresh.completeIfDone())
+                assertTrue("w1" in db.walletVaultDao().pendingCleanup())
+                // Committed and verified through the old source's proof: the wallet works, so startup opens Home
+                // while Recovery still lists it for the old backup.
+                assertFalse("w1" in state.unverifiedWalletIds())
+                assertEquals(listOf("w1"), fresh.missingWallets().map { it.walletId })
+                assertTrue(fresh.startupMissingWallets().isEmpty()); assertTrue(fresh.completeIfDone())
             } else {
                 assertNull(db.walletVaultDao().legacy("w1")); assertTrue(db.walletVaultDao().pendingCleanup().isEmpty())
                 val read = fixture.coordinator.read(activity, "w1", "Read", "Read") as com.rjnr.pocketnode.data.vault.VaultAccessResult.Success
