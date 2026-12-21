@@ -72,7 +72,8 @@ class RecoveredKeyRestorer @Inject constructor(
     /**
      * Wallets whose keys cannot be used, for startup routing and completion. A wallet whose only open item is a
      * pending legacy cleanup has a committed, verified passphrase envelope and works, so it is not counted here;
-     * Recovery still lists it. A health marker on such a wallet still counts.
+     * Recovery still lists it. A health marker on such a wallet still counts, and any verified read of its key
+     * (a send, Recovery's unlock, or a recovery that wrote a new envelope) clears that marker.
      */
     suspend fun startupMissingWallets(): List<WalletEntity> {
         val pending = vaultDao.pendingCleanup().toSet()
@@ -173,9 +174,8 @@ class RecoveredKeyRestorer @Inject constructor(
             if (keyMaterialDao.getKdfVersion(walletId) == 3) {
                 when (val existing = coordinator.readForRecovery(activity, walletId)) {
                     is VaultAccessResult.Success -> {
-                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
-                        return Outcome.Restored
+                        return if (existing.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
                     }
                     VaultAccessResult.Cancelled -> return Outcome.Cancelled
                     is VaultAccessResult.Unavailable -> {
@@ -191,7 +191,8 @@ class RecoveredKeyRestorer @Inject constructor(
                             true -> return when (val read = coordinator.read(activity, walletId, activity.getString(R.string.recovered_key_restorer_recover_existing_seed), activity.getString(R.string.recovered_key_restorer_enter_its_wallet_passphrase),
                                 VaultReadPreference.PASSPHRASE)) {
                                 is VaultAccessResult.Success -> {
-                                    if (read.cleanupPending) Outcome.CleanupRequired else { recoveryState.removeUnverified(walletId); Outcome.Restored }
+                                    recoveryState.removeUnverified(walletId)
+                                    if (read.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
                                 }
                                 VaultAccessResult.Cancelled -> Outcome.Cancelled
                                 VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
@@ -216,9 +217,8 @@ class RecoveredKeyRestorer @Inject constructor(
                 is WalletKeyReader.MaterialResult.Success -> {
                     try {
                         // The reader validates both addresses and completes verified protection/cleanup.
-                        if (existing.cleanupPending) return Outcome.CleanupRequired
                         recoveryState.removeUnverified(walletId)
-                        return Outcome.Restored
+                        return if (existing.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
                     } finally { existing.privateKey.fill(0) }
                 }
                 WalletKeyReader.MaterialResult.Cancelled -> return Outcome.Cancelled
@@ -234,11 +234,11 @@ class RecoveredKeyRestorer @Inject constructor(
             ?: authentication?.let { coordinator.recoverWithAuthenticatedSource(activity, walletId, normalized, it) }
             ?: coordinator.recoverExisting(activity, walletId, normalized)) {
             is VaultAccessResult.Success -> {
-                // The key is usable, but Recovery keeps listing the wallet until the old copies are retired with proof.
-                if (recovered.cleanupPending) Outcome.CleanupRequired else {
-                    recoveryState.removeUnverified(walletId)
-                    Outcome.Restored
-                }
+                // The recovered key was written, read back and verified, so the wallet works and carries no health
+                // marker: the next start opens Home. Recovery keeps listing it (through the vault's pending-cleanup
+                // flag) until the old copies are retired with proof.
+                recoveryState.removeUnverified(walletId)
+                if (recovered.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired ->

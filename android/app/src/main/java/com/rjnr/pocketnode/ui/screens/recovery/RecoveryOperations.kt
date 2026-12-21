@@ -53,14 +53,13 @@ class RecoveryOperations @Inject constructor(
     suspend fun cleanup(activity: FragmentActivity, id: String) = restorer.resumeLegacyCleanup(activity, id)
 
     suspend fun unlock(activity: FragmentActivity, id: String, preference: VaultReadPreference): RecoveredKeyRestorer.Outcome {
-        // Reader's ordinary authenticated route owns health-marker removal.
+        // A verified read proves the wallet works, so it clears the health marker even while old backup
+        // copies wait for cleanup. Pending cleanup keeps the wallet listed here; it does not gate startup.
         return when (val result = vault.read(activity, id, activity.getString(R.string.recovery_recover_wallet_access), activity.getString(R.string.wallet_backup_operations_authenticate_this_wallet), preference)) {
-            is VaultAccessResult.Success -> if (result.cleanupPending) {
-                // The key works, but the wallet stays listed until the old backup copies are retired with proof.
-                RecoveredKeyRestorer.Outcome.CleanupRequired
-            } else {
+            is VaultAccessResult.Success -> {
                 recoveryState.removeUnverified(id)
-                RecoveredKeyRestorer.Outcome.Restored
+                // The key works; the wallet stays listed until the old backup copies are retired with proof.
+                if (result.cleanupPending) RecoveredKeyRestorer.Outcome.CleanupRequired else RecoveredKeyRestorer.Outcome.Restored
             }
             VaultAccessResult.Cancelled -> RecoveredKeyRestorer.Outcome.Cancelled
             VaultAccessResult.CleanupRequired -> RecoveredKeyRestorer.Outcome.CleanupRequired
