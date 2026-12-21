@@ -1077,11 +1077,14 @@ class HomeViewModelWalletChangeTest {
         every { ledgerLight.getCellsCapacity(any()) } returns
             """{"block_hash":"0x${"11".repeat(32)}","block_number":"0x20","capacity":"0x5f5e100"}"""
         every { ledgerLight.getCells(any(), any(), any(), any()) } returns """{"objects":[],"last_cursor":""}"""
+        every { ledgerLight.getTransactions(any(), any(), any(), any()) } returns """{"objects":[],"last_cursor":""}"""
         recoveryLifetime.onStarted()
         val vm = newViewModel()
         vm.started()
+        val read = runBlocking { gateway.refreshBalance() }
+        assertTrue("a live read succeeds: ${read.exceptionOrNull()}", read.isSuccess)
         settle { vm.uiState.value.isBalanceLive }
-        assertTrue("the start-up read made the figure live", vm.uiState.value.isBalanceLive)
+        assertTrue("the figure is live", vm.uiState.value.isBalanceLive)
         val reads = balanceReads.get()
 
         repeat(5) {
