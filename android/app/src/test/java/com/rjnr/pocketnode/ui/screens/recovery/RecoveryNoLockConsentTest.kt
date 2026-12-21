@@ -156,6 +156,27 @@ class RecoveryNoLockConsentTest {
             assertFalse("Recovery itself still has the old backup to finish", ops.complete())
         }
     }
+    @Test fun `one recovered cleanup pending wallet does not hide another wallet that still lacks keys`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet("a"); f.wallet("b"); backup(f)
+            val input = mockk<RecoverySecretDialog>()
+            coEvery { input.request(f.activity, true) } returns f.material.privateKey.toCharArray()
+            val ops = operations(f, input)
+            f.phrase()
+            val result = ops.external(f.activity, "a", true) as RecoveredKeyRestorer.RekeyResult.Done
+            assertEquals(RecoveredKeyRestorer.Outcome.CleanupRequired, result.outcomes["a"])
+            assertFalse("a" in f.recovery.unverifiedWalletIds())
+            val restorer = RecoveredKeyRestorer(f.db.walletDao(), f.db.keyMaterialDao(), f.reader, f.keyManager,
+                MnemonicManager(), f.recovery, f.backup, NoopLogger, f.coordinator, f.prompt,
+                LegacyBackupRecovery(f.db, f.backup, f.coordinator, f.prompt, WalletSecretValidator(MnemonicManager()), f.keyManager, f.reader, f.legacy), f.db.walletVaultDao())
+            assertEquals(listOf("b"), restorer.startupMissingWallets().map { it.walletId })
+            assertFalse(restorer.completeIfDone()); assertTrue(restorer.isMarkedIncomplete())
+            val route = com.rjnr.pocketnode.StartupRouter.route(corruptionFlag = false, markerSet = restorer.isMarkedIncomplete(),
+                hasWallet = true, hasPin = true, walletRowCount = { 2 }, missingWalletCount = { restorer.startupMissingWallets().size },
+                markIncomplete = { restorer.markIncomplete() }, completeIfDone = { restorer.completeIfDone() })
+            assertEquals(com.rjnr.pocketnode.StartupRouter.Route.RECOVERY, route.route)
+        }
+    }
     @Test fun `a wrong recovery secret on a working cleanup pending wallet does not survive the next verified read`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); backup(f); f.phrase()

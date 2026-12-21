@@ -895,7 +895,12 @@ class RecoveredKeyRestorerTest {
                 assertEquals(source, db.walletVaultDao().legacy("w1")!!.source())
                 val after = fixture.backup.captureCopies("w1")
                 copies.zip(after).forEach { (a, b) -> assertArrayEquals(a, b) }
-                assertTrue("w1" in db.walletVaultDao().pendingCleanup()); assertFalse(fresh.completeIfDone())
+                assertTrue("w1" in db.walletVaultDao().pendingCleanup())
+                // Committed and verified through the old source's proof: the wallet works, so startup opens Home
+                // while Recovery still lists it for the old backup.
+                assertFalse("w1" in state.unverifiedWalletIds())
+                assertEquals(listOf("w1"), fresh.missingWallets().map { it.walletId })
+                assertTrue(fresh.startupMissingWallets().isEmpty()); assertTrue(fresh.completeIfDone())
             } else {
                 assertNull(db.walletVaultDao().legacy("w1")); assertTrue(db.walletVaultDao().pendingCleanup().isEmpty())
                 val read = fixture.coordinator.read(activity, "w1", "Read", "Read") as com.rjnr.pocketnode.data.vault.VaultAccessResult.Success

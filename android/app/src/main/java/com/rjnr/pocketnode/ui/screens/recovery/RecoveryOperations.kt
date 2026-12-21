@@ -62,7 +62,7 @@ class RecoveryOperations @Inject constructor(
                 if (result.cleanupPending) RecoveredKeyRestorer.Outcome.CleanupRequired else RecoveredKeyRestorer.Outcome.Restored
             }
             VaultAccessResult.Cancelled -> RecoveredKeyRestorer.Outcome.Cancelled
-            VaultAccessResult.CleanupRequired -> RecoveredKeyRestorer.Outcome.CleanupRequired
+            VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(id); RecoveredKeyRestorer.Outcome.CleanupRequired }
             is VaultAccessResult.Unavailable -> RecoveredKeyRestorer.Outcome.Failed(when (result.kind) {
                 VaultFailureKind.MISSING_DEVICE_KEY, VaultFailureKind.INVALIDATED_DEVICE_KEY, VaultFailureKind.NO_DEVICE_WRAP,
                 VaultFailureKind.NO_DEVICE_LOCK, VaultFailureKind.UNSUPPORTED_DEVICE_AUTH ->

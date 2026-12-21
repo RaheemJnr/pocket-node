@@ -56,7 +56,8 @@ class RecoveredKeyRestorer @Inject constructor(
     }
 
     /**
-     * Wallet rows without verified keys; see the completion invariant. A row
+     * Wallet rows Recovery lists: rows without verified keys, and working rows whose old
+     * backup copies still wait for cleanup; see the completion invariant. A row
      * with no `key_material` row whose keys are still in the legacy
      * per-wallet store (an upgrade from before that table, migrated in the
      * background) is not missing: its keys are there.
@@ -73,7 +74,7 @@ class RecoveredKeyRestorer @Inject constructor(
      * Wallets whose keys cannot be used, for startup routing and completion. A wallet whose only open item is a
      * pending legacy cleanup has a committed, verified passphrase envelope and works, so it is not counted here;
      * Recovery still lists it. A health marker on such a wallet still counts, and any verified read of its key
-     * (a send, Recovery's unlock, or a recovery that wrote a new envelope) clears that marker.
+     * (a send, Recovery's unlock, or a recovery that committed and verified an envelope) clears that marker.
      */
     suspend fun startupMissingWallets(): List<WalletEntity> {
         val pending = vaultDao.pendingCleanup().toSet()
@@ -195,7 +196,7 @@ class RecoveredKeyRestorer @Inject constructor(
                                     if (read.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
                                 }
                                 VaultAccessResult.Cancelled -> Outcome.Cancelled
-                                VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
+                                VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(walletId); Outcome.CleanupRequired }
                                 else -> Outcome.Failed(activity.getString(R.string.recovered_key_restorer_passphrase_authentication_or_cleanup_did))
                             }
                             false -> if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
@@ -210,7 +211,7 @@ class RecoveredKeyRestorer @Inject constructor(
                             return Outcome.Failed(activity.getString(R.string.recovered_key_restorer_existing_source_is_not_an))
                         if (!confirmSpendingOnly(activity)) return Outcome.Cancelled
                     }
-                    VaultAccessResult.CleanupRequired -> return Outcome.CleanupRequired
+                    VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(walletId); return Outcome.CleanupRequired }
                 }
             } else when (val existing = keyReader.readKeyMaterial(activity, walletId, activity.getString(R.string.recovered_key_restorer_preserve_recovery_phrase),
                 activity.getString(R.string.recovered_key_restorer_authenticate_existing_wallet_keys_before))) {
@@ -241,8 +242,12 @@ class RecoveredKeyRestorer @Inject constructor(
                 if (recovered.cleanupPending) Outcome.CleanupRequired else Outcome.Restored
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
-            VaultAccessResult.CleanupRequired ->
+            VaultAccessResult.CleanupRequired -> {
+                // Same state reached through an authenticated or acknowledged old source: the new envelope is
+                // committed and verified, only the old copies are left.
+                recoveryState.removeUnverified(walletId)
                 Outcome.CleanupRequired
+            }
             else -> Outcome.Failed(activity.getString(R.string.recovered_key_restorer_wallet_authentication_or_verification_failed))
         }
     }
@@ -268,7 +273,7 @@ class RecoveredKeyRestorer @Inject constructor(
                 Outcome.Restored
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
-            VaultAccessResult.CleanupRequired -> Outcome.CleanupRequired
+            VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(walletId); Outcome.CleanupRequired }
             else -> Outcome.Failed(if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup) else activity.getString(R.string.recovered_key_restorer_no_matching_backup_authenticated_keep))
         }
     }
