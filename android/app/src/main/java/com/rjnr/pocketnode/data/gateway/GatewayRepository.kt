@@ -1256,7 +1256,6 @@ class GatewayRepository @Inject constructor(
     }
 
     // Simplified Account Status - JNI doesn't give sync progress easily
-
     override suspend fun getAccountStatus(): Result<AccountStatusResponse> = runCatching {
         val addr = getCurrentAddress() ?: throw Exception("No wallet")
 

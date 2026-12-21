@@ -715,8 +715,6 @@ class SyncCoordinator(
         require(statuses.size == walletIds.size) {
             "setScriptsAndRecord: statuses (${statuses.size}) and walletIds (${walletIds.size}) must be parallel"
         }
-        // Candidates register from their own historical start (candidateScanStart).
-        val effectiveWalletIds = walletIds
         // #332: PARTIAL with an older block rewinds the rust filter scan for
         // hours. Clamp to the currently-registered block per script unless the
         // caller is an intentional rewind (rescue rescan, find-older-deposits).
@@ -755,7 +753,7 @@ class SyncCoordinator(
         // survives R8 depends on whether the AndroidLogger forwarder is
         // inlined. Do not rely on it being stripped, and do not log anything
         // here that would be unsafe in a release build.
-        effectiveStatuses.zip(effectiveWalletIds).forEach { (status, walletId) ->
+        effectiveStatuses.zip(walletIds).forEach { (status, walletId) ->
             val startBlock = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: -1L
             logger.i(
                 TAG,
@@ -808,7 +806,7 @@ class SyncCoordinator(
         val newMapping = mutableMapOf<String, String>()
         // The light client may have clamped a start above what a wallet already
         // scanned: record the start it really runs from, so progress is honest.
-        effectiveStatuses.zip(effectiveWalletIds).forEach { (status, walletId) ->
+        effectiveStatuses.zip(walletIds).forEach { (status, walletId) ->
             if (walletId.isEmpty()) return@forEach
             newMapping[status.script.args] = walletId
             // Malformed block number from the node: skip this script's row
