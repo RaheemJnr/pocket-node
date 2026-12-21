@@ -1194,7 +1194,7 @@ class GatewayRepository @Inject constructor(
      * never published as live, but the row stays: a saved balance is only ever
      * a last known figure, and a handoff keeps the row it found, so a figure
      * read from the old store is as good as that one. Deleting it here would
-     * only bring "Balance unavailable" back in a race with the handoff.
+     * only make the figure disappear in a race with the handoff.
      * Callers hold [balanceRefreshMutex], so writes for one key do not interleave.
      */
     private suspend fun cacheBalanceIfCurrent(resp: BalanceResponse, network: NetworkType, walletId: String, balanceRevision: Long) {

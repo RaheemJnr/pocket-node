@@ -175,6 +175,15 @@ class VerificationCacheGateTest {
         gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
         assertEquals(emptyList<String>(), resets)
     }
+    @Test fun `a same generation reconcile and an ordinary close keep the saved balance rows`() = runTest {
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+            "active", "MAINNET", "ckb1a", "100000000", "1", "0x10", 1L))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        gate.close()
+        assertNotNull("Same generation and an ordinary close keep saved balances", db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
+    }
     @Test fun `same generation is idempotent but new generation invalidates again`() = runTest {
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         gate.reconcile(client(), NetworkType.MAINNET)

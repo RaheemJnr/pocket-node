@@ -67,7 +67,6 @@ import java.util.Locale
 fun WalletBalanceCard(
     balanceShannons: Long,
     hasBalance: Boolean = true,
-    // A read failed and there is no saved figure; otherwise a missing figure is still loading.
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
     fiatBalance: String?,
