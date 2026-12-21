@@ -112,7 +112,7 @@ class WalletVaultCoordinator(
         if (source.kdfVersion != 2 || source.walletId != id || wallet.walletId != id ||
             db.walletDao().getById(id)?.let(::stableWalletIdentity) != stableWalletIdentity(wallet) ||
             !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), original) ||
-            (db.keyMaterialDao().getByWalletId(id) != source && db.walletVaultDao().legacy(id)?.source() != source)) throw VaultFailure()
+            (db.keyMaterialDao().getByWalletId(id) != source && db.walletVaultDao().legacy(id)?.source() != source)) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
     }
 
     private suspend fun checkAcknowledgment(id: String, acknowledgment: LegacySourceAcknowledgment) =
@@ -121,11 +121,11 @@ class WalletVaultCoordinator(
     private suspend fun checkProofSource(id: String, proof: LegacyBackupProof) {
         if (!proof.active || proof.wallet.walletId != id || db.walletDao().getById(id) != proof.wallet ||
             db.keyMaterialDao().getByWalletId(id) != proof.source ||
-            !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), proof.original)) throw VaultFailure()
+            !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), proof.original)) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         proof.acknowledgedInaccessibleSources.forEach { checkAcknowledgment(id, it) }
         for ((sourceId, captured) in proof.legacySources) {
             if (db.keyMaterialDao().getByWalletId(sourceId) != captured.first ||
-                db.walletVaultDao().legacy(sourceId)?.source() != captured.second) throw VaultFailure()
+                db.walletVaultDao().legacy(sourceId)?.source() != captured.second) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         }
     }
 
@@ -142,9 +142,9 @@ class WalletVaultCoordinator(
         if (!validate(material, wallet)) throw VaultFailure(if (mode == Enrollment.RECOVERY) WalletAccessCause.WALLET_MISMATCH else WalletAccessCause.RECORD_DAMAGED)
         val replacementSource = acknowledgment?.replacementSource ?: authentication?.replacementSource
         val old = store.get(id)
-        if (old != null && mode != Enrollment.RECOVERY && mode != Enrollment.INTERNAL_CLEANUP) throw VaultFailure()
+        if (old != null && mode != Enrollment.RECOVERY && mode != Enrollment.INTERNAL_CLEANUP) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         val source = db.keyMaterialDao().getByWalletId(id)
-        if (mode == Enrollment.LEGACY && (source == null || source.kdfVersion !in 1..2 || expectedLegacyIv == null || !source.iv.contentEquals(expectedLegacyIv))) throw VaultFailure()
+        if (mode == Enrollment.LEGACY && (source == null || source.kdfVersion !in 1..2 || expectedLegacyIv == null || !source.iv.contentEquals(expectedLegacyIv))) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         if (mode == Enrollment.NEW && source != null) throw VaultFailure()
         val hasProfile = store.hasProfile()
         if (mode == Enrollment.INTERNAL_CLEANUP && (old == null || !hasProfile)) throw VaultFailure()

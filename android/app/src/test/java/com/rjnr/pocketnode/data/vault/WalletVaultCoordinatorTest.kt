@@ -448,6 +448,18 @@ class WalletVaultCoordinatorTest {
         val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
         assertEquals(WalletAccessCause.NO_USABLE_SCREEN_LOCK, result.cause)
     }
+    @Test fun `a legacy enrol whose key material row changed after it was read is WALLET_CHANGED`() = operationTest {
+        wallet(); phrase()
+        db.keyMaterialDao().upsert(KeyMaterialEntity("a", byteArrayOf(8), null, byteArrayOf(7), "raw_key", false, 1, 1))
+        val result = coordinator.protectLegacy(activity, "a", material, byteArrayOf(9)) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_CHANGED, result.cause)
+    }
+    @Test fun `a source witness that no longer matches the stored rows is WALLET_CHANGED`() = operationTest {
+        val row = wallet(); phrase()
+        val captured = KeyMaterialEntity("a", byteArrayOf(8), null, byteArrayOf(7), "raw_key", false, 1, 2)
+        val result = coordinator.recoverWithAuthenticatedSource(activity, "a", material, LegacySourceAuthentication(row, captured, null))
+        assertEquals(WalletAccessCause.WALLET_CHANGED, (result as VaultAccessResult.Unavailable).cause)
+    }
     @Test fun `a lost phone key with a passphrase behind it is DEVICE_KEY_LOST`() = operationTest {
         active(deviceWrap = true); deviceKeys.clear(); unwrapResult = DeviceVaultResult.Unavailable("missing-device-key"); phrase()
         val result = coordinator.readForRecovery(activity, "a") as VaultAccessResult.Unavailable
