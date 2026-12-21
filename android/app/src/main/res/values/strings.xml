@@ -1547,6 +1547,17 @@
     <string name="wallet_vault_coordinator_passphrase_reset">Passphrase reset</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Create an independent wallet passphrase of at least 16 characters. Spaces are welcome. This is separate from your app PIN, Android PIN and recovery phrase.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Enter your wallet passphrase to continue. This is separate from your app PIN and Android PIN.</string>
+    <string name="wallet_access_wrong_passphrase">That passphrase doesn\'t match. Check the keyboard language, capital letters and spaces.</string>
+    <string name="wallet_access_wrong_app_pin">That PIN was not accepted.</string>
+    <string name="wallet_access_device_key_lost">This phone can no longer unlock this wallet with the screen lock. Use your wallet passphrase, or your recovery words or private key.</string>
+    <string name="wallet_access_no_way_in">This phone can no longer unlock this wallet. Recover it with your recovery words or private key. Your balance stays visible and nothing was deleted.</string>
+    <string name="wallet_access_no_usable_screen_lock">This phone has no screen lock that can unlock a wallet. Use your wallet passphrase, or set up a screen lock.</string>
+    <string name="wallet_access_fingerprint_needed">Add a fingerprint in Android settings and turn on biometrics in Pocket Node to unlock this wallet.</string>
+    <string name="wallet_access_try_again">The phone could not confirm it is you right now. Try again in a moment.</string>
+    <string name="wallet_access_record_damaged">This wallet\'s saved protection could not be read. Recover it with your recovery words or private key.</string>
+    <string name="wallet_access_wallet_mismatch">Those recovery words or that key belong to a different wallet.</string>
+    <string name="wallet_access_wallet_changed">This wallet changed while you were unlocking it. Try again.</string>
+    <string name="wallet_access_needs_another_route">This way of unlocking is not available for this wallet. Choose another recovery option.</string>
     <string name="wallet_vault_coordinator_wallet_access_requires_another_deliberate">Wallet access requires another deliberate recovery route</string>
     <string name="wallet_vault_coordinator_wallet_envelope_is_malformed_or">Wallet envelope is malformed or unsupported</string>
     <string name="wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication">Passphrase or encrypted wrap authentication failed</string>

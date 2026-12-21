@@ -1330,6 +1330,17 @@
     <string name="wallet_vault_coordinator_passphrase_reset">密码短语已重置</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">创建一个至少 16 个字符的独立钱包密码短语，可以包含空格。它与您的应用 PIN 码、Android PIN 码和助记词相互独立。</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">输入您的钱包密码短语以继续。它与您的应用 PIN 码和 Android PIN 码相互独立。</string>
+    <string name="wallet_access_wrong_passphrase">该密码短语不匹配。请检查键盘语言、大小写和空格。</string>
+    <string name="wallet_access_wrong_app_pin">PIN 码未被接受。</string>
+    <string name="wallet_access_device_key_lost">此手机已无法使用屏幕锁解锁该钱包。请使用钱包密码短语，或使用助记词或私钥。</string>
+    <string name="wallet_access_no_way_in">此手机已无法解锁该钱包。请使用助记词或私钥恢复。您的余额仍然可见，且未删除任何内容。</string>
+    <string name="wallet_access_no_usable_screen_lock">此手机没有可用于解锁钱包的屏幕锁。请使用钱包密码短语，或设置屏幕锁。</string>
+    <string name="wallet_access_fingerprint_needed">请在 Android 设置中添加指纹，并在 Pocket Node 中开启生物识别，以解锁该钱包。</string>
+    <string name="wallet_access_try_again">手机暂时无法确认是您本人。请稍后重试。</string>
+    <string name="wallet_access_record_damaged">无法读取该钱包已保存的保护信息。请使用助记词或私钥恢复。</string>
+    <string name="wallet_access_wallet_mismatch">这些助记词或该私钥属于另一个钱包。</string>
+    <string name="wallet_access_wallet_changed">解锁过程中该钱包发生了变化。请重试。</string>
+    <string name="wallet_access_needs_another_route">此解锁方式不适用于该钱包。请选择其他恢复选项。</string>
     <string name="wallet_vault_coordinator_wallet_access_requires_another_deliberate">访问钱包需要另一种主动选择的恢复途径</string>
     <string name="wallet_vault_coordinator_wallet_envelope_is_malformed_or">钱包封装格式错误或不受支持</string>
     <string name="wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication">密码短语或加密封装验证失败</string>

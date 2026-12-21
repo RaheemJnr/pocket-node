@@ -1420,6 +1420,17 @@
     <string name="wallet_vault_coordinator_passphrase_reset">Парольная фраза сброшена</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Создайте независимую парольную фразу кошелька длиной не менее 16 символов. Пробелы допускаются. Она отличается от PIN-кода приложения, PIN-кода Android и фразы восстановления.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Введите парольную фразу кошелька, чтобы продолжить. Она отличается от PIN-кода приложения и PIN-кода Android.</string>
+    <string name="wallet_access_wrong_passphrase">Эта парольная фраза не подходит. Проверьте язык клавиатуры, заглавные буквы и пробелы.</string>
+    <string name="wallet_access_wrong_app_pin">PIN-код не принят.</string>
+    <string name="wallet_access_device_key_lost">Этот телефон больше не может разблокировать кошелёк с помощью блокировки экрана. Используйте парольную фразу кошелька, фразу восстановления или закрытый ключ.</string>
+    <string name="wallet_access_no_way_in">Этот телефон больше не может разблокировать этот кошелёк. Восстановите его с помощью фразы восстановления или закрытого ключа. Баланс по-прежнему виден, ничего не удалено.</string>
+    <string name="wallet_access_no_usable_screen_lock">На этом телефоне нет блокировки экрана, которая могла бы разблокировать кошелёк. Используйте парольную фразу кошелька или настройте блокировку экрана.</string>
+    <string name="wallet_access_fingerprint_needed">Добавьте отпечаток пальца в настройках Android и включите биометрию в Pocket Node, чтобы разблокировать этот кошелёк.</string>
+    <string name="wallet_access_try_again">Телефон сейчас не смог подтвердить, что это вы. Повторите попытку через некоторое время.</string>
+    <string name="wallet_access_record_damaged">Не удалось прочитать сохранённую защиту этого кошелька. Восстановите его с помощью фразы восстановления или закрытого ключа.</string>
+    <string name="wallet_access_wallet_mismatch">Эта фраза восстановления или этот ключ относятся к другому кошельку.</string>
+    <string name="wallet_access_wallet_changed">Кошелёк изменился, пока вы его разблокировали. Повторите попытку.</string>
+    <string name="wallet_access_needs_another_route">Этот способ разблокировки недоступен для этого кошелька. Выберите другой вариант восстановления.</string>
     <string name="wallet_vault_coordinator_wallet_access_requires_another_deliberate">Для доступа к кошельку нужен другой осознанный способ восстановления</string>
     <string name="wallet_vault_coordinator_wallet_envelope_is_malformed_or">Оболочка кошелька повреждена или не поддерживается</string>
     <string name="wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication">Ошибка аутентификации парольной фразы или зашифрованной оболочки</string>
