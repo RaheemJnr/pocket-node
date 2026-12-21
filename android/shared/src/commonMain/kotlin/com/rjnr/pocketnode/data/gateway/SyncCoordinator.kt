@@ -266,30 +266,6 @@ class SyncCoordinator(
     private val syncStateReader = SyncStateReader(lightClient, logger, queryContext)
     private val registrationStarts = RegistrationStarts(logger)
 
-    /**
-     * Each registered lock script's current `get_scripts` cursor, keyed on the
-     * full script. Empty when unreadable. A cursor of 0 is left out: the light
-     * client reports 0 transiently (a genesis pass pending), and taking the
-     * lower of it and the record would drop a resuming wallet to its mode
-     * start (see [effectiveRegisteredStart]).
-     */
-    private suspend fun registeredLockCursors(): Map<Script, Long> {
-        val raw = getScriptsRaw() ?: return emptyMap()
-        return try {
-            Json { ignoreUnknownKeys = true }.decodeFromString<List<JniScriptStatus>>(raw)
-                .filter { it.scriptType == "lock" }
-                .mapNotNull { st ->
-                    st.blockNumber.removePrefix("0x").toLongOrNull(16)?.takeIf { it > 0L }?.let { st.script to it }
-                }
-                .toMap()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.w(TAG, "Could not read registered script cursors", e)
-            emptyMap()
-        }
-    }
-
     /** The wallet's lock args from its cached address, or null when the address does not decode. */
     private fun lockArgsOf(wallet: WalletRecord): String? = try {
         WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress }).args
@@ -331,9 +307,41 @@ class SyncCoordinator(
     @Serializable
     private data class UnseededFlag(
         val script: Script,
+        @kotlinx.serialization.SerialName("script_type") val scriptType: String = "lock",
         @kotlinx.serialization.SerialName("block_number") val blockNumber: String = "0x0",
         @kotlinx.serialization.SerialName("history_unseeded") val historyUnseeded: Boolean = false,
     )
+
+    /**
+     * One `get_scripts` read: the [unseeded] scripts (see [unseededScripts])
+     * and each registered lock script's current cursor ([lockCursors]), both
+     * keyed on the full script. A cursor of 0 is left out of [lockCursors]:
+     * the light client reports 0 transiently (a genesis pass pending), and
+     * taking the lower of it and the sync record would drop a resuming wallet
+     * to its mode start (see [effectiveRegisteredStart]).
+     */
+    private class RegisteredScripts(val unseeded: Map<Script, Long>, val lockCursors: Map<Script, Long>)
+
+    private suspend fun registeredScripts(): RegisteredScripts {
+        val raw = getScriptsRaw() ?: return RegisteredScripts(emptyMap(), emptyMap())
+        return try {
+            val statuses = Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
+            RegisteredScripts(
+                unseeded = statuses.filter { it.historyUnseeded }
+                    .associate { it.script to (it.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) },
+                lockCursors = statuses.filter { it.scriptType == "lock" }
+                    .mapNotNull { st ->
+                        st.blockNumber.removePrefix("0x").toLongOrNull(16)?.takeIf { it > 0L }?.let { st.script to it }
+                    }
+                    .toMap(),
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Could not read unseeded scripts", e)
+            RegisteredScripts(emptyMap(), emptyMap())
+        }
+    }
 
     /**
      * Scripts the light client reports as `history_unseeded`: its store upgrade
@@ -343,19 +351,7 @@ class SyncCoordinator(
      * script (code hash, hash type and args), with the native cursor it
      * reports. Empty when unreadable.
      */
-    suspend fun unseededScripts(): Map<Script, Long> {
-        val raw = getScriptsRaw() ?: return emptyMap()
-        return try {
-            Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
-                .filter { it.historyUnseeded }
-                .associate { it.script to (it.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.w(TAG, "Could not read unseeded scripts", e)
-            emptyMap()
-        }
-    }
+    suspend fun unseededScripts(): Map<Script, Long> = registeredScripts().unseeded
 
     /**
      * The start an unseeded wallet registers from: its own start
@@ -1268,8 +1264,10 @@ class SyncCoordinator(
         // boot without a BiometricPrompt (#213 sub-PR 5). The cached
         // WalletEntity already has the address; AddressUtils.decode
         // round-trips to the exact same Script.
-        val unseeded = unseededScripts()
-        val cursors = registeredLockCursors()
+        // One get_scripts read for both the unseeded flags and the cursors.
+        val registered = registeredScripts()
+        val unseeded = registered.unseeded
+        val cursors = registered.lockCursors
         val perWallet = coroutineScope {
             wallets.map { wallet ->
                 async(queryContext) {
