@@ -1336,7 +1336,6 @@
     <string name="wallet_vault_coordinator_wallet_identity_verification_failed">钱包身份验证失败</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">无法完成钱包密码短语操作</string>
     <string name="home_balance_loading">正在加载余额...</string>
-    <string name="home_balance_unavailable">余额不可用</string>
     <string name="send_balance_last_known">最近已知余额，正在更新...</string>
     <string name="send_balance_updating">正在更新余额...</string>
     <string name="home_light_client_reset">由于无法读取，轻客户端数据已被重置。正在重建您的历史记录。</string>

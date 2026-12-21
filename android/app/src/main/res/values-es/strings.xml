@@ -1396,7 +1396,6 @@
     <string name="wallet_vault_coordinator_wallet_identity_verification_failed">Falló la verificación de identidad de la billetera</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">No se pudo completar la operación con la frase de contraseña de la billetera</string>
     <string name="home_balance_loading">Cargando saldo...</string>
-    <string name="home_balance_unavailable">Saldo no disponible</string>
     <string name="send_balance_last_known">Último conocido, actualizando...</string>
     <string name="send_balance_updating">Actualizando saldo...</string>
     <string name="home_light_client_reset">Los datos del cliente ligero se restablecieron porque no se pudieron leer. Se está reconstruyendo tu historial.</string>

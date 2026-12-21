@@ -155,8 +155,8 @@ class GatewayRepository @Inject constructor(
     private val _walletInfo = MutableStateFlow<WalletInfo?>(null)
     val walletInfo: StateFlow<WalletInfo?> = _walletInfo.asStateFlow()
 
-    // False only after a native store reset (a new generation) until a live
-    // read succeeds; an ordinary invalidation keeps the saved balance usable.
+    // False only after a failed handshake until a live read succeeds; an
+    // ordinary invalidation and a successful handoff keep the saved balance usable.
     private var balanceCacheUsable = true
     private val _balance = MutableStateFlow<BalanceResponse?>(null)
     val balance: StateFlow<BalanceResponse?> = _balance.asStateFlow()
@@ -233,7 +233,8 @@ class GatewayRepository @Inject constructor(
     init {
         // An ordinary invalidation (launch-time gate close, wallet switch,
         // backgrounding) keeps the saved balance on screen, marked as updating,
-        // as 1.8.7.1 did. Only a native store reset clears it (review P2).
+        // as 1.8.7.1 did. A successful store handoff does the same (the gate
+        // keeps balance_cache); only a failed handshake clears it (review P2).
         recoveryLifetime.observeInvalidation {
             _balanceIsLive.value = false
             if (balanceOwner != activeWalletId to currentNetwork) clearBalance()
@@ -431,8 +432,8 @@ class GatewayRepository @Inject constructor(
      * Shows the saved balance for [walletId] on [network] as a non-live value
      * (#638), without waiting for the node or the verification handoff. Never
      * replaces a balance already on screen for that wallet, and is dropped if
-     * the wallet or network changed, a cache reset ran, or the verification
-     * revision moved while it was read (a handoff may be deleting it).
+     * the wallet or network changed, a failed-handshake cache reset ran, or the
+     * verification revision moved while it was read (a handoff was starting).
      */
     private suspend fun paintSavedBalance(
         walletId: String,
@@ -442,7 +443,7 @@ class GatewayRepository @Inject constructor(
         if (walletId.isBlank()) return
         // The read itself is gated on the verification handshake: it answers
         // only once nativeInit has returned and the epoch handoff has run, so
-        // a store that was set aside has already had its cache deleted.
+        // the kept row is shown only after the handoff has finished.
         val cached = cacheManager.getCachedBalance(network.name, walletId = walletId) ?: return
         recoveryLifetime.ifCurrent(revision) {
             if (balanceCacheUsable && activeWalletId == walletId && currentNetwork == network &&
@@ -1157,7 +1158,6 @@ class GatewayRepository @Inject constructor(
 
     suspend fun refreshBalance(address: String? = null): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()
-        val handoff = cacheManager.handoffTicket()
         val addr = address ?: getCurrentAddress() ?: throw Exception("Wallet not initialized")
         // One snapshot of the mutable wallet state for the whole read, so a
         // wallet switch mid-walk cannot cache the new wallet's id against the
@@ -1195,7 +1195,7 @@ class GatewayRepository @Inject constructor(
         ).getOrThrow()
 
         check(recoveryLifetime.currentRevision() == balanceRevision) { "Balance coverage was invalidated" }
-        cacheBalanceIfCurrent(resp, network, wId, balanceRevision, handoff)
+        cacheBalanceIfCurrent(resp, network, wId, balanceRevision)
         recoveryLifetime.ifCurrent(balanceRevision) {
             if (activeWalletId == wId && currentNetwork == network) {
                 balanceCacheUsable = true
@@ -1224,41 +1224,26 @@ class GatewayRepository @Inject constructor(
      */
     suspend fun refreshBalanceForWallet(walletId: String, address: String): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()
-        val handoff = cacheManager.handoffTicket()
         val network = currentNetwork
         val resp = ledgerReader.readBalanceForWallet(walletId, address, network).getOrThrow()
         check(recoveryLifetime.currentRevision() == balanceRevision) { "Balance coverage was invalidated" }
-        cacheBalanceIfCurrent(resp, network, walletId, balanceRevision, handoff)
+        cacheBalanceIfCurrent(resp, network, walletId, balanceRevision)
         resp
     } }
 
     /**
      * Writes [resp] to the balance cache, then re-checks the coverage revision.
      * The write is a suspending Room call, so an invalidation can land while it
-     * runs, after the caller's own check. The read then fails, so nothing is
-     * published, and what happens to the row depends on what invalidated it:
-     *
-     * - A chain-cache handoff (the verification gate closed after [handoff] was
-     *   taken): the row may describe coverage the new store does not have, so
-     *   it is removed. The gate's reconcile deletes balance_cache itself, but
-     *   a write that lands after that delete would otherwise survive it.
-     * - A wallet switch or the app leaving the foreground: the chain has not
-     *   changed, the row is this wallet's last good balance, and it is kept so
-     *   the next start can still paint a number.
-     *
-     * An invalidation after the re-check is ordered after the write and falls
-     * under the same two cases: a handoff's reconcile clears the network's
-     * balance_cache when the generation changed, and any other invalidation
-     * leaves a valid row. Callers hold [balanceRefreshMutex], so no newer write
-     * for the same key can be removed.
+     * runs, after the caller's own check. The read then fails, so the figure is
+     * never published as live, but the row stays: a saved balance is only ever
+     * a last known figure, and a handoff keeps the row it found, so a figure
+     * read from the old store is as good as that one. Deleting it here would
+     * only bring "Balance unavailable" back in a race with the handoff.
+     * Callers hold [balanceRefreshMutex], so writes for one key do not interleave.
      */
-    private suspend fun cacheBalanceIfCurrent(resp: BalanceResponse, network: NetworkType, walletId: String, balanceRevision: Long, handoff: Long) {
+    private suspend fun cacheBalanceIfCurrent(resp: BalanceResponse, network: NetworkType, walletId: String, balanceRevision: Long) {
         cacheManager.cacheBalance(resp, network.name, walletId = walletId)
         if (recoveryLifetime.currentRevision() != balanceRevision) {
-            if (cacheManager.handoffTicket() != handoff) {
-                val deleted = withContext(NonCancellable) { cacheManager.deleteBalance(network.name, walletId = walletId) }
-                if (!deleted) logger.e(TAG, "Balance written across a chain-cache handoff could not be removed for $walletId")
-            }
             throw IllegalStateException("Balance coverage was invalidated")
         }
     }

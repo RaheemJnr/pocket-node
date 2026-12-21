@@ -619,6 +619,32 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
+    fun `a store upgrade handoff keeps Home on the saved figure and never reports unavailable`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        saveAndPaintBalance()
+        settle { vm.uiState.value.hasBalance }
+        val shown = vm.uiState.value.balanceShannons
+        assertTrue(shown > 0L)
+
+        // The real gate on the same lifetime: the light client reports a new store generation.
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val gate = com.rjnr.pocketnode.data.gateway.VerificationCacheGate(context, db, recoveryLifetime, prefs)
+        val upgraded = mockk<com.rjnr.pocketnode.data.gateway.LightClientApi> {
+            every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${"c".repeat(32)}"}}"""
+        }
+        runBlocking { gate.reconcile(upgraded, NetworkType.TESTNET) }
+        settle()
+
+        assertTrue("Home still has the figure", vm.uiState.value.hasBalance)
+        assertEquals("the same figure", shown, vm.uiState.value.balanceShannons)
+        assertFalse("shown as updating, not live", vm.uiState.value.isBalanceLive)
+        androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
+        scheduler.runCurrent()
+    }
+
+    @Test
     fun `failed wallet switch retains current wallet history`() {
         db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('A','TESTNET','a-history',NULL,NULL,NULL,'out',NULL)")
         val vm = newViewModel(); vm.started()
@@ -977,14 +1003,32 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `a missing figure is loading until a read has failed with nothing saved`() {
-        assertEquals(com.rjnr.pocketnode.R.string.home_balance_loading, balanceMissingLabelRes(balanceUnavailable = false))
-        assertEquals(com.rjnr.pocketnode.R.string.home_balance_unavailable, balanceMissingLabelRes(balanceUnavailable = true))
-
+    fun `a missing figure after a failed read stays loading and the read is retried on a timer`() {
+        recoveryLifetime.onStarted()
         val vm = newViewModel()
         vm.started()
         assertFalse(vm.uiState.value.hasBalance)
-        assertTrue("the failed early read with nothing saved reports unavailable", vm.uiState.value.balanceReadFailed)
+        // The early read failed with nothing saved. No poll arrives (the sync
+        // progress does not change), so only the timer can ask again.
+        fakeNow += 200_000L
+        val before = balanceReads.get()
+
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+        assertTrue("a retry ran with no sync poll (was $before, now ${balanceReads.get()})", balanceReads.get() > before)
+
+        // That retry failed too: the backoff holds the next tick back.
+        val afterRetry = balanceReads.get()
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+        assertEquals("inside the backoff nothing is read", afterRetry, balanceReads.get())
+
+        fakeNow += 200_000L
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+        assertTrue("and it keeps trying after the backoff", balanceReads.get() > afterRetry)
+
+        // A saved figure replaces the loading state.
         runBlocking {
             db.balanceCacheDao().upsert(
                 com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
@@ -994,7 +1038,26 @@ class HomeViewModelWalletChangeTest {
             gateway.onActiveWalletChanged(entity("A", "aa", true))
         }
         settle { vm.uiState.value.hasBalance }
-        assertFalse("a saved figure is never reported unavailable", vm.uiState.value.balanceReadFailed)
+        androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
+        scheduler.runCurrent()
+    }
+
+    @Test
+    fun `the timer retry does not run from the background`() {
+        recoveryLifetime.onStarted()
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStopped(changingConfigurations = false)
+        settle()
+        fakeNow += 200_000L
+        val before = balanceReads.get()
+
+        scheduler.advanceTimeBy(16_000L)
+        settle()
+
+        assertEquals(before, balanceReads.get())
+        androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
+        scheduler.runCurrent()
     }
 
     /**

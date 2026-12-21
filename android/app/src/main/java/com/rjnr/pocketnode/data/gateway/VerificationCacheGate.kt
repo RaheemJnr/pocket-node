@@ -107,7 +107,8 @@ class VerificationCacheGate @Inject constructor(
      *   recorded. 1.8.7.1's upgrade-scan flags are untouched, so its banner
      *   (for rows the 1.8.6 -> 1.8.7 wipe hid) and its done flags still apply.
      * - A new generation (a 1.8.6 store whose evidence the light client wiped,
-     *   or a store it set aside): cached chain claims go, history is
+     *   or a store it set aside): cached chain claims go (headers, sync
+     *   positions), the saved balance stays as a last known figure, history is
      *   quarantined, and each wallet keeps its POSITION. This is the 1.8.7.1
      *   part B handoff ([ownStarts], [upgradeOwnStart]): progress is reseeded
      *   at the wallet's own start, and a seeded wallet owes the background
@@ -121,8 +122,8 @@ class VerificationCacheGate @Inject constructor(
         } catch (e: Exception) {
             // #638: a failed handshake (the epoch cannot be read, the handoff
             // transaction fails, or a network-switch rollback fails) leaves the
-            // gate closed. Whatever saved balance is on screen came from a store
-            // this run could not verify: drop it and keep it dropped.
+            // gate closed. Whatever saved balance is on screen was kept across
+            // a handshake that never completed: drop it and keep it dropped.
             recoveryLifetime.cacheReset(network.name)
             throw e
         }
@@ -157,7 +158,11 @@ class VerificationCacheGate @Inject constructor(
                     // came back. The native cells are still gone (that is the
                     // trust boundary); only the position to rescan from is kept.
                     val seeds = ownStarts(db, network)
-                    for (table in listOf("sync_progress", "balance_cache", "header_cache")) {
+                    // balance_cache is deliberately not here: a saved balance is a
+                    // display-only last known figure, never evidence, and a new
+                    // generation does not make it less "last known". It stays
+                    // until a live read replaces it.
+                    for (table in listOf("sync_progress", "header_cache")) {
                         db.execSQL("DELETE FROM $table WHERE network = ?", arrayOf(network.name))
                     }
                     val now = System.currentTimeMillis()
@@ -190,10 +195,9 @@ class VerificationCacheGate @Inject constructor(
                     recovery.recordEpoch(network.name, generation)
                     seeds
                 }
-                // balance_cache for this network is gone with the old store:
-                // drop any saved balance still on screen (Home then shows
-                // "Balance unavailable" until a live read).
-                recoveryLifetime.cacheReset(network.name)
+                // No cacheReset here: the saved balance stays on screen, marked
+                // as updating by close() above (an ordinary invalidation), until
+                // a live read replaces it. Only a failed handshake clears it.
                 // Clean (never quarantined) history: nothing to seed means
                 // nothing to recover (a fresh install). A seed above genesis
                 // owes the background proof that the old cache was complete
