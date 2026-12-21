@@ -89,7 +89,19 @@ class GatewayRepositoryResyncStrategyTest {
         }
 
         override fun getScripts(): String? = null
+
+        /** The `get_sync_state` answer; null (the relaxed default) reads as unavailable. */
+        @Volatile var syncStateAnswer: String? = null
+
+        override fun callRpc(method: String): String? = syncStateAnswer
     }
+
+    private fun syncStateWith(args: String, syncedTo: Long) =
+        """{"jsonrpc":"2.0","id":1,"result":{"scripts":[{"script":{"code_hash":""" +
+            """"0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8","hash_type":"type",""" +
+            """"args":"$args"},"script_type":"lock","floor":"0x64","synced_to":"0x${syncedTo.toString(16)}",""" +
+            """"tip":"0x${tip.toString(16)}","ready_for_send":true,"legacy_cursor":null,"legacy_floor":null}],""" +
+            """"divergences":{}}}"""
 
     /** Lets a test observe the coordinator reaching "Registering N scripts" (just before the lock). */
     private class SignalLogger : com.rjnr.pocketnode.core.log.Logger {
@@ -266,6 +278,37 @@ class GatewayRepositoryResyncStrategyTest {
 
         assertEquals(mapOf(activeScript.args to CUSTOM_HEIGHT), registeredBlocks())
         assertEquals(SyncMode.CUSTOM, walletPreferences.getSyncMode(walletId = ACTIVE))
+    }
+
+    /** Sync diet step 3c: registerAccount resumes from a proven sync record below the saved point. */
+    @Test
+    fun `ACTIVE_ONLY registration resumes from a proven sync record below the saved point`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        bridge.syncStateAnswer = syncStateWith(activeScript.args, syncedTo = 19_000_123L)
+
+        repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
+
+        // No get_scripts cursor (the read-only client answers null): synced_to alone.
+        assertEquals(mapOf(activeScript.args to 19_000_123L), registeredBlocks())
+    }
+
+    @Test
+    fun `ACTIVE_ONLY resync ignores the sync record and registers from the new start`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        bridge.syncStateAnswer = syncStateWith(activeScript.args, syncedTo = 19_000_123L)
+
+        repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).getOrThrow()
+
+        assertEquals(mapOf(activeScript.args to CUSTOM_HEIGHT), registeredBlocks())
+    }
+
+    @Test
+    fun `ACTIVE_ONLY registration keeps the saved point when the sync record is unavailable`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+
+        repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
+
+        assertEquals(mapOf(activeScript.args to ACTIVE_PROGRESS), registeredBlocks())
     }
 
     @Test
