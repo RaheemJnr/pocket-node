@@ -39,10 +39,6 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             try await service.ensureVerifiedCache()
             for _ in 0..<200 where api.lastStart == nil { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(api.lastStart, start, "ordinary restart must retain the chosen range")
-            let probe = RecoveryLifecycleDatabase(directory: directory)
-            let job = try await probe.job(walletId: wallet.id)
-            XCTAssertNil(job, "fresh configuration is neither recovery COMPLETE nor PENDING")
-            probe.close()
             await service.shutdown()
         }
     }
@@ -62,8 +58,6 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         try await service.ensureVerifiedCache()
         try await waitForRegistration(fixture.api)
         XCTAssertEqual(fixture.api.lastStart, 450_000, "resumes at its saved block")
-        let job = try await probe.job(walletId: wallet.id)
-        XCTAssertNil(job, "no recovery job on upgrade")
         let epoch = try await probe.epoch()
         XCTAssertEqual(epoch, RecoveryLifecycleApi.generation)
         probe.close()
@@ -202,17 +196,12 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         fixture.preferences.setCustomBlockHeight(height: KotlinLong(longLong: 123), network: .testnet, walletId: wallet.id)
         let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
         try await probe.prepare()
-        // Fixture represents a previously proof-completed job; the service must
-        // preserve it, not turn same-generation missing provenance into a new job.
-        try await probe.seedCompleted(walletId: wallet.id)
         try fixture.writeGeneration()
         let service = fixture.service()
         service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         try await waitForRegistration(fixture.api)
         XCTAssertEqual(fixture.api.lastStart, 123)
-        let job = try await probe.job(walletId: wallet.id)
-        XCTAssertEqual(job?.status, "COMPLETE")
         probe.close()
         await service.shutdown()
     }
@@ -247,53 +236,26 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         }
     }
 
-    func testFreshProvenanceNeverSuppressesExistingOrNewGenerationObligations() async throws {
-        for newGeneration in [false, true] {
-            let fixture = try LifecycleFixture()
-            defer { fixture.close() }
-            var service = fixture.service()
-            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
-            try await service.ensureVerifiedCache()
-            let accepted = await service.choose(mode: .recent, customBlockHeight: nil)
-            XCTAssertTrue(accepted)
-            await service.shutdown()
-            let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
-            if newGeneration {
-                fixture.api.generationToken.set(String(repeating: "b", count: 32))
-            } else {
-                try await probe.seedPending(walletId: wallet.id)
-            }
-            fixture.api.clearRequests()
-            service = fixture.service()
-            service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
-            try await service.ensureVerifiedCache()
-            try await waitForRegistration(fixture.api)
-            if newGeneration {
-                // P5: a new generation (a set-aside store) rescans from the
-                // wallet's own start, its previous registration start for the
-                // Recent window (tip 500,000 - 200,000), never genesis, and
-                // queues no job.
-                XCTAssertEqual(fixture.api.lastStart, 300_000)
-                let job = try await probe.job(walletId: wallet.id)
-                XCTAssertNil(job)
-                probe.close()
-                await service.shutdown()
-                continue
-            }
-            // An explicit recovery job is still honoured from genesis.
-            XCTAssertEqual(fixture.api.lastStart, 0)
-            // Native registration precedes the durable Room commit.
-            for _ in 0..<200 {
-                let job = try await probe.job(walletId: wallet.id)
-                if job?.generation == fixture.api.generationToken.get(), job?.status == "REGISTERED" { break }
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            let job = try await probe.job(walletId: wallet.id)
-            XCTAssertEqual(job?.generation, fixture.api.generationToken.get())
-            XCTAssertEqual(job?.status, "REGISTERED")
-            probe.close()
-            await service.shutdown()
-        }
+    func testFreshProvenanceNeverSuppressesNewGenerationRebase() async throws {
+        let fixture = try LifecycleFixture()
+        defer { fixture.close() }
+        var service = fixture.service()
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
+        try await service.ensureVerifiedCache()
+        let accepted = await service.choose(mode: .recent, customBlockHeight: nil)
+        XCTAssertTrue(accepted)
+        await service.shutdown()
+        fixture.api.generationToken.set(String(repeating: "b", count: 32))
+        fixture.api.clearRequests()
+        service = fixture.service()
+        service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
+        try await service.ensureVerifiedCache()
+        try await waitForRegistration(fixture.api)
+        // P5: a new generation (a set-aside store) rescans from the wallet's
+        // own start, its previous registration start for the Recent window
+        // (tip 500,000 - 200,000), never genesis.
+        XCTAssertEqual(fixture.api.lastStart, 300_000)
+        await service.shutdown()
     }
 
     func testFreshProvenanceWriteFailureKeepsModeSelectionClosed() async throws {
@@ -317,7 +279,6 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
         defer { fixture.close() }
         let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
         try await probe.prepare()
-        try await probe.seedPending(walletId: wallet.id)
         try fixture.writeGeneration()
         probe.close()
         let service = fixture.service()
@@ -362,9 +323,6 @@ private final class RecoveryLifecycleDatabase: @unchecked Sendable {
         database = createIosPocketNodeCoreDatabase(path: directory.appendingPathComponent("pocket_node.db").path,
             queryContext: SharedRuntime.shared.defaultContext)
     }
-    func job(walletId: String) async throws -> HistoryRecoveryJob? {
-        try await database.historyRecovery().job(walletId: walletId, network: "TESTNET")
-    }
     /// Records the store's epoch, as a completed handoff leaves it.
     func prepare() async throws {
         try await database.historyRecovery().recordEpoch(network: "TESTNET", generation: RecoveryLifecycleApi.generation)
@@ -377,15 +335,6 @@ private final class RecoveryLifecycleDatabase: @unchecked Sendable {
     }
     func epoch() async throws -> String? {
         try await database.historyRecovery().generation(network: "TESTNET")
-    }
-    func seedPending(walletId: String) async throws {
-        try await database.historyRecovery().ensureWallet(walletId: walletId, network: "TESTNET", generation: RecoveryLifecycleApi.generation)
-    }
-    func seedCompleted(walletId: String) async throws {
-        let dao = database.historyRecovery()
-        try await dao.ensureWallet(walletId: walletId, network: "TESTNET", generation: RecoveryLifecycleApi.generation)
-        try await dao.registered(walletId: walletId, network: "TESTNET", generation: RecoveryLifecycleApi.generation, target: 500_000, scriptJson: "fixture")
-        try await dao.complete(walletId: walletId, network: "TESTNET", generation: RecoveryLifecycleApi.generation, scriptJson: "fixture", tip: 500_000)
     }
     func close() { database.close() }
 }
@@ -471,9 +420,3 @@ private final class LifecycleFixture {
         try? FileManager.default.removeItem(at: directory)
     }
 }
-
-/// `HistoryRecoveryJob` is a Kotlin `data class` (a Room row) with `val`
-/// properties only: Strings, Longs and nullable Longs/Strings. The probe above
-/// returns it from a nonisolated async call into these main-actor tests, which
-/// Xcode 16 rejects for a non-`Sendable` result. Only the tests hand it across.
-extension HistoryRecoveryJob: @retroactive @unchecked Sendable {}

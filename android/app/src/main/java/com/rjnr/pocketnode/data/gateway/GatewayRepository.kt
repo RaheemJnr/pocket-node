@@ -273,12 +273,10 @@ class GatewayRepository @Inject constructor(
                 // Delete ESP files after successful migration
                 keyManager.deleteEspFilesIfSafe()
                 reassignActiveWallet(walletPreferences.getActiveWalletId() ?: "")
-                // A candidate restored by an older build kept its discovery
-                // recovery job, which pins the restored child to genesis
-                // recovery. Retire those before the first registration.
-                runCatching { appDatabase.subAccountCandidateDao().repairRestored() }
-                    .onSuccess { if (it > 0) logger.i(TAG, "Retired $it recovery jobs of restored sub-accounts") }
-                    .onFailure { logger.w(TAG, "Restored recovery job repair failed (non-fatal)", it) }
+                // A restore whose candidate write failed after the child wallet
+                // was committed: the wallet supersedes the candidate.
+                runCatching { appDatabase.subAccountCandidateDao().restoreCandidatesWithWallets() }
+                    .onFailure { logger.w(TAG, "Restored candidate repair failed (non-fatal)", it) }
 
                 // Periodic VACUUM (~monthly) to reclaim fragmented space from
                 // tombstoned tx/cell rows. Throttled so it doesn't run on
@@ -830,9 +828,7 @@ class GatewayRepository @Inject constructor(
             syncCoordinator.earliestCachedTxBlock(walletId, currentNetwork.name),
             tipHeight,
         ).toString(16)
-        val candidateRegistrations = pendingCandidateStatuses(
-            walletId, info.script, candidateHex, currentNetwork
-        )
+        val candidateRegistrations = pendingCandidateStatuses(walletId, info.script, candidateHex)
         var landed = false
         try {
             // Re-checked right before the set: the reads above suspend, and a
@@ -1260,8 +1256,6 @@ class GatewayRepository @Inject constructor(
     }
 
     // Simplified Account Status - JNI doesn't give sync progress easily
-    private var scriptRecoveryRegistrationPending = false
-
     override suspend fun getAccountStatus(): Result<AccountStatusResponse> = runCatching {
         val addr = getCurrentAddress() ?: throw Exception("No wallet")
 
@@ -1331,14 +1325,7 @@ class GatewayRepository @Inject constructor(
             // internally; never allowed to break the status poll. Skipped
             // with the progress writes while a registration is in flight.
             runCatching {
-                if (syncCoordinator.refreshScriptRecovery(currentNetwork)) scriptRecoveryRegistrationPending = true
-                if (scriptRecoveryRegistrationPending) {
-                    registerAccountWithStrategy(walletPreferences.getSyncMode(walletId = activeWalletId),
-                        walletPreferences.getCustomBlockHeight(walletId = activeWalletId), savePreference = false).getOrThrow()
-                    scriptRecoveryRegistrationPending = false
-                }
                 subAccountReconciler.reconcile(
-                    recoveryByCandidate = syncCoordinator.candidateRecoveryStates(currentNetwork),
                     scannedByArgs = scripts.associate { s ->
                         s.script.args to (s.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L)
                     },

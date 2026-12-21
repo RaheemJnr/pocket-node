@@ -9,6 +9,7 @@ import com.rjnr.pocketnode.data.gateway.models.JniTransactionView
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
 import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -419,6 +420,10 @@ class UpgradeRescanAdvisor @Inject constructor(
     private val syncPreferences: SyncPreferences,
     private val lightClient: LightClientApi,
     private val json: Json,
+    // The light client's sync record as the shadow check last read it. One
+    // instance per process, and a network switch restarts the process, so
+    // the record is always the current network's.
+    private val syncStateCache: SyncStateCache,
 ) {
     private val flags = UpgradeRescanFlags(context)
     private val dismissed = mutableSetOf<Pair<String, String>>()
@@ -441,8 +446,7 @@ class UpgradeRescanAdvisor @Inject constructor(
         if (mode == SyncMode.FULL_HISTORY) return false
         if (flags.needsFullHistory(walletId, net)) return true
         val customHeight = syncPreferences.getCustomBlockHeight(network, walletId)
-        val progress = database.syncProgressDao().get(walletId, net) ?: return false
-        if (progress.localSavedBlockNumber < tipNumber - SYNCED_TOLERANCE_BLOCKS) return false
+        if (!isSyncedNearTip(walletId, net, tipNumber)) return false
 
         var leftovers = leftoverRows(walletId, net)
         if (leftovers.isEmpty()) {
@@ -484,6 +488,19 @@ class UpgradeRescanAdvisor @Inject constructor(
         return rows
     }
 
+    /**
+     * True when the wallet's scan is within [SYNCED_TOLERANCE_BLOCKS] of the
+     * tip. The light client's record is the source when it has a proven one
+     * for this wallet's lock (a floor and a synced-to block); otherwise the
+     * saved block, as before. No saved block and no record: not synced.
+     */
+    private suspend fun isSyncedNearTip(walletId: String, net: String, tipNumber: Long): Boolean {
+        val record = walletLock(walletId)?.let { syncStateCache.lockRecord(it.args) }
+        val syncedTo = if (record?.floor != null) record.syncedTo else null
+        val scannedTo = syncedTo ?: database.syncProgressDao().get(walletId, net)?.localSavedBlockNumber ?: return false
+        return scannedTo >= tipNumber - SYNCED_TOLERANCE_BLOCKS
+    }
+
     private suspend fun walletLock(walletId: String): Script? {
         val wallet = database.walletDao().getById(walletId) ?: return null
         return runCatching {
@@ -503,8 +520,7 @@ class UpgradeRescanAdvisor @Inject constructor(
         if (walletId.isEmpty() || tipNumber <= 0L) return
         val net = network.name
         if (flags.isDone(walletId, net)) return
-        val progress = database.syncProgressDao().get(walletId, net) ?: return
-        if (progress.localSavedBlockNumber < tipNumber - SYNCED_TOLERANCE_BLOCKS) return
+        if (!isSyncedNearTip(walletId, net, tipNumber)) return
         val seed = flags.proofSeed(walletId, net)
         val sharedOwed = seed == null && !flags.needsFullHistory(walletId, net) &&
             flags.sharedInvolvement(walletId, net) == null &&

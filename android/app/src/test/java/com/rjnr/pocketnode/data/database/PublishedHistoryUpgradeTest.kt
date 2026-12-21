@@ -133,7 +133,7 @@ class PublishedHistoryUpgradeTest {
                 assertEquals(if (erased) setOf("erased", "historic") else setOf("erased"), archive.keys)
                 assertNull(archive.getValue("erased").blockNumberHint)
                 // The upgrade queues no recovery job: every wallet keeps its sync point.
-                for (wallet in listOf("inactive", "empty", "active")) assertNull(database.historyRecovery().job(wallet, "MAINNET"))
+                assertEquals(0, jobRows(database))
                 val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
                 gate.writeGeneration = { _, _ -> false }
                 try { gate.reconcile(client, NetworkType.MAINNET); fail("accepted failed marker") } catch (_: IllegalStateException) { }
@@ -158,7 +158,7 @@ class PublishedHistoryUpgradeTest {
                 assertEquals(12_000_000L, rebased.localSavedBlockNumber)
                 assertEquals(12_000_000L, rebased.lightStartBlockNumber)
                 assertNull("nothing known about this wallet: it registers from its mode start", database.syncProgressDao().get("empty", "MAINNET"))
-                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                assertEquals(0, jobRows(database))
                 assertEquals("a".repeat(32), database.historyRecovery().generation("MAINNET"))
                 assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
                 val sql = database.openHelper.readableDatabase
@@ -208,9 +208,14 @@ class PublishedHistoryUpgradeTest {
                 freshGate.reconcile(client, NetworkType.MAINNET)
                 // The same generation again: no second handoff, progress kept.
                 assertEquals(23_000_000L, database.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                assertEquals(0, jobRows(database))
                 assertEquals(2, database.historyRecovery().archive("inactive", "MAINNET").size)
             } finally { database.close() }
         } finally { context.deleteDatabase(name); prefs.edit().clear().commit() }
     }
 }
+
+/** Rows in the two legacy job tables: nothing creates them any more. */
+private fun jobRows(database: com.rjnr.pocketnode.data.database.AppDatabase): Int = database.openHelper.readableDatabase
+    .query("SELECT (SELECT COUNT(*) FROM history_recovery_jobs) + (SELECT COUNT(*) FROM history_script_recovery_jobs)")
+    .use { c -> check(c.moveToFirst()); c.getInt(0) }

@@ -64,6 +64,7 @@ import com.rjnr.pocketnode.data.sync.LightClientRebroadcaster
 import com.rjnr.pocketnode.data.sync.LifecycleProvider
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
 import com.rjnr.pocketnode.data.sync.TransactionStatusGateway
 import com.rjnr.pocketnode.data.transaction.TransactionBuilder
 import com.rjnr.pocketnode.data.validation.NetworkValidator
@@ -143,6 +144,11 @@ object SharedModule {
         logger,
         queryContext = Dispatchers.IO,
     )
+
+    /** The engine's own cache of the light client's sync record, for readers outside the engine. */
+    @Provides
+    @Singleton
+    fun provideSyncStateCache(syncEngine: SyncEngine): SyncStateCache = syncEngine.syncStateCache
 
     /**
      * The progress baseline and restore hint coverage rule over the engine's
@@ -366,7 +372,6 @@ object SharedModule {
         uiPreferences: UiPreferences,
         json: Json,
         logger: Logger,
-        database: com.rjnr.pocketnode.data.database.AppDatabase,
     ): LedgerReader = LedgerReader(
         lightClient,
         balanceCache,
@@ -379,7 +384,6 @@ object SharedModule {
         json,
         logger,
         queryContext = Dispatchers.IO,
-        historyRecovery = database.historyRecovery(),
     )
 
     /**

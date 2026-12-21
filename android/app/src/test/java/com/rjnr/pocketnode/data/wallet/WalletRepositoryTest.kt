@@ -624,12 +624,12 @@ class WalletRepositoryTest {
     }
 
     /**
-     * Review r2 L2: restoring a candidate through createSubAccount retires its
-     * discovery recovery job, and the restored child then registers from the
-     * start #624 seeded, not from genesis with historyRecovery.
+     * Review r2 L2: restoring a candidate through createSubAccount marks it
+     * restored, and the restored child then registers from the start #624
+     * seeded, not from genesis with historyRecovery.
      */
     @Test
-    fun `createSubAccount retires the candidate recovery job and the child registers at its seeded start`() = runTest {
+    fun `createSubAccount restores the candidate and the child registers at its seeded start`() = runTest {
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
         val words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE)
         val parent = repo.importFromMnemonic(
@@ -646,7 +646,6 @@ class WalletRepositoryTest {
         val childScriptJson = json.encodeToString(com.rjnr.pocketnode.data.gateway.models.Script.serializer(), childScript)
         val generation = "a".repeat(32)
         db.historyRecovery().recordEpoch("TESTNET", generation)
-        db.historyRecovery().ensureScript(parent.walletId, "TESTNET", childScriptJson, generation)
         db.syncProgressDao().upsert(
             com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(parent.walletId, "TESTNET", 299_000L, 299_000L, 0L)
         )
@@ -660,7 +659,6 @@ class WalletRepositoryTest {
             persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
         ).getOrThrow()
 
-        assertTrue("The job is retired", db.historyRecovery().scripts("TESTNET").none { it.scriptJson == childScriptJson })
         assertEquals(
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity.STATE_RESTORED,
             db.subAccountCandidateDao().getForParent(parent.walletId).first { it.derivationPath == path }.state,
