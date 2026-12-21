@@ -215,8 +215,50 @@ class SyncCoordinatorRegistrationStartTest {
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500_000L, "B" to 450_000L)))
 
         assertEquals(setOf(argsFor(1)), registeredStarts().keys)
-        assertEquals(1, fake.callsTo("callRpc").size, "the filter and the starts share one read")
+        assertEquals(1, fullReads(), "the filter and the starts share one full read")
     }
+
+    @Test
+    fun `BALANCED keeps a dropped wallet out by its unregistered record`() = runTest {
+        // B was dropped earlier, so the full read lists only A. Its own read
+        // still finds the record the light client kept (300_000), so the stale
+        // saved point 450_000 cannot bring it back above the unscanned range.
+        prefs.setSyncStrategy(SyncStrategy.BALANCED)
+        directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 500_000))
+        syncState(SyncStateJson.entry(argsFor(2), syncedTo = 300_000))
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500_000L, "B" to 450_000L)))
+
+        assertEquals(setOf(argsFor(1)), registeredStarts().keys)
+        val requests = fake.callsTo("callRpc").map { it.args[0] as String }
+        assertEquals(listOf(SyncStateParser.REQUEST_ALL, SyncStateParser.lockRequest(argsFor(2))), requests)
+    }
+
+    @Test
+    fun `a wallet the full read does not list resumes from its own record`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState()
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+
+        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+
+        assertEquals(30_000L, start)
+    }
+
+    @Test
+    fun `a failed own read falls back to the saved point`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState()
+        fake.enqueue("callRpc", SyncStateJson.error(-32603))
+
+        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+
+        assertEquals(50_000L, start)
+        assertTrue(logger.containing("registration start fallback wallet=A reason=script_missing").isNotEmpty())
+    }
+
+    private fun fullReads() = fake.callsTo("callRpc").count { it.args[0] == SyncStateParser.REQUEST_ALL }
 
     @Test
     fun `BALANCED keeps both wallets when the read fails`() = runTest {

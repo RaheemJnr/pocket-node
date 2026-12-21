@@ -20,6 +20,8 @@ import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.state.RegistrationStarts
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.lockRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateReader
 import com.rjnr.pocketnode.data.sync.state.SyncStateResult
 import com.rjnr.pocketnode.data.wallet.WalletDerivation
@@ -274,6 +276,36 @@ class SyncCoordinator(
     }
 
     /**
+     * [read] plus the record of each wallet in [wallets] it does not list.
+     * `REQUEST_ALL` lists registered scripts only, but the light client keeps
+     * the record of a script taken out of the set (BALANCED dropped it,
+     * ACTIVE_ONLY, the cap). Without it such a wallet is measured by its saved
+     * point again, which can be above what was scanned: BALANCED would bring
+     * it back and an empty wallet would register above the gap. A wallet whose
+     * own read fails stays unlisted and falls back as before.
+     */
+    private suspend fun withUnlistedLocks(read: SyncStateResult, wallets: List<WalletRecord>): SyncStateResult {
+        if (read !is SyncStateResult.Ok) return read
+        val extra = ArrayList<ScriptSyncState>()
+        for (wallet in wallets) {
+            val args = lockArgsOf(wallet) ?: continue
+            if (read.state.lockRecord(args) != null || extra.any { it.args.equals(args, ignoreCase = true) }) continue
+            val one = syncStateReader.readLock(args)
+            if (one is SyncStateResult.Ok) one.state.lockRecord(args)?.let { extra += it }
+        }
+        return if (extra.isEmpty()) read else SyncStateResult.Ok(read.state.copy(scripts = read.state.scripts + extra))
+    }
+
+    /** [scriptArgs]'s record from a full read, or from its own read when the full one does not list it. */
+    private suspend fun readWithLock(scriptArgs: String): SyncStateResult {
+        val read = syncStateReader.read()
+        if (read !is SyncStateResult.Ok || read.state.lockRecord(scriptArgs) != null) return read
+        val one = syncStateReader.readLock(scriptArgs)
+        val record = (one as? SyncStateResult.Ok)?.state?.lockRecord(scriptArgs) ?: return read
+        return SyncStateResult.Ok(read.state.copy(scripts = read.state.scripts + record))
+    }
+
+    /**
      * The start a resuming wallet registers from, by the sync record rule
      * ([RegistrationStarts.start]), with one fresh `get_sync_state` read.
      * For a registration path that computes its own start (Android's
@@ -287,7 +319,7 @@ class SyncCoordinator(
         cursor: Long?,
         saved: Long,
         today: Long,
-    ): Long = registrationStarts.start(walletId, scriptArgs, syncStateReader.read(), cursor, saved, today)
+    ): Long = registrationStarts.start(walletId, scriptArgs, readWithLock(scriptArgs), cursor, saved, today)
 
     /**
      * What the light client reports for each registered script right after a
@@ -1093,7 +1125,7 @@ class SyncCoordinator(
         val allWallets = includedWallets(ctx)
         // One fresh sync record read for this pre-check, only when the
         // filter has more than one wallet to weigh.
-        val syncRead = if (allWallets.size > 1) syncStateReader.read() else null
+        val syncRead = if (allWallets.size > 1) withUnlistedLocks(syncStateReader.read(), allWallets) else null
         val filtered = applyBalancedFilter(allWallets, ctx.liveActiveWalletId(), ctx.network, syncRead = syncRead)
         val newSet = filtered.map { it.walletId }.toSet()
 
@@ -1225,9 +1257,13 @@ class SyncCoordinator(
         val strategy = syncPreferences.getSyncStrategy()
 
         // Sync diet step 3c: ONE fresh sync record read for this pass (every
-        // script in one call), under the lock, for both the BALANCED filter
-        // and the resume starts below. A failed read falls back everywhere.
-        val syncRead = syncStateReader.read()
+        // registered script in one call, plus one read per wallet it does not
+        // list), under the lock, for both the BALANCED filter and the resume
+        // starts below. A failed read falls back everywhere.
+        val syncRead = withUnlistedLocks(
+            syncStateReader.read(),
+            allWallets.filter { ctx.syncModeOverride(it.walletId) == null },
+        )
 
         // Step 1: BALANCED filter runs BEFORE the cap (Q2=A in design).
         val candidateWallets = when (strategy) {

@@ -6,7 +6,11 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.longOrNull
 
 /**
@@ -82,6 +86,24 @@ object SyncStateParser {
 
     /** The JSON-RPC request string `callRpc` takes for every registered script. */
     const val REQUEST_ALL: String = """{"method":"get_sync_state","params":[]}"""
+
+    /**
+     * The request for one secp256k1-blake160 lock script's record. Unlike
+     * [REQUEST_ALL] it also answers for a script that is not registered now:
+     * the light client keeps that script's record, marked unregistered.
+     */
+    fun lockRequest(args: String): String =
+        buildJsonObject {
+            put("method", "get_sync_state")
+            put("params", buildJsonArray {
+                add(buildJsonObject {
+                    put("code_hash", com.rjnr.pocketnode.data.gateway.models.Script.SECP256K1_CODE_HASH)
+                    put("hash_type", "type")
+                    put("args", args)
+                })
+                add("lock")
+            })
+        }.toString()
 
     /** JSON-RPC "method not found": a native library older than `get_sync_state`. */
     const val METHOD_NOT_FOUND: Int = -32601
