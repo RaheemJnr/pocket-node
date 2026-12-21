@@ -763,9 +763,20 @@ class GatewayRepository @Inject constructor(
                 logger.d(TAG, "Force resync requested, recalculating from sync mode")
                 syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
             }
-            // Resume from saved progress if available (use the higher value)
+            // Resume from saved progress if available. Sync diet step 3c: a
+            // proven sync record gives the lower of its synced_to and the
+            // script's cursor; otherwise the higher of saved and cursor as
+            // before. An unseeded script keeps its own start.
             savedBlock > 0 || existingScriptBlock > 0 -> {
-                val resumeBlock = maxOf(savedBlock, existingScriptBlock)
+                val legacyResume = maxOf(savedBlock, existingScriptBlock)
+                val resumeBlock = if (unseeded) legacyResume else syncCoordinator.resumeStartFromRecord(
+                    walletId = walletId,
+                    scriptArgs = info.script.args,
+                    // 0 is "not listed" here (and a transient genesis reading).
+                    cursor = existingScriptBlock.takeIf { it > 0L },
+                    saved = savedBlock,
+                    today = legacyResume,
+                )
                 logger.d(TAG, "Resuming sync from saved block: $resumeBlock (saved=$savedBlock, existing=$existingScriptBlock)")
                 resumeBlock.toString()
             }

@@ -1,0 +1,273 @@
+package com.rjnr.pocketnode.data.gateway
+
+import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
+import com.rjnr.pocketnode.core.prefs.SyncStrategy
+import com.rjnr.pocketnode.core.time.FakeClock
+import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
+import com.rjnr.pocketnode.data.gateway.models.NetworkType
+import com.rjnr.pocketnode.data.gateway.models.Script
+import com.rjnr.pocketnode.data.gateway.models.SyncMode
+import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
+import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
+import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncProgressRecord
+import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
+import com.rjnr.pocketnode.data.storage.WalletRecord
+import com.rjnr.pocketnode.data.sync.state.RecordingLogger
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
+import com.rjnr.pocketnode.data.sync.state.SyncStateJson
+import com.rjnr.pocketnode.data.sync.state.SyncStateParser
+import com.rjnr.pocketnode.data.wallet.AddressUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/**
+ * Sync diet step 3c: a resuming wallet registers from its proven sync record
+ * (the lower of `synced_to` and its `get_scripts` cursor), not the saved point
+ * a row-deleting rewind leaves too high. Anything unproven keeps the saved point.
+ */
+class SyncCoordinatorRegistrationStartTest {
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val network = NetworkType.TESTNET
+    private val tip = LightClientFixtures.TIP_HEADER_NUMBER
+
+    private fun argsFor(n: Int) = "0x" + n.toString(16).padStart(2, '0').repeat(20)
+
+    private fun script(n: Int) = Script(
+        codeHash = SyncStateJson.CODE_HASH,
+        hashType = "type",
+        args = argsFor(n),
+    )
+
+    private fun wallet(id: String, n: Int) =
+        WalletRecord(id, mainnetAddress = "", testnetAddress = AddressUtils.encode(script(n), network), lastActiveAt = 0L)
+
+    private val fake = FakeLightClientApi()
+        .enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        .enqueueFlag("setScripts", true)
+    private val rows = FakeSyncProgressStore()
+    private val directory = SyncWalletDirectory()
+    private val prefs = FakeSyncPreferences()
+    private val logger = RecordingLogger()
+    private val cache = SyncStateCache()
+
+    private val coordinator = SyncCoordinator(
+        walletRegistry = directory,
+        syncProgressStore = rows,
+        subAccountCandidateStore = FakeSubAccountCandidateStore(),
+        transactionStore = EmptyTransactionStore,
+        lightClient = fake,
+        syncPreferences = prefs,
+        json = json,
+        logger = logger,
+        clock = FakeClock(),
+        queryContext = Dispatchers.Unconfined,
+        syncStateCache = cache,
+    )
+
+    private fun context(
+        active: String,
+        saved: Map<String, Long>,
+        override: Pair<String, SyncMode>? = null,
+    ) = SyncCoordinator.SyncContext(
+        network = network,
+        activeWalletId = active,
+        awaitNodeReady = { true },
+        getWalletSyncBlock = { id -> if (id == override?.first) 0L else saved[id] ?: 0L },
+        onScriptsRegistered = {},
+        syncModeOverride = { id -> override?.takeIf { it.first == id }?.let { it.second to null } },
+    )
+
+    private fun row(id: String, lightStart: Long, saved: Long) {
+        rows.rows[id to network.name] = SyncProgressRecord(id, network.name, lightStart, saved, 0L)
+    }
+
+    private fun syncState(vararg entries: String) = fake.enqueue("callRpc", SyncStateJson.response(*entries))
+
+    private fun cursors(vararg pairs: Pair<Int, Long>) =
+        fake.enqueue("getScripts", SyncStateJson.scripts(*pairs.map { argsFor(it.first) to it.second }.toTypedArray()))
+
+    /** The block each script in the last CMD_SET_SCRIPTS_ALL registered from, by args. */
+    private fun registeredStarts(): Map<String, Long> {
+        val raw = fake.callsTo("setScripts").last().args[0] as String
+        return json.decodeFromString<List<JniScriptStatus>>(raw)
+            .associate { it.script.args to it.blockNumber.removePrefix("0x").toLong(16) }
+    }
+
+    @Test
+    fun `a resuming wallet registers from the lower of synced_to and its cursor`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 40_000))
+        cursors(1 to 35_000L)
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(35_000L, registeredStarts()[argsFor(1)])
+        assertEquals(1, fake.callsTo("callRpc").size, "one sync record read per pass")
+        assertTrue(
+            logger.containing("registration start wallet=A record=40000 cursor=35000 saved=50000 used=35000")
+                .isNotEmpty(),
+        )
+        assertNull(cache.latest, "the registration read is never published into the cache")
+    }
+
+    @Test
+    fun `a rewind that lowered the cursor and record is not skipped by the high saved point`() = runTest {
+        // Saved 50_000 only rises; a row-deleting rewind took the cursor and
+        // the record back to 30_000, and the wallet holds no cell rows, so
+        // the light client would accept 50_000 and never scan 30_001..50_000.
+        directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+        cursors(1 to 30_000L)
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(30_000L, registeredStarts()[argsFor(1)])
+    }
+
+    @Test
+    fun `a proven record beats the mode start when nothing was saved`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+
+        coordinator.registerAllWalletScripts(context("A", saved = emptyMap()))
+
+        assertEquals(30_000L, registeredStarts()[argsFor(1)])
+    }
+
+    @Test
+    fun `an rpc error falls back to the saved point`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        fake.enqueue("callRpc", SyncStateJson.error(-32603))
+        cursors(1 to 30_000L)
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(50_000L, registeredStarts()[argsFor(1)])
+        assertTrue(logger.containing("registration start fallback wallet=A reason=rpc_error").isNotEmpty())
+    }
+
+    @Test
+    fun `an old native library without get_sync_state falls back to the saved point`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        fake.enqueue("callRpc", SyncStateJson.error(SyncStateParser.METHOD_NOT_FOUND))
+        cursors(1 to 30_000L)
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(50_000L, registeredStarts()[argsFor(1)])
+        assertEquals(1, fake.callsTo("callRpc").size, "the reader turns off after -32601")
+        assertEquals(1, logger.containing("registration start fallback wallet=A reason=method_missing").size)
+    }
+
+    @Test
+    fun `the resync wallet registers from its exact new start`() = runTest {
+        directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000), SyncStateJson.entry(argsFor(2), syncedTo = 20_000))
+        cursors(1 to 30_000L, 2 to 25_000L)
+
+        coordinator.registerAllWalletScripts(
+            context("A", saved = mapOf("B" to 90_000L), override = "A" to SyncMode.RECENT),
+        )
+
+        val starts = registeredStarts()
+        assertEquals(tip - 200_000L, starts[argsFor(1)], "the override is exact")
+        assertEquals(20_000L, starts[argsFor(2)], "the other wallet resumes from its record")
+    }
+
+    @Test
+    fun `an unseeded script keeps its own start`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+        fake.enqueue(
+            "getScripts",
+            """[{"script":${SyncStateJson.script(argsFor(1))},"script_type":"lock",""" +
+                """"block_number":"0x${40_000L.toString(16)}","history_unseeded":true}]""",
+        )
+        val expected = coordinator.unseededOwnStart("A", network, tip - 200_000L, 40_000L)
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(1_000L, expected)
+        assertEquals(expected, registeredStarts()[argsFor(1)])
+    }
+
+    @Test
+    fun `BALANCED drops a laggard by its record progress`() = runTest {
+        prefs.setSyncStrategy(SyncStrategy.BALANCED)
+        directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        // Saved points 500_000 and 450_000 are within the threshold; B's
+        // record says it really is at 300_000, 200_000 behind.
+        syncState(SyncStateJson.entry(argsFor(2), syncedTo = 300_000))
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500_000L, "B" to 450_000L)))
+
+        assertEquals(setOf(argsFor(1)), registeredStarts().keys)
+        assertEquals(1, fullReads(), "the filter and the starts share one full read")
+    }
+
+    @Test
+    fun `BALANCED keeps a dropped wallet out by its unregistered record`() = runTest {
+        // B was dropped earlier, so the full read lists only A. Its own read
+        // still finds the record the light client kept (300_000), so the stale
+        // saved point 450_000 cannot bring it back above the unscanned range.
+        prefs.setSyncStrategy(SyncStrategy.BALANCED)
+        directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 500_000))
+        syncState(SyncStateJson.entry(argsFor(2), syncedTo = 300_000))
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500_000L, "B" to 450_000L)))
+
+        assertEquals(setOf(argsFor(1)), registeredStarts().keys)
+        val requests = fake.callsTo("callRpc").map { it.args[0] as String }
+        assertEquals(listOf(SyncStateParser.REQUEST_ALL, SyncStateParser.lockRequest(argsFor(2))), requests)
+    }
+
+    @Test
+    fun `a wallet the full read does not list resumes from its own record`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState()
+        syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+
+        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+
+        assertEquals(30_000L, start)
+    }
+
+    @Test
+    fun `a failed own read falls back to the saved point`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        syncState()
+        fake.enqueue("callRpc", SyncStateJson.error(-32603))
+
+        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+
+        assertEquals(50_000L, start)
+        assertTrue(logger.containing("registration start fallback wallet=A reason=script_missing").isNotEmpty())
+    }
+
+    private fun fullReads() = fake.callsTo("callRpc").count { it.args[0] == SyncStateParser.REQUEST_ALL }
+
+    @Test
+    fun `BALANCED keeps both wallets when the read fails`() = runTest {
+        prefs.setSyncStrategy(SyncStrategy.BALANCED)
+        directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        fake.enqueue("callRpc", SyncStateJson.error(-32603))
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500_000L, "B" to 450_000L)))
+
+        assertEquals(setOf(argsFor(1), argsFor(2)), registeredStarts().keys)
+    }
+}

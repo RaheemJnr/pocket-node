@@ -19,6 +19,11 @@ import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
+import com.rjnr.pocketnode.data.sync.state.RegistrationStarts
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.lockRecord
+import com.rjnr.pocketnode.data.sync.state.SyncStateReader
+import com.rjnr.pocketnode.data.sync.state.SyncStateResult
 import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -257,6 +262,65 @@ class SyncCoordinator(
     private suspend fun getScriptsRaw(): String? =
         withContext(queryContext) { lightClient.getScripts() }
 
+    // Sync diet step 3c: a fresh `get_sync_state` read per registration pass,
+    // never published into [syncStateCache] (registration runs at launch,
+    // before the shadow check's first read fills it).
+    private val syncStateReader = SyncStateReader(lightClient, logger, queryContext)
+    private val registrationStarts = RegistrationStarts(logger)
+
+    /** The wallet's lock args from its cached address, or null when the address does not decode. */
+    private fun lockArgsOf(wallet: WalletRecord): String? = try {
+        WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress }).args
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * [read] plus the record of each wallet in [wallets] it does not list.
+     * `REQUEST_ALL` lists registered scripts only, but the light client keeps
+     * the record of a script taken out of the set (BALANCED dropped it,
+     * ACTIVE_ONLY, the cap). Without it such a wallet is measured by its saved
+     * point again, which can be above what was scanned: BALANCED would bring
+     * it back and an empty wallet would register above the gap. A wallet whose
+     * own read fails stays unlisted and falls back as before.
+     */
+    private suspend fun withUnlistedLocks(read: SyncStateResult, wallets: List<WalletRecord>): SyncStateResult {
+        if (read !is SyncStateResult.Ok) return read
+        val extra = ArrayList<ScriptSyncState>()
+        for (wallet in wallets) {
+            val args = lockArgsOf(wallet) ?: continue
+            if (read.state.lockRecord(args) != null || extra.any { it.args.equals(args, ignoreCase = true) }) continue
+            val one = syncStateReader.readLock(args)
+            if (one is SyncStateResult.Ok) one.state.lockRecord(args)?.let { extra += it }
+        }
+        return if (extra.isEmpty()) read else SyncStateResult.Ok(read.state.copy(scripts = read.state.scripts + extra))
+    }
+
+    /** [scriptArgs]'s record from a full read, or from its own read when the full one does not list it. */
+    private suspend fun readWithLock(scriptArgs: String): SyncStateResult {
+        val read = syncStateReader.read()
+        if (read !is SyncStateResult.Ok || read.state.lockRecord(scriptArgs) != null) return read
+        val one = syncStateReader.readLock(scriptArgs)
+        val record = (one as? SyncStateResult.Ok)?.state?.lockRecord(scriptArgs) ?: return read
+        return SyncStateResult.Ok(read.state.copy(scripts = read.state.scripts + record))
+    }
+
+    /**
+     * The start a resuming wallet registers from, by the sync record rule
+     * ([RegistrationStarts.start]), with one fresh `get_sync_state` read.
+     * For a registration path that computes its own start (Android's
+     * `registerAccount`); call it under the registration lock. [cursor] is the
+     * script's `get_scripts` block (null when not listed), [saved] its saved
+     * point and [today] the start the caller would use without the record.
+     */
+    suspend fun resumeStartFromRecord(
+        walletId: String,
+        scriptArgs: String,
+        cursor: Long?,
+        saved: Long,
+        today: Long,
+    ): Long = registrationStarts.start(walletId, scriptArgs, readWithLock(scriptArgs), cursor, saved, today)
+
     /**
      * What the light client reports for each registered script right after a
      * set landed, by script args. Null when unreadable: callers then keep
@@ -275,9 +339,41 @@ class SyncCoordinator(
     @Serializable
     private data class UnseededFlag(
         val script: Script,
+        @kotlinx.serialization.SerialName("script_type") val scriptType: String = "lock",
         @kotlinx.serialization.SerialName("block_number") val blockNumber: String = "0x0",
         @kotlinx.serialization.SerialName("history_unseeded") val historyUnseeded: Boolean = false,
     )
+
+    /**
+     * One `get_scripts` read: the [unseeded] scripts (see [unseededScripts])
+     * and each registered lock script's current cursor ([lockCursors]), both
+     * keyed on the full script. A cursor of 0 is left out of [lockCursors]:
+     * the light client reports 0 transiently (a genesis pass pending), and
+     * taking the lower of it and the sync record would drop a resuming wallet
+     * to its mode start (see [effectiveRegisteredStart]).
+     */
+    private class RegisteredScripts(val unseeded: Map<Script, Long>, val lockCursors: Map<Script, Long>)
+
+    private suspend fun registeredScripts(): RegisteredScripts {
+        val raw = getScriptsRaw() ?: return RegisteredScripts(emptyMap(), emptyMap())
+        return try {
+            val statuses = Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
+            RegisteredScripts(
+                unseeded = statuses.filter { it.historyUnseeded }
+                    .associate { it.script to (it.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) },
+                lockCursors = statuses.filter { it.scriptType == "lock" }
+                    .mapNotNull { st ->
+                        st.blockNumber.removePrefix("0x").toLongOrNull(16)?.takeIf { it > 0L }?.let { st.script to it }
+                    }
+                    .toMap(),
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Could not read unseeded scripts", e)
+            RegisteredScripts(emptyMap(), emptyMap())
+        }
+    }
 
     /**
      * Scripts the light client reports as `history_unseeded`: its store upgrade
@@ -287,19 +383,7 @@ class SyncCoordinator(
      * script (code hash, hash type and args), with the native cursor it
      * reports. Empty when unreadable.
      */
-    suspend fun unseededScripts(): Map<Script, Long> {
-        val raw = getScriptsRaw() ?: return emptyMap()
-        return try {
-            Json { ignoreUnknownKeys = true }.decodeFromString<List<UnseededFlag>>(raw)
-                .filter { it.historyUnseeded }
-                .associate { it.script to (it.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L) }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.w(TAG, "Could not read unseeded scripts", e)
-            emptyMap()
-        }
-    }
+    suspend fun unseededScripts(): Map<Script, Long> = registeredScripts().unseeded
 
     /**
      * The start an unseeded wallet registers from: its own start
@@ -983,6 +1067,13 @@ class SyncCoordinator(
         // rows, e.g. a resync whose wallet restarts from 0 but whose row is
         // only zeroed once the set lands (#431).
         progressOf: (suspend (walletId: String) -> Long)? = null,
+        // This pass's `get_sync_state` read (sync diet step 3c): a wallet with
+        // a proven record is measured by its `synced_to` instead of the value
+        // above. Null when no read was made: the value above stands.
+        syncRead: SyncStateResult? = null,
+        // Wallets the record may measure; a resync's wallet restarts, so its
+        // progress is the caller's, not its old record.
+        useRecordFor: (walletId: String) -> Boolean = { true },
     ): List<WalletRecord> {
         if (wallets.size <= 1) return wallets
 
@@ -994,9 +1085,14 @@ class SyncCoordinator(
             emptyMap()
         }
         val progress = wallets.associate { wallet ->
+            val today = progressOf?.invoke(wallet.walletId)
+                ?: rows[wallet.walletId]?.localSavedBlockNumber ?: 0L
             wallet.walletId to (
-                progressOf?.invoke(wallet.walletId)
-                    ?: rows[wallet.walletId]?.localSavedBlockNumber ?: 0L
+                if (syncRead != null && useRecordFor(wallet.walletId)) {
+                    registrationStarts.progress(wallet.walletId, lockArgsOf(wallet), syncRead, today)
+                } else {
+                    today
+                }
                 )
         }
 
@@ -1027,7 +1123,10 @@ class SyncCoordinator(
      */
     suspend fun maybeReregisterBalanced(ctx: SyncContext) {
         val allWallets = includedWallets(ctx)
-        val filtered = applyBalancedFilter(allWallets, ctx.liveActiveWalletId(), ctx.network)
+        // One fresh sync record read for this pre-check, only when the
+        // filter has more than one wallet to weigh.
+        val syncRead = if (allWallets.size > 1) withUnlistedLocks(syncStateReader.read(), allWallets) else null
+        val filtered = applyBalancedFilter(allWallets, ctx.liveActiveWalletId(), ctx.network, syncRead = syncRead)
         val newSet = filtered.map { it.walletId }.toSet()
 
         if (newSet == lastBalancedEligibleSet) return
@@ -1157,10 +1256,21 @@ class SyncCoordinator(
         val allWallets = includedWallets(ctx)
         val strategy = syncPreferences.getSyncStrategy()
 
+        // Sync diet step 3c: ONE fresh sync record read for this pass (every
+        // registered script in one call, plus one read per wallet it does not
+        // list), under the lock, for both the BALANCED filter and the resume
+        // starts below. A failed read falls back everywhere.
+        val syncRead = withUnlistedLocks(
+            syncStateReader.read(),
+            allWallets.filter { ctx.syncModeOverride(it.walletId) == null },
+        )
+
         // Step 1: BALANCED filter runs BEFORE the cap (Q2=A in design).
         val candidateWallets = when (strategy) {
             SyncStrategy.BALANCED -> applyBalancedFilter(
                 allWallets, activeWalletId, ctx.network, progressOf = ctx.getWalletSyncBlock,
+                syncRead = syncRead,
+                useRecordFor = { id -> ctx.syncModeOverride(id) == null },
             )
             else -> allWallets
         }
@@ -1190,7 +1300,10 @@ class SyncCoordinator(
         // boot without a BiometricPrompt (#213 sub-PR 5). The cached
         // WalletEntity already has the address; AddressUtils.decode
         // round-trips to the exact same Script.
-        val unseeded = unseededScripts()
+        // One get_scripts read for both the unseeded flags and the cursors.
+        val registered = registeredScripts()
+        val unseeded = registered.unseeded
+        val cursors = registered.lockCursors
         val perWallet = coroutineScope {
             wallets.map { wallet ->
                 async(queryContext) {
@@ -1217,7 +1330,22 @@ class SyncCoordinator(
                         val mode = if (syncMode == SyncMode.FULL_HISTORY) 0L
                             else historicalStartBlock(syncMode, customHeight, tipHeight, ctx.network)
                         unseededOwnStart(wallet.walletId, ctx.network, mode, unseededCursor)
-                    } else ctx.getWalletSyncBlock(wallet.walletId)
+                    } else {
+                        val saved = ctx.getWalletSyncBlock(wallet.walletId)
+                        if (ctx.syncModeOverride(wallet.walletId) != null) {
+                            // The user's new start is exact; the record does not apply.
+                            saved
+                        } else {
+                            // A resuming wallet: the proven sync record (lower of
+                            // synced_to and the cursor) beats the saved point,
+                            // which a row-deleting rewind leaves too high.
+                            val today = if (saved > 0) saved
+                                else historicalStartBlock(syncMode, customHeight, tipHeight, ctx.network)
+                            registrationStarts.start(
+                                wallet.walletId, lockScript.args, syncRead, cursors[lockScript], saved, today,
+                            )
+                        }
+                    }
                     val blockNum: String
                     if (savedBlock > 0) {
                         blockNum = savedBlock.toString()
