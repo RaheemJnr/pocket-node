@@ -1516,7 +1516,6 @@
     <string name="legacy_backup_recovery_enter_the_app_pin_used">Enter the app PIN used when this backup was created. It may differ from your current app PIN. Cancel keeps all recovery data.</string>
     <string name="legacy_backup_recovery_recover_without_the_inaccessible_source">Recover without the inaccessible source?</string>
     <string name="legacy_backup_recovery_the_existing_device_key_is">The existing device key is permanently missing or invalidated. This backup restores spending, but cannot restore a seed absent from all readable sources. Continue only if you accept losing that inaccessible seed and its other accounts. All readable recovery phrases are preserved.</string>
-    <string name="legacy_backup_recovery_no_matching_backup_could_be">No matching backup could be authenticated. Keep this wallet read-only and retry its old app PIN or recover with its recovery phrase/private key.</string>
     <string name="wallet_vault_coordinator_authenticate_the_existing_wallet_before">Authenticate the existing wallet before external recovery</string>
     <string name="wallet_vault_coordinator_reset_wallet_passphrase">Reset wallet passphrase?</string>
     <string name="wallet_vault_coordinator_use_the_current_wallet_passphrase">Use the current wallet passphrase, or explicitly set a new one for this verified recovery. Other wallets keep their old protection and will require their old passphrase or separate recovery. Retained legacy copies still require authentication before cleanup.</string>
@@ -1533,16 +1532,16 @@
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Create an independent wallet passphrase of at least 16 characters. Spaces are welcome. This is separate from your app PIN, Android PIN and recovery phrase.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Enter your wallet passphrase to continue. This is separate from your app PIN and Android PIN.</string>
     <string name="wallet_access_wrong_passphrase">That passphrase doesn\'t match. Check the keyboard language, capital letters and spaces.</string>
-    <string name="wallet_access_wrong_app_pin">That PIN was not accepted.</string>
+    <string name="wallet_access_wrong_app_pin">That PIN was not accepted. Check it and try again. If it keeps failing, use your recovery words or private key.</string>
     <string name="wallet_access_device_key_lost">This phone can no longer unlock this wallet with the screen lock. Use your wallet passphrase, or your recovery words or private key.</string>
     <string name="wallet_access_no_way_in">This phone can no longer unlock this wallet. Recover it with your recovery words or private key. Your balance stays visible and nothing was deleted.</string>
     <string name="wallet_access_no_usable_screen_lock">This phone has no screen lock that can unlock a wallet. Use your wallet passphrase, or set up a screen lock.</string>
     <string name="wallet_access_fingerprint_needed">Add a fingerprint in Android settings and turn on biometrics in Pocket Node to unlock this wallet.</string>
     <string name="wallet_access_try_again">The phone could not confirm it is you right now. Try again in a moment.</string>
     <string name="wallet_access_record_damaged">This wallet\'s saved protection could not be read. Recover it with your recovery words or private key.</string>
-    <string name="wallet_access_wallet_mismatch">Those recovery words or that key belong to a different wallet.</string>
+    <string name="wallet_access_wallet_mismatch">Those recovery words or that key belong to a different wallet. Check them, or pick the wallet they belong to.</string>
     <string name="wallet_access_wallet_changed">This wallet changed while you were unlocking it. Try again.</string>
-    <string name="wallet_access_needs_another_route">This way of unlocking is not available for this wallet. Choose another recovery option.</string>
+    <string name="wallet_access_needs_another_route">This wallet cannot be unlocked this way. Change \"Unlock wallet with\" in Settings, or use your recovery words or private key.</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">Wallet passphrase operation could not be completed</string>
     <!-- endregion -->
     <string name="home_balance_updating_label">Updating...</string>

@@ -437,6 +437,17 @@ class WalletVaultCoordinatorTest {
         val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
         assertEquals(WalletAccessCause.WALLET_CHANGED, result.cause)
     }
+    @Test fun `a legacy mode validation failure is RECORD_DAMAGED not WALLET_MISMATCH`() = operationTest {
+        wallet(); phrase()
+        val other = material.copy(privateKey = "00".repeat(31) + "02")
+        val result = coordinator.protectLegacy(activity, "a", other, byteArrayOf(1)) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.RECORD_DAMAGED, result.cause)
+    }
+    @Test fun `turning on screen lock unlock on a phone with no screen lock is NO_USABLE_SCREEN_LOCK`() = operationTest {
+        active(); phrase() // no device wrap yet, and the test phone reports no device lock
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.NO_USABLE_SCREEN_LOCK, result.cause)
+    }
     @Test fun `a lost phone key with a passphrase behind it is DEVICE_KEY_LOST`() = operationTest {
         active(deviceWrap = true); deviceKeys.clear(); unwrapResult = DeviceVaultResult.Unavailable("missing-device-key"); phrase()
         val result = coordinator.readForRecovery(activity, "a") as VaultAccessResult.Unavailable

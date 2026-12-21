@@ -43,7 +43,7 @@ class SeedPhraseAuthorizer @Inject constructor(
         fun toSeedResult(
             material: WalletKeyReader.MaterialResult,
             unavailableMessage: String = "Recovery phrase unavailable for this wallet",
-            accessMessage: (WalletAccessCause) -> String = { it.name },
+            accessMessage: (WalletAccessCause) -> String,
         ): SeedResult = when (material) {
             is WalletKeyReader.MaterialResult.Success -> try {
                 val words = material.mnemonic

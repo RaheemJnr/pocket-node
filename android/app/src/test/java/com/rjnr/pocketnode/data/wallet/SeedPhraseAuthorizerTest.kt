@@ -14,6 +14,9 @@ import org.junit.Test
  * and testable without an Activity or the biometric stack.
  */
 class SeedPhraseAuthorizerTest {
+    private fun toSeed(material: WalletKeyReader.MaterialResult, unavailableMessage: String = "unavailable") =
+        SeedPhraseAuthorizer.toSeedResult(material, unavailableMessage, accessMessage = { "message for $it" })
+
 
     private fun success(mnemonic: String?) = WalletKeyReader.MaterialResult.Success(
         privateKey = ByteArray(32),
@@ -27,14 +30,14 @@ class SeedPhraseAuthorizerTest {
         for (mnemonic in listOf("alpha beta gamma", null)) {
             val material = success(mnemonic)
             material.privateKey.fill(9)
-            SeedPhraseAuthorizer.toSeedResult(material)
+            toSeed(material)
             assertTrue("seed-only caller must release the unused private key", material.privateKey.all { it == 0.toByte() })
         }
     }
 
     @Test
     fun `success with a mnemonic yields the split words`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(
+        val r = toSeed(
             success("angle bonus strike comic jelly mom decrease galaxy error tackle together woman")
         )
         assertTrue(r is SeedPhraseAuthorizer.SeedResult.Words)
@@ -45,38 +48,38 @@ class SeedPhraseAuthorizerTest {
 
     @Test
     fun `extra whitespace between words is collapsed`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(success("  alpha   beta \n gamma  "))
+        val r = toSeed(success("  alpha   beta \n gamma  "))
         assertEquals(listOf("alpha", "beta", "gamma"), (r as SeedPhraseAuthorizer.SeedResult.Words).words)
     }
 
     @Test
     fun `raw-key wallet (null mnemonic) fails, not empty words`() {
         // Imported private-key wallets have no seed to derive sub-accounts from.
-        val r = SeedPhraseAuthorizer.toSeedResult(success(null))
+        val r = toSeed(success(null))
         assertTrue(r is SeedPhraseAuthorizer.SeedResult.Failed)
     }
 
     @Test
     fun `blank mnemonic fails rather than producing empty words`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(success("   "))
+        val r = toSeed(success("   "))
         assertTrue(r is SeedPhraseAuthorizer.SeedResult.Failed)
     }
 
     @Test
     fun `user cancel maps to Cancelled`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(WalletKeyReader.MaterialResult.Cancelled)
+        val r = toSeed(WalletKeyReader.MaterialResult.Cancelled)
         assertTrue(r is SeedPhraseAuthorizer.SeedResult.Cancelled)
     }
 
     @Test
     fun `biometric enrollment change maps to KeyInvalidated`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(WalletKeyReader.MaterialResult.KeyInvalidated)
+        val r = toSeed(WalletKeyReader.MaterialResult.KeyInvalidated)
         assertTrue(r is SeedPhraseAuthorizer.SeedResult.KeyInvalidated)
     }
 
     @Test
     fun `auth error carries its message into Failed`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(
+        val r = toSeed(
             WalletKeyReader.MaterialResult.AuthError(7, "Too many attempts")
         )
         assertEquals("Too many attempts", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
@@ -84,9 +87,8 @@ class SeedPhraseAuthorizerTest {
 
     @Test
     fun `not-available carries the message for its cause into Failed`() {
-        val r = SeedPhraseAuthorizer.toSeedResult(
+        val r = toSeed(
             WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.NO_WAY_IN),
-            accessMessage = { "message for $it" },
         )
         assertEquals("message for NO_WAY_IN", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
     }

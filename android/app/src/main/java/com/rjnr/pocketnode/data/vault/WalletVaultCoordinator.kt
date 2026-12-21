@@ -138,7 +138,8 @@ class WalletVaultCoordinator(
         if (creation != null && (mode != Enrollment.NEW || existingWallet != null || creation.walletId != id)) throw VaultFailure()
         val wallet = creation?.wallet ?: existingWallet
         if (mode != Enrollment.NEW && wallet == null) throw VaultFailure()
-        if (!validate(material, wallet)) throw VaultFailure(WalletAccessCause.WALLET_MISMATCH)
+        // Only recovery material is typed or chosen by the user; for any other mode a mismatch is a damaged record.
+        if (!validate(material, wallet)) throw VaultFailure(if (mode == Enrollment.RECOVERY) WalletAccessCause.WALLET_MISMATCH else WalletAccessCause.RECORD_DAMAGED)
         val replacementSource = acknowledgment?.replacementSource ?: authentication?.replacementSource
         val old = store.get(id)
         if (old != null && mode != Enrollment.RECOVERY && mode != Enrollment.INTERNAL_CLEANUP) throw VaultFailure()
@@ -163,7 +164,7 @@ class WalletVaultCoordinator(
             if (mode == Enrollment.INTERNAL_CLEANUP) {
                 if (!store.verifyPassphrase(phrase)) throw VaultFailure(WalletAccessCause.WRONG_PASSPHRASE)
                 val previous = decrypt(old ?: throw VaultFailure(), phrase)
-                if (!validate(previous, wallet) || previous.privateKey != material.privateKey) throw VaultFailure(WalletAccessCause.WALLET_MISMATCH)
+                if (!validate(previous, wallet) || previous.privateKey != material.privateKey) throw VaultFailure()
             }
             val protectedMaterial = preserveAccessibleMnemonic(old, material, wallet, phrase)
             val candidate = create(id, old?.let(::nextGeneration) ?: 0, protectedMaterial, phrase)
@@ -229,7 +230,7 @@ class WalletVaultCoordinator(
             val material = decrypt(envelope, phrase)
             validateExisting(walletId, material)
             val cleanupDone = finishCleanup(walletId, envelope.generation, material) // a pending cleanup never blocks enrolment
-            device.unavailableReason()?.let { return@access deviceUnavailable(it) }
+            device.unavailableReason()?.let { return@access deviceUnavailable(it, envelope.deviceWrap != null) }
             withContext(Dispatchers.IO) { ownedKey = crypto.unwrapDataKey(envelope, walletId, phrase) }
             val key = ownedKey ?: throw VaultFailure()
             phrase.fill('\u0000')
@@ -239,7 +240,7 @@ class WalletVaultCoordinator(
                     VaultAccessResult.Success(material, cleanupPending = !cleanupDone)
                 }
                 DeviceVaultResult.Cancelled -> VaultAccessResult.Cancelled
-                is DeviceVaultResult.Unavailable -> deviceUnavailable(result.reason)
+                is DeviceVaultResult.Unavailable -> deviceUnavailable(result.reason, envelope.deviceWrap != null)
             }
         } finally { phrase.fill('\u0000'); ownedKey?.fill(0) }
     }
@@ -411,10 +412,10 @@ class WalletVaultCoordinator(
       catch (error: VaultFailure) { VaultAccessResult.Unavailable(error.accessCause, VaultFailureKind.VERIFICATION_FAILED) }
       catch (_: WalletVaultConflictException) { VaultAccessResult.Unavailable(WalletAccessCause.WALLET_CHANGED) }
       catch (_: Exception) { VaultAccessResult.Unavailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE) }
-    /** A device result code (never UI text) becomes a named cause; the phrase lock and the phone key both exist here. */
-    private fun deviceUnavailable(code: String): VaultAccessResult.Unavailable {
+    /** A device result code (never UI text) becomes a named cause; the wallet always has a passphrase lock. */
+    private fun deviceUnavailable(code: String, hasDeviceLock: Boolean): VaultAccessResult.Unavailable {
         val kind = deviceFailureKind(code)
-        return VaultAccessResult.Unavailable(walletAccessCause(kind, true, true), kind)
+        return VaultAccessResult.Unavailable(walletAccessCause(kind, true, hasDeviceLock), kind)
     }
     private fun unavailable(activity: FragmentActivity, cause: VaultMaintenanceFailure) =
         VaultMaintenanceResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_passphrase_operation_could_not), cause)

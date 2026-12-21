@@ -1359,7 +1359,6 @@
     <string name="legacy_backup_recovery_enter_the_app_pin_used">Ingresa el PIN de la app que se usó al crear esta copia de seguridad. Puede ser distinto de tu PIN actual. Si cancelas, se conservan todos los datos de recuperación.</string>
     <string name="legacy_backup_recovery_recover_without_the_inaccessible_source">¿Recuperar sin la fuente inaccesible?</string>
     <string name="legacy_backup_recovery_the_existing_device_key_is">La clave actual del dispositivo falta o se invalidó de forma permanente. Esta copia de seguridad restaura la capacidad de gastar, pero no puede restaurar una semilla que no esté en ninguna fuente legible. Continúa solo si aceptas perder esa semilla inaccesible y sus otras cuentas. Todas las frases de recuperación legibles se conservan.</string>
-    <string name="legacy_backup_recovery_no_matching_backup_could_be">No se pudo autenticar ninguna copia de seguridad coincidente. Mantén esta billetera en solo lectura y vuelve a intentarlo con su PIN anterior de la app o recupérala con su frase de recuperación o clave privada.</string>
     <string name="wallet_vault_coordinator_authenticate_the_existing_wallet_before">Autentica la billetera existente antes de la recuperación externa</string>
     <string name="wallet_vault_coordinator_reset_wallet_passphrase">¿Restablecer la frase de contraseña de la billetera?</string>
     <string name="wallet_vault_coordinator_use_the_current_wallet_passphrase">Usa la frase de contraseña actual de la billetera o configura explícitamente una nueva para esta recuperación verificada. Las demás billeteras conservan su protección anterior y requerirán su frase de contraseña anterior o una recuperación aparte. Las copias heredadas conservadas aún requieren autenticación antes de la limpieza.</string>
@@ -1376,16 +1375,16 @@
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Crea una frase de contraseña de billetera independiente de al menos 16 caracteres. Puedes usar espacios. Es distinta del PIN de la app, del PIN de Android y de la frase de recuperación.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Ingresa tu frase de contraseña de billetera para continuar. Es distinta del PIN de la app y del PIN de Android.</string>
     <string name="wallet_access_wrong_passphrase">Esa frase de contraseña no coincide. Revisa el idioma del teclado, las mayúsculas y los espacios.</string>
-    <string name="wallet_access_wrong_app_pin">No se aceptó ese PIN.</string>
+    <string name="wallet_access_wrong_app_pin">No se aceptó ese PIN. Revísalo e inténtalo de nuevo. Si sigue fallando, usa tu frase de recuperación o tu clave privada.</string>
     <string name="wallet_access_device_key_lost">Este teléfono ya no puede desbloquear esta billetera con el bloqueo de pantalla. Usa la frase de contraseña de tu billetera, o tu frase de recuperación o clave privada.</string>
     <string name="wallet_access_no_way_in">Este teléfono ya no puede desbloquear esta billetera. Recupérala con tu frase de recuperación o tu clave privada. Tu saldo sigue visible y no se eliminó nada.</string>
     <string name="wallet_access_no_usable_screen_lock">Este teléfono no tiene un bloqueo de pantalla que pueda desbloquear una billetera. Usa la frase de contraseña de tu billetera o configura un bloqueo de pantalla.</string>
     <string name="wallet_access_fingerprint_needed">Agrega una huella digital en los ajustes de Android y activa la biometría en Pocket Node para desbloquear esta billetera.</string>
     <string name="wallet_access_try_again">El teléfono no pudo confirmar que eres tú en este momento. Inténtalo de nuevo en un momento.</string>
     <string name="wallet_access_record_damaged">No se pudo leer la protección guardada de esta billetera. Recupérala con tu frase de recuperación o tu clave privada.</string>
-    <string name="wallet_access_wallet_mismatch">Esa frase de recuperación o esa clave pertenecen a otra billetera.</string>
+    <string name="wallet_access_wallet_mismatch">Esa frase de recuperación o esa clave pertenecen a otra billetera. Revísalas, o elige la billetera a la que pertenecen.</string>
     <string name="wallet_access_wallet_changed">Esta billetera cambió mientras la desbloqueabas. Inténtalo de nuevo.</string>
-    <string name="wallet_access_needs_another_route">Esta forma de desbloqueo no está disponible para esta billetera. Elige otra opción de recuperación.</string>
+    <string name="wallet_access_needs_another_route">Esta billetera no se puede desbloquear de esta forma. Cambia \"Desbloquear billetera con\" en Ajustes, o usa tu frase de recuperación o tu clave privada.</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">No se pudo completar la operación con la frase de contraseña de la billetera</string>
     <string name="home_balance_loading">Cargando saldo...</string>
     <string name="home_balance_unavailable">Saldo no disponible</string>
