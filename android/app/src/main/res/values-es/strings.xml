@@ -1405,10 +1405,8 @@
     <string name="upgrade_rescan_banner_action_scan">Escanear</string>
     <string name="upgrade_rescan_banner_action_dismiss">Ahora no</string>
     <string name="home_balance_updating_label">Actualizando...</string>
-    <string name="home_history_revalidating">Revalidando historial</string>
     <string name="home_no_verified_activity">Aún no hay actividad verificada</string>
     <string name="home_retained_history_listed">El historial conservado se muestra por separado hasta que se verifique</string>
-    <string name="history_recovery_checking">Comprobando el historial de la billetera</string>
     <string name="history_recovery_hide">Ocultar registros conservados</string>
     <string name="history_recovery_show">Mostrar registros conservados</string>
     <string name="screen_lock_warning_phrase">Si quitas el bloqueo de pantalla de este teléfono o añades una nueva huella digital o rostro, desbloquear con ellos deja de funcionar para esta billetera. Tu frase de contraseña de la billetera todavía la abre. Guarda tu frase de recuperación en un lugar seguro por si olvidas la frase de contraseña.</string>

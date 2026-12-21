@@ -9,15 +9,12 @@ import kotlin.time.Instant
 data class RecoveryHint(val identity: String, val details: String)
 
 data class RecoveryPresentation(
-    val isRevalidating: Boolean = false,
     val transactions: List<RecoveryHint> = emptyList(),
     val daoHints: List<RecoveryHint> = emptyList(),
 ) {
-    val isVisible: Boolean get() = isRevalidating || transactions.isNotEmpty() || daoHints.isNotEmpty()
-    val title: String get() = if (isRevalidating) "One-time security revalidation" else "Historical records awaiting verification"
-    val explanation: String get() = if (isRevalidating)
-        "A security update requires a one-time scan of this wallet's history. Retained records are awaiting verification. Your balance is available only from current verified data."
-    else "These retained records are still awaiting verification. They do not establish a balance or confirmations."
+    val isVisible: Boolean get() = transactions.isNotEmpty() || daoHints.isNotEmpty()
+    val title: String get() = "Historical records awaiting verification"
+    val explanation: String get() = "These retained records are still awaiting verification. They do not establish a balance or confirmations."
     val transactionHeading: String get() = "Unverified history (up to 100 retained records)"
     val daoHeading: String get() = "Read-only DAO history (up to 20 retained records)"
     val daoExplanation: String get() = "Historical DAO hints are unverified and cannot authorize withdrawals or establish a balance."

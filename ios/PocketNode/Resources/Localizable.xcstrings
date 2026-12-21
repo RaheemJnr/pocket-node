@@ -1606,35 +1606,6 @@
         }
       }
     },
-    "activity.recovery_checking" : {
-      "comment" : "Activity: progress label while wallet history is rechecked",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Checking wallet history"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Comprobando el historial de la cartera"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Проверка истории кошелька"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "正在检查钱包历史"
-          }
-        }
-      }
-    },
     "activity.recovery_hide" : {
       "comment" : "Activity: collapses retained history records",
       "localizations" : {
@@ -12516,64 +12487,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "暂无地址"
-          }
-        }
-      }
-    },
-    "home.node_caught_up" : {
-      "comment" : "Home sync card: the node is caught up while history revalidates",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Node caught up"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nodo al día"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Узел синхронизирован"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "节点已同步"
-          }
-        }
-      }
-    },
-    "home.node_sync_title" : {
-      "comment" : "Home sync card title while the node revalidates history",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Node sync"
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Sincronización del nodo"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Синхронизация узла"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "节点同步"
           }
         }
       }

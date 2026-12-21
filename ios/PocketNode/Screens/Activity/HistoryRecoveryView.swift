@@ -11,11 +11,6 @@ struct HistoryRecoveryView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(model.title).font(.headline)
             Text(model.explanation).font(.caption)
-            if model.isRevalidating {
-                ProgressView(ActivityCopy.recoveryChecking)
-                    .font(.caption)
-                    .accessibilityIdentifier("historyRecovery.progress")
-            }
             if !model.transactions.isEmpty || !model.daoHints.isEmpty {
                 Button(expanded ? ActivityCopy.recoveryHide : ActivityCopy.recoveryShow) {
                     expanded.toggle()
