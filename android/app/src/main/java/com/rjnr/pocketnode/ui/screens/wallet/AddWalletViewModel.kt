@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import com.rjnr.pocketnode.data.vault.messageRes
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
 import androidx.lifecycle.SavedStateHandle
@@ -437,7 +438,7 @@ class AddWalletViewModel @Inject constructor(
                             _uiState.update {
                                 it.copy(
                                     isLoading = false,
-                                    error = UiMessage.Resource(R.string.vm_error_cannot_read_parent, listOf(readResult.cause.name)),
+                                    error = UiMessage.Resource(R.string.vm_error_cannot_read_parent, listOf(UiMessage.Resource(readResult.cause.messageRes()))),
                                 )
                             }
                             return@owned

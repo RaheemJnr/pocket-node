@@ -326,7 +326,6 @@
     <string name="vm_error_key_material_unreadable">Could not read this wallet\'s keys. Restore from your recovery phrase if this persists.</string>
     <string name="vm_error_reopen_for_biometric">Reopen this screen: biometric unlock required for V2 wallets</string>
     <string name="vm_error_auth_cancelled">Authentication cancelled</string>
-    <string name="vm_error_cannot_read_wallet_key">Cannot read wallet key: %1$s</string>
     <string name="vm_error_biometric_changed_self">The device wallet key is missing or invalidated. Removing your phone screen lock can cause this. Restore this wallet using your saved recovery phrase or backup. Keep your app data until recovery is complete.</string>
     <string name="vm_error_biometric_changed_parent">The device wallet key is missing or invalidated. Removing your phone screen lock can cause this. Restore the parent wallet using your saved recovery phrase or backup. Keep your app data until recovery is complete.</string>
     <string name="vm_error_biometric_changed_send">The device wallet key is missing or invalidated. Removing your phone screen lock can cause this. Restore this wallet using your saved recovery phrase or backup. Keep your app data until recovery is complete.</string>
@@ -1417,10 +1416,6 @@
     <string name="pin_pins_dont_match_try_again">PINs don\'t match. Try again.</string>
     <string name="pin_pin_setup_is_unavailable_unlock">PIN setup is unavailable. Unlock your wallet or finish resetting it first.</string>
     <string name="pin_pin_storage_could_not_be">PIN storage could not be confirmed. Restart the app before trying to unlock.</string>
-    <string name="recovery_operations_device_access_is_unavailable_choose">Device access is unavailable. Choose the independent wallet passphrase; device-key loss does not prove the seed is lost.</string>
-    <string name="recovery_operations_the_credential_did_not_authenticate">The credential did not authenticate, or its encrypted wrap is damaged. Nothing was replaced. Check the wallet passphrase.</string>
-    <string name="recovery_operations_saved_data_could_not_be">Saved data could not be verified. All sources are preserved; this is not proof of permanent key loss.</string>
-    <string name="recovery_operations_authentication_is_temporarily_unavailable_retry">Authentication is temporarily unavailable. Retry; no replacement was authorized.</string>
     <string name="recovery_operations_authentication_did_not_complete_retry">Authentication did not complete. Retry the selected method or use an external recovery secret; all saved sources are preserved.</string>
     <string name="recovery_could_not_check_wallet_recovery">Could not check wallet recovery. Keep your app data and try again.</string>
     <string name="recovery_invalid_recovery_secret_check_the">Invalid recovery secret. Check the words or 64-character private key.</string>
@@ -1505,18 +1500,9 @@
     <string name="recovered_key_restorer_no_matching_backup_authenticated_keep">No matching backup authenticated. Keep this wallet read-only and retry the old app PIN or external recovery secret.</string>
     <string name="recovered_key_restorer_screen_closed">screen closed</string>
     <string name="seed_phrase_authorizer_recovery_phrase_unavailable_for_this">Recovery phrase unavailable for this wallet</string>
-    <string name="wallet_key_reader_wallet_keys_are_missing_recover">Wallet keys are missing. Recover with an independent backup.</string>
-    <string name="wallet_key_reader_wallet_changed_try_again">Wallet changed. Try again.</string>
-    <string name="wallet_key_reader_unsupported_wallet_key_version">Unsupported wallet key version.</string>
-    <string name="wallet_key_reader_wallet_vault_is_missing_recover">Wallet vault is missing. Recover with an independent backup.</string>
     <string name="wallet_key_reader_authenticate_the_existing_wallet_source">Authenticate the existing wallet source before recovering its old backup.</string>
     <string name="wallet_key_reader_authorize_legacy_wallet_upgrade">Authorize legacy wallet upgrade</string>
     <string name="wallet_key_reader_enter_your_existing_app_pin">Enter your existing app PIN to authorize upgrading this legacy wallet. A separate strong wallet passphrase is required next.</string>
-    <string name="wallet_key_reader_app_pin_was_not_accepted">App PIN was not accepted. Try again later.</string>
-    <string name="wallet_key_reader_device_authentication_is_temporarily_unavailable">Device authentication is temporarily unavailable. Try again.</string>
-    <string name="wallet_key_reader_this_legacy_wallet_needs_its">This legacy wallet needs its existing Android authentication or an independent recovery backup before passphrase protection can be set up.</string>
-    <string name="wallet_key_reader_authentication_did_not_authorize_this">Authentication did not authorize this wallet.</string>
-    <string name="wallet_key_reader_legacy_keys_are_unreadable_recover">Legacy keys are unreadable. Recover with an independent backup.</string>
     <string name="wallet_key_writer_protect_this_wallet_with_your">Protect this wallet with your wallet passphrase.</string>
     <string name="wallet_key_writer_wallet_protection_could_not_be">Wallet protection could not be completed.</string>
     <string name="restore_hint_exporter_chain_cache_verification_is_not">Chain cache verification is not ready</string>
@@ -1528,7 +1514,6 @@
     <string name="device_vault_key_store_your_wallet_passphrase_remains_the">Your wallet passphrase remains the recovery fallback</string>
     <string name="legacy_backup_recovery_old_backup_pin_for">Old backup PIN for %1$s</string>
     <string name="legacy_backup_recovery_enter_the_app_pin_used">Enter the app PIN used when this backup was created. It may differ from your current app PIN. Cancel keeps all recovery data.</string>
-    <string name="legacy_backup_recovery_existing_wallet_authentication_must_finish">Existing wallet authentication must finish before recovery. No source was replaced.</string>
     <string name="legacy_backup_recovery_recover_without_the_inaccessible_source">Recover without the inaccessible source?</string>
     <string name="legacy_backup_recovery_the_existing_device_key_is">The existing device key is permanently missing or invalidated. This backup restores spending, but cannot restore a seed absent from all readable sources. Continue only if you accept losing that inaccessible seed and its other accounts. All readable recovery phrases are preserved.</string>
     <string name="legacy_backup_recovery_no_matching_backup_could_be">No matching backup could be authenticated. Keep this wallet read-only and retry its old app PIN or recover with its recovery phrase/private key.</string>
@@ -1558,10 +1543,6 @@
     <string name="wallet_access_wallet_mismatch">Those recovery words or that key belong to a different wallet.</string>
     <string name="wallet_access_wallet_changed">This wallet changed while you were unlocking it. Try again.</string>
     <string name="wallet_access_needs_another_route">This way of unlocking is not available for this wallet. Choose another recovery option.</string>
-    <string name="wallet_vault_coordinator_wallet_access_requires_another_deliberate">Wallet access requires another deliberate recovery route</string>
-    <string name="wallet_vault_coordinator_wallet_envelope_is_malformed_or">Wallet envelope is malformed or unsupported</string>
-    <string name="wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication">Passphrase or encrypted wrap authentication failed</string>
-    <string name="wallet_vault_coordinator_wallet_identity_verification_failed">Wallet identity verification failed</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">Wallet passphrase operation could not be completed</string>
     <!-- endregion -->
     <string name="home_balance_updating_label">Updating...</string>

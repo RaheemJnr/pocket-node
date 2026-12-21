@@ -253,6 +253,18 @@ class RestoreHintExporterTest {
     }
 
     @Test
+    fun `a key that cannot be read fails the export with the message for its cause`() = runTest {
+        db.walletDao().insert(wallet("root", active = true))
+        coEvery { keyMaterialDao.getKdfVersion("root") } returns 2
+        coEvery { walletKeyReader.readKeyMaterial(activity, "root", any(), any()) } returns
+            WalletKeyReader.MaterialResult.NotAvailable(com.rjnr.pocketnode.data.vault.WalletAccessCause.WRONG_PASSPHRASE)
+
+        val result = exporter().export(activity, network)
+
+        assertEquals(RestoreHintExporter.ExportResult.Failed(activity.getString(com.rjnr.pocketnode.R.string.wallet_access_wrong_passphrase)), result)
+    }
+
+    @Test
     fun `a key read that throws fails the export with no internal text`() = runTest {
         db.walletDao().insert(wallet("root", active = true))
         coEvery { keyMaterialDao.getKdfVersion("root") } returns 2

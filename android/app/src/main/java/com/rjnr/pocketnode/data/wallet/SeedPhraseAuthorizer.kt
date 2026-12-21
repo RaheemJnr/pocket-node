@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.data.vault.messageRes
+import com.rjnr.pocketnode.data.vault.WalletAccessCause
 import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import javax.inject.Inject
@@ -33,6 +35,7 @@ class SeedPhraseAuthorizer @Inject constructor(
     ): SeedResult = toSeedResult(
         walletKeyReader.readKeyMaterial(activity, walletId, promptTitle, promptSubtitle),
         activity.getString(R.string.seed_phrase_authorizer_recovery_phrase_unavailable_for_this),
+        accessMessage = { activity.getString(it.messageRes()) },
     )
 
     companion object {
@@ -40,6 +43,7 @@ class SeedPhraseAuthorizer @Inject constructor(
         fun toSeedResult(
             material: WalletKeyReader.MaterialResult,
             unavailableMessage: String = "Recovery phrase unavailable for this wallet",
+            accessMessage: (WalletAccessCause) -> String = { it.name },
         ): SeedResult = when (material) {
             is WalletKeyReader.MaterialResult.Success -> try {
                 val words = material.mnemonic
@@ -56,7 +60,7 @@ class SeedPhraseAuthorizer @Inject constructor(
             is WalletKeyReader.MaterialResult.Cancelled -> SeedResult.Cancelled
             is WalletKeyReader.MaterialResult.KeyInvalidated -> SeedResult.KeyInvalidated
             is WalletKeyReader.MaterialResult.AuthError -> SeedResult.Failed(material.message.toString())
-            is WalletKeyReader.MaterialResult.NotAvailable -> SeedResult.Failed(material.cause.name)
+            is WalletKeyReader.MaterialResult.NotAvailable -> SeedResult.Failed(accessMessage(material.cause))
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.restorehint
 
+import com.rjnr.pocketnode.data.vault.messageRes
 import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
 import com.rjnr.pocketnode.core.log.Logger
@@ -101,7 +102,7 @@ class RestoreHintExporter @Inject constructor(
             is WalletKeyReader.MaterialResult.Cancelled -> return@owned ExportResult.Cancelled
             is WalletKeyReader.MaterialResult.KeyInvalidated -> return@owned ExportResult.KeyInvalidated
             is WalletKeyReader.MaterialResult.AuthError -> return@owned ExportResult.Failed(activity.getString(R.string.restore_hint_exporter_auth_error, material.errorCode))
-            is WalletKeyReader.MaterialResult.NotAvailable -> return@owned ExportResult.Failed(material.cause.name)
+            is WalletKeyReader.MaterialResult.NotAvailable -> return@owned ExportResult.Failed(activity.getString(material.cause.messageRes()))
         }
 
         return@owned try {

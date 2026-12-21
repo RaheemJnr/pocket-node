@@ -83,10 +83,11 @@ class SeedPhraseAuthorizerTest {
     }
 
     @Test
-    fun `not-available carries its reason into Failed`() {
+    fun `not-available carries the message for its cause into Failed`() {
         val r = SeedPhraseAuthorizer.toSeedResult(
-            WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.NO_WAY_IN)
+            WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.NO_WAY_IN),
+            accessMessage = { "message for $it" },
         )
-        assertEquals("NO_WAY_IN", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
+        assertEquals("message for NO_WAY_IN", (r as SeedPhraseAuthorizer.SeedResult.Failed).reason)
     }
 }
