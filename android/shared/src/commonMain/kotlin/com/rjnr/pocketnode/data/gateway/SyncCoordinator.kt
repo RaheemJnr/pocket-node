@@ -803,12 +803,22 @@ class SyncCoordinator(
         }
 
         val now = clock.nowMs()
-        val newMapping = mutableMapOf<String, String>()
+        // The set has landed: map its args to wallets before the store
+        // writes below, so a failed or cancelled write cannot leave the poll
+        // reading the previous registration's map.
+        // ALL replaces the entire registered set; PARTIAL adds to it.
+        val newMapping = effectiveStatuses.zip(walletIds)
+            .filter { (_, walletId) -> walletId.isNotEmpty() }
+            .associate { (status, walletId) -> status.script.args to walletId }
+        scriptArgsToWalletId = if (cmd == CMD_SET_SCRIPTS_ALL) {
+            newMapping
+        } else {
+            scriptArgsToWalletId + newMapping
+        }
         // The light client may have clamped a start above what a wallet already
         // scanned: record the start it really runs from, so progress is honest.
         effectiveStatuses.zip(walletIds).forEach { (status, walletId) ->
             if (walletId.isEmpty()) return@forEach
-            newMapping[status.script.args] = walletId
             // Malformed block number from the node: skip this script's row
             // rather than abort registration for every wallet (#321).
             val requestedStart = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
@@ -841,12 +851,6 @@ class SyncCoordinator(
                     )
                 )
             }
-        }
-        // ALL replaces the entire registered set; PARTIAL adds to it.
-        scriptArgsToWalletId = if (cmd == CMD_SET_SCRIPTS_ALL) {
-            newMapping
-        } else {
-            scriptArgsToWalletId + newMapping
         }
         return true
     }
