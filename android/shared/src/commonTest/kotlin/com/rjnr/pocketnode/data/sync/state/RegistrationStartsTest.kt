@@ -36,6 +36,16 @@ class RegistrationStartsTest {
     }
 
     @Test
+    fun `a record at block 0 keeps the start the app used before`() {
+        // Both callers replace a start of 0 with the mode start, which can be
+        // near the tip; the old start is the safe one.
+        val r = read(SyncStateJson.entry(ARGS_A, floor = 0, syncedTo = 0))
+        assertEquals(50_000L, starts.start("A", ARGS_A, r, cursor = null, saved = 50_000, today = 50_000))
+        assertTrue(changes().isEmpty())
+        assertEquals(listOf("registration start fallback wallet=A reason=start_zero"), fallbacks())
+    }
+
+    @Test
     fun `a record above the cursor never wins`() {
         val r = read(SyncStateJson.entry(ARGS_A, syncedTo = 40_000))
         assertEquals(30_000L, starts.start("A", ARGS_A, r, cursor = 30_000, saved = 50_000, today = 50_000))

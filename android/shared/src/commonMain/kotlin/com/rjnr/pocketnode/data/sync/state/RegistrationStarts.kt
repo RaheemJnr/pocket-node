@@ -22,7 +22,7 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * above the cursor means the rescan really is at the cursor; a cursor above
  * the record leaves blocks the record does not cover. Anything else (no read,
  * an RPC error, an old native library, the script missing, a null floor or
- * `synced_to`) keeps the start the app used before, and logs why once per
+ * `synced_to`, a start of 0) keeps the start the app used before, and logs why once per
  * wallet and reason for the life of the process. Lines carry the wallet's
  * internal id only, never a script or address.
  *
@@ -51,6 +51,13 @@ class RegistrationStarts(private val logger: Logger) {
     ): Long {
         val syncedTo = provenSyncedTo(walletId, scriptArgs, read) ?: return today
         val used = if (cursor != null) minOf(syncedTo, cursor) else syncedTo
+        if (used <= 0L) {
+            // Both registration paths read a start of 0 as "no saved point"
+            // and replace it with the mode start, which can be near the tip.
+            // Falling back keeps exactly the start the app used before.
+            logFallbackOnce(walletId, REASON_START_ZERO)
+            return today
+        }
         if (used != today) {
             logger.i(
                 TAG,
@@ -110,5 +117,6 @@ class RegistrationStarts(private val logger: Logger) {
         const val REASON_SCRIPT_MISSING = "script_missing"
         const val REASON_FLOOR_NULL = "floor_null"
         const val REASON_SYNCED_TO_NULL = "synced_to_null"
+        const val REASON_START_ZERO = "start_zero"
     }
 }
