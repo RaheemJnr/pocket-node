@@ -47,6 +47,7 @@ private const val TAG = "HomeViewModel"
 //     actually re-fetches. Lower than the interval so a foreground tap can
 //     bypass the timer and refresh immediately if the cached price is old.
 private const val PRICE_REFRESH_INTERVAL_MS: Long = 5L * 60L * 1000L
+private const val BALANCE_RETRY_TICK_MS: Long = 15_000L
 private const val PRICE_STALENESS_THRESHOLD_MS: Long = 60L * 1000L
 
 @HiltViewModel
@@ -227,6 +228,15 @@ class HomeViewModel @Inject constructor(
             }
         }
 
+        // A missing or saved-only balance keeps being retried on a timer too, not
+        // only from sync-poll emissions (a stalled poll emits nothing).
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(BALANCE_RETRY_TICK_MS)
+                retryLiveBalanceIfNeeded()
+            }
+        }
+
         // React live to the "Fiat price" network-services switch (#531),
         // wherever it's flipped from (only Settings today). `drop(1)` skips
         // the flow's initial replay: startup fetch is already handled by
@@ -286,7 +296,6 @@ class HomeViewModel @Inject constructor(
                         balanceCkb = ckb,
                         balanceShannons = balance?.capacityAsLong() ?: 0L,
                         hasBalance = balance != null,
-                        balanceReadFailed = if (balance != null) false else current.balanceReadFailed,
                         fiatBalance = fiat ?: current.fiatBalance
                     )
                 }
@@ -527,6 +536,35 @@ class HomeViewModel @Inject constructor(
 
     private enum class TxLoad { OK, FAILED, SKIPPED }
 
+    /**
+     * #638: with no figure at all (no saved balance, the early read ran before
+     * the node was ready), or only a saved one, keep asking for a live read.
+     * Foreground only, one read in flight, not while a refresh (which reads the
+     * balance itself) is running, and after a failed read (an out-of-memory one
+     * included) wait 15 s, doubling to 2 min. A history walk in flight does not
+     * hold it back: a balance read is not a history walk, and on a large wallet
+     * the walk is nearly always running.
+     *
+     * Called from the sync poll while catching up and from a timer, so "Loading
+     * balance..." is never a dead end when the poll stops emitting.
+     */
+    private fun retryLiveBalanceIfNeeded() {
+        val needsLive = !_uiState.value.hasBalance || !_uiState.value.isBalanceLive
+        if (needsLive && repository.appForeground.value && !balanceRetryInFlight &&
+            !refreshRunning.get() && balanceBackoff.canAttempt()
+        ) {
+            balanceRetryInFlight = true
+            val readGen = readGeneration
+            viewModelScope.launch {
+                try {
+                    repository.refreshBalance()
+                        .onSuccess { if (readGen == readGeneration) balanceBackoff.onSuccess() }
+                        .onFailure { if (readGen == readGeneration) balanceBackoff.onFailure() }
+                } finally { balanceRetryInFlight = false }
+            }
+        }
+    }
+
     private fun observeSyncProgress() {
         syncProgressJob.launch(viewModelScope) {
             repository.syncProgress.collect { progress ->
@@ -556,30 +594,7 @@ class HomeViewModel @Inject constructor(
                     // Periodically refresh when synced (the flow emits on each poll)
                     refreshFromPoll()
                 } else if (progress.isSyncing) {
-                    // #638: with no figure at all (no saved balance, the early
-                    // read ran before the node was ready) keep trying during
-                    // the sync rather than waiting for it to finish.
-                    // The same when only a saved figure shows because the early read
-                    // failed. One read in flight, foreground only.
-                    val needsLive = !_uiState.value.hasBalance || !_uiState.value.isBalanceLive
-                    // Not while a refresh (which reads the balance itself) is running,
-                    // and after a failed read (an out-of-memory one included) wait 15 s,
-                    // doubling to 2 min. A history walk in flight does not hold it
-                    // back: a balance read is not a history walk, and on a large
-                    // wallet the walk is nearly always running.
-                    if (needsLive && repository.appForeground.value && !balanceRetryInFlight &&
-                        !refreshRunning.get() && balanceBackoff.canAttempt()
-                    ) {
-                        balanceRetryInFlight = true
-                        val readGen = readGeneration
-                        viewModelScope.launch {
-                            try {
-                                repository.refreshBalance()
-                                    .onSuccess { if (readGen == readGeneration) balanceBackoff.onSuccess() }
-                                    .onFailure { if (readGen == readGeneration) balanceBackoff.onFailure() }
-                            } finally { balanceRetryInFlight = false }
-                        }
-                    }
+                    retryLiveBalanceIfNeeded()
                     // The history refresh follows the same rule after a failed load.
                     if (historyBackoff.canAttempt()) syncingTxRefresh.trigger()
                 }
@@ -615,7 +630,6 @@ class HomeViewModel @Inject constructor(
                 .onFailure { error ->
                     logger.e(TAG, "Failed to refresh balance", error)
                     balanceFailed = true
-                    _uiState.update { it.copy(balanceReadFailed = true) }
                 }
 
             // Refresh peer count (best-effort: parse JSON array size)
@@ -1030,7 +1044,6 @@ class HomeViewModel @Inject constructor(
                     balanceCkb = 0.0,
                     balanceShannons = 0L,
                     hasBalance = false,
-                    balanceReadFailed = false,
                     fiatBalance = null,
                     ckbUsdPrice = null,
                     transactions = emptyList(),
@@ -1524,8 +1537,6 @@ data class HomeUiState(
     val address: String = "",
     val balanceCkb: Double = 0.0,
     val balanceShannons: Long = 0L,
-    /** A balance read failed and no saved figure exists; the card says unavailable only then. */
-    val balanceReadFailed: Boolean = false,
     val fiatBalance: String? = null,
     val ckbUsdPrice: Double? = null,
     // #531: mirrors WalletPreferences.priceServiceEnabledFlow so the balance

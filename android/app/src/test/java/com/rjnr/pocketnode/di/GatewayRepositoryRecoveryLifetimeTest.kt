@@ -262,6 +262,48 @@ class GatewayRepositoryRecoveryLifetimeTest {
         assertFalse(repository.balanceIsLive.value)
     }
 
+    private fun newGenerationGate(): VerificationCacheGate {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.getSharedPreferences("verified_chain_cache", Context.MODE_PRIVATE).edit().clear().commit()
+        return VerificationCacheGate(context, db, lifetime, WalletPreferences(context, NoopLogger))
+    }
+
+    private fun epochClient(generation: String) = mockk<LightClientApi> {
+        every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"$generation"}}"""
+    }
+
+    @Test
+    fun `a new store generation keeps the saved balance on screen as updating`() {
+        val repository = provided(online = false)
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertEquals("1", repository.balance.value?.capacityCkb)
+
+        // The real gate, sharing the repository's lifetime, hands off to a new generation.
+        runBlocking { newGenerationGate().reconcile(epochClient("b".repeat(32)), NetworkType.TESTNET) }
+
+        assertEquals("The figure the user had stays", "1", repository.balance.value?.capacityCkb)
+        assertFalse("It is last known, not live", repository.balanceIsLive.value)
+        assertNotNull("The row is kept", runBlocking { db.balanceCacheDao().getByWalletAndNetwork("A", "TESTNET") })
+        runBlocking { repository.refreshBalance(testnetAddress) }
+        assertEquals("Offline: no live read, the saved figure is still there", "1", repository.balance.value?.capacityCkb)
+    }
+
+    @Test
+    fun `cold start after a new store generation paints the kept balance when the handshake completes`() {
+        val repository = provided(online = false)
+        readyFlow.value = emptySet()
+        saveBalance("A", "1")
+        runBlocking { repository.onActiveWalletChanged(wallet) }
+        assertNull(repository.balance.value)
+
+        runBlocking { newGenerationGate().reconcile(epochClient("b".repeat(32)), NetworkType.TESTNET) }
+        readyFlow.value = setOf("TESTNET") // reconcile finished right after nativeInit
+
+        awaitBalance(repository, "1")
+        assertFalse("Saved balance is never live", repository.balanceIsLive.value)
+    }
+
     @Test
     fun `offline the saved balance stays on screen`() {
         val repository = provided(online = false)
@@ -324,7 +366,7 @@ class GatewayRepositoryRecoveryLifetimeTest {
     }
 
     @Test
-    fun `balance written across a chain-cache handoff does not stay cached`() {
+    fun `balance written across a chain-cache handoff is kept but never published`() {
         val repository = provided()
         afterBalanceWrite = {
             // A handoff landing while the cache write runs, after the
@@ -337,8 +379,8 @@ class GatewayRepositoryRecoveryLifetimeTest {
         val result = runBlocking { repository.refreshBalanceForWallet("A", testnetAddress) }
 
         assertTrue("Read under revoked coverage must fail", result.isFailure)
-        assertNull(
-            "Balance from a replaced store must not persist",
+        assertNotNull(
+            "A saved balance is a last known figure, so the row stays like the one the handoff keeps",
             runBlocking { db.balanceCacheDao().getByWalletAndNetwork("A", "TESTNET") },
         )
     }

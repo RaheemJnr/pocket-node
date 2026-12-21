@@ -163,7 +163,7 @@ class PublishedHistoryUpgradeTest {
                 assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
                 val sql = database.openHelper.readableDatabase
                 fun scalar(query: String) = sql.query(query).use { c -> check(c.moveToFirst()); c.getString(0) }
-                assertEquals("0", scalar("SELECT COUNT(*) FROM balance_cache WHERE network='MAINNET'"))
+                assertEquals("the saved balance is a last known figure and survives the handoff", "1", scalar("SELECT COUNT(*) FROM balance_cache WHERE network='MAINNET'"))
                 assertEquals("0", scalar("SELECT COUNT(*) FROM dao_cells WHERE status='LOCKED'"))
                 assertEquals("1", scalar("SELECT COUNT(*) FROM dao_cells WHERE status='DEPOSITING'"))
                 for (table in listOf("pending_broadcasts", "pending_dao_withdraws", "pending_dao_unlocks")) assertEquals("1", scalar("SELECT COUNT(*) FROM $table"))
