@@ -1581,7 +1581,6 @@ data class HomeUiState(
     val balanceShannons: Long = 0L,
     /** Its fiat value in cents from [fiatCents], or null while there is no price. */
     val fiatCents: Long? = null,
-    /** A balance read failed and no saved figure exists; the card says unavailable only then. */
     val ckbUsdPrice: Double? = null,
     // #531: mirrors WalletPreferences.priceServiceEnabledFlow so the balance
     // card can hide the fiat line entirely when off, rather than fall back
