@@ -46,16 +46,16 @@ class SubAccountReconciler(
      * per-script scanned height from nativeGetScripts; [tipHeight] the
      * current chain tip (0 = unknown, EMPTY never declared).
      */
-    suspend fun reconcile(scannedByArgs: Map<String, Long>, tipHeight: Long, recoveryByCandidate: Map<Pair<String, String>, Boolean> = emptyMap()) {
+    suspend fun reconcile(scannedByArgs: Map<String, Long>, tipHeight: Long) {
         val now = clock.nowMs()
         val last = lastRunAt
         if (last != null && now - last < RUN_INTERVAL_MS) return
         lastRunAt = now
-        reconcileNow(scannedByArgs, tipHeight, recoveryByCandidate)
+        reconcileNow(scannedByArgs, tipHeight)
     }
 
     /** Un-throttled core, direct target for unit tests. */
-    suspend fun reconcileNow(scannedByArgs: Map<String, Long>, tipHeight: Long, recoveryByCandidate: Map<Pair<String, String>, Boolean> = emptyMap()) {
+    suspend fun reconcileNow(scannedByArgs: Map<String, Long>, tipHeight: Long) {
         val pending = candidates.getByState(SubAccountCandidateRecord.STATE_PENDING)
         if (pending.isEmpty()) return
 
@@ -75,10 +75,9 @@ class SubAccountReconciler(
                         SubAccountCandidateRecord.STATE_FOUND,
                     )
                 }
-                recoveryByCandidate[candidate.parentWalletId to candidate.scriptArgs] == true ||
-                    (recoveryByCandidate[candidate.parentWalletId to candidate.scriptArgs] == null && tipHeight > 0 && scanned >= tipHeight - NEAR_TIP_MARGIN &&
+                tipHeight > 0 && scanned >= tipHeight - NEAR_TIP_MARGIN &&
                     candidate.registeredFromBlock > 0 &&
-                    scanned - candidate.registeredFromBlock >= MIN_COVERED_BLOCKS) -> {
+                    scanned - candidate.registeredFromBlock >= MIN_COVERED_BLOCKS -> {
                     candidates.updateState(
                         candidate.parentWalletId,
                         candidate.derivationPath,

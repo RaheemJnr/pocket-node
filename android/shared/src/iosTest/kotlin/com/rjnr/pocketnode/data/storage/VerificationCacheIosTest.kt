@@ -34,8 +34,7 @@ class VerificationCacheIosTest {
         val pending = PendingBroadcastRow("local", "inactive", "MAINNET", "{}", "[]", "BROADCAST", 100, 0, 1, 1)
         db.pendingBroadcasts().insert(pending)
         repeat(2) { db.verificationCache().invalidate("MAINNET", "g".repeat(32), emptyMap()) }
-        // A real handoff queues no job and rebases progress to the own start.
-        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
+        // A real handoff rebases progress to the own start.
         assertEquals("g".repeat(32), db.historyRecovery().generation("MAINNET"))
         assertEquals("123", db.historyRecovery().archive("inactive", "MAINNET").single().balanceChangeHint)
         // Own start: the active wallet's previous registration start (100);

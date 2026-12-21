@@ -366,7 +366,6 @@ object SharedModule {
         uiPreferences: UiPreferences,
         json: Json,
         logger: Logger,
-        database: com.rjnr.pocketnode.data.database.AppDatabase,
     ): LedgerReader = LedgerReader(
         lightClient,
         balanceCache,
@@ -379,7 +378,6 @@ object SharedModule {
         json,
         logger,
         queryContext = Dispatchers.IO,
-        historyRecovery = database.historyRecovery(),
     )
 
     /**

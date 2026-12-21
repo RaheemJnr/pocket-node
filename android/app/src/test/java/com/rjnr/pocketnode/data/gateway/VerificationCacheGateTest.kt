@@ -80,9 +80,8 @@ class VerificationCacheGateTest {
         sql.query("SELECT blockNumberHint, balanceChangeHint FROM history_archive WHERE txHash='historic'").use {
             assertTrue(it.moveToFirst()); assertEquals("0x1036640", it.getString(0)); assertEquals("42", it.getString(1))
         }
-        // No recovery job; the wallet keeps its position (its previous
+        // The wallet keeps its position (its previous
         // registration start, below its archived history).
-        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
         assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("historic")!!.status)
     }
@@ -105,7 +104,6 @@ class VerificationCacheGateTest {
         assertEquals(900L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
         assertNotNull(db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
         assertEquals("CONFIRMED", db.transactionDao().getByTxHash("confirmed")!!.status)
-        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
     }
     @Test fun `handoff covers inactive wallets preserves settings and local outgoing records`() = runTest {
         seed()
@@ -222,7 +220,6 @@ class VerificationCacheGateTest {
         val progress = db.syncProgressDao().get("active", "MAINNET")!!
         assertEquals(100L, progress.localSavedBlockNumber)
         assertEquals(100L, progress.lightStartBlockNumber)
-        assertNull(db.historyRecovery().job("active", "MAINNET"))
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
     /**

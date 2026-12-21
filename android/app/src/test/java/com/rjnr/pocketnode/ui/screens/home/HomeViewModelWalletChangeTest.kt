@@ -541,10 +541,9 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `retained history reacts to wallet and network and completes without hiding unreconfirmed rows`() {
+    fun `retained history reacts to wallet and network without hiding unreconfirmed rows`() {
         fun seed(wallet: String, network: String, hash: String) {
             db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES (?, ?, ?, NULL,NULL,NULL,'out',NULL)", arrayOf(wallet, network, hash))
-            runBlocking { db.historyRecovery().ensureWallet(wallet, network, "g") }
         }
         seed("A", "TESTNET", "a-history")
         seed("B", "TESTNET", "b-history")
@@ -555,16 +554,11 @@ class HomeViewModelWalletChangeTest {
         val vm = newViewModel(); vm.started()
         settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "a-history" &&
             activity.recovery.value.transactions.singleOrNull()?.identity == "a-history" }
-        assertTrue(vm.uiState.value.recovery.isRevalidating)
         assertTrue(!vm.uiState.value.hasBalance)
         vm.switchWallet("B")
         settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "b-history" &&
             activity.recovery.value.transactions.singleOrNull()?.identity == "b-history" }
-        runBlocking {
-            db.historyRecovery().registered("B", "TESTNET", "g", 10, "script")
-            db.historyRecovery().complete("B", "TESTNET", "g", "script", 10)
-        }
-        settle { !vm.uiState.value.recovery.isRevalidating }
+        assertFalse(vm.uiState.value.recovery.isRevalidating)
         assertEquals("b-history", vm.uiState.value.recovery.transactions.single().identity)
         (gateway.network as MutableStateFlow).value = NetworkType.MAINNET
         settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "main-history" &&

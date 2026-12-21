@@ -3,7 +3,6 @@ package com.rjnr.pocketnode.data.history
 import com.rjnr.pocketnode.core.format.formatCkbMachine
 import com.rjnr.pocketnode.data.storage.DaoHistoryArchiveRow
 import com.rjnr.pocketnode.data.storage.HistoryArchiveRow
-import com.rjnr.pocketnode.data.storage.HistoryRecoveryJob
 import kotlin.time.Instant
 
 /** Display strings only, deliberately incapable of supplying receipts or transaction actions. */
@@ -24,8 +23,7 @@ data class RecoveryPresentation(
     val daoExplanation: String get() = "Historical DAO hints are unverified and cannot authorize withdrawals or establish a balance."
 
     companion object {
-        fun from(job: HistoryRecoveryJob?, archive: List<HistoryArchiveRow>, hints: List<DaoHistoryArchiveRow>) = RecoveryPresentation(
-            isRevalidating = job != null && job.status != "COMPLETE",
+        fun from(archive: List<HistoryArchiveRow>, hints: List<DaoHistoryArchiveRow>) = RecoveryPresentation(
             transactions = archive.map { row -> RecoveryHint(row.txHash, listOf(
                 "Historical hints, unverified",
                 direction(row.directionHint),

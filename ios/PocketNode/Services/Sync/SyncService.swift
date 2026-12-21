@@ -670,8 +670,7 @@ final class SyncService: SyncStatusProviding {
             uiPreferences: preferences,
             json: runtime.json,
             logger: log,
-            queryContext: io.ioContext,
-            historyRecovery: database.historyRecovery()
+            queryContext: io.ioContext
         )
         self.ledger = ledger
         self.reconcileLauncher = StartupReconcileLauncher(

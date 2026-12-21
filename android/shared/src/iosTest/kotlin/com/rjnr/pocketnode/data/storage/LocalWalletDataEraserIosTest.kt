@@ -171,12 +171,14 @@ class LocalWalletDataEraserIosTest {
     /** One row per history archive and recovery table for [id]; the archive copies the seeded transactions. */
     private suspend fun seedHistoryRecovery(db: PocketNodeCoreDatabase, id: String) {
         val recovery = db.historyRecovery()
-        recovery.ensureWallet(id, "TESTNET", "g")
-        recovery.ensureScript(id, "TESTNET", "{\"owner\":\"$id\"}", "g")
         recovery.recordEpoch("TESTNET", "g")
         recovery.captureArchive("TESTNET")
         val connection = BundledSQLiteDriver().open(path)
         try {
+            // Nothing creates job rows any more, but a database upgraded from an older build can hold
+            // them, and every wipe must still clear them.
+            query(connection, "INSERT OR IGNORE INTO history_recovery_jobs VALUES ('$id', 'TESTNET', 'g', 0, NULL, NULL, NULL, NULL, 'PENDING')") { }
+            query(connection, "INSERT OR IGNORE INTO history_script_recovery_jobs VALUES ('$id', 'TESTNET', '{\"owner\":\"$id\"}', 'g', NULL, 'PENDING')") { }
             query(connection, "INSERT OR IGNORE INTO dao_history_archive VALUES ('$id', 'TESTNET', '0xdao-$id', '0x0', 1, NULL, 10200000000, 'DEPOSITED')") { }
         } finally {
             connection.close()

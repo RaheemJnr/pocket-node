@@ -58,7 +58,7 @@ class HistoryRecoveryMigrationTest {
                 assertEquals(setOf("erased"), archive.keys)
                 assertNull(archive.getValue("erased").blockNumberHint)
                 // The upgrade queues no recovery job.
-                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                assertEquals(0, jobRows(database))
                 val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
                 gate.writeGeneration = { _, _ -> false }
                 try { gate.reconcile(client, NetworkType.MAINNET); fail("accepted failed marker") } catch (_: IllegalStateException) { }
@@ -74,7 +74,7 @@ class HistoryRecoveryMigrationTest {
                 // The repeated handoff rebases progress to the wallet's own start
                 // (min of its previous registration start and archived activity),
                 // and queues nothing.
-                assertNull(database.historyRecovery().job("inactive", "MAINNET"))
+                assertEquals(0, jobRows(database))
                 assertEquals(12_000_000L, database.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
                 assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
                 assertEquals("UNVERIFIED", database.transactionDao().getByTxHash("historic")!!.status)
@@ -82,3 +82,8 @@ class HistoryRecoveryMigrationTest {
         } finally { context.deleteDatabase(name) }
     }
 }
+
+/** Rows in the two legacy job tables: nothing creates them any more. */
+private fun jobRows(database: com.rjnr.pocketnode.data.database.AppDatabase): Int = database.openHelper.readableDatabase
+    .query("SELECT (SELECT COUNT(*) FROM history_recovery_jobs) + (SELECT COUNT(*) FROM history_script_recovery_jobs)")
+    .use { c -> check(c.moveToFirst()); c.getInt(0) }
