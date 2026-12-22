@@ -144,7 +144,7 @@ class SyncCoordinatorRegistrationStartTest {
     }
 
     @Test
-    fun `an rpc error falls back to the cursor, not the higher saved point`() = runTest {
+    fun `an rpc error falls back to the cursor not the higher saved point`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
         row("A", lightStart = 1_000L, saved = 50_000L)
         fake.enqueue("callRpc", SyncStateJson.error(-32603))

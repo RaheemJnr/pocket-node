@@ -92,7 +92,7 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `with no proven record the cursor is used, not the higher saved point`() = runTest {
+    fun `with no proven record the cursor is used not the higher saved point`() = runTest {
         noRecord()
         cursor(30_000)
         row(intent = 1_000, saved = 50_000)
@@ -101,7 +101,7 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `legacy saved is used only with no record and no cursor, and is logged`() = runTest {
+    fun `legacy saved is used only with no record and no cursor and is logged`() = runTest {
         noRecord()
         row(intent = 1_000, saved = 50_000)
 
@@ -118,7 +118,7 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `the start choice takes the lowest of the intent, the cached history and the mode start`() = runTest {
+    fun `the start choice takes the lowest of the intent and the cached history and the mode start`() = runTest {
         noRecord()
         row(intent = 5_000, saved = 0)
         txBlocks = listOf("0x" + 3_000L.toString(16))
@@ -211,7 +211,7 @@ class SyncPositionsTest {
     // --- upgrade cases ---
 
     @Test
-    fun `a 1_8_10 wallet with a record resumes from the record, not saved`() = runTest {
+    fun `a 1_8_10 wallet with a record resumes from the record not saved`() = runTest {
         row(intent = 1_000_000, saved = 2_000_000)
         record(syncedTo = 1_900_000)
         cursor(1_950_000)
@@ -231,7 +231,7 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `a wallet with no row gets its start choice, then its mode start`() = runTest {
+    fun `a wallet with no row gets its start choice and then its mode start`() = runTest {
         noRecord()
         txBlocks = listOf("0x" + 500_000L.toString(16))
         assertEquals(ResumeStart(499_000, REASON_START_CHOICE), resume())
@@ -250,7 +250,7 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `an unseeded script ignores record, cursor and saved and never starts above its cursor`() = runTest {
+    fun `an unseeded script ignores record and cursor and saved and never starts above its cursor`() = runTest {
         record(syncedTo = 30_000)
         row(intent = 60_000, saved = 50_000)
 
