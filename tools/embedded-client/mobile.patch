@@ -11980,10 +11980,10 @@ index 0000000000000000000000000000000000000000..5448eb3c4700c8ba184561ea702384b3
 +pub use error::BridgeError;
 diff --git a/light-client-lib/src/bridge_core/query.rs b/light-client-lib/src/bridge_core/query.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b0484de956c0
+index 0000000000000000000000000000000000000000..14fa10576bd330cc9ae66c330ec23e6b87d573fd
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/query.rs
-@@ -0,0 +1,1749 @@
+@@ -0,0 +1,1805 @@
 +//! Platform-neutral query APIs
 +//!
 +//! Each function returns the exact JSON string the corresponding JNI export
@@ -12007,7 +12007,7 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +    prelude::{IntoBlockView, IntoHeaderView, IntoTransactionView, *},
 +    H256,
 +};
-+use log::{debug, error, warn};
++use log::{debug, error, info, warn};
 +use std::str::FromStr;
 +use std::sync::Arc;
 +
@@ -12288,6 +12288,21 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +    to_json(&fetch_status)
 +}
 +
++/// One entry of the `set_scripts` payload: a `ScriptStatus` plus app flags.
++#[derive(serde::Deserialize)]
++pub(crate) struct Registration {
++    #[serde(flatten)]
++    pub(crate) status: ScriptStatus,
++    #[serde(default)]
++    history_recovery: bool,
++    /// The user chose an earlier start for this script: lower its sync
++    /// record to the registration before registering (see
++    /// `rescan_sync_record`). Absent or false changes nothing. Unknown
++    /// fields are ignored, so an older library accepts this payload.
++    #[serde(default)]
++    rescan: bool,
++}
++
 +/// Replace, extend or delete the filter scripts the node syncs for.
 +///
 +/// `command` is 0 = All (replace), 1 = Partial (merge), 2 = Delete.
@@ -12297,13 +12312,6 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +        return Err(BridgeError::NotInitialized);
 +    }
 +
-+    #[derive(serde::Deserialize)]
-+    struct Registration {
-+        #[serde(flatten)]
-+        status: ScriptStatus,
-+        #[serde(default)]
-+        history_recovery: bool,
-+    }
 +    let scripts_json: Vec<Registration> = serde_json::from_str(scripts_str).map_err(|e| {
 +        error!("Failed to parse scripts JSON: {}", e);
 +        BridgeError::Internal(format!("failed to parse scripts JSON: {}", e))
@@ -12311,6 +12319,7 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +
 +    // Convert service::ScriptStatus to storage::ScriptStatus
 +    let recovery: Vec<bool> = scripts_json.iter().map(|s| s.history_recovery).collect();
++    let rescan: Vec<bool> = scripts_json.iter().map(|s| s.rescan).collect();
 +    let mut scripts: Vec<storage::ScriptStatus> = scripts_json
 +        .into_iter()
 +        .map(|registration| { let s = registration.status; storage::ScriptStatus {
@@ -12354,9 +12363,39 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +                    status.block_number = swc.storage().history_recovery_resume_start(status);
 +                }
 +            }
++            rescan_before_register(swc.storage(), &scripts, &rescan);
 +            swc.storage().update_filter_scripts(scripts, cmd.into())
 +        },
 +    )
++}
++
++/// Lower the sync record of every script flagged `rescan` to its registration
++/// block (`block_number` is the cursor the record uses, so it is passed as is).
++/// Runs inside `set_scripts_ordered`'s write section, before
++/// `update_filter_scripts`. A failure is logged and the registration goes on
++/// with today's behaviour; the record then stays where it was.
++pub(crate) fn rescan_before_register(
++    storage: &Storage,
++    scripts: &[storage::ScriptStatus],
++    rescan: &[bool],
++) {
++    use crate::storage::sync_record::SyncRecordStorage;
++    for (index, (status, _)) in scripts
++        .iter()
++        .zip(rescan)
++        .filter(|(_, flagged)| **flagged)
++        .enumerate()
++    {
++        match storage.rescan_sync_record(&status.script, &status.script_type, status.block_number)
++        {
++            Ok(true) => info!(
++                "sync record lowered to block {} for rescanned script #{}",
++                status.block_number, index
++            ),
++            Ok(false) => {}
++            Err(e) => warn!("sync record rescan failed for script #{}: {}", index, e),
++        }
++    }
 +}
 +
 +/// Core of `set_scripts`: every fallible step runs before the storage write,
@@ -13202,6 +13241,23 @@ index 0000000000000000000000000000000000000000..3239ef7b0aeb0e5ad5c9a9a3e619b048
 +    use crate::protocols::Peers;
 +    use ckb_types::packed::Byte32;
 +    use std::cell::Cell;
++
++    const REGISTRATION: &str = r#"{"script":{"code_hash":"0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8","hash_type":"type","args":"0x50878ce52a68feb47237c29574d82288f58b5d21"},"script_type":"lock","block_number":"0x10""#;
++
++    #[test]
++    fn registration_json_rescan_is_optional_and_unknown_fields_are_ignored() {
++        let parse = |extra: &str| {
++            let json = format!("[{REGISTRATION}{extra}}}]");
++            serde_json::from_str::<Vec<Registration>>(&json).unwrap()
++        };
++        assert!(!parse("")[0].rescan);
++        assert!(!parse(r#","rescan":false"#)[0].rescan);
++        assert!(parse(r#","rescan":true"#)[0].rescan);
++        let both = parse(r#","rescan":true,"history_recovery":true,"future_field":1"#);
++        assert!(both[0].rescan && both[0].history_recovery);
++        assert_eq!(u64::from(both[0].status.block_number), 0x10);
++        assert!(!parse(r#","future_field":"x""#)[0].rescan);
++    }
 +
 +    fn test_peers() -> Arc<Peers> {
 +        Arc::new(Peers::new(4, 2000, (0, Byte32::zero()), 0))
@@ -26224,10 +26280,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..66056a3a05ae27eb3b4f7f161d1062fd
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7659ee9785d3b22b5b1bf43bf6ee594466322550
+index 0000000000000000000000000000000000000000..d817f9c17739b0edecb1bc1060899c2e24ed9a81
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,1076 @@
+@@ -0,0 +1,1097 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -26247,7 +26303,8 @@ index 0000000000000000000000000000000000000000..7659ee9785d3b22b5b1bf43bf6ee5944
 +//!
 +//! The record states honestly what the stored data covers. Both values only
 +//! move forward, with two exceptions:
-+//! - `rescan_sync_record` (explicit user action);
++//! - `rescan_sync_record` (explicit user action: `set_scripts` with a script
++//!   flagged `rescan`; lowers only, never raises);
 +//! - a write that deletes a script's rows above block X (rows found by
 +//!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 +//!   no longer canonical, whether or not rows were found): `synced_to` drops to
@@ -27144,20 +27201,40 @@ index 0000000000000000000000000000000000000000..7659ee9785d3b22b5b1bf43bf6ee5944
 +    }
 +
 +    /// `rescan(script, from)`: the only call that lowers a record without a
-+    /// deletion. Sets floor = synced_to = `from` (cursor convention). Reserved
-+    /// for an explicit user action; nothing calls it yet.
-+    #[allow(dead_code)]
++    /// deletion. Sets floor = synced_to = `from` (cursor convention, the same
++    /// number a registration of the script carries as `block_number`) and
++    /// returns whether it did. Called from `set_scripts` for a script the app
++    /// flags `rescan` (the user chose an earlier start).
++    ///
++    /// It only lowers: with no record, or `from` at or above `synced_to`, it
++    /// does nothing and returns false, because raising a record would claim
++    /// blocks nobody scanned.
++    ///
++    /// Why it exists: a registration below the record that deletes no rows is
++    /// `Divergence::RewindKept` and keeps the old record. If that rescan is then
++    /// interrupted (wallet switch, the script unregistered) before the cursor
++    /// climbs back, the next registration would resume from the old `synced_to`
++    /// and the blocks between `from` and the old floor would never be scanned.
++    /// Lowering first closes that gap. It runs before the registration, so the
++    /// registration at `from` finds cursor == `synced_to` and keeps the record.
++    /// If the registration then fails, the record stays low: that only causes
++    /// extra scanning, never skipped blocks.
 +    fn rescan_sync_record(
 +        &self,
 +        script: &Script,
 +        kind: &ScriptType,
 +        from: u64,
-+    ) -> crate::error::Result<()> {
++    ) -> crate::error::Result<bool> {
 +        let suffix = script_suffix(script, kind);
++        match self.sync_record_by_suffix(&suffix) {
++            Some(record) if from < record.synced_to => {}
++            _ => return Ok(false),
++        }
 +        let anchor = self.sync_anchor(&suffix)?;
 +        let mut stage = SyncStage::default();
 +        self.put_sync_record(&mut stage, &suffix, (from, from), anchor);
-+        stage.commit(self.batch())
++        stage.commit(self.batch())?;
++        Ok(true)
 +    }
 +
 +    /// Store-open backfill and stale check, best effort: errors are logged and
@@ -30027,10 +30104,10 @@ index 0000000000000000000000000000000000000000..f3629a9db5af51001f2ba81b1e75cebc
 +}
 diff --git a/light-client-lib/src/tests/storage/sync_record.rs b/light-client-lib/src/tests/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffaca74d5da2a6d81988b39d2da709c61baba5b2
+index 0000000000000000000000000000000000000000..f7e56c6ae7a4ae7ba0c49c9433a1e739b7fb3231
 --- /dev/null
 +++ b/light-client-lib/src/tests/storage/sync_record.rs
-@@ -0,0 +1,1308 @@
+@@ -0,0 +1,1414 @@
 +//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
 +use super::{format_2_store, has_cell};
 +use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
@@ -30342,9 +30419,9 @@ index 0000000000000000000000000000000000000000..ffaca74d5da2a6d81988b39d2da709c6
 +    let lock = script(6);
 +    let (store, _dir) = scoped_store("sync-rescan", &lock, 100);
 +    advance(&store, &lock, 300);
-+    store
++    assert!(store
 +        .rescan_sync_record(&lock, &ScriptType::Lock, 7)
-+        .unwrap();
++        .unwrap());
 +    assert_eq!(record(&store, &lock), Some((7, 7)));
 +    // The record's rescan does not touch the old keys.
 +    assert_eq!(cursor(&store, &lock), Some(300));
@@ -31338,6 +31415,112 @@ index 0000000000000000000000000000000000000000..ffaca74d5da2a6d81988b39d2da709c6
 +    assert!(store.script_has_cell_rows(&other, &ScriptType::Lock));
 +    rename("kv_hidden", "kv");
 +    assert!(!store.script_has_cell_rows(&other, &ScriptType::Lock));
++}
++
++fn rescan(store: &Storage, lock: &Script, start: u64) {
++    crate::bridge_core::query::rescan_before_register(
++        store,
++        &[status(lock, start)],
++        &[true],
++    );
++}
++
++/// What a registration below the record leaves without a rescan: with rows the
++/// rewind deletes them and lowers the record (`DataRemoved`); with no rows
++/// above the new start the record is kept behind the cursor (`RewindKept`),
++/// the gap the rescan closes.
++#[test]
++fn registration_below_the_record_without_rescan_keeps_a_gap_only_when_rows_are_absent() {
++    for (with_rows, partial) in [(true, true), (true, false), (false, true), (false, false)] {
++        let lock = script(40);
++        let (store, _dir) = scoped_store("sync-below", &lock, 100);
++        if with_rows {
++            add_cell(&store, &lock, 150);
++        }
++        advance(&store, &lock, 300);
++        let command = if partial {
++            SetScriptsCommand::Partial
++        } else {
++            SetScriptsCommand::All
++        };
++        store.update_filter_scripts(vec![status(&lock, 40)], command);
++        assert_eq!(cursor(&store, &lock), Some(40));
++        let expected = if with_rows { (40, 40) } else { (100, 300) };
++        assert_eq!(record(&store, &lock), Some(expected), "rows={with_rows} partial={partial}");
++    }
++}
++
++#[test]
++fn rescan_below_the_record_lowers_it_before_registration() {
++    for partial in [true, false] {
++        let lock = script(41);
++        let (store, _dir) = scoped_store("sync-rescan-below", &lock, 100);
++        advance(&store, &lock, 300);
++        rescan(&store, &lock, 40);
++        assert_eq!(record(&store, &lock), Some((40, 40)));
++        let command = if partial {
++            SetScriptsCommand::Partial
++        } else {
++            SetScriptsCommand::All
++        };
++        let before = counts();
++        store.update_filter_scripts(vec![status(&lock, 40)], command);
++        assert_eq!(cursor(&store, &lock), Some(40));
++        assert_eq!(record(&store, &lock), Some((40, 40)));
++        assert_eq!(counts(), before, "no RewindKept: cursor equals the record");
++    }
++}
++
++/// The interrupted rescan: the script is unregistered and registered again
++/// without a rescan flag. The resume point is the lowered one, not the old
++/// `synced_to`.
++#[test]
++fn an_interrupted_rescan_resumes_from_the_lowered_record() {
++    let lock = script(42);
++    let (store, _dir) = scoped_store("sync-rescan-interrupted", &lock, 100);
++    advance(&store, &lock, 300);
++    rescan(&store, &lock, 40);
++    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
++    // Wallet switch: the script is dropped before the cursor climbs back.
++    let other = script(43);
++    store.update_filter_scripts(vec![status(&other, 10)], SetScriptsCommand::All);
++    assert_eq!(cursor(&store, &lock), None);
++    assert_eq!(record(&store, &lock), Some((40, 40)));
++    // The app resumes from min(record synced_to, cursor): 40.
++    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
++    assert_eq!(cursor(&store, &lock), Some(40));
++    assert_eq!(record(&store, &lock), Some((40, 40)));
++}
++
++#[test]
++fn without_a_rescan_flag_nothing_changes() {
++    let lock = script(44);
++    let (store, _dir) = scoped_store("sync-rescan-absent", &lock, 100);
++    advance(&store, &lock, 300);
++    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false]);
++    assert_eq!(record(&store, &lock), Some((100, 300)));
++    let before = counts();
++    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
++    assert_eq!(record(&store, &lock), Some((100, 300)));
++    assert_eq!(counts(), [before[0], before[1] + 1, before[2], before[3]]);
++}
++
++/// Raising a record is never safe: a rescan at or above `synced_to`, or for a
++/// script with no record, does nothing.
++#[test]
++fn rescan_at_or_above_the_record_is_a_no_op() {
++    let lock = script(45);
++    let (store, _dir) = scoped_store("sync-rescan-above", &lock, 100);
++    advance(&store, &lock, 300);
++    for start in [300, 301, 900] {
++        rescan(&store, &lock, start);
++        assert_eq!(record(&store, &lock), Some((100, 300)), "start {start}");
++    }
++    rescan(&store, &script(46), 5);
++    assert_eq!(record(&store, &script(46)), None);
++    // Just below the record does lower it.
++    rescan(&store, &lock, 299);
++    assert_eq!(record(&store, &lock), Some((299, 299)));
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
 index db9e610e8efe9f2330c4ce4a475e002b24399f2d..c7dd968ce2bd5712a736b431cd316411798fd3f2 100644

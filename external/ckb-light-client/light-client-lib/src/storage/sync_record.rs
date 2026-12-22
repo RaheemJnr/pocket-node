@@ -17,7 +17,8 @@
 //!
 //! The record states honestly what the stored data covers. Both values only
 //! move forward, with two exceptions:
-//! - `rescan_sync_record` (explicit user action);
+//! - `rescan_sync_record` (explicit user action: `set_scripts` with a script
+//!   flagged `rescan`; lowers only, never raises);
 //! - a write that deletes a script's rows above block X (rows found by
 //!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 //!   no longer canonical, whether or not rows were found): `synced_to` drops to
@@ -914,20 +915,40 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     }
 
     /// `rescan(script, from)`: the only call that lowers a record without a
-    /// deletion. Sets floor = synced_to = `from` (cursor convention). Reserved
-    /// for an explicit user action; nothing calls it yet.
-    #[allow(dead_code)]
+    /// deletion. Sets floor = synced_to = `from` (cursor convention, the same
+    /// number a registration of the script carries as `block_number`) and
+    /// returns whether it did. Called from `set_scripts` for a script the app
+    /// flags `rescan` (the user chose an earlier start).
+    ///
+    /// It only lowers: with no record, or `from` at or above `synced_to`, it
+    /// does nothing and returns false, because raising a record would claim
+    /// blocks nobody scanned.
+    ///
+    /// Why it exists: a registration below the record that deletes no rows is
+    /// `Divergence::RewindKept` and keeps the old record. If that rescan is then
+    /// interrupted (wallet switch, the script unregistered) before the cursor
+    /// climbs back, the next registration would resume from the old `synced_to`
+    /// and the blocks between `from` and the old floor would never be scanned.
+    /// Lowering first closes that gap. It runs before the registration, so the
+    /// registration at `from` finds cursor == `synced_to` and keeps the record.
+    /// If the registration then fails, the record stays low: that only causes
+    /// extra scanning, never skipped blocks.
     fn rescan_sync_record(
         &self,
         script: &Script,
         kind: &ScriptType,
         from: u64,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<bool> {
         let suffix = script_suffix(script, kind);
+        match self.sync_record_by_suffix(&suffix) {
+            Some(record) if from < record.synced_to => {}
+            _ => return Ok(false),
+        }
         let anchor = self.sync_anchor(&suffix)?;
         let mut stage = SyncStage::default();
         self.put_sync_record(&mut stage, &suffix, (from, from), anchor);
-        stage.commit(self.batch())
+        stage.commit(self.batch())?;
+        Ok(true)
     }
 
     /// Store-open backfill and stale check, best effort: errors are logged and

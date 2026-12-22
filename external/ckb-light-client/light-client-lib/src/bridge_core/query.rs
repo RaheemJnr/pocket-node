@@ -21,7 +21,7 @@ use ckb_types::{
     prelude::{IntoBlockView, IntoHeaderView, IntoTransactionView, *},
     H256,
 };
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -302,6 +302,21 @@ pub fn fetch_header(hash_str: &str) -> Result<String, BridgeError> {
     to_json(&fetch_status)
 }
 
+/// One entry of the `set_scripts` payload: a `ScriptStatus` plus app flags.
+#[derive(serde::Deserialize)]
+pub(crate) struct Registration {
+    #[serde(flatten)]
+    pub(crate) status: ScriptStatus,
+    #[serde(default)]
+    history_recovery: bool,
+    /// The user chose an earlier start for this script: lower its sync
+    /// record to the registration before registering (see
+    /// `rescan_sync_record`). Absent or false changes nothing. Unknown
+    /// fields are ignored, so an older library accepts this payload.
+    #[serde(default)]
+    rescan: bool,
+}
+
 /// Replace, extend or delete the filter scripts the node syncs for.
 ///
 /// `command` is 0 = All (replace), 1 = Partial (merge), 2 = Delete.
@@ -311,13 +326,6 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
         return Err(BridgeError::NotInitialized);
     }
 
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        #[serde(flatten)]
-        status: ScriptStatus,
-        #[serde(default)]
-        history_recovery: bool,
-    }
     let scripts_json: Vec<Registration> = serde_json::from_str(scripts_str).map_err(|e| {
         error!("Failed to parse scripts JSON: {}", e);
         BridgeError::Internal(format!("failed to parse scripts JSON: {}", e))
@@ -325,6 +333,7 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
 
     // Convert service::ScriptStatus to storage::ScriptStatus
     let recovery: Vec<bool> = scripts_json.iter().map(|s| s.history_recovery).collect();
+    let rescan: Vec<bool> = scripts_json.iter().map(|s| s.rescan).collect();
     let mut scripts: Vec<storage::ScriptStatus> = scripts_json
         .into_iter()
         .map(|registration| { let s = registration.status; storage::ScriptStatus {
@@ -368,9 +377,39 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
                     status.block_number = swc.storage().history_recovery_resume_start(status);
                 }
             }
+            rescan_before_register(swc.storage(), &scripts, &rescan);
             swc.storage().update_filter_scripts(scripts, cmd.into())
         },
     )
+}
+
+/// Lower the sync record of every script flagged `rescan` to its registration
+/// block (`block_number` is the cursor the record uses, so it is passed as is).
+/// Runs inside `set_scripts_ordered`'s write section, before
+/// `update_filter_scripts`. A failure is logged and the registration goes on
+/// with today's behaviour; the record then stays where it was.
+pub(crate) fn rescan_before_register(
+    storage: &Storage,
+    scripts: &[storage::ScriptStatus],
+    rescan: &[bool],
+) {
+    use crate::storage::sync_record::SyncRecordStorage;
+    for (index, (status, _)) in scripts
+        .iter()
+        .zip(rescan)
+        .filter(|(_, flagged)| **flagged)
+        .enumerate()
+    {
+        match storage.rescan_sync_record(&status.script, &status.script_type, status.block_number)
+        {
+            Ok(true) => info!(
+                "sync record lowered to block {} for rescanned script #{}",
+                status.block_number, index
+            ),
+            Ok(false) => {}
+            Err(e) => warn!("sync record rescan failed for script #{}: {}", index, e),
+        }
+    }
 }
 
 /// Core of `set_scripts`: every fallible step runs before the storage write,
@@ -1216,6 +1255,23 @@ mod tests {
     use crate::protocols::Peers;
     use ckb_types::packed::Byte32;
     use std::cell::Cell;
+
+    const REGISTRATION: &str = r#"{"script":{"code_hash":"0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8","hash_type":"type","args":"0x50878ce52a68feb47237c29574d82288f58b5d21"},"script_type":"lock","block_number":"0x10""#;
+
+    #[test]
+    fn registration_json_rescan_is_optional_and_unknown_fields_are_ignored() {
+        let parse = |extra: &str| {
+            let json = format!("[{REGISTRATION}{extra}}}]");
+            serde_json::from_str::<Vec<Registration>>(&json).unwrap()
+        };
+        assert!(!parse("")[0].rescan);
+        assert!(!parse(r#","rescan":false"#)[0].rescan);
+        assert!(parse(r#","rescan":true"#)[0].rescan);
+        let both = parse(r#","rescan":true,"history_recovery":true,"future_field":1"#);
+        assert!(both[0].rescan && both[0].history_recovery);
+        assert_eq!(u64::from(both[0].status.block_number), 0x10);
+        assert!(!parse(r#","future_field":"x""#)[0].rescan);
+    }
 
     fn test_peers() -> Arc<Peers> {
         Arc::new(Peers::new(4, 2000, (0, Byte32::zero()), 0))

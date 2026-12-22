@@ -309,9 +309,9 @@ fn rescan_resets_floor_and_synced_to() {
     let lock = script(6);
     let (store, _dir) = scoped_store("sync-rescan", &lock, 100);
     advance(&store, &lock, 300);
-    store
+    assert!(store
         .rescan_sync_record(&lock, &ScriptType::Lock, 7)
-        .unwrap();
+        .unwrap());
     assert_eq!(record(&store, &lock), Some((7, 7)));
     // The record's rescan does not touch the old keys.
     assert_eq!(cursor(&store, &lock), Some(300));
@@ -1305,4 +1305,110 @@ fn cell_row_check_is_exact_and_a_read_error_counts_as_rows() {
     assert!(store.script_has_cell_rows(&other, &ScriptType::Lock));
     rename("kv_hidden", "kv");
     assert!(!store.script_has_cell_rows(&other, &ScriptType::Lock));
+}
+
+fn rescan(store: &Storage, lock: &Script, start: u64) {
+    crate::bridge_core::query::rescan_before_register(
+        store,
+        &[status(lock, start)],
+        &[true],
+    );
+}
+
+/// What a registration below the record leaves without a rescan: with rows the
+/// rewind deletes them and lowers the record (`DataRemoved`); with no rows
+/// above the new start the record is kept behind the cursor (`RewindKept`),
+/// the gap the rescan closes.
+#[test]
+fn registration_below_the_record_without_rescan_keeps_a_gap_only_when_rows_are_absent() {
+    for (with_rows, partial) in [(true, true), (true, false), (false, true), (false, false)] {
+        let lock = script(40);
+        let (store, _dir) = scoped_store("sync-below", &lock, 100);
+        if with_rows {
+            add_cell(&store, &lock, 150);
+        }
+        advance(&store, &lock, 300);
+        let command = if partial {
+            SetScriptsCommand::Partial
+        } else {
+            SetScriptsCommand::All
+        };
+        store.update_filter_scripts(vec![status(&lock, 40)], command);
+        assert_eq!(cursor(&store, &lock), Some(40));
+        let expected = if with_rows { (40, 40) } else { (100, 300) };
+        assert_eq!(record(&store, &lock), Some(expected), "rows={with_rows} partial={partial}");
+    }
+}
+
+#[test]
+fn rescan_below_the_record_lowers_it_before_registration() {
+    for partial in [true, false] {
+        let lock = script(41);
+        let (store, _dir) = scoped_store("sync-rescan-below", &lock, 100);
+        advance(&store, &lock, 300);
+        rescan(&store, &lock, 40);
+        assert_eq!(record(&store, &lock), Some((40, 40)));
+        let command = if partial {
+            SetScriptsCommand::Partial
+        } else {
+            SetScriptsCommand::All
+        };
+        let before = counts();
+        store.update_filter_scripts(vec![status(&lock, 40)], command);
+        assert_eq!(cursor(&store, &lock), Some(40));
+        assert_eq!(record(&store, &lock), Some((40, 40)));
+        assert_eq!(counts(), before, "no RewindKept: cursor equals the record");
+    }
+}
+
+/// The interrupted rescan: the script is unregistered and registered again
+/// without a rescan flag. The resume point is the lowered one, not the old
+/// `synced_to`.
+#[test]
+fn an_interrupted_rescan_resumes_from_the_lowered_record() {
+    let lock = script(42);
+    let (store, _dir) = scoped_store("sync-rescan-interrupted", &lock, 100);
+    advance(&store, &lock, 300);
+    rescan(&store, &lock, 40);
+    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
+    // Wallet switch: the script is dropped before the cursor climbs back.
+    let other = script(43);
+    store.update_filter_scripts(vec![status(&other, 10)], SetScriptsCommand::All);
+    assert_eq!(cursor(&store, &lock), None);
+    assert_eq!(record(&store, &lock), Some((40, 40)));
+    // The app resumes from min(record synced_to, cursor): 40.
+    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(40));
+    assert_eq!(record(&store, &lock), Some((40, 40)));
+}
+
+#[test]
+fn without_a_rescan_flag_nothing_changes() {
+    let lock = script(44);
+    let (store, _dir) = scoped_store("sync-rescan-absent", &lock, 100);
+    advance(&store, &lock, 300);
+    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false]);
+    assert_eq!(record(&store, &lock), Some((100, 300)));
+    let before = counts();
+    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
+    assert_eq!(record(&store, &lock), Some((100, 300)));
+    assert_eq!(counts(), [before[0], before[1] + 1, before[2], before[3]]);
+}
+
+/// Raising a record is never safe: a rescan at or above `synced_to`, or for a
+/// script with no record, does nothing.
+#[test]
+fn rescan_at_or_above_the_record_is_a_no_op() {
+    let lock = script(45);
+    let (store, _dir) = scoped_store("sync-rescan-above", &lock, 100);
+    advance(&store, &lock, 300);
+    for start in [300, 301, 900] {
+        rescan(&store, &lock, start);
+        assert_eq!(record(&store, &lock), Some((100, 300)), "start {start}");
+    }
+    rescan(&store, &script(46), 5);
+    assert_eq!(record(&store, &script(46)), None);
+    // Just below the record does lower it.
+    rescan(&store, &lock, 299);
+    assert_eq!(record(&store, &lock), Some((299, 299)));
 }
