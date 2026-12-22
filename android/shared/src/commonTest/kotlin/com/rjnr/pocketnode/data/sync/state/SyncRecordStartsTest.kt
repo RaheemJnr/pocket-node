@@ -38,10 +38,12 @@ class SyncRecordStartsTest {
     }
 
     @Test
-    fun `a record above the light start never claims more for both uses`() {
+    fun `a known record wins even when the start choice is lower`() {
+        // A rescan the user asked for: the start choice is already low, the
+        // record has only scanned from 9_001 so far. Claiming 5_000 would overclaim.
         read(SyncStateJson.entry(ARGS_A, floor = 9_000))
         for (use in SyncRecordStarts.Use.entries) {
-            assertEquals(5_000L, rule(use)(ARGS_A, 5_000L), use.label)
+            assertEquals(9_001L, rule(use)(ARGS_A, 5_000L), use.label)
         }
         assertTrue(fallbacks().isEmpty())
     }

@@ -640,7 +640,7 @@ class RegistrationLockTest {
     }
 
     @Test
-    fun `a wallet switch seeds the saved start when the record is higher or unknown`() = runBlocking {
+    fun `a wallet switch seeds the record when known and the saved start otherwise`() = runBlocking {
         val engine = spyk(SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO))
         build(syncEngine = engine)
 
@@ -650,7 +650,8 @@ class RegistrationLockTest {
         recordFor(engine, otherScript, floor = OTHER_PROGRESS + 100)
         repository.onActiveWalletChanged(db.walletDao().getById(ACTIVE)!!)
         repository.onActiveWalletChanged(db.walletDao().getById(OTHER)!!)
-        verify(exactly = 2) { engine.seedStartHeight(OTHER_PROGRESS) }
+        // The known record wins even above the saved start (coveredFrom = floor + 1).
+        verify(exactly = 1) { engine.seedStartHeight(OTHER_PROGRESS + 101) }
     }
 
     // ------------------------------------------------------------------

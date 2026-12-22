@@ -250,8 +250,8 @@ class SingleWalletSyncService(
         val slot = activeSlot ?: return
         engine.resetTracker()
         val lightStart = startStore.get(slot.walletId, slot.network.name)
-        // The lower of the light client's sync record and the saved start when
-        // the record is known, the saved start alone otherwise (sync diet 3a).
+        // The light client's sync record when it is known, the start choice
+        // otherwise (sync diet 3a).
         val start = engine.recordStarts.baselineStart(slot.walletId, slot.wallet.scriptArgs, lightStart) ?: 0L
         if (start > 0L) engine.seedStartHeight(start)
         engine.resetProgressState()
@@ -259,9 +259,9 @@ class SingleWalletSyncService(
 
     /**
      * The first block a restore hint may claim [walletId] was scanned from on
-     * [network], given its saved [lightStart] (null with no row): the lower of
-     * that and the light client's sync record when the record is known, the
-     * saved start alone otherwise. A wallet not in the list, or a network other
+     * [network], given its saved [lightStart] (null with no row): the light
+     * client's sync record when the record is known, the start choice
+     * otherwise. A wallet not in the list, or a network other
      * than the active wallet's (the light client only runs one), answers
      * [lightStart]. Non-suspending and never throws: Swift calls it.
      */

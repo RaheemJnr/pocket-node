@@ -87,8 +87,8 @@ class SyncEngine(
 
     /**
      * The progress baseline and restore hint coverage rule over
-     * [syncStateCache]: the lower of the record's start and the saved light
-     * start. One per engine, so its once-per-wallet fallback log is too.
+     * [syncStateCache]: the record's start when it is known, the start choice
+     * otherwise. One per engine, so its once-per-wallet fallback log is too.
      */
     val recordStarts: SyncRecordStarts = SyncRecordStarts(syncStateCache, logger)
 

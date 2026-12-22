@@ -195,7 +195,7 @@ class RestoreHintExporterTest {
     }
 
     @Test
-    fun `coverage keeps the saved light start without a record or with a higher one`() = runTest {
+    fun `coverage keeps the saved light start without a record and follows a known record`() = runTest {
         val root = wallet("raw", type = KeyManager.WALLET_TYPE_RAW_KEY, active = true).copy(testnetAddress = rawAddress)
         db.walletDao().insert(root)
         progress("raw", 17_000_000L)
@@ -203,8 +203,9 @@ class RestoreHintExporterTest {
 
         assertEquals(17_000_000L, exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L).accounts.single().coverageStart)
 
+        // A known record wins even above the saved start: the saved start is only the fallback.
         record(floor = 17_500_000L)
-        assertEquals(17_000_000L, exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L).accounts.single().coverageStart)
+        assertEquals(17_500_000L, exporter().buildPayload(root, network, 19_000_000L, "0x1", 0L).accounts.single().coverageStart)
     }
 
     @Test

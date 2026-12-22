@@ -20,7 +20,7 @@ protocol RestoreHintSources: AnyObject {
     var restoreHintNetwork: NetworkType { get }
     /// The tip, or nil while the node has not reported one.
     func restoreHintTip() async -> RestoreHintTip?
-    /// `sync_progress.lightStartBlockNumber` for the wallet, lowered to the
+    /// `sync_progress.lightStartBlockNumber` for the wallet, replaced by the
     /// light client's sync record when that is known, or nil with no row.
     func restoreHintLightStart(walletId: String) async -> Int64?
     /// The wallet's cached transaction block numbers (hex).

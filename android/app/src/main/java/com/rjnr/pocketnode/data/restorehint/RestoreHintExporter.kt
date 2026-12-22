@@ -125,7 +125,7 @@ class RestoreHintExporter @Inject constructor(
      * Coverage is NOT just `sync_progress.lightStartBlockNumber`: registrations
      * before sync diet step 3a rewrote that column to the block they resumed
      * from, so on an upgraded install it can sit near the tip. Each account's
-     * coverage is the lower of that column (itself lowered to the light
+     * coverage is the lower of the start choice (replaced by the light
      * client's sync record when the record is known, [SyncRecordStarts]) and
      * the start its own sync mode implies ([historicalStartBlock],
      * FULL_HISTORY = 0). The record is the one the sync poll last read
