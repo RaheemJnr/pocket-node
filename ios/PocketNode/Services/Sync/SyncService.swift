@@ -1683,10 +1683,19 @@ extension SyncService {
             // The parent's position by the one resume rule (the proven sync
             // record, else its cursor, else the legacy saved point), never its
             // saved point alone, which a row-deleting rewind leaves too high.
-            guard let parent = lastList?.records.first(where: { $0.id == parentId }),
-                  let parentLock = AddressUtils.shared.parseAddress(
-                      address: network == .mainnet ? parent.mainnetAddress : parent.testnetAddress
-                  ) else { return }
+            // Best effort: with no parent in the wallet list or no readable
+            // lock, nothing is copied and the account registers from its
+            // copied mode's start, as when the parent has no row.
+            guard let parent = lastList?.records.first(where: { $0.id == parentId }) else {
+                logger.info("sub-account: the parent is not in the wallet list; the account's progress was not copied")
+                return
+            }
+            guard let parentLock = AddressUtils.shared.parseAddress(
+                address: network == .mainnet ? parent.mainnetAddress : parent.testnetAddress
+            ) else {
+                logger.info("sub-account: the parent's address does not decode; the account's progress was not copied")
+                return
+            }
             let parentPosition = try await coordinator.syncPositions.syncPosition(
                 walletId: parentId, network: network, script: parentLock
             )
