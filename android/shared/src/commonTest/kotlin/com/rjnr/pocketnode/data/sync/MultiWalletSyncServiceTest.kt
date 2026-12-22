@@ -756,7 +756,7 @@ class MultiWalletSyncServiceTest {
     }
 
     @Test
-    fun `coverageStartFor takes the lower of the record and the saved start`() = runTest {
+    fun `coverageStartFor takes the record when known and the saved start otherwise`() = runTest {
         val engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined)
         val svc = pollingService(Dispatchers.Unconfined, engine)
         svc.setWallets(listOf(recordA, recordB), activeA, "A", network)
@@ -767,7 +767,7 @@ class MultiWalletSyncServiceTest {
 
         recordIn(engine, argsA to 99L, argsB to 7_000L)
         assertEquals(100L, svc.coverageStartFor("A", network, 5_000L), "active wallet, record lower")
-        assertEquals(5_000L, svc.coverageStartFor("B", network, 5_000L), "inactive wallet, record higher")
+        assertEquals(7_001L, svc.coverageStartFor("B", network, 5_000L), "inactive wallet, the record wins even when higher")
         assertEquals(7_001L, svc.coverageStartFor("B", network, null), "the record alone with no row")
         assertEquals(5_000L, svc.coverageStartFor("A", NetworkType.MAINNET, 5_000L), "another network never reads the record")
         assertEquals(5_000L, svc.coverageStartFor("nobody", network, 5_000L))

@@ -185,20 +185,6 @@ class RegistrationLockTest {
         walletPreferences.setSyncMode(SyncMode.RECENT, walletId = THIRD)
     }
 
-    @Test
-    fun `failed next recovery batch registration retries without another completion`() = runBlocking {
-        build(decorateCoordinator = { io.mockk.spyk(it) })
-        coEvery { coordinator.refreshScriptRecovery(network) } returnsMany listOf(true, false, false)
-        bridge.setScriptsCalls.clear()
-        bridge.results.add(false)
-        repository.getAccountStatus().getOrThrow()
-        assertEquals(1, bridge.setScriptsCalls.size)
-        repository.getAccountStatus().getOrThrow()
-        assertEquals("Retry must not depend on another completed job", 2, bridge.setScriptsCalls.size)
-        repository.getAccountStatus().getOrThrow()
-        assertEquals("Successful retry clears registration demand", 2, bridge.setScriptsCalls.size)
-    }
-
     @After
     fun tearDown() {
         db.close()
@@ -654,7 +640,7 @@ class RegistrationLockTest {
     }
 
     @Test
-    fun `a wallet switch seeds the saved start when the record is higher or unknown`() = runBlocking {
+    fun `a wallet switch seeds the record when known and the saved start otherwise`() = runBlocking {
         val engine = spyk(SyncEngine(bridge, walletPreferences, json, NoopLogger, queryContext = Dispatchers.IO))
         build(syncEngine = engine)
 
@@ -664,7 +650,8 @@ class RegistrationLockTest {
         recordFor(engine, otherScript, floor = OTHER_PROGRESS + 100)
         repository.onActiveWalletChanged(db.walletDao().getById(ACTIVE)!!)
         repository.onActiveWalletChanged(db.walletDao().getById(OTHER)!!)
-        verify(exactly = 2) { engine.seedStartHeight(OTHER_PROGRESS) }
+        // The known record wins even above the saved start (coveredFrom = floor + 1).
+        verify(exactly = 1) { engine.seedStartHeight(OTHER_PROGRESS + 101) }
     }
 
     // ------------------------------------------------------------------

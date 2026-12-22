@@ -75,15 +75,17 @@ class InstallationResetTest {
                 assertFalse(app.pin.verifyPin("000000"))
             }
             assertTrue(app.pin.isPermanentlyLocked())
-            app.db.historyRecovery().ensureWallet("historic", "MAINNET", "old")
-            app.db.historyRecovery().ensureScript("historic", "MAINNET", "{}", "old")
+            // Nothing creates job rows any more, but an upgraded database can hold them.
+            app.db.openHelper.writableDatabase.execSQL("INSERT INTO history_recovery_jobs VALUES ('historic', 'MAINNET', 'old', 0, NULL, NULL, NULL, NULL, 'PENDING')")
+            app.db.openHelper.writableDatabase.execSQL("INSERT INTO history_script_recovery_jobs VALUES ('historic', 'MAINNET', '{}', 'old', NULL, 'PENDING')")
             app.db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('historic', 'MAINNET', 'hash', NULL, NULL, NULL, NULL, NULL)")
             app.db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('historic', 'MAINNET', 'hash', '0x0', NULL, NULL, NULL, NULL)")
             app.reset.removeAllWalletsAndPin()
-            assertNull(app.db.historyRecovery().job("historic", "MAINNET"))
+            app.db.openHelper.readableDatabase.query("SELECT (SELECT COUNT(*) FROM history_recovery_jobs) + (SELECT COUNT(*) FROM history_script_recovery_jobs)").use {
+                assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0))
+            }
             assertTrue(app.db.historyRecovery().archive("historic", "MAINNET").isEmpty())
             assertTrue(app.db.historyRecovery().daoHints("historic", "MAINNET").isEmpty())
-            assertTrue(app.db.historyRecovery().scripts("MAINNET").isEmpty())
             assertEquals(5, app.pin.getRemainingAttempts())
             assertFalse(app.pin.isLockedOut()); assertFalse(app.pin.isPermanentlyLocked())
             assertFalse(app.pin.testPrefs!!.contains("failed_attempts"))

@@ -55,7 +55,9 @@ import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.BroadcastWatchdog
@@ -64,6 +66,7 @@ import com.rjnr.pocketnode.data.sync.LightClientRebroadcaster
 import com.rjnr.pocketnode.data.sync.LifecycleProvider
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
 import com.rjnr.pocketnode.data.sync.TransactionStatusGateway
 import com.rjnr.pocketnode.data.transaction.TransactionBuilder
 import com.rjnr.pocketnode.data.validation.NetworkValidator
@@ -136,13 +139,20 @@ object SharedModule {
         syncPreferences: SyncPreferences,
         json: Json,
         logger: Logger,
+        startStore: SyncStartStore,
     ): SyncEngine = SyncEngine(
         lightClient,
         syncPreferences,
         json,
         logger,
         queryContext = Dispatchers.IO,
+        startStore = startStore,
     )
+
+    /** The engine's own cache of the light client's sync record, for readers outside the engine. */
+    @Provides
+    @Singleton
+    fun provideSyncStateCache(syncEngine: SyncEngine): SyncStateCache = syncEngine.syncStateCache
 
     /**
      * The progress baseline and restore hint coverage rule over the engine's
@@ -162,6 +172,11 @@ object SharedModule {
     @Provides
     @Singleton
     fun provideSyncProgressStore(impl: RoomSyncProgressStore): SyncProgressStore = impl
+
+    /** The wallets' start choices, over the same `sync_progress` rows (sync diet step 4). */
+    @Provides
+    @Singleton
+    fun provideSyncStartStore(store: SyncProgressStore): SyncStartStore = SyncProgressStartStore(store)
 
     @Provides
     @Singleton
@@ -366,7 +381,6 @@ object SharedModule {
         uiPreferences: UiPreferences,
         json: Json,
         logger: Logger,
-        database: com.rjnr.pocketnode.data.database.AppDatabase,
     ): LedgerReader = LedgerReader(
         lightClient,
         balanceCache,
@@ -379,7 +393,6 @@ object SharedModule {
         json,
         logger,
         queryContext = Dispatchers.IO,
-        historyRecovery = database.historyRecovery(),
     )
 
     /**

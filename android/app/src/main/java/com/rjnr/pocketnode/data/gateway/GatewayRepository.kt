@@ -93,6 +93,13 @@ class GatewayRepository @Inject constructor(
     private val recoveryLifetime: DaoRecoveryLifetime,
     // 1.8.7.1: Home's one-time scan offer for funds the 1.8.7 upgrade hid.
     private val upgradeRescan: UpgradeRescanAdvisor? = null,
+    // The wallets' start choices (sync diet step 4). Defaults to the same rows
+    // the DAO above serves, so a test that builds the repository by hand needs
+    // no extra argument; Hilt always passes the app singleton.
+    private val syncStartStore: com.rjnr.pocketnode.data.storage.SyncStartStore =
+        com.rjnr.pocketnode.data.storage.SyncProgressStartStore(
+            com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(syncProgressDao),
+        ),
 ) : TipSource, SyncPollSource {
 
     /** Read-only unverified history and durable revalidation state for presentation. */
@@ -155,8 +162,8 @@ class GatewayRepository @Inject constructor(
     private val _walletInfo = MutableStateFlow<WalletInfo?>(null)
     val walletInfo: StateFlow<WalletInfo?> = _walletInfo.asStateFlow()
 
-    // False only after a native store reset (a new generation) until a live
-    // read succeeds; an ordinary invalidation keeps the saved balance usable.
+    // False only after a failed handshake until a live read succeeds; an
+    // ordinary invalidation and a successful handoff keep the saved balance usable.
     private var balanceCacheUsable = true
     private val _balance = MutableStateFlow<BalanceResponse?>(null)
     val balance: StateFlow<BalanceResponse?> = _balance.asStateFlow()
@@ -233,7 +240,8 @@ class GatewayRepository @Inject constructor(
     init {
         // An ordinary invalidation (launch-time gate close, wallet switch,
         // backgrounding) keeps the saved balance on screen, marked as updating,
-        // as 1.8.7.1 did. Only a native store reset clears it (review P2).
+        // as 1.8.7.1 did. A successful store handoff does the same (the gate
+        // keeps balance_cache); only a failed handshake clears it (review P2).
         recoveryLifetime.observeInvalidation {
             _balanceIsLive.value = false
             if (balanceOwner != activeWalletId to currentNetwork) clearBalance()
@@ -272,12 +280,10 @@ class GatewayRepository @Inject constructor(
                 // Delete ESP files after successful migration
                 keyManager.deleteEspFilesIfSafe()
                 reassignActiveWallet(walletPreferences.getActiveWalletId() ?: "")
-                // A candidate restored by an older build kept its discovery
-                // recovery job, which pins the restored child to genesis
-                // recovery. Retire those before the first registration.
-                runCatching { appDatabase.subAccountCandidateDao().repairRestored() }
-                    .onSuccess { if (it > 0) logger.i(TAG, "Retired $it recovery jobs of restored sub-accounts") }
-                    .onFailure { logger.w(TAG, "Restored recovery job repair failed (non-fatal)", it) }
+                // A restore whose candidate write failed after the child wallet
+                // was committed: the wallet supersedes the candidate.
+                runCatching { appDatabase.subAccountCandidateDao().restoreCandidatesWithWallets() }
+                    .onFailure { logger.w(TAG, "Restored candidate repair failed (non-fatal)", it) }
 
                 // Periodic VACUUM (~monthly) to reclaim fragmented space from
                 // tombstoned tx/cell rows. Throttled so it doesn't run on
@@ -365,11 +371,10 @@ class GatewayRepository @Inject constructor(
         syncEngine.resetTracker()
         // Seed the percentage baseline with the registered light-client start
         // block so the first sample doesn't anchor the math to a transient
-        // syncedToBlock=0 reading during peer warm-up (#150). The lower of the
-        // light client's sync record and the saved start, when the record is
-        // known; the saved start alone otherwise (sync diet step 3a).
-        val lightStart = syncProgressDao.get(wallet.walletId, currentNetwork.name)
-            ?.lightStartBlockNumber
+        // syncedToBlock=0 reading during peer warm-up (#150). The light
+        // client's sync record when it is known, the start choice otherwise
+        // (sync diet step 3a).
+        val lightStart = syncStartStore.get(wallet.walletId, currentNetwork.name)
         val baseline = syncEngine.recordStarts.baselineStart(wallet.walletId, info.script.args, lightStart) ?: 0L
         if (baseline > 0) {
             syncEngine.seedStartHeight(baseline)
@@ -431,8 +436,8 @@ class GatewayRepository @Inject constructor(
      * Shows the saved balance for [walletId] on [network] as a non-live value
      * (#638), without waiting for the node or the verification handoff. Never
      * replaces a balance already on screen for that wallet, and is dropped if
-     * the wallet or network changed, a cache reset ran, or the verification
-     * revision moved while it was read (a handoff may be deleting it).
+     * the wallet or network changed, a failed-handshake cache reset ran, or the
+     * verification revision moved while it was read (a handoff was starting).
      */
     private suspend fun paintSavedBalance(
         walletId: String,
@@ -442,7 +447,7 @@ class GatewayRepository @Inject constructor(
         if (walletId.isBlank()) return
         // The read itself is gated on the verification handshake: it answers
         // only once nativeInit has returned and the epoch handoff has run, so
-        // a store that was set aside has already had its cache deleted.
+        // the kept row is shown only after the handoff has finished.
         val cached = cacheManager.getCachedBalance(network.name, walletId = walletId) ?: return
         recoveryLifetime.ifCurrent(revision) {
             if (balanceCacheUsable && activeWalletId == walletId && currentNetwork == network &&
@@ -762,9 +767,20 @@ class GatewayRepository @Inject constructor(
                 logger.d(TAG, "Force resync requested, recalculating from sync mode")
                 syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
             }
-            // Resume from saved progress if available (use the higher value)
+            // Resume from saved progress if available. Sync diet step 3c: a
+            // proven sync record gives the lower of its synced_to and the
+            // script's cursor; otherwise the higher of saved and cursor as
+            // before. An unseeded script keeps its own start.
             savedBlock > 0 || existingScriptBlock > 0 -> {
-                val resumeBlock = maxOf(savedBlock, existingScriptBlock)
+                val legacyResume = maxOf(savedBlock, existingScriptBlock)
+                val resumeBlock = if (unseeded) legacyResume else syncCoordinator.resumeStartFromRecord(
+                    walletId = walletId,
+                    scriptArgs = info.script.args,
+                    // 0 is "not listed" here (and a transient genesis reading).
+                    cursor = existingScriptBlock.takeIf { it > 0L },
+                    saved = savedBlock,
+                    today = legacyResume,
+                )
                 logger.d(TAG, "Resuming sync from saved block: $resumeBlock (saved=$savedBlock, existing=$existingScriptBlock)")
                 resumeBlock.toString()
             }
@@ -818,9 +834,7 @@ class GatewayRepository @Inject constructor(
             syncCoordinator.earliestCachedTxBlock(walletId, currentNetwork.name),
             tipHeight,
         ).toString(16)
-        val candidateRegistrations = pendingCandidateStatuses(
-            walletId, info.script, candidateHex, currentNetwork
-        )
+        val candidateRegistrations = pendingCandidateStatuses(walletId, info.script, candidateHex)
         var landed = false
         try {
             // Re-checked right before the set: the reads above suspend, and a
@@ -1157,7 +1171,6 @@ class GatewayRepository @Inject constructor(
 
     suspend fun refreshBalance(address: String? = null): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()
-        val handoff = cacheManager.handoffTicket()
         val addr = address ?: getCurrentAddress() ?: throw Exception("Wallet not initialized")
         // One snapshot of the mutable wallet state for the whole read, so a
         // wallet switch mid-walk cannot cache the new wallet's id against the
@@ -1195,7 +1208,7 @@ class GatewayRepository @Inject constructor(
         ).getOrThrow()
 
         check(recoveryLifetime.currentRevision() == balanceRevision) { "Balance coverage was invalidated" }
-        cacheBalanceIfCurrent(resp, network, wId, balanceRevision, handoff)
+        cacheBalanceIfCurrent(resp, network, wId, balanceRevision)
         recoveryLifetime.ifCurrent(balanceRevision) {
             if (activeWalletId == wId && currentNetwork == network) {
                 balanceCacheUsable = true
@@ -1224,48 +1237,31 @@ class GatewayRepository @Inject constructor(
      */
     suspend fun refreshBalanceForWallet(walletId: String, address: String): Result<BalanceResponse> = runCatching { balanceRefreshMutex.withLock {
         val balanceRevision = recoveryLifetime.currentRevision()
-        val handoff = cacheManager.handoffTicket()
         val network = currentNetwork
         val resp = ledgerReader.readBalanceForWallet(walletId, address, network).getOrThrow()
         check(recoveryLifetime.currentRevision() == balanceRevision) { "Balance coverage was invalidated" }
-        cacheBalanceIfCurrent(resp, network, walletId, balanceRevision, handoff)
+        cacheBalanceIfCurrent(resp, network, walletId, balanceRevision)
         resp
     } }
 
     /**
      * Writes [resp] to the balance cache, then re-checks the coverage revision.
      * The write is a suspending Room call, so an invalidation can land while it
-     * runs, after the caller's own check. The read then fails, so nothing is
-     * published, and what happens to the row depends on what invalidated it:
-     *
-     * - A chain-cache handoff (the verification gate closed after [handoff] was
-     *   taken): the row may describe coverage the new store does not have, so
-     *   it is removed. The gate's reconcile deletes balance_cache itself, but
-     *   a write that lands after that delete would otherwise survive it.
-     * - A wallet switch or the app leaving the foreground: the chain has not
-     *   changed, the row is this wallet's last good balance, and it is kept so
-     *   the next start can still paint a number.
-     *
-     * An invalidation after the re-check is ordered after the write and falls
-     * under the same two cases: a handoff's reconcile clears the network's
-     * balance_cache when the generation changed, and any other invalidation
-     * leaves a valid row. Callers hold [balanceRefreshMutex], so no newer write
-     * for the same key can be removed.
+     * runs, after the caller's own check. The read then fails, so the figure is
+     * never published as live, but the row stays: a saved balance is only ever
+     * a last known figure, and a handoff keeps the row it found, so a figure
+     * read from the old store is as good as that one. Deleting it here would
+     * only make the figure disappear in a race with the handoff.
+     * Callers hold [balanceRefreshMutex], so writes for one key do not interleave.
      */
-    private suspend fun cacheBalanceIfCurrent(resp: BalanceResponse, network: NetworkType, walletId: String, balanceRevision: Long, handoff: Long) {
+    private suspend fun cacheBalanceIfCurrent(resp: BalanceResponse, network: NetworkType, walletId: String, balanceRevision: Long) {
         cacheManager.cacheBalance(resp, network.name, walletId = walletId)
         if (recoveryLifetime.currentRevision() != balanceRevision) {
-            if (cacheManager.handoffTicket() != handoff) {
-                val deleted = withContext(NonCancellable) { cacheManager.deleteBalance(network.name, walletId = walletId) }
-                if (!deleted) logger.e(TAG, "Balance written across a chain-cache handoff could not be removed for $walletId")
-            }
             throw IllegalStateException("Balance coverage was invalidated")
         }
     }
 
     // Simplified Account Status - JNI doesn't give sync progress easily
-    private var scriptRecoveryRegistrationPending = false
-
     override suspend fun getAccountStatus(): Result<AccountStatusResponse> = runCatching {
         val addr = getCurrentAddress() ?: throw Exception("No wallet")
 
@@ -1335,14 +1331,7 @@ class GatewayRepository @Inject constructor(
             // internally; never allowed to break the status poll. Skipped
             // with the progress writes while a registration is in flight.
             runCatching {
-                if (syncCoordinator.refreshScriptRecovery(currentNetwork)) scriptRecoveryRegistrationPending = true
-                if (scriptRecoveryRegistrationPending) {
-                    registerAccountWithStrategy(walletPreferences.getSyncMode(walletId = activeWalletId),
-                        walletPreferences.getCustomBlockHeight(walletId = activeWalletId), savePreference = false).getOrThrow()
-                    scriptRecoveryRegistrationPending = false
-                }
                 subAccountReconciler.reconcile(
-                    recoveryByCandidate = syncCoordinator.candidateRecoveryStates(currentNetwork),
                     scannedByArgs = scripts.associate { s ->
                         s.script.args to (s.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L)
                     },

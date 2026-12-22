@@ -80,9 +80,8 @@ class VerificationCacheGateTest {
         sql.query("SELECT blockNumberHint, balanceChangeHint FROM history_archive WHERE txHash='historic'").use {
             assertTrue(it.moveToFirst()); assertEquals("0x1036640", it.getString(0)); assertEquals("42", it.getString(1))
         }
-        // No recovery job; the wallet keeps its position (its previous
+        // The wallet keeps its position (its previous
         // registration start, below its archived history).
-        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
         assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("historic")!!.status)
     }
@@ -105,7 +104,6 @@ class VerificationCacheGateTest {
         assertEquals(900L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
         assertNotNull(db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
         assertEquals("CONFIRMED", db.transactionDao().getByTxHash("confirmed")!!.status)
-        assertNull(db.historyRecovery().job("inactive", "MAINNET"))
     }
     @Test fun `handoff covers inactive wallets preserves settings and local outgoing records`() = runTest {
         seed()
@@ -130,19 +128,59 @@ class VerificationCacheGateTest {
         gate.close()
         assertFalse(gate.isReady("MAINNET"))
     }
-    /** Home clears the saved balance only on this signal, never on an ordinary close. */
-    @Test fun `only a new store generation signals a cache reset`() = runTest {
+    /**
+     * A saved balance is a display-only last known figure, never evidence. A new
+     * store generation re-verifies chain data (headers, positions) but does not
+     * make the figure any less "last known", so the handoff keeps it.
+     */
+    @Test fun `handoff to a new generation keeps balances and still resets headers and progress`() = runTest {
+        seed()
+        for ((wallet, network) in listOf("active" to "MAINNET", "inactive" to "MAINNET", "other" to "TESTNET")) {
+            db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+                wallet, network, "addr-$wallet", "100000000", "1", "0x10", 1L))
+        }
+        val sql = db.openHelper.writableDatabase
+        for ((hash, network) in listOf("h-main" to "MAINNET", "h-test" to "TESTNET")) {
+            sql.execSQL("INSERT INTO header_cache (blockHash, number, epoch, timestamp, dao, network, cachedAt) VALUES (?, '0x1', '0x1', '0x1', '0x1', ?, 1)", arrayOf(hash, network))
+        }
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+
+        gate.reconcile(client(), NetworkType.MAINNET)
+
+        assertNotNull("active keeps its saved balance", db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
+        assertNotNull("inactive keeps its saved balance", db.balanceCacheDao().getByWalletAndNetwork("inactive", "MAINNET"))
+        assertNotNull("the other network is untouched", db.balanceCacheDao().getByWalletAndNetwork("other", "TESTNET"))
+        sql.query("SELECT network FROM header_cache").use { c ->
+            val left = mutableListOf<String>()
+            while (c.moveToNext()) left += c.getString(0)
+            assertEquals("headers of the handed-off network go, the other network keeps its own", listOf("TESTNET"), left)
+        }
+        // Each wallet is reseeded at its own start (see the handoff test above).
+        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(1L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(800L, db.syncProgressDao().get("other", "TESTNET")!!.localSavedBlockNumber)
+    }
+    /** The reset signal clears a saved balance, so only a failed handshake sends it; a handoff keeps the figure. */
+    @Test fun `a new store generation does not signal a cache reset`() = runTest {
         val lifetime = com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime()
         val resets = mutableListOf<String>()
         lifetime.observeCacheReset { resets += it }
         val gate = VerificationCacheGate(context, db, lifetime, com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         gate.reconcile(client(), NetworkType.MAINNET)
-        assertEquals(listOf("MAINNET"), resets)
+        assertEquals("A handoff keeps the saved balance on screen", emptyList<String>(), resets)
         gate.reconcile(client(), NetworkType.MAINNET)
         gate.close()
-        assertEquals("Same generation and an ordinary close keep saved balances", listOf("MAINNET"), resets)
         gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
-        assertEquals(listOf("MAINNET", "MAINNET"), resets)
+        assertEquals(emptyList<String>(), resets)
+    }
+    @Test fun `a same generation reconcile and an ordinary close keep the saved balance rows`() = runTest {
+        val gate = VerificationCacheGate(context, db, DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, NoopLogger))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
+            "active", "MAINNET", "ckb1a", "100000000", "1", "0x10", 1L))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        gate.close()
+        assertNotNull("Same generation and an ordinary close keep saved balances", db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
     }
     @Test fun `same generation is idempotent but new generation invalidates again`() = runTest {
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
@@ -158,7 +196,7 @@ class VerificationCacheGateTest {
     /**
      * The light client sets aside a store it cannot use and starts a fresh one,
      * which gets a new verification generation. The next reconcile must treat
-     * that as a handoff: verified balances go, and every wallet's history
+     * that as a handoff: cached chain claims go, and every wallet's history
      * recovery is due again even if it had completed on the old store.
      */
     @Test fun `fresh store generation after a set aside re-fences caches and rescans from the own start`() = runTest {
@@ -176,13 +214,12 @@ class VerificationCacheGateTest {
         gate.reconcile(client("f".repeat(32)), NetworkType.MAINNET)
 
         assertTrue(gate.isReady("MAINNET"))
-        assertNull(db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
+        assertNotNull("the saved balance is kept as a last known figure", db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
         // P5: progress is the wallet's own start (its registration start),
         // not 0, not the tip, and no recovery job resets it to genesis.
         val progress = db.syncProgressDao().get("active", "MAINNET")!!
         assertEquals(100L, progress.localSavedBlockNumber)
         assertEquals(100L, progress.lightStartBlockNumber)
-        assertNull(db.historyRecovery().job("active", "MAINNET"))
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
     /**

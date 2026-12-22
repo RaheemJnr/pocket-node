@@ -81,13 +81,7 @@ class SyncStateCache {
      * the last clean read, or null when there is no read or the script is not
      * in it.
      */
-    fun lockRecord(scriptArgs: String): ScriptSyncState? =
-        latest?.state?.scripts?.firstOrNull {
-            it.scriptType == "lock" &&
-                it.codeHash.equals(Script.SECP256K1_CODE_HASH, ignoreCase = true) &&
-                it.hashType == "type" &&
-                it.args.equals(scriptArgs, ignoreCase = true)
-        }
+    fun lockRecord(scriptArgs: String): ScriptSyncState? = latest?.state?.lockRecord(scriptArgs)
 
     companion object {
         /** The native library has no `get_sync_state` (-32601). */
@@ -96,3 +90,17 @@ class SyncStateCache {
         const val FAILURE_UNAVAILABLE = "unavailable"
     }
 }
+
+/**
+ * The record for the wallet's secp256k1-blake160 lock with [scriptArgs] in this
+ * read: script type lock, the secp256k1 code hash (any case), hash type `type`
+ * and the args (any case). Null when the script is not in it. The one matcher
+ * every reader of the record keys a wallet by.
+ */
+fun SyncState.lockRecord(scriptArgs: String): ScriptSyncState? =
+    scripts.firstOrNull {
+        it.scriptType == "lock" &&
+            it.codeHash.equals(Script.SECP256K1_CODE_HASH, ignoreCase = true) &&
+            it.hashType == "type" &&
+            it.args.equals(scriptArgs, ignoreCase = true)
+    }

@@ -21,13 +21,6 @@ class HomeRecoveryPanelVisibilityTest {
     }
 
     @Test
-    fun `revalidation panel also waits for the banner`() {
-        val revalidating = RecoveryPresentation(isRevalidating = true)
-        assertFalse(HomeUiState(recovery = revalidating, showUpgradeRescanBanner = true).showRecoveryPanel)
-        assertTrue(HomeUiState(recovery = revalidating).showRecoveryPanel)
-    }
-
-    @Test
     fun `nothing retained means no panel`() {
         assertFalse(HomeUiState().showRecoveryPanel)
     }

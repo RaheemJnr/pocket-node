@@ -22,9 +22,13 @@ import com.rjnr.pocketnode.data.gateway.models.OutPoint
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.SyncState
+import com.rjnr.pocketnode.data.sync.state.SyncStateCache
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.wallet.AddressUtils
+import com.rjnr.pocketnode.data.wallet.WalletDerivation
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -281,9 +285,10 @@ class UpgradeRescanTest {
     private val day = 86_400_000L
 
     private val light = mockk<LightClientApi>(relaxed = true)
+    private val cache = SyncStateCache()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs, light, json).apply {
+    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs, light, json, cache).apply {
         // Virtual time: delays and the budget run on the test scheduler.
         lookupContext = EmptyCoroutineContext
     }
@@ -343,6 +348,53 @@ class UpgradeRescanTest {
         seed187()
         db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
         assertFalse(offered())
+    }
+
+    // ---- Synced near the tip: the light client's record, else the saved block ----
+
+    /** Puts a record for [walletId]'s lock into the cache, as the shadow check does. */
+    private suspend fun record(walletId: String, floor: Long? = 1L, syncedTo: Long? = tip) {
+        val wallet = db.walletDao().getById(walletId)!!
+        val args = WalletDerivation.lockScriptFromAddress(wallet.testnetAddress).args
+        val state = SyncState(
+            listOf(ScriptSyncState(Script.SECP256K1_CODE_HASH, "type", args, "lock", floor, syncedTo, tip, null, null, null)),
+            emptyMap(),
+        )
+        assertTrue(cache.recordSuccess(state, 1L))
+    }
+
+    @Test fun `banner offered when the record is near the tip even if the saved block is far behind`() = runTest {
+        seed187()
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        assertFalse(offered())
+        record("w", syncedTo = tip - 50)
+        assertTrue(offered())
+    }
+
+    @Test fun `banner not offered when the record is far behind even if the saved block is near the tip`() = runTest {
+        seed187()
+        assertTrue(offered())
+        record("w", syncedTo = 18_500_000)
+        assertFalse(offered())
+    }
+
+    @Test fun `banner falls back to the saved block with no record`() = runTest {
+        seed187()
+        assertTrue(offered())
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        assertFalse(offered())
+    }
+
+    @Test fun `banner falls back to the saved block when the record has no floor or no synced to`() = runTest {
+        seed187()
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        record("w", floor = null, syncedTo = tip)
+        assertFalse("a record without a floor is not proven", offered())
+        record("w", floor = 1L, syncedTo = null)
+        assertFalse("a record without a synced to is not proven", offered())
+        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        record("w", floor = null, syncedTo = 18_500_000)
+        assertTrue("the saved block near the tip still counts", offered())
     }
 
     @Test fun `done flag and not now both hide the offer`() = runTest {
@@ -417,7 +469,7 @@ class UpgradeRescanTest {
                     record("fetchHeader")
                     header(18_500_000L)
                 }
-                val production = UpgradeRescanAdvisor(context, db, prefs, light, json)
+                val production = UpgradeRescanAdvisor(context, db, prefs, light, json, SyncStateCache())
                 kotlinx.coroutines.withContext(main.asCoroutineDispatcher()) {
                     assertTrue(Thread.currentThread().name.startsWith("fake-main"))
                     production.planScan("w", NetworkType.TESTNET)
@@ -633,6 +685,36 @@ class UpgradeRescanTest {
         background()
         io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
         assertEquals(18_499_000L, UpgradeRescanFlags(context).proofSeed("new", "TESTNET"))
+    }
+
+    @Test fun `part B proof runs when the record is near the tip even if the saved block is far behind`() = runTest {
+        handedOff()
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        record("new", syncedTo = tip - 50)
+        background()
+        assertTrue(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
+    }
+
+    @Test fun `part B proof does not run when the record is far behind even if the saved block is near the tip`() = runTest {
+        handedOff()
+        record("new", syncedTo = 18_500_000)
+        background()
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        assertEquals(18_499_000L, UpgradeRescanFlags(context).proofSeed("new", "TESTNET"))
+    }
+
+    @Test fun `part B proof falls back to the saved block with no record or an unproven one`() = runTest {
+        handedOff()
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        background()
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        record("new", floor = null, syncedTo = tip)
+        background()
+        io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", tip - 50, tip, 1))
+        record("new", floor = 1L, syncedTo = null)
+        background()
+        assertTrue(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
     }
 
     @Test fun `a fresh install never runs the proof`() = runTest {

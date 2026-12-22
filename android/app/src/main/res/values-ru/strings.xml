@@ -1417,7 +1417,6 @@
     <string name="wallet_access_needs_another_route">Этот кошелёк нельзя разблокировать таким способом. Измените параметр «Разблокировка кошелька» в настройках или используйте фразу восстановления или закрытый ключ.</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">Не удалось завершить операцию с парольной фразой кошелька</string>
     <string name="home_balance_loading">Загрузка баланса...</string>
-    <string name="home_balance_unavailable">Баланс недоступен</string>
     <string name="send_balance_last_known">Последний известный, обновляется...</string>
     <string name="send_balance_updating">Обновление баланса...</string>
     <string name="home_light_client_reset">Данные лёгкого клиента были сброшены, так как их не удалось прочитать. Ваша история восстанавливается.</string>
@@ -1427,10 +1426,8 @@
     <string name="upgrade_rescan_banner_action_scan">Сканировать</string>
     <string name="upgrade_rescan_banner_action_dismiss">Не сейчас</string>
     <string name="home_balance_updating_label">Обновление...</string>
-    <string name="home_history_revalidating">Повторная проверка истории</string>
     <string name="home_no_verified_activity">Пока нет проверенной активности</string>
     <string name="home_retained_history_listed">Сохранённая история показана отдельно до проверки</string>
-    <string name="history_recovery_checking">Проверка истории кошелька</string>
     <string name="history_recovery_hide">Скрыть сохранённые записи</string>
     <string name="history_recovery_show">Показать сохранённые записи</string>
     <string name="screen_lock_warning_phrase">Если вы снимете блокировку экрана этого телефона или добавите новый отпечаток или лицо, разблокировка ими перестанет работать для этого кошелька. Парольная фраза кошелька по-прежнему его открывает. Храните фразу восстановления в надёжном месте на случай, если забудете парольную фразу.</string>

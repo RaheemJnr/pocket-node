@@ -46,15 +46,6 @@ class SubAccountReconcilerTest {
     private fun reconciler(probe: SubAccountActivityProbe) =
         SubAccountReconciler(store, NoopLogger, probe, clock)
 
-    @Test fun `durable recovery prevents near tip empty until genesis explicitly completes`() = runTest {
-        seed(1, "0xaa", registeredFrom = 100_000L)
-        val r = reconciler { false }
-        r.reconcileNow(mapOf("0xaa" to 200_000L), 200_000L, mapOf((parent to "0xaa") to false))
-        assertEquals(SubAccountCandidateRecord.STATE_PENDING, stateOf(1))
-        r.reconcileNow(mapOf("0xaa" to 200_000L), 200_000L, mapOf((parent to "0xaa") to true))
-        assertEquals(SubAccountCandidateRecord.STATE_EMPTY, stateOf(1))
-    }
-
     @Test
     fun `history flips PENDING to FOUND`() = runTest {
         seed(1, "0xaa")

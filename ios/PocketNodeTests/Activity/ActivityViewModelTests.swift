@@ -9,14 +9,13 @@ import XCTest
 final class ActivityViewModelTests: XCTestCase {
     func testArchivedHintsStayOutsideActionableActivityRowsAfterRecoveryCompletes() {
         let source = FakeActivityPaging()
-        source.recovery = RecoveryPresentation(isRevalidating: false,
+        source.recovery = RecoveryPresentation(
             transactions: [RecoveryHint(identity: "archive", details: "Amount unknown · unverified")], daoHints: [])
         let model = ActivityViewModel(source: source, amountLocale: .enUS)
         XCTAssertTrue(model.isEmpty)
         XCTAssertTrue(model.rows.isEmpty)
         XCTAssertEqual(model.recovery?.transactions.first?.identity, "archive")
         XCTAssertNil(model.selected)
-        XCTAssertFalse(model.recovery!.isRevalidating)
     }
 
 

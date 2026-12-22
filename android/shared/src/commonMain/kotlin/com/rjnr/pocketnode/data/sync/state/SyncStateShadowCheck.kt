@@ -6,6 +6,7 @@ import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.CatchUp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,8 +33,10 @@ class SyncStateCheckInputs(
 /**
  * Compares the light client's sync record (`get_sync_state`) with the values
  * the app uses today, per wallet, and logs where they disagree (sync diet
- * step 2b). Logs only: nothing the user sees, no balance, progress or send
- * decision reads from here.
+ * step 2b). It fills the [SyncStateCache] and, when a wallet's proven record
+ * floor is below its start choice, lowers that choice (see
+ * [lowerStartChoice], sync diet step 4). Nothing else it does changes state:
+ * no balance, progress or send decision reads from here.
  *
  * Inputs per wallet's primary lock script, from one `get_sync_state` read
  * (one hold of the light client store, so they describe one state): the
@@ -102,6 +105,11 @@ class SyncStateShadowCheck(
      * the check logs-only, as in tests that do not care.
      */
     private val cache: SyncStateCache? = null,
+    /**
+     * Where a wallet's start choice is lowered to its proven record (see
+     * [lowerStartChoice]). Null (the default) lowers nothing.
+     */
+    private val startStore: SyncStartStore? = null,
 ) {
 
     /** A disagreement seen on [count] consecutive checks with the same [detail]. */
@@ -148,8 +156,10 @@ class SyncStateShadowCheck(
             val startMs = clock.nowMs()
             val result = reader.read()
             recordRpcTime(clock.nowMs() - startMs)
+            var published = true
             when (result) {
-                is SyncStateResult.Ok -> cache?.recordSuccess(result.state, clock.nowMs(), generation)
+                is SyncStateResult.Ok ->
+                    published = cache?.recordSuccess(result.state, clock.nowMs(), generation) ?: true
                 is SyncStateResult.RpcError -> cache?.recordFailure(
                     if (result.code == SyncStateParser.METHOD_NOT_FOUND) {
                         SyncStateCache.FAILURE_METHOD_MISSING
@@ -165,7 +175,7 @@ class SyncStateShadowCheck(
                     val (scriptsJson, tipJson) = withContext(queryContext) {
                         api.getScripts() to api.getTipHeader()
                     }
-                    compare(result.state, given, parseScripts(scriptsJson), parseTip(tipJson))
+                    compare(result.state, given, parseScripts(scriptsJson), parseTip(tipJson), published, generation)
                 }
                 // -32601: the reader has turned itself off and logged it once.
                 is SyncStateResult.RpcError -> if (result.code != SyncStateParser.METHOD_NOT_FOUND) {
@@ -195,11 +205,13 @@ class SyncStateShadowCheck(
         logger.w(TAG, "sync state check skipped: $cause")
     }
 
-    private fun compare(
+    private suspend fun compare(
         state: SyncState,
         inputs: SyncStateCheckInputs,
         cursors: List<JniScriptStatus>?,
         tip: Pair<Long, Long>?,
+        published: Boolean,
+        generation: Long,
     ) {
         checks++
         val now = clock.nowMs()
@@ -218,6 +230,7 @@ class SyncStateShadowCheck(
             val walletId = inputs.walletIdForArgs(args)?.takeIf { it.isNotEmpty() } ?: continue
             if (!seen.add(walletId)) continue
             val row = rows[walletId]
+            if (published) lowerStartChoice(walletId, record, row, generation)
             val saved = row?.localSavedBlockNumber?.takeIf { it > 0 }
             val cursor = record?.legacyCursor
             val appReady = if (record != null && tip != null && cursor != null) {
@@ -258,6 +271,53 @@ class SyncStateShadowCheck(
             readyFlips = 0
             rpcMinMs = null
             rpcMaxMs = null
+        }
+    }
+
+    /**
+     * Lowers the wallet's start choice to its proven record's floor when the
+     * choice sits above it: older builds let the choice drift up to the saved
+     * point, and the record's floor is the true start. The start choice means
+     * "the lowest block this wallet's history must cover", not the user's
+     * latest pick, so a start the user later raises is lowered back to the
+     * floor too; that only costs extra scanning after a store set-aside.
+     *
+     * Never raises it, and writes nothing for an unknown or unproven record
+     * (no floor or no `synced_to`). A floor of X means blocks above X were
+     * scanned and a registration at X seeds floor X (storage/sync_record.rs),
+     * so registering from the lowered choice rescans from the same place.
+     * Skipped when the cache moved on since this read began ([generation]): a
+     * registration set a start exactly and the read is superseded. Checked
+     * right before the write, which comes after the other bridge reads.
+     *
+     * The current value is read first, so a wallet with no row, or a start
+     * already at or below the floor, costs no UPDATE, and a line is logged
+     * only when the stored value is about to change. The value is read on
+     * every check, with no per-process memo: a registration may raise it at
+     * any time, even after this check saw its new generation.
+     * A failure is logged and ignored: the read has already been published.
+     */
+    private suspend fun lowerStartChoice(
+        walletId: String,
+        record: ScriptSyncState?,
+        row: SyncProgressRecord?,
+        generation: Long,
+    ) {
+        val store = startStore ?: return
+        val floor = record?.floor ?: return
+        if (record.syncedTo == null || row == null) return
+        try {
+            if (cache != null && cache.generation != generation) return
+            val current = store.get(walletId, row.network)
+            if (current == null || current <= floor) return
+            if (cache != null && cache.generation != generation) return
+            if (store.lower(walletId, row.network, floor, clock.nowMs()) > 0) {
+                logger.i(TAG, "start choice lowered wallet=$walletId from=$current to=$floor")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logger.w(TAG, "start choice not lowered wallet=$walletId: ${e::class.simpleName}")
         }
     }
 

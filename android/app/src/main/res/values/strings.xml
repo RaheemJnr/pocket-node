@@ -162,7 +162,6 @@
 
     <!-- region: HomeSync -->
     <string name="home_balance_loading">Loading balance...</string>
-    <string name="home_balance_unavailable">Balance unavailable</string>
     <string name="send_balance_last_known">Last known, updating...</string>
     <string name="send_balance_updating">Updating balance...</string>
     <string name="home_sync_section_title">Sync</string>
@@ -1545,10 +1544,8 @@
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">Wallet passphrase operation could not be completed</string>
     <!-- endregion -->
     <string name="home_balance_updating_label">Updating...</string>
-    <string name="home_history_revalidating">Revalidating history</string>
     <string name="home_no_verified_activity">No verified activity to show yet</string>
     <string name="home_retained_history_listed">Retained history is listed separately until verified</string>
-    <string name="history_recovery_checking">Checking wallet history</string>
     <string name="history_recovery_hide">Hide retained records</string>
     <string name="history_recovery_show">Show retained records</string>
 </resources>

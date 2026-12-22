@@ -65,17 +65,11 @@ import com.rjnr.pocketnode.ui.transaction.statusColors
 import com.rjnr.pocketnode.ui.util.uaTestTag
 import com.rjnr.pocketnode.util.formatBlockTimestamp
 
-/** #638: a missing figure is "Loading balance..." until a read has failed with nothing saved. */
-internal fun balanceMissingLabelRes(balanceUnavailable: Boolean): Int =
-    if (balanceUnavailable) R.string.home_balance_unavailable else R.string.home_balance_loading
-
 @Composable
 fun WalletBalanceCard(
     balanceShannons: Long,
     /** Fiat value in cents ([com.rjnr.pocketnode.core.format.fiatCents]), null while there is no price. */
     hasBalance: Boolean = true,
-    // A read failed and there is no saved figure; otherwise a missing figure is still loading.
-    balanceUnavailable: Boolean = false,
     // The saved balance is on screen and a live read has not landed yet.
     isBalanceUpdating: Boolean = false,
     fiatCents: Long?,
@@ -122,7 +116,7 @@ fun WalletBalanceCard(
             Spacer(modifier = Modifier.height(8.dp))
             val amountLocale = LocalAmountLocale.current
             Text(
-                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(balanceMissingLabelRes(balanceUnavailable)) else stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(balanceShannons, amountLocale)),
+                text = if (isBalanceHidden) "••••••" else if (!hasBalance) stringResource(R.string.home_balance_loading) else stringResource(R.string.common_ckb_amount, formatCkbBalanceNeverUp(balanceShannons, amountLocale)),
                 color = MaterialTheme.colorScheme.primary,
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold

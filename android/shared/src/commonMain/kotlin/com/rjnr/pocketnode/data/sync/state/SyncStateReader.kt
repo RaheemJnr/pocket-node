@@ -38,10 +38,18 @@ class SyncStateReader(
     val isDisabled: Boolean get() = methodMissing
 
     /** One `get_sync_state` read for every registered script. Never throws except cancellation. */
-    suspend fun read(): SyncStateResult {
+    suspend fun read(): SyncStateResult = call(SyncStateParser.REQUEST_ALL)
+
+    /**
+     * One `get_sync_state` read for the secp256k1-blake160 lock with [args],
+     * registered or not. Never throws except cancellation.
+     */
+    suspend fun readLock(args: String): SyncStateResult = call(SyncStateParser.lockRequest(args))
+
+    private suspend fun call(request: String): SyncStateResult {
         if (methodMissing) return SyncStateResult.RpcError(SyncStateParser.METHOD_NOT_FOUND)
         val raw = try {
-            withContext(queryContext) { api.callRpc(SyncStateParser.REQUEST_ALL) }
+            withContext(queryContext) { api.callRpc(request) }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {

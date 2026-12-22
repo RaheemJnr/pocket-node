@@ -1327,7 +1327,6 @@
     <string name="wallet_access_needs_another_route">无法用此方式解锁该钱包。请在设置中更改“钱包解锁方式”，或使用助记词或私钥。</string>
     <string name="wallet_vault_coordinator_wallet_passphrase_operation_could_not">无法完成钱包密码短语操作</string>
     <string name="home_balance_loading">正在加载余额...</string>
-    <string name="home_balance_unavailable">余额不可用</string>
     <string name="send_balance_last_known">最近已知余额，正在更新...</string>
     <string name="send_balance_updating">正在更新余额...</string>
     <string name="home_light_client_reset">由于无法读取，轻客户端数据已被重置。正在重建您的历史记录。</string>
@@ -1337,10 +1336,8 @@
     <string name="upgrade_rescan_banner_action_scan">扫描</string>
     <string name="upgrade_rescan_banner_action_dismiss">暂不</string>
     <string name="home_balance_updating_label">更新中...</string>
-    <string name="home_history_revalidating">正在重新验证历史记录</string>
     <string name="home_no_verified_activity">暂无已验证的活动</string>
     <string name="home_retained_history_listed">保留的历史记录将单独列出，直至验证完成</string>
-    <string name="history_recovery_checking">正在检查钱包历史记录</string>
     <string name="history_recovery_hide">隐藏保留的记录</string>
     <string name="history_recovery_show">显示保留的记录</string>
     <string name="screen_lock_warning_phrase">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的助记词，以防忘记密码短语。</string>

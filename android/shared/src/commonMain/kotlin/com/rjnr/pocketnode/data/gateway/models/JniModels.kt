@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.data.gateway.models
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -79,12 +81,21 @@ data class JniFetchTransactionResponse(
     @SerialName("first_sent") val firstSent: String? = null
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class JniScriptStatus(
     val script: Script,
     @SerialName("script_type") val scriptType: String = "lock",
     @SerialName("block_number") val blockNumber: String,
     @SerialName("history_recovery") val historyRecovery: Boolean = false,
+    /**
+     * Set only for a wallet whose start the user just changed: the light
+     * client lowers that script's sync record to this registration first, so an
+     * interrupted rescan cannot resume above blocks it never scanned. Absent
+     * (the default, never written to the JSON) is today's behaviour; an older
+     * library ignores the field.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val rescan: Boolean = false,
 )
 
 @Serializable
