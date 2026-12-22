@@ -1374,7 +1374,7 @@
     <string name="wallet_vault_coordinator_passphrase_reset">Frase de contraseña restablecida</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Crea una frase de contraseña de billetera independiente de al menos 16 caracteres. Puedes usar espacios. Es distinta del PIN de la app, del PIN de Android y de la frase de recuperación.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Ingresa tu frase de contraseña de billetera para continuar. Es distinta del PIN de la app y del PIN de Android.</string>
-    <string name="wallet_access_wrong_passphrase">Esa frase de contraseña no coincide. Revisa el idioma del teclado, las mayúsculas y los espacios.</string>
+    <string name="wallet_access_wrong_passphrase">Esa frase de contraseña no coincide. Revisa el idioma del teclado, las mayúsculas y los espacios. Si sigue fallando, usa tu frase de recuperación o tu clave privada.</string>
     <string name="wallet_access_wrong_app_pin">No se aceptó ese PIN. Revísalo e inténtalo de nuevo. Si sigue fallando, usa tu frase de recuperación o tu clave privada.</string>
     <string name="wallet_access_device_key_lost">Este teléfono ya no puede desbloquear esta billetera con el bloqueo de pantalla. Usa la frase de contraseña de tu billetera, o tu frase de recuperación o clave privada.</string>
     <string name="wallet_access_no_way_in">Este teléfono ya no puede desbloquear esta billetera. Recupérala con tu frase de recuperación o tu clave privada. Tu saldo sigue visible y no se eliminó nada.</string>

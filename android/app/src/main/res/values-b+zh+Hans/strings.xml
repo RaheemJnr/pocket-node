@@ -1314,7 +1314,7 @@
     <string name="wallet_vault_coordinator_passphrase_reset">密码短语已重置</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">创建一个至少 16 个字符的独立钱包密码短语，可以包含空格。它与您的应用 PIN 码、Android PIN 码和助记词相互独立。</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">输入您的钱包密码短语以继续。它与您的应用 PIN 码和 Android PIN 码相互独立。</string>
-    <string name="wallet_access_wrong_passphrase">该密码短语不匹配。请检查键盘语言、大小写和空格。</string>
+    <string name="wallet_access_wrong_passphrase">该密码短语不匹配。请检查键盘语言、大小写和空格。如果仍然失败，请使用助记词或私钥。</string>
     <string name="wallet_access_wrong_app_pin">PIN 码未被接受。请检查后重试。如果仍然失败，请使用助记词或私钥。</string>
     <string name="wallet_access_device_key_lost">此手机已无法使用屏幕锁解锁该钱包。请使用钱包密码短语，或使用助记词或私钥。</string>
     <string name="wallet_access_no_way_in">此手机已无法解锁该钱包。请使用助记词或私钥恢复。您的余额仍然可见，且未删除任何内容。</string>

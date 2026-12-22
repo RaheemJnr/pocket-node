@@ -1530,7 +1530,7 @@
     <string name="wallet_vault_coordinator_passphrase_reset">Passphrase reset</string>
     <string name="wallet_vault_coordinator_create_an_independent_wallet_passphrase">Create an independent wallet passphrase of at least 16 characters. Spaces are welcome. This is separate from your app PIN, Android PIN and recovery phrase.</string>
     <string name="wallet_vault_coordinator_enter_your_wallet_passphrase_to">Enter your wallet passphrase to continue. This is separate from your app PIN and Android PIN.</string>
-    <string name="wallet_access_wrong_passphrase">That passphrase doesn\'t match. Check the keyboard language, capital letters and spaces.</string>
+    <string name="wallet_access_wrong_passphrase">That passphrase doesn\'t match. Check the keyboard language, capital letters and spaces. If it keeps failing, use your recovery words or private key.</string>
     <string name="wallet_access_wrong_app_pin">That PIN was not accepted. Check it and try again. If it keeps failing, use your recovery words or private key.</string>
     <string name="wallet_access_device_key_lost">This phone can no longer unlock this wallet with the screen lock. Use your wallet passphrase, or your recovery words or private key.</string>
     <string name="wallet_access_no_way_in">This phone can no longer unlock this wallet. Recover it with your recovery words or private key. Your balance stays visible and nothing was deleted.</string>
