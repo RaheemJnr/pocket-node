@@ -1704,14 +1704,11 @@ extension SyncService {
                 cursor: cursor,
                 registeredFromBlock: slot?.registeredFromBlock ?? 0
             )?.int64Value else { return }
-            // The saved point (legacy, K4 removes it) is never above the
-            // row's own start (sync diet step 4, K3).
-            let childStart = min(row.lightStartBlockNumber, start)
             try await progressStore.saveRow(record: SyncProgressRecord(
                 walletId: childId,
                 network: row.network,
-                lightStartBlockNumber: childStart,
-                localSavedBlockNumber: childStart,
+                lightStartBlockNumber: min(row.lightStartBlockNumber, start),
+                localSavedBlockNumber: start,
                 updatedAt: Int64((Date().timeIntervalSince1970 * 1000).rounded())
             ))
         } catch {

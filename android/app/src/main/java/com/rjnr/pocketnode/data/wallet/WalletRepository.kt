@@ -500,14 +500,11 @@ class WalletRepository @Inject constructor(
                                     cursor = cursor,
                                     registeredFromBlock = 0L,
                                 ) ?: return@let
-                                // The saved point (legacy, K4 removes it) is never
-                                // above the row's own start (sync diet step 4, K3).
-                                val childStart = minOf(parentRow.lightStartBlockNumber, start)
                                 spDao.upsert(
                                     parentRow.copy(
                                         walletId = walletId,
-                                        lightStartBlockNumber = childStart,
-                                        localSavedBlockNumber = childStart,
+                                        lightStartBlockNumber = minOf(parentRow.lightStartBlockNumber, start),
+                                        localSavedBlockNumber = start,
                                         updatedAt = System.currentTimeMillis(),
                                     )
                                 )
