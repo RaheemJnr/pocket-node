@@ -297,7 +297,7 @@ enum RestoreHintFile {
 /// Android wallet with no sub-accounts exports.
 enum RestoreHintPayloadBuilder {
     /// - Parameters:
-    ///   - lightStart: `sync_progress.lightStartBlockNumber` (lowered to the
+    ///   - lightStart: `sync_progress.lightStartBlockNumber` (replaced by the
     ///     light client's sync record when known), or nil with no row.
     ///     Registrations before sync diet step 3a rewrote it to the block they
     ///     resumed from, so it is never used alone.
@@ -344,8 +344,9 @@ enum RestoreHintPayloadBuilder {
 
     /// `min(lightStart, the start the saved mode implies)`, FULL_HISTORY being
     /// 0, the same rule as Android's exporter. A wallet with no saved mode
-    /// falls back to 0, as Android's root account does. Every step can only
-    /// move the start earlier.
+    /// falls back to 0, as Android's root account does. `lightStart` is the
+    /// light client's record when known (even if higher than the saved start);
+    /// the min and the rounding can then only move the start earlier.
     static func coverageStart(
         lightStart: Int64?,
         mode: SyncMode?,

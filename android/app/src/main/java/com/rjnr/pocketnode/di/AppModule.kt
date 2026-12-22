@@ -319,7 +319,8 @@ object AppModule {
         // The Hilt singleton that VerificationCacheGate and WalletRepository invalidate.
         recoveryLifetime: com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime,
         upgradeRescan: com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor,
-    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncProgressDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, eventPassRunner, logger, recoveryLifetime, upgradeRescan)
+        syncStartStore: com.rjnr.pocketnode.data.storage.SyncStartStore,
+    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncProgressDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, eventPassRunner, logger, recoveryLifetime, upgradeRescan, syncStartStore)
 
     /**
      * Production activity probe for sub-account discovery (#82 phase 2):

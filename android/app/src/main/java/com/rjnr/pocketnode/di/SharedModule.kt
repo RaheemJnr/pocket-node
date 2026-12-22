@@ -55,7 +55,9 @@ import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.BroadcastWatchdog
@@ -137,12 +139,14 @@ object SharedModule {
         syncPreferences: SyncPreferences,
         json: Json,
         logger: Logger,
+        startStore: SyncStartStore,
     ): SyncEngine = SyncEngine(
         lightClient,
         syncPreferences,
         json,
         logger,
         queryContext = Dispatchers.IO,
+        startStore = startStore,
     )
 
     /** The engine's own cache of the light client's sync record, for readers outside the engine. */
@@ -168,6 +172,11 @@ object SharedModule {
     @Provides
     @Singleton
     fun provideSyncProgressStore(impl: RoomSyncProgressStore): SyncProgressStore = impl
+
+    /** The wallets' start choices, over the same `sync_progress` rows (sync diet step 4). */
+    @Provides
+    @Singleton
+    fun provideSyncStartStore(store: SyncProgressStore): SyncStartStore = SyncProgressStartStore(store)
 
     @Provides
     @Singleton

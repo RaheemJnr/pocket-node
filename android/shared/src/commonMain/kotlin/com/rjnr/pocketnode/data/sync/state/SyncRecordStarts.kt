@@ -8,19 +8,23 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
  * Where a wallet's sync really starts, from the light client's sync record
  * when it has one (sync diet step 3a).
  *
- * `sync_progress.lightStartBlockNumber` used to be rewritten on every
- * registration to the block that session resumed from, so it drifted up
- * towards the tip. The record's floor stays at the true, lower start. Until a
- * Rust test proves how legacy wallets were seeded, both are trusted only as
- * far as they agree: the answer is the lower of the two when both are known,
- * the record alone when there is no light start, and the light start alone
- * when the record is unknown. So the answer can only ever claim less coverage
- * than either source.
+ * The start choice (see [com.rjnr.pocketnode.data.storage.SyncStartStore]) used
+ * to be rewritten on every registration to the block that session resumed
+ * from, so it drifted up towards the tip. The record's floor stays at the true
+ * start. Convention (storage/sync_record.rs): a floor of X means the blocks
+ * above X were scanned, so coverage begins at X + 1 ([ScriptSyncState.coveredFrom]).
+ *
+ * The record is trusted alone when it is known. Its legacy seeding is tested
+ * (light-client tests/storage/legacy_seed.rs), and taking the lower of it and
+ * the start choice would overclaim coverage while a rescan the user asked for
+ * is running: the start choice is then lower than what the record has scanned
+ * so far. Only when the record is unknown does the answer fall back to the
+ * start choice.
  *
  * The record is read from [cache] ([SyncStateCache], filled by
  * [SyncStateShadowCheck]); nothing here calls the light client. An unknown
  * record (no clean read yet, an old native library, an RPC error, the script
- * missing, or no floor) falls back to the light start and logs it, once per
+ * missing, or no floor) falls back to the start choice and logs it, once per
  * wallet and use for the life of the process. Lines carry the wallet's
  * internal id only, never a script or address.
  */
@@ -53,7 +57,7 @@ class SyncRecordStarts(
         val record = scriptArgs?.let { cache.lockRecord(it) }
         val coveredFrom = record?.coveredFrom
         if (coveredFrom != null) {
-            return if (lightStart != null) minOf(coveredFrom, lightStart) else coveredFrom
+            return coveredFrom
         }
         val reason = when {
             scriptArgs == null -> "no_script"

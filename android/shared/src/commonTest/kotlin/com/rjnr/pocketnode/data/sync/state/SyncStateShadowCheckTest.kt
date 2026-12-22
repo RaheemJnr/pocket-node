@@ -2,7 +2,10 @@ package com.rjnr.pocketnode.data.sync.state
 
 import com.rjnr.pocketnode.core.time.FakeClock
 import com.rjnr.pocketnode.data.gateway.FakeLightClientApi
+import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.state.SyncStateJson.ARGS_A
 import com.rjnr.pocketnode.data.sync.state.SyncStateJson.ARGS_B
 import com.rjnr.pocketnode.data.sync.state.SyncStateJson.ARGS_CANDIDATE
@@ -431,5 +434,161 @@ class SyncStateShadowCheckTest {
         assertTrue(rig.check.isDisabled)
         assertEquals(1, rig.api.callsTo("callRpc").size)
         assertEquals(1, rig.logger.lines.size, rig.logger.lines.toString())
+    }
+}
+
+/** The shadow check lowers a wallet's start choice to its proven record (sync diet step 4, K1). */
+class SyncStateShadowCheckStartLoweringTest {
+
+    private class Rig(
+        start: Long = 5_000,
+        val failing: Boolean = false,
+        hasRow: Boolean = true,
+        private val supersedeOnRead: Boolean = false,
+    ) {
+        val clock = FakeClock()
+        val api = FakeLightClientApi().apply { statusCode = 1 }
+        val logger = RecordingLogger()
+        val rows = FakeSyncProgressStore(
+            if (hasRow) listOf(SyncProgressRecord("wallet-a", "TESTNET", start, 7_000, 0L)) else emptyList(),
+        )
+        val cache = SyncStateCache()
+        private val real = SyncProgressStartStore(rows)
+        val writes = mutableListOf<Long>()
+        private val store = object : SyncStartStore by real {
+            override suspend fun get(walletId: String, network: String): Long? {
+                // A user's exact start lands after the read began, before the write.
+                if (supersedeOnRead) cache.invalidate()
+                return real.get(walletId, network)
+            }
+
+            override suspend fun lower(walletId: String, network: String, block: Long, ts: Long): Int {
+                writes += block
+                if (failing) error("disk")
+                return real.lower(walletId, network, block, ts)
+            }
+        }
+        val check = SyncStateShadowCheck(
+            reader = SyncStateReader(api, logger, EmptyCoroutineContext),
+            api = api,
+            json = Json { ignoreUnknownKeys = true },
+            logger = logger,
+            clock = clock,
+            queryContext = EmptyCoroutineContext,
+            cache = cache,
+            startStore = store,
+        )
+
+        suspend fun run(entry: String) {
+            api.reset()
+            api.statusCode = 1
+            api.enqueue("callRpc", SyncStateJson.response(entry))
+            api.enqueue("getScripts", SyncStateJson.scripts(ARGS_A to 1_000L))
+            api.enqueue("getTipHeader", SyncStateJson.tipHeader(1_005, clock.now))
+            val progress = rows.rows.values.toList()
+            check.check { SyncStateCheckInputs({ if (it == ARGS_A) "wallet-a" else null }, progress) }
+            clock.advance(60_000)
+        }
+
+        fun start() = rows.rows["wallet-a" to "TESTNET"]!!.lightStartBlockNumber
+    }
+
+    @Test
+    fun `a proven record lowers a higher start choice and logs it once`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(100L, rig.start())
+        assertEquals(7_000L, rig.rows.rows["wallet-a" to "TESTNET"]!!.localSavedBlockNumber)
+        assertEquals(
+            listOf("start choice lowered wallet=wallet-a from=5000 to=100"),
+            rig.logger.containing("start choice lowered").map { it.msg },
+        )
+    }
+
+    @Test
+    fun `a lower or equal start choice is untouched`() = runTest {
+        for (start in listOf(100L, 40L)) {
+            val rig = Rig(start = start)
+            rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+            assertEquals(start, rig.start())
+            assertTrue(rig.writes.isEmpty())
+        }
+    }
+
+    @Test
+    fun `an unproven record writes nothing`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = null))
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100, syncedTo = null))
+        rig.run(SyncStateJson.entry(ARGS_B, floor = 100))
+        rig.api.reset()
+        rig.api.statusCode = 1
+        rig.api.enqueue("callRpc", SyncStateJson.error(-32603))
+        rig.check.check { SyncStateCheckInputs({ "wallet-a" }, rig.rows.rows.values.toList()) }
+        assertTrue(rig.writes.isEmpty())
+        assertEquals(5_000L, rig.start())
+    }
+
+    @Test
+    fun `the same read twice writes once and a lower floor writes again`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(listOf(100L), rig.writes)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 50))
+        assertEquals(listOf(100L, 50L), rig.writes)
+        assertEquals(50L, rig.start())
+    }
+
+    @Test
+    fun `a start raised within the same generation is lowered again`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        // A registration that invalidated the cache before this generation was read
+        // writes its later start only now: the next check must still see it.
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(listOf(100L, 100L), rig.writes)
+        assertEquals(100L, rig.start())
+    }
+
+    @Test
+    fun `a start raised by a later registration is lowered again on the same floor`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        // The user picks a later exact start: the registration writes it and invalidates the cache.
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.cache.invalidate()
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(listOf(100L, 100L), rig.writes)
+        assertEquals(100L, rig.start())
+        assertEquals(2, rig.logger.containing("start choice lowered").size)
+    }
+
+    @Test
+    fun `a failed write does not break the read and is logged`() = runTest {
+        val rig = Rig(start = 5_000, failing = true)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(5_000L, rig.start())
+        assertEquals(1, rig.logger.containing("start choice not lowered wallet=wallet-a").size)
+        assertEquals(101L, rig.cache.lockRecord(ARGS_A)?.coveredFrom, "the read is still in the cache")
+        assertTrue(rig.logger.containing("sync state check skipped").isEmpty())
+    }
+
+    @Test
+    fun `a read superseded before the write lowers nothing`() = runTest {
+        val rig = Rig(start = 5_000, supersedeOnRead = true)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertTrue(rig.writes.isEmpty())
+        assertEquals(5_000L, rig.start())
+        assertTrue(rig.logger.containing("start choice lowered").isEmpty())
+    }
+
+    @Test
+    fun `a wallet with no row costs no update and is not retried`() = runTest {
+        val rig = Rig(hasRow = false)
+        repeat(3) { rig.run(SyncStateJson.entry(ARGS_A, floor = 100)) }
+        assertTrue(rig.writes.isEmpty())
+        assertTrue(rig.logger.containing("start choice lowered").isEmpty())
     }
 }

@@ -543,7 +543,8 @@ final class M3ParityTests: XCTestCase {
                 json: SharedRuntime.shared.json,
                 logger: NSLogLogger(),
                 clock: SystemClock.shared,
-                queryContext: SharedRuntime.shared.defaultContext
+                queryContext: SharedRuntime.shared.defaultContext,
+                startStore: nil
             )
             let state = ChainSyncState(
                 tipNumber: row.tipNumber,
