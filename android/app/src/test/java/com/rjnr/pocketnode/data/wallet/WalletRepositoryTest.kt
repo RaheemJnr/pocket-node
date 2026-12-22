@@ -567,7 +567,24 @@ class WalletRepositoryTest {
         db.pendingDaoWithdrawDao(), db.pendingDaoUnlockDao(), db.keyMaterialDao(),
         db.subAccountCandidateDao(), SubAccountDiscovery(mnemonicManager, keyManager), walletPreferences, NoopLogger, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(),
         scriptCursorProbe = probe,
+        parentSyncPosition = parentPosition(),
     )
+
+    /**
+     * The production rule (SyncPositions) over this test's database, with a
+     * light client that knows no record and no cursor: the parent's position
+     * is its legacy saved point.
+     */
+    private fun parentPosition(): ParentSyncPosition {
+        val store = com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(db.syncProgressDao())
+        val positions = com.rjnr.pocketnode.data.sync.state.SyncPositions(
+            io.mockk.mockk(relaxed = true), store,
+            com.rjnr.pocketnode.data.storage.SyncProgressStartStore(store),
+            com.rjnr.pocketnode.data.storage.EmptyTransactionStore, null, NoopLogger,
+            kotlin.coroutines.EmptyCoroutineContext,
+        )
+        return ParentSyncPosition { id, net, lock -> positions.syncPosition(id, net, lock)?.block }
+    }
 
     @Test
     fun `restored candidate starts at its live cursor when below parent`() = runTest {

@@ -10,7 +10,8 @@ package com.rjnr.pocketnode.data.wallet
  */
 object DiscoveredProgress {
     /**
-     * @param parentSaved the parent's saved height, null when it has no progress row
+     * @param parentSaved how far the parent has synced (its sync position,
+     *   see [ParentSyncPosition]), null when nothing is known
      * @param cursor the candidate script's live light-client scan cursor, null when unavailable
      * @param registeredFromBlock the candidate row's registered-from block (0 = never registered)
      * @return the height to start the child at, or null when no progress should be copied
@@ -30,6 +31,20 @@ object DiscoveredProgress {
  */
 fun interface ScriptCursorProbe {
     suspend fun cursorsFor(scriptArgs: Collection<String>): Map<String, Long>
+}
+
+/**
+ * How far a parent wallet has really synced on a network, by the one resume
+ * rule (`SyncPositions.syncPosition`: the proven sync record, else the
+ * cursor, else the legacy saved point), or null when none is known. A
+ * discovered child starts no higher than this.
+ */
+fun interface ParentSyncPosition {
+    suspend fun blockOf(
+        walletId: String,
+        network: com.rjnr.pocketnode.data.gateway.models.NetworkType,
+        lockScript: com.rjnr.pocketnode.data.gateway.models.Script,
+    ): Long?
 }
 
 /**

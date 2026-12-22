@@ -359,6 +359,16 @@ object AppModule {
             }
         }
 
+    /** A parent wallet's sync position by the one resume rule, for the sub-account adopt. */
+    @Provides
+    @Singleton
+    fun provideParentSyncPosition(
+        syncPositions: com.rjnr.pocketnode.data.sync.state.SyncPositions,
+    ): com.rjnr.pocketnode.data.wallet.ParentSyncPosition =
+        com.rjnr.pocketnode.data.wallet.ParentSyncPosition { walletId, network, lockScript ->
+            syncPositions.syncPosition(walletId, network, lockScript)?.block
+        }
+
     /** #623: live per-script scan cursor from nativeGetScripts; null when unreadable. */
     @Provides
     @Singleton

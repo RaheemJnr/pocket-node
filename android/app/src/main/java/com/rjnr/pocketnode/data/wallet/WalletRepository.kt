@@ -50,6 +50,7 @@ class WalletRepository @Inject constructor(
     private val eventCleanup: com.rjnr.pocketnode.data.events.WalletEventCleanup =
         com.rjnr.pocketnode.data.events.WalletEventCleanup.None,
     private val scriptCursorProbe: ScriptCursorProbe = ScriptCursorProbe { emptyMap() },
+    private val parentSyncPosition: ParentSyncPosition = ParentSyncPosition { _, _, _ -> null },
 ) {
     /** Operation-owned proposed metadata; only new UUID creation paths issue this context. */
     class Creation internal constructor(internal val wallet: WalletEntity, internal val expectedParent: WalletEntity? = null) {
@@ -455,12 +456,17 @@ class WalletRepository @Inject constructor(
                             syncPreferences.getCustomBlockHeight(net, parentWalletId), net, walletId
                         )
                     }
-                    // Also inherit the parent's sync PROGRESS. The candidate
+                    // Also inherit the parent's sync POSITION. The candidate
                     // script already scanned the window alongside the parent
                     // during discovery (its matched txs sit in light-client
                     // storage); without a progress row the fresh wallet
                     // registered from the window start and re-scanned ~200k
                     // blocks the device had just covered (device-test 2026-07).
+                    //
+                    // The parent's position is the one resume rule
+                    // (ParentSyncPosition: record, cursor, legacy saved point),
+                    // never its saved point alone, which a row-deleting rewind
+                    // leaves too high.
                     //
                     // #623: never start the child above its own scan progress.
                     // The candidate may have turned FOUND while its cursor was
@@ -486,8 +492,11 @@ class WalletRepository @Inject constructor(
                         for (net in listOf(walletPreferences.getSelectedNetwork())) {
                             val cursor = discoveredCursor.takeIf { net == cursorNetwork }
                             spDao.get(parentWalletId, net.name)?.let { parentRow ->
+                                val parentLock = runCatching {
+                                    WalletDerivation.lockScriptFromAddress(parent.testnetAddress.ifBlank { parent.mainnetAddress })
+                                }.getOrNull() ?: return@let
                                 val start = DiscoveredProgress.childStart(
-                                    parentSaved = parentRow.localSavedBlockNumber,
+                                    parentSaved = parentSyncPosition.blockOf(parentWalletId, net, parentLock),
                                     cursor = cursor,
                                     registeredFromBlock = 0L,
                                 ) ?: return@let

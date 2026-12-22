@@ -1658,14 +1658,15 @@ extension SyncService {
     }
 
     /// Starts `childId`'s `sync_progress` on the open network for an account
-    /// found by discovery, at the LOWER of its parent's saved height and where
+    /// found by discovery, at the LOWER of its parent's sync position (see
+    /// `SyncPositions.syncPosition`: record, cursor, legacy saved point) and where
     /// the account's own script scan got to (the light client's live cursor
     /// for the candidate script, else the block it was registered from).
     /// Copying the parent's height outright would skip the blocks between the
     /// two: a candidate is found on its first matching transaction while its
     /// scan can still be far behind the parent's. See ``DiscoveredProgress``.
     ///
-    /// Nothing is copied when the parent has no row, or when neither the
+    /// Nothing is copied when the parent has no row or no known position, or when neither the
     /// cursor nor the registration start is known: the account then registers
     /// from its copied mode's start. A manually added account does not use
     /// this. Best effort, logged; the other network's row is not copied (its
@@ -1679,8 +1680,18 @@ extension SyncService {
             if let slot {
                 cursor = try? await service.scriptCursor(scriptArgs: slot.scriptArgs)
             }
+            // The parent's position by the one resume rule (the proven sync
+            // record, else its cursor, else the legacy saved point), never its
+            // saved point alone, which a row-deleting rewind leaves too high.
+            guard let parent = lastList?.records.first(where: { $0.id == parentId }),
+                  let parentLock = AddressUtils.shared.parseAddress(
+                      address: network == .mainnet ? parent.mainnetAddress : parent.testnetAddress
+                  ) else { return }
+            let parentPosition = try await coordinator.syncPositions.syncPosition(
+                walletId: parentId, network: network, script: parentLock
+            )
             guard let start = DiscoveredProgress.shared.childStart(
-                parentSaved: KotlinLong(longLong: row.localSavedBlockNumber),
+                parentSaved: parentPosition.map { KotlinLong(longLong: $0.block) },
                 cursor: cursor,
                 registeredFromBlock: slot?.registeredFromBlock ?? 0
             )?.int64Value else { return }
