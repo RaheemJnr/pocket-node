@@ -82,15 +82,7 @@ class SyncPositions(
     @Throws(Throwable::class)
     suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart =
         when (val registration = readRegistration(script)) {
-            // No cursor to cap the record with, and no way to tell whether the
-            // script is unseeded: skip record and cursor and fall to the lower
-            // steps (legacy saved point, own start), never an uncapped record.
-            RegistrationRead.Failed -> resumeStartFrom(
-                walletId, network, script, modeStart,
-                freshRead = SyncStateResult.Unavailable(GET_SCRIPTS_FAILED),
-                cursor = null,
-                unseeded = false,
-            )
+            RegistrationRead.Failed -> resumeStartWithoutScripts(walletId, network, script, modeStart)
             RegistrationRead.NotRegistered -> resumeStartFrom(
                 walletId, network, script, modeStart, freshRead = null, cursor = null, unseeded = false,
             )
@@ -101,6 +93,32 @@ class SyncPositions(
                 unseeded = registration.unseeded,
             )
         }
+
+    /**
+     * [resumeStart] when the `get_scripts` read failed: no cursor to cap the
+     * record with, and no way to tell whether the script is unseeded. Resumes
+     * from the lowest known of the proven `synced_to` and the legacy saved
+     * point, so it never lands above either; own start when neither is known.
+     */
+    private suspend fun resumeStartWithoutScripts(
+        walletId: String,
+        network: NetworkType,
+        script: Script,
+        modeStart: Long,
+    ): ResumeStart {
+        val syncedTo = provenSyncedTo(walletId, script.args, reader.readLock(script.args))
+        // K4: remove legacy_saved
+        val saved = savedBlock(walletId, network).takeIf { it > 0L }
+        val chosen = when {
+            syncedTo != null && (saved == null || syncedTo <= saved) ->
+                // A genesis record: same rule as in [resumeStartFrom].
+                ResumeStart(if (syncedTo == 0L && modeStart != 0L) 1L else syncedTo, REASON_RECORD)
+            saved != null -> ResumeStart(saved, REASON_LEGACY_SAVED)
+            else -> ownStart(walletId, network, modeStart, cap = null)
+        }
+        logger.i(TAG, "resume start wallet=$walletId reason=${chosen.reason} block=${chosen.block} get_scripts=failed")
+        return chosen
+    }
 
     /**
      * [resumeStart] for a caller that already read, in this same decision,
@@ -300,7 +318,6 @@ class SyncPositions(
 
     companion object {
         private const val TAG = "SyncPositions"
-        private const val GET_SCRIPTS_FAILED = "get_scripts read failed"
 
         const val REASON_RECORD = "record"
         const val REASON_CURSOR = "cursor"

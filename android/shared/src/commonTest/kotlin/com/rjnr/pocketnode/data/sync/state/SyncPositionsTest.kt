@@ -364,7 +364,7 @@ class SyncPositionsTest {
     // --- a failed get_scripts read is not "not registered" ---
 
     @Test
-    fun `a failed get_scripts read never uses an uncapped record`() = runTest {
+    fun `a failed get_scripts read takes the saved point when it is below the record`() = runTest {
         // synced_to 40_000 while the real cursor is 35_000 (a rescan in
         // progress); the cursor read fails, so the record cannot be capped.
         row(intent = 1_000, saved = 30_000)
@@ -377,16 +377,42 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `a throwing get_scripts read falls to the own start with no saved point`() = runTest {
+    fun `a failed get_scripts read takes the record when it is below the saved point`() = runTest {
+        record(syncedTo = 20_000)
+        api.enqueue("getScripts", null)
+        row(intent = 1_000, saved = 30_000)
+
+        assertEquals(ResumeStart(20_000, REASON_RECORD), resume())
+    }
+
+    @Test
+    fun `a failed get_scripts read with no record takes the saved point`() = runTest {
+        noRecord()
+        api.enqueue("getScripts", null)
+        row(intent = 1_000, saved = 30_000)
+
+        assertEquals(ResumeStart(30_000, REASON_LEGACY_SAVED), resume())
+    }
+
+    @Test
+    fun `a failed get_scripts read with no record and no saved point falls to the own start`() = runTest {
         val throwing = object : FakeLightClientApi() {
             override fun getScripts(): String? = throw IllegalStateException("native")
         }
-        throwing.enqueue("callRpc", SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 40_000)))
+        throwing.enqueue("callRpc", SyncStateJson.response())
         row(intent = 5_000, saved = 0)
         val own = SyncPositions(throwing, rows, SyncProgressStartStore(rows), EmptyTransactionStore, null, logger, Dispatchers.Unconfined)
 
         assertEquals(ResumeStart(5_000, REASON_START_CHOICE), own.resumeStart("A", network, script, modeStart))
-        assertTrue(throwing.callsTo("callRpc").isEmpty(), "the record is not read when it cannot be capped")
+    }
+
+    @Test
+    fun `a failed get_scripts read with a record and no saved point takes the record`() = runTest {
+        record(syncedTo = 40_000)
+        api.enqueue("getScripts", null)
+        row(intent = 5_000, saved = 0)
+
+        assertEquals(ResumeStart(40_000, REASON_RECORD), resume())
     }
 
     @Test
