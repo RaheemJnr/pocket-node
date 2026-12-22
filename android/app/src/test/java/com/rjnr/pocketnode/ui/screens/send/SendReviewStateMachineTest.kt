@@ -437,6 +437,30 @@ class SendReviewStateMachineTest {
     }
 
     @Test
+    fun `a wrong passphrase shows the keyboard hint`() = runTest(testDispatcher) {
+        every { authManager.isAuthBeforeSendEnabled() } returns false
+        coEvery { keyMaterialDao.getKdfVersion(any()) } returns 3
+        coEvery {
+            walletKeyReader.readPrivateKey(any(), any(), any(), any())
+        } returns WalletKeyReader.Result.NotAvailable(com.rjnr.pocketnode.data.vault.WalletAccessCause.WRONG_PASSPHRASE)
+        val activity = com.rjnr.pocketnode.data.wallet.ForegroundTestHost().activity
+
+        val vm = newViewModel()
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.sendTransaction(activity)
+        advanceUntilIdle()
+        vm.confirmSend(activity)
+        advanceUntilIdle()
+
+        assertEquals(
+            com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.wallet_access_wrong_passphrase),
+            vm.uiState.value.error,
+        )
+        coVerify(exactly = 0) { repository.sendReviewed(any(), any(), any(), any()) }
+    }
+
+    @Test
     fun `V2 wallet - a cancelled unlock broadcasts nothing`() = runTest(testDispatcher) {
         every { authManager.isAuthBeforeSendEnabled() } returns false
         coEvery { keyMaterialDao.getKdfVersion(any()) } returns 2

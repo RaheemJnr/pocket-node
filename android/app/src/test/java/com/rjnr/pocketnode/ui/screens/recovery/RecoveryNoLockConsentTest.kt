@@ -250,6 +250,23 @@ class RecoveryNoLockConsentTest {
         }
     }
 
+    @Test fun `a wrong passphrase on unlock shows the keyboard hint`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)
+            val ops = operations(f)
+            f.phrase("a different wallet passphrase")
+            val outcome = ops.unlock(f.activity, "a", VaultReadPreference.PASSPHRASE)
+            assertEquals(RecoveredKeyRestorer.Outcome.Failed(f.context.getString(com.rjnr.pocketnode.R.string.wallet_access_wrong_passphrase)), outcome)
+        }
+    }
+    @Test fun `a wrong old backup PIN is named as a wrong PIN`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet(); backup(f); val ops = operations(f)
+            f.phrase("222222")
+            val outcome = ops.backup(f.activity, "a")
+            assertEquals(RecoveredKeyRestorer.Outcome.Failed(f.context.getString(com.rjnr.pocketnode.R.string.wallet_access_wrong_app_pin)), outcome)
+        }
+    }
     @Test fun `old profile wallet remains listed and cannot complete without fresh authentication`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); f.wallet("b"); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)

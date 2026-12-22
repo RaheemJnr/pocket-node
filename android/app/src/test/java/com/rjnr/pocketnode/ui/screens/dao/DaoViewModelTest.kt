@@ -456,6 +456,24 @@ class DaoViewModelTest {
         assertEquals(DaoAction.Withdrawing(testOutPoint), vm.uiState.value.pendingAction)
     }
 
+    @Test
+    fun `a wrong passphrase shows the keyboard hint`() {
+        every { walletRepository.activeWalletIdSnapshot() } returns "wallet-1"
+        coEvery { walletKeyReader.readPrivateKey(any(), any(), any(), any()) } returns
+            WalletKeyReader.Result.NotAvailable(com.rjnr.pocketnode.data.vault.WalletAccessCause.WRONG_PASSPHRASE)
+        coEvery { repository.getDaoDeposits() } coAnswers { awaitCancellation() } // park the poll
+        val vm = DaoViewModel(repository, authManager, pinManager, walletKeyReader, walletRepository, recoveryScheduler)
+        val activity = com.rjnr.pocketnode.data.wallet.ForegroundTestHost().activity
+
+        vm.withdrawWithActivity(activity, makeDaoDeposit(status = DaoCellStatus.DEPOSITED))
+        testDispatcher.scheduler.runCurrent()
+
+        assertEquals(
+            com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.wallet_access_wrong_passphrase),
+            vm.uiState.value.error,
+        )
+    }
+
     // --- A light client that cannot answer a page ---
 
     @Test

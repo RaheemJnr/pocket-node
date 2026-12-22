@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.send
 
+import com.rjnr.pocketnode.data.vault.messageRes
 import com.rjnr.pocketnode.ui.util.UiMessage
 import com.rjnr.pocketnode.ui.util.inSentence
 import com.rjnr.pocketnode.R
@@ -1030,7 +1031,7 @@ class SendViewModel @Inject constructor(
             }
             is WalletKeyReader.Result.NotAvailable -> {
                 _uiState.update {
-                    it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_wallet_key, listOf(readResult.reason)), isLoading = false)
+                    it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(readResult.cause.messageRes()), isLoading = false)
                 }
                 return@owned
             }

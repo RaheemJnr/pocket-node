@@ -112,7 +112,7 @@ class WalletVaultCoordinator(
         if (source.kdfVersion != 2 || source.walletId != id || wallet.walletId != id ||
             db.walletDao().getById(id)?.let(::stableWalletIdentity) != stableWalletIdentity(wallet) ||
             !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), original) ||
-            (db.keyMaterialDao().getByWalletId(id) != source && db.walletVaultDao().legacy(id)?.source() != source)) throw VaultFailure()
+            (db.keyMaterialDao().getByWalletId(id) != source && db.walletVaultDao().legacy(id)?.source() != source)) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
     }
 
     private suspend fun checkAcknowledgment(id: String, acknowledgment: LegacySourceAcknowledgment) =
@@ -121,11 +121,11 @@ class WalletVaultCoordinator(
     private suspend fun checkProofSource(id: String, proof: LegacyBackupProof) {
         if (!proof.active || proof.wallet.walletId != id || db.walletDao().getById(id) != proof.wallet ||
             db.keyMaterialDao().getByWalletId(id) != proof.source ||
-            !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), proof.original)) throw VaultFailure()
+            !LegacyBackupProof.sameEnvelope(db.walletVaultDao().get(id), proof.original)) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         proof.acknowledgedInaccessibleSources.forEach { checkAcknowledgment(id, it) }
         for ((sourceId, captured) in proof.legacySources) {
             if (db.keyMaterialDao().getByWalletId(sourceId) != captured.first ||
-                db.walletVaultDao().legacy(sourceId)?.source() != captured.second) throw VaultFailure()
+                db.walletVaultDao().legacy(sourceId)?.source() != captured.second) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         }
     }
 
@@ -138,12 +138,13 @@ class WalletVaultCoordinator(
         if (creation != null && (mode != Enrollment.NEW || existingWallet != null || creation.walletId != id)) throw VaultFailure()
         val wallet = creation?.wallet ?: existingWallet
         if (mode != Enrollment.NEW && wallet == null) throw VaultFailure()
-        if (!validate(material, wallet)) throw VaultFailure()
+        // Only recovery material is typed or chosen by the user; for any other mode a mismatch is a damaged record.
+        if (!validate(material, wallet)) throw VaultFailure(if (mode == Enrollment.RECOVERY) WalletAccessCause.WALLET_MISMATCH else WalletAccessCause.RECORD_DAMAGED)
         val replacementSource = acknowledgment?.replacementSource ?: authentication?.replacementSource
         val old = store.get(id)
-        if (old != null && mode != Enrollment.RECOVERY && mode != Enrollment.INTERNAL_CLEANUP) throw VaultFailure()
+        if (old != null && mode != Enrollment.RECOVERY && mode != Enrollment.INTERNAL_CLEANUP) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         val source = db.keyMaterialDao().getByWalletId(id)
-        if (mode == Enrollment.LEGACY && (source == null || source.kdfVersion !in 1..2 || expectedLegacyIv == null || !source.iv.contentEquals(expectedLegacyIv))) throw VaultFailure()
+        if (mode == Enrollment.LEGACY && (source == null || source.kdfVersion !in 1..2 || expectedLegacyIv == null || !source.iv.contentEquals(expectedLegacyIv))) throw VaultFailure(WalletAccessCause.WALLET_CHANGED)
         if (mode == Enrollment.NEW && source != null) throw VaultFailure()
         val hasProfile = store.hasProfile()
         if (mode == Enrollment.INTERNAL_CLEANUP && (old == null || !hasProfile)) throw VaultFailure()
@@ -161,7 +162,7 @@ class WalletVaultCoordinator(
         try {
             checkPhrase(phrase)
             if (mode == Enrollment.INTERNAL_CLEANUP) {
-                if (!store.verifyPassphrase(phrase)) throw VaultFailure()
+                if (!store.verifyPassphrase(phrase)) throw VaultFailure(WalletAccessCause.WRONG_PASSPHRASE)
                 val previous = decrypt(old ?: throw VaultFailure(), phrase)
                 if (!validate(previous, wallet) || previous.privateKey != material.privateKey) throw VaultFailure()
             }
@@ -221,15 +222,15 @@ class WalletVaultCoordinator(
     /** Explicit user-requested re-enrollment; never invoked automatically by a read. */
     suspend fun enrollDevice(activity: FragmentActivity, walletId: String, promptMode: VaultDevicePromptMode? = null): VaultAccessResult = access(activity) { session ->
         val envelope = store.get(walletId) ?: return@access VaultAccessResult.NoVault
-        if (walletId in store.snapshot().unrecoveredWalletIds) throw VaultFailure()
+        if (walletId in store.snapshot().unrecoveredWalletIds) throw VaultFailure(WalletAccessCause.NEEDS_ANOTHER_ROUTE)
         val phrase = credential(activity, false) ?: return@access VaultAccessResult.Cancelled
         var ownedKey: ByteArray? = null
         try {
-            if (!store.verifyPassphrase(phrase)) throw VaultFailure()
+            if (!store.verifyPassphrase(phrase)) throw VaultFailure(WalletAccessCause.WRONG_PASSPHRASE)
             val material = decrypt(envelope, phrase)
             validateExisting(walletId, material)
             val cleanupDone = finishCleanup(walletId, envelope.generation, material) // a pending cleanup never blocks enrolment
-            device.unavailableReason()?.let { return@access VaultAccessResult.Unavailable(it) }
+            device.unavailableReason()?.let { return@access deviceUnavailable(it, envelope.deviceWrap != null) }
             withContext(Dispatchers.IO) { ownedKey = crypto.unwrapDataKey(envelope, walletId, phrase) }
             val key = ownedKey ?: throw VaultFailure()
             phrase.fill('\u0000')
@@ -239,7 +240,7 @@ class WalletVaultCoordinator(
                     VaultAccessResult.Success(material, cleanupPending = !cleanupDone)
                 }
                 DeviceVaultResult.Cancelled -> VaultAccessResult.Cancelled
-                is DeviceVaultResult.Unavailable -> VaultAccessResult.Unavailable(result.reason)
+                is DeviceVaultResult.Unavailable -> deviceUnavailable(result.reason, envelope.deviceWrap != null)
             }
         } finally { phrase.fill('\u0000'); ownedKey?.fill(0) }
     }
@@ -317,10 +318,11 @@ class WalletVaultCoordinator(
                     return decryptDevice(envelope, result.value)
                 }
                 DeviceVaultResult.Cancelled -> return null
-                is DeviceVaultResult.Unavailable -> if (!allowPhraseFallback) throw VaultAccessFailure(deviceFailureKind(result.reason))
+                is DeviceVaultResult.Unavailable -> if (!allowPhraseFallback) deviceFailureKind(result.reason).let { kind -> throw VaultAccessFailure(kind, walletAccessCause(kind, true, envelope.deviceWrap != null)) }
             }
         }
-        if (!allowPhraseFallback) throw VaultAccessFailure(VaultFailureKind.NO_DEVICE_WRAP)
+        if (!allowPhraseFallback) throw VaultAccessFailure(VaultFailureKind.NO_DEVICE_WRAP,
+            walletAccessCause(VaultFailureKind.NO_DEVICE_WRAP, true, envelope.deviceWrap != null))
         val phrase = credential(activity, false) ?: return null
         try { return decrypt(envelope, phrase) } finally { phrase.fill('\u0000') }
     }
@@ -357,7 +359,7 @@ class WalletVaultCoordinator(
         if (setup) activity.getString(R.string.wallet_passphrase_dialog_set_wallet_passphrase) else activity.getString(R.string.wallet_protection_settings_wallet_passphrase),
         if (setup) activity.getString(R.string.wallet_vault_coordinator_create_an_independent_wallet_passphrase)
         else activity.getString(R.string.wallet_vault_coordinator_enter_your_wallet_passphrase_to), setup)
-    private fun checkPhrase(phrase: CharArray) { if (!WalletPassphrasePolicy.validate(phrase)) throw VaultFailure() }
+    private fun checkPhrase(phrase: CharArray) { if (!WalletPassphrasePolicy.validate(phrase)) throw VaultFailure(WalletAccessCause.WRONG_PASSPHRASE) }
     private suspend fun validateExisting(id: String, material: KeyMaterial) {
         val wallet = db.walletDao().getById(id) ?: throw VaultFailure()
         if (!validate(material, wallet)) throw VaultFailure()
@@ -372,13 +374,13 @@ class WalletVaultCoordinator(
         val key = crypto.unwrapDataKey(envelope, envelope.walletId, phrase)
         try {
             try { decode(crypto.decryptWithDataKey(envelope, envelope.walletId, key)) }
-            catch (_: WalletEnvelopeAuthenticationException) { throw VaultAccessFailure(VaultFailureKind.PAYLOAD_INTEGRITY) }
+            catch (_: WalletEnvelopeAuthenticationException) { throw VaultAccessFailure(VaultFailureKind.PAYLOAD_INTEGRITY, WalletAccessCause.RECORD_DAMAGED) }
         } finally { key.fill(0) }
     }
     private suspend fun decryptDevice(envelope: WalletEnvelope, ownedKey: ByteArray): KeyMaterial = try {
         withContext(Dispatchers.IO) {
             try { decode(crypto.decryptWithDataKey(envelope, envelope.walletId, ownedKey)) }
-            catch (_: WalletEnvelopeAuthenticationException) { throw VaultAccessFailure(VaultFailureKind.PAYLOAD_INTEGRITY) }
+            catch (_: WalletEnvelopeAuthenticationException) { throw VaultAccessFailure(VaultFailureKind.PAYLOAD_INTEGRITY, WalletAccessCause.RECORD_DAMAGED) }
         }
     } finally { ownedKey.fill(0) }
     private fun decode(bytes: ByteArray): KeyMaterial = try { json.decodeFromString<KeyMaterial>(bytes.toString(Charsets.UTF_8)) }
@@ -404,17 +406,23 @@ class WalletVaultCoordinator(
     private suspend fun access(activity: FragmentActivity, block: suspend (VaultOperationSession) -> VaultAccessResult): VaultAccessResult = try {
         VaultOperationSession.run(activity, block)
     } catch (e: CancellationException) { throw e }
-      catch (error: VaultAccessFailure) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_access_requires_another_deliberate), error.kind) }
-      catch (_: WalletEnvelopeFormatException) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_envelope_is_malformed_or), VaultFailureKind.MALFORMED_OR_UNSUPPORTED) }
-      catch (_: WalletEnvelopeAuthenticationException) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_passphrase_or_encrypted_wrap_authentication), VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY) }
-      catch (_: VaultFailure) { VaultAccessResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_identity_verification_failed), VaultFailureKind.VERIFICATION_FAILED) }
-      catch (_: Exception) { VaultAccessResult.Unavailable(activity.getString(R.string.recovered_key_restorer_wallet_authentication_or_verification_failed)) }
+      catch (error: VaultAccessFailure) { VaultAccessResult.Unavailable(error.accessCause, error.kind) }
+      catch (_: WalletEnvelopeFormatException) { VaultAccessResult.Unavailable(WalletAccessCause.RECORD_DAMAGED, VaultFailureKind.MALFORMED_OR_UNSUPPORTED) }
+      catch (_: WalletEnvelopeAuthenticationException) { VaultAccessResult.Unavailable(WalletAccessCause.WRONG_PASSPHRASE, VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY) }
+      catch (error: VaultFailure) { VaultAccessResult.Unavailable(error.accessCause, VaultFailureKind.VERIFICATION_FAILED) }
+      catch (_: WalletVaultConflictException) { VaultAccessResult.Unavailable(WalletAccessCause.WALLET_CHANGED) }
+      catch (_: Exception) { VaultAccessResult.Unavailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE) }
+    /** A device result code (never UI text) becomes a named cause; the wallet always has a passphrase lock. */
+    private fun deviceUnavailable(code: String, hasDeviceLock: Boolean): VaultAccessResult.Unavailable {
+        val kind = deviceFailureKind(code)
+        return VaultAccessResult.Unavailable(walletAccessCause(kind, true, hasDeviceLock), kind)
+    }
     private fun unavailable(activity: FragmentActivity, cause: VaultMaintenanceFailure) =
         VaultMaintenanceResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_passphrase_operation_could_not), cause)
     private suspend fun maintenance(activity: FragmentActivity, block: suspend (VaultOperationSession) -> VaultMaintenanceResult): VaultMaintenanceResult = try {
         VaultOperationSession.run(activity, block)
     } catch (e: CancellationException) { throw e }
       catch (_: Exception) { VaultMaintenanceResult.Unavailable(activity.getString(R.string.wallet_vault_coordinator_wallet_passphrase_operation_could_not)) }
-    private class VaultAccessFailure(val kind: VaultFailureKind) : Exception("Wallet access unavailable")
-    private class VaultFailure : Exception("Wallet verification failed")
+    private class VaultAccessFailure(val kind: VaultFailureKind, val accessCause: WalletAccessCause) : Exception("Wallet access unavailable")
+    private class VaultFailure(val accessCause: WalletAccessCause = WalletAccessCause.RECORD_DAMAGED) : Exception("Wallet verification failed")
 }

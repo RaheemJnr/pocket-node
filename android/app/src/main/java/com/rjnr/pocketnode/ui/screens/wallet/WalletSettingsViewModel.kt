@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.ui.screens.wallet
 
+import com.rjnr.pocketnode.data.vault.messageRes
 import com.rjnr.pocketnode.ui.util.UiMessage
 import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
@@ -305,7 +306,7 @@ class WalletSettingsViewModel @Inject constructor(
                     is WalletKeyReader.MaterialResult.AuthError ->
                         _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_auth_cancelled)) }
                     is WalletKeyReader.MaterialResult.NotAvailable ->
-                        _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_parent, listOf(readResult.reason))) }
+                        _uiState.update { it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_cannot_read_parent, listOf(com.rjnr.pocketnode.ui.util.UiMessage.Resource(readResult.cause.messageRes())))) }
                     is WalletKeyReader.MaterialResult.KeyInvalidated ->
                         _uiState.update {
                             it.copy(error = com.rjnr.pocketnode.ui.util.UiMessage.Resource(com.rjnr.pocketnode.R.string.vm_error_biometric_changed_parent))

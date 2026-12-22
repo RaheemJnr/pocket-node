@@ -267,13 +267,18 @@ class RecoveredKeyRestorer @Inject constructor(
         if (walletDao.getById(walletId) == null) return Outcome.NoWalletRow
         recoveryState.addUnverified(walletId)
         recoveryState.markIncomplete()
-        return when (if (resume) legacyRecovery.resumeCleanup(activity, walletId) else legacyRecovery.recover(activity, walletId)) {
+        return when (val result = if (resume) legacyRecovery.resumeCleanup(activity, walletId) else legacyRecovery.recover(activity, walletId)) {
             is VaultAccessResult.Success -> {
                 recoveryState.removeUnverified(walletId)
                 Outcome.Restored
             }
             VaultAccessResult.Cancelled -> Outcome.Cancelled
             VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(walletId); Outcome.CleanupRequired }
+            // A wrong old PIN is named; every other failure keeps its two existing texts.
+            is VaultAccessResult.Unavailable -> Outcome.Failed(
+                if (result.cause == WalletAccessCause.WRONG_APP_PIN) activity.getString(result.cause.messageRes())
+                else if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup)
+                else activity.getString(R.string.recovered_key_restorer_no_matching_backup_authenticated_keep))
             else -> Outcome.Failed(if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup) else activity.getString(R.string.recovered_key_restorer_no_matching_backup_authenticated_keep))
         }
     }
