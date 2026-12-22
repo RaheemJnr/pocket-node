@@ -31,15 +31,35 @@ final class SyncServiceDiscoveryTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    /// A testnet address whose lock decodes: the parent "P" of the copyProgress tests.
+    private let parentAddress = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqgedakp7g0hm0cdlq298xuyqpvl4ja0cfqenlarn"
+
+    /// A light client that is not running but answers `get_scripts` with an
+    /// empty set: no script is registered and no sync record is readable, so
+    /// a parent's position is its saved point (the resume rule's legacy step).
     private func makeSync() -> SyncService {
+        let api = GatedCapacityApi()
+        api.scriptsJson = "[]"
         let sync = SyncService(
             lightClient: LightClientService(network: .testnet, autoStart: false),
-            api: UniffiLightClientApi(),
+            api: api,
             preferences: preferences,
             databaseDirectory: directory
         )
         addTeardownBlock { [sync] in await sync.shutdown() }
         return sync
+    }
+
+    /// Activates the parent "P", so copyProgress can read its lock from the wallet list.
+    private func activateParent(_ sync: SyncService) {
+        sync.activate(list: WalletList(
+            records: [WalletRecord(
+                id: "P", name: "Wallet", type: WalletCreator.typeMnemonic,
+                derivationPath: WalletCreator.derivationPath,
+                mainnetAddress: "", testnetAddress: parentAddress, createdAt: 0, lastActiveAt: 0
+            )],
+            activeWalletId: "P"
+        ))
     }
 
     private func path(_ network: NetworkType) -> String {
@@ -217,6 +237,7 @@ final class SyncServiceDiscoveryTests: XCTestCase {
     /// registration start is the candidate's own progress.
     func testARestoredAccountStartsAtItsOwnRegistrationNotTheParentsHeight() async throws {
         let sync = makeSync()
+        activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...2))
         let db = path(.testnet)
         execute("UPDATE sub_account_candidates SET registeredFromBlock = 100000 WHERE accountIndex = 1", at: db)
@@ -232,6 +253,7 @@ final class SyncServiceDiscoveryTests: XCTestCase {
 
     func testAnAccountLevelWithTheParentTakesTheParentsHeight() async throws {
         let sync = makeSync()
+        activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
         let db = path(.testnet)
         execute("UPDATE sub_account_candidates SET registeredFromBlock = 400000 WHERE accountIndex = 1", at: db)
@@ -245,6 +267,7 @@ final class SyncServiceDiscoveryTests: XCTestCase {
 
     func testNothingIsCopiedWhenTheAccountsOwnProgressIsUnknownOrTheParentHasNoRow() async throws {
         let sync = makeSync()
+        activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
         let db = path(.testnet)
         execute("INSERT INTO sync_progress VALUES ('P', 'TESTNET', 250000, 299000, 3)", at: db)

@@ -34,7 +34,9 @@ final class GatedCapacityApi: NSObject, LightClientApi, @unchecked Sendable {
     func fetchHeader(hash: String) -> String? { nil }
     func getHeaderByNumber(blockNumber: String) -> String? { nil }
     func setScripts(scriptsJson: String, command: Int32) -> Bool { false }
-    func getScripts() -> String? { nil }
+    /// The `get_scripts` answer; nil (the default) reads as a failed read.
+    var scriptsJson: String?
+    func getScripts() -> String? { scriptsJson }
     /// One plain cell under the queried lock, worth the capacity reading: the
     /// balance is the sum of the plain cells, the capacity call only gates it.
     func getCells(searchKeyJson: String, order: String, limit: Int32, cursor: String?) -> String? {
