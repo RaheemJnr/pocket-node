@@ -411,8 +411,11 @@ class SingleWalletSyncService(
                 // `localSavedBlockNumber`. Right for a re-registration, wrong
                 // for a new mode: the start choice becomes the landed start,
                 // and the saved point (legacy, K4 removes it) only falls to
-                // it, never rises (sync diet step 4, K3), each in one atomic
-                // statement. A later start keeps the lower saved point;
+                // it, never rises (sync diet step 4, K3). Two atomic
+                // statements, not one transaction: both run under the
+                // registration lock, and a crash between them leaves the
+                // saved point lowered and the old start, which only costs a
+                // rescan. A later start keeps the lower saved point;
                 // Android zeroes it instead. A wallet with no row (the
                 // coordinator's own write failed) gets one at its start.
                 landedStart?.let { start ->
