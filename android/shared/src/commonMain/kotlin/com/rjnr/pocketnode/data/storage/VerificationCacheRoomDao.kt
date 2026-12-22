@@ -7,9 +7,6 @@ import androidx.room.Transaction
 /** Chain evidence only. Pending broadcasts, user settings and keys are never touched. */
 @Dao
 interface VerificationCacheRoomDao : HistoryRecoveryRoomDao {
-    @Query("DELETE FROM sync_progress WHERE network = :network")
-    suspend fun clearProgress(network: String)
-
     @Query("DELETE FROM balance_cache WHERE network = :network")
     suspend fun clearBalances(network: String)
 

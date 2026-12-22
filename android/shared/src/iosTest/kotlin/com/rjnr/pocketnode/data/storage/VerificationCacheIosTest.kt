@@ -71,6 +71,27 @@ class VerificationCacheIosTest {
         assertEquals(300L to 300L, plain.lightStartBlockNumber to plain.localSavedBlockNumber)
     }
 
+    @Test fun aZeroSavedPointIsUnknownAndNeverPullsTheHandoffToGenesis() = runTest {
+        // A resync zeroes the saved point and nothing raises it again (K3).
+        db.syncProgress().upsert(SyncProgressRow("recent", "MAINNET", 18_900_000, 0, 1))
+        db.syncProgress().upsert(SyncProgressRow("full", "MAINNET", 0, 0, 1))
+
+        db.verificationCache().invalidate("MAINNET", "g".repeat(32), mapOf("full" to 0L))
+
+        val recent = db.syncProgress().get("recent", "MAINNET")!!
+        assertEquals(18_900_000L, recent.lightStartBlockNumber, "the start choice, never genesis")
+        assertEquals(0L, recent.localSavedBlockNumber, "still unknown, never raised")
+        val full = db.syncProgress().get("full", "MAINNET")!!
+        assertEquals(0L to 0L, full.lightStartBlockNumber to full.localSavedBlockNumber)
+    }
+
+    @Test fun seedProgressNeverReplacesARow() = runTest {
+        db.syncProgress().upsert(SyncProgressRow("w", "MAINNET", 100, 50, 1))
+        db.historyRecovery().seedProgress("w", "MAINNET", 900, 2)
+        val row = db.syncProgress().get("w", "MAINNET")!!
+        assertEquals(100L to 50L, row.lightStartBlockNumber to row.localSavedBlockNumber)
+    }
+
     private fun cell(txHash: String, status: String, network: String = "MAINNET") = DaoCellRow(
         txHash = txHash, index = "0x0", capacity = 10_200_000_000L, status = status,
         depositBlockNumber = 100L, depositBlockHash = "0xdb", depositEpochHex = "0xe1",

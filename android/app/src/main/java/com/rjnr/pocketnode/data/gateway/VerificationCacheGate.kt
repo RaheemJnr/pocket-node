@@ -263,7 +263,13 @@ class VerificationCacheGate @Inject constructor(
         val net = network.name
         val previous = mutableMapOf<String, Long>()
         db.query("SELECT walletId, lightStartBlockNumber, localSavedBlockNumber FROM sync_progress WHERE network = ?", arrayOf<Any?>(net)).use { c ->
-            while (c.moveToNext()) previous[c.getString(0)] = minOf(c.getLong(1), c.getLong(2)).coerceAtLeast(0L)
+            // A saved point of 0 means "unknown" (a resync zeroes it and, since
+            // K3, nothing raises it again): it never pulls the start down.
+            while (c.moveToNext()) {
+                val start = c.getLong(1)
+                val saved = c.getLong(2)
+                previous[c.getString(0)] = (if (saved == 0L) start else minOf(start, saved)).coerceAtLeast(0L)
+            }
         }
         val walletIds = linkedSetOf<String>()
         db.query("SELECT walletId FROM wallets").use { c -> while (c.moveToNext()) walletIds += c.getString(0) }

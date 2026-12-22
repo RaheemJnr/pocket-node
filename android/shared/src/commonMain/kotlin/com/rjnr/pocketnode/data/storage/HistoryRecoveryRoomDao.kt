@@ -132,8 +132,14 @@ interface HistoryRecoveryRoomDao {
     @Query("SELECT walletId, MIN(depositBlockHint) AS height FROM dao_history_archive WHERE network = :network AND depositBlockHint IS NOT NULL GROUP BY walletId")
     suspend fun daoDepositHints(network: String): List<WalletHeight>
 
-    /** The lower of each wallet's registration start and its saved progress. */
-    @Query("SELECT walletId, MIN(lightStartBlockNumber, localSavedBlockNumber) AS height FROM sync_progress WHERE network = :network")
+    /**
+     * The lower of each wallet's registration start and its saved progress. A
+     * saved point of 0 means "unknown" (a resync zeroes it and, since K3,
+     * nothing raises it again), so it falls back to the start rather than
+     * pulling the wallet down to genesis. A bare NULLIF inside MIN would
+     * return NULL in SQLite, hence the COALESCE.
+     */
+    @Query("SELECT walletId, MIN(lightStartBlockNumber, COALESCE(NULLIF(localSavedBlockNumber, 0), lightStartBlockNumber)) AS height FROM sync_progress WHERE network = :network")
     suspend fun progressStarts(network: String): List<WalletHeight>
 
     /**
@@ -144,7 +150,8 @@ interface HistoryRecoveryRoomDao {
     @Query("UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, :start), localSavedBlockNumber = MIN(localSavedBlockNumber, :start), updatedAt = :now WHERE walletId = :walletId AND network = :network")
     suspend fun lowerProgress(walletId: String, network: String, start: Long, now: Long): Int
 
-    @Query("INSERT OR REPLACE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
+    /** Creates a wallet's row at [start]; an existing row is never replaced (lower it with [lowerProgress]). */
+    @Query("INSERT OR IGNORE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
     suspend fun seedProgress(walletId: String, network: String, start: Long, now: Long)
 
     /**
