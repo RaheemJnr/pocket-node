@@ -171,6 +171,9 @@ class GatewayRepositoryRecoveryLifetimeTest {
             logger = NoopLogger,
             recoveryLifetime = lifetime,
             upgradeRescan = mockk(relaxed = true),
+            syncStartStore = com.rjnr.pocketnode.data.storage.SyncProgressStartStore(
+                com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(db.syncProgressDao()),
+            ),
         )
         runBlocking { withTimeout(10_000) { startupReachedNode.await() } }
         return repository

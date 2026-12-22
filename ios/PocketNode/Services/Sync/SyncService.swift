@@ -323,6 +323,8 @@ final class SyncService: SyncStatusProviding {
     /// The `sync_progress` store the coordinator writes. Kept so the restore
     /// hint export can read the wallet's light-client start (#559).
     private let progressStore: RoomKmpSyncProgressStore
+    /// Each wallet's start choice, over the same `sync_progress` rows.
+    private let startStore: SyncProgressStartStore
 
     /// The open network's discovery candidates (see ``recordCandidates(parentId:candidates:)``).
     private let candidateStore: RoomKmpSubAccountCandidateStore
@@ -531,6 +533,7 @@ final class SyncService: SyncStatusProviding {
         self.chainCacheGate = RoomKmpChainCacheGate.companion.forDatabase(database: database)
         let progressStore = RoomKmpSyncProgressStore(dao: database.syncProgress())
         self.progressStore = progressStore
+        self.startStore = SyncProgressStartStore(store: progressStore)
         // The wallet list, pushed in from `wallet.json` on every activation.
         // One instance for the coordinator, the ledger and the service, so all
         // three see the same wallets.
@@ -1922,13 +1925,12 @@ extension SyncService: RestoreHintSources {
     func restoreHintLightStart(walletId: String) async -> Int64? {
         guard verificationReady else { return nil }
         do {
-            let rows = try await progressStore.getAllForNetwork(network: network.name)
+            let lightStart = try await startStore.get(walletId: walletId, network: network.name)
             guard verificationReady else { return nil }
-            let lightStart = rows.first { $0.walletId == walletId }?.lightStartBlockNumber
             return service.coverageStartFor(
                 walletId: walletId,
                 network: network,
-                lightStart: lightStart.map { KotlinLong(longLong: $0) }
+                lightStart: lightStart
             )?.int64Value
         } catch {
             logger.error("restore hint: sync progress unreadable: \(error.localizedDescription, privacy: .public)")

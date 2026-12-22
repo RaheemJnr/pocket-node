@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.data.restorehint
 
+import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
 import android.content.Context
 import androidx.fragment.app.FragmentActivity
 import androidx.room.Room
@@ -80,7 +82,7 @@ class RestoreHintExporterTest {
 
     private fun exporter() = RestoreHintExporter(
         walletDao = db.walletDao(),
-        syncProgressDao = db.syncProgressDao(),
+        syncStartStore = SyncProgressStartStore(RoomSyncProgressStore(db.syncProgressDao())),
         transactionDao = db.transactionDao(),
         subAccountCandidateDao = db.subAccountCandidateDao(),
         syncPreferences = prefs,
@@ -363,7 +365,7 @@ class RestoreHintExporterTest {
         }
         coEvery { walletKeyReader.readKeyMaterial(activity, "raw", any(), any()) } returns
             WalletKeyReader.MaterialResult.Success(key, null, "raw_key", false)
-        val exporter = RestoreHintExporter(wallets, db.syncProgressDao(), db.transactionDao(), db.subAccountCandidateDao(),
+        val exporter = RestoreHintExporter(wallets, SyncProgressStartStore(RoomSyncProgressStore(db.syncProgressDao())), db.transactionDao(), db.subAccountCandidateDao(),
             prefs, lightClient, walletKeyReader, Json { ignoreUnknownKeys = true }, NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate(),
             recordStarts = recordStarts)
         val running = launch { exporter.export(activity, network) }

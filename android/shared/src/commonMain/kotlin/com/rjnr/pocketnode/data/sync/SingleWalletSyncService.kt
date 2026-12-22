@@ -16,7 +16,9 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.getCheckpoint
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
@@ -98,6 +100,9 @@ class SingleWalletSyncService(
      * Android poll has always run in.
      */
     private val scope = CoroutineScope(SupervisorJob() + scopeContext)
+
+    /** The wallets' start choices, read through their own seam (sync diet step 4). */
+    private val startStore: SyncStartStore = SyncProgressStartStore(syncProgressStore)
 
     /** The active wallet: what the poll reports on and what registration keeps first. */
     data class ActiveSlot(
@@ -244,9 +249,7 @@ class SingleWalletSyncService(
     suspend fun prepareActiveWallet() {
         val slot = activeSlot ?: return
         engine.resetTracker()
-        val lightStart = syncProgressStore.getAllForNetwork(slot.network.name)
-            .firstOrNull { it.walletId == slot.walletId }
-            ?.lightStartBlockNumber
+        val lightStart = startStore.get(slot.walletId, slot.network.name)
         // The lower of the light client's sync record and the saved start when
         // the record is known, the saved start alone otherwise (sync diet 3a).
         val start = engine.recordStarts.baselineStart(slot.walletId, slot.wallet.scriptArgs, lightStart) ?: 0L

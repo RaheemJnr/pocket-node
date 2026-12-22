@@ -112,6 +112,8 @@ extension KotlinByteArray: @retroactive @unchecked Sendable {}
 ///   initializer. They have no mutable state of their own.
 /// - `SyncProgressRecord` is a Kotlin `data class` with `val` properties only.
 extension RoomKmpSyncProgressStore: @retroactive @unchecked Sendable {}
+/// Holds only the store above; no state of its own.
+extension SyncProgressStartStore: @retroactive @unchecked Sendable {}
 /// The Nervos DAO screen, on the same terms.
 ///
 /// - `DaoFeed` holds only `val` collaborators and one `Mutex`; everything it
