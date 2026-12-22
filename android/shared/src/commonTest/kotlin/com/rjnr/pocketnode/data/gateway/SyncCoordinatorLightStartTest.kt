@@ -109,6 +109,8 @@ class SyncCoordinatorLightStartTest {
     fun `a registration from an earlier block lowers the light start`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
         row("A", lightStart = 1_000L, saved = 50_000L)
+        // The light client's cursor is at 500: the wallet resumes from it.
+        fake.enqueue("getScripts", SyncStateJson.scripts(argsFor(1) to 500L))
 
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 500L)))
 
@@ -118,6 +120,7 @@ class SyncCoordinatorLightStartTest {
     @Test
     fun `a wallet with no row is recorded at the block it registered from`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
+        fake.enqueue("getScripts", SyncStateJson.scripts(argsFor(1) to 7_000L))
 
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 7_000L)))
 

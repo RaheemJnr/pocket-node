@@ -40,6 +40,7 @@ class SyncCoordinatorCustomBlockTest {
     private lateinit var syncPreferences: FakeSyncPreferences
     private lateinit var coordinator: SyncCoordinator
     private lateinit var lightClient: FakeLightClientApi
+    private val progress = FakeSyncProgressStore()
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -66,7 +67,7 @@ class SyncCoordinatorCustomBlockTest {
         lightClient = FakeLightClientApi().apply { enqueueFlag("setScripts", true) }
         coordinator = SyncCoordinator(
             walletRegistry = wallets,
-            syncProgressStore = FakeSyncProgressStore(),
+            syncProgressStore = progress,
             subAccountCandidateStore = FakeSubAccountCandidateStore(),
             transactionStore = FakeTransactionStore(),
             lightClient = lightClient,
@@ -173,8 +174,11 @@ class SyncCoordinatorCustomBlockTest {
         val walletId = "wallet-resumed"
         seedWallet(walletId, SyncMode.CUSTOM, customHeight = 5_000_000L)
 
-        // SyncContext.getWalletSyncBlock returns 9_000_000 — wallet was
-        // mid-sync at this block when last shut down.
+        // The stored saved point is 9_000_000: the wallet was mid-sync at
+        // this block when last shut down (no record, no cursor: the legacy
+        // saved point is the resume rule's source).
+        progress.rows[walletId to NetworkType.TESTNET.name] =
+            com.rjnr.pocketnode.data.storage.SyncProgressRecord(walletId, NetworkType.TESTNET.name, 5_000_000L, 9_000_000L, 0L)
         coordinator.registerAllWalletScripts(
             ctxFor(walletId).copy(getWalletSyncBlock = { 9_000_000L })
         )

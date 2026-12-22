@@ -191,6 +191,8 @@ class SyncCoordinatorContextHooksTest {
             SubAccountCandidateRecord("A", "m/44'/309'/1'/0/0", 1, argsFor(9)),
         )
         directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
+        // A's legacy saved point (no record, no cursor) is read from the store.
+        rows.rows["A" to network.name] = SyncProgressRecord("A", network.name, 5_000L, 5_000L, 0L)
         val calls = mutableListOf<Pair<Set<String>, Map<String, Long>>>()
 
         coordinator().registerAllWalletScripts(

@@ -12,6 +12,7 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.storage.toRecord
+import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.sync.contract.SyncServiceCommands
 import com.rjnr.pocketnode.data.migration.WalletMigrationHelper
@@ -749,45 +750,42 @@ class GatewayRepository @Inject constructor(
             return@withRegistrationLock
         }
 
-        // Check for existing sync progress to resume from (per-wallet). A
-        // script the light client reports unseeded registers from the
-        // wallet's own start, never the tip.
+        // Where this wallet resumes, by the one rule every registration uses
+        // (SyncPositions): the proven sync record (the lower of synced_to
+        // and the script's cursor), else the cursor, else the legacy saved
+        // point, else its own start, else the mode start. A script the light
+        // client reports unseeded registers from the wallet's own start,
+        // never the tip.
         val unseededCursor = syncCoordinator.unseededScripts()[info.script]
-        val unseeded = unseededCursor != null
-        val savedBlock = if (unseededCursor != null) {
-            val mode = if (syncMode == SyncMode.FULL_HISTORY) 0L
-                else historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork)
-            syncCoordinator.unseededOwnStart(walletId, currentNetwork, mode, unseededCursor)
-        } else getWalletSyncBlock(walletId)
-        val existingScriptBlock = if (unseeded) 0L else getExistingScriptBlock()
-
-        val blockNum: String = when {
+        val firstTimeBlock = syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
+        val blockNum: String = if (forceResync) {
             // If force resync requested, recalculate from sync mode
-            forceResync -> {
-                logger.d(TAG, "Force resync requested, recalculating from sync mode")
-                syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
-            }
-            // Resume from saved progress if available. Sync diet step 3c: a
-            // proven sync record gives the lower of its synced_to and the
-            // script's cursor; otherwise the higher of saved and cursor as
-            // before. An unseeded script keeps its own start.
-            savedBlock > 0 || existingScriptBlock > 0 -> {
-                val legacyResume = maxOf(savedBlock, existingScriptBlock)
-                val resumeBlock = if (unseeded) legacyResume else syncCoordinator.resumeStartFromRecord(
-                    walletId = walletId,
-                    scriptArgs = info.script.args,
-                    // 0 is "not listed" here (and a transient genesis reading).
-                    cursor = existingScriptBlock.takeIf { it > 0L },
-                    saved = savedBlock,
-                    today = legacyResume,
+            logger.d(TAG, "Force resync requested, recalculating from sync mode")
+            firstTimeBlock
+        } else {
+            val resume = if (unseededCursor != null) {
+                syncCoordinator.syncPositions.resumeStartFrom(
+                    walletId, currentNetwork, info.script,
+                    modeStart = historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork),
+                    freshRead = null,
+                    cursor = unseededCursor,
+                    unseeded = true,
                 )
-                logger.d(TAG, "Resuming sync from saved block: $resumeBlock (saved=$savedBlock, existing=$existingScriptBlock)")
-                resumeBlock.toString()
+            } else {
+                syncCoordinator.syncPositions.resumeStartFrom(
+                    walletId, currentNetwork, info.script,
+                    modeStart = firstTimeBlock.toLongOrNull() ?: 0L,
+                    freshRead = null,
+                    // 0 is "not listed" here (and a transient genesis reading).
+                    cursor = getExistingScriptBlock().takeIf { it > 0L },
+                    unseeded = false,
+                )
             }
-            // First time: calculate based on sync mode
-            else -> {
+            if (resume.reason == SyncPositions.REASON_MODE) {
                 logger.d(TAG, "First time sync, calculating from mode: $syncMode")
-                syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
+                firstTimeBlock
+            } else {
+                resume.block.toString()
             }
         }
 
