@@ -112,8 +112,8 @@ class SyncStateShadowCheck(
     private val startStore: SyncStartStore? = null,
 ) {
 
-    /** Per wallet: the lowest floor written to [startStore] by this process. */
-    private val lowered = mutableMapOf<String, Long>()
+    /** Per wallet: the cache generation and lowest floor handled by this process. */
+    private val lowered = mutableMapOf<String, Pair<Long, Long>>()
 
     /** A disagreement seen on [count] consecutive checks with the same [detail]. */
     private class Streak(val detail: String, val count: Int)
@@ -296,7 +296,9 @@ class SyncStateShadowCheck(
      * The current value is read first, so a wallet with no row, or a start
      * already at or below the floor, costs no UPDATE, and a line is logged
      * only when the stored value is about to change. Each wallet is remembered
-     * per process with the lowest floor handled; a lower floor is handled again.
+     * per process with the cache generation and lowest floor handled; a lower
+     * floor, or a new generation (a registration may have raised the start),
+     * is handled again.
      * A failure is logged and ignored: the read has already been published.
      */
     private suspend fun lowerStartChoice(
@@ -309,17 +311,17 @@ class SyncStateShadowCheck(
         val floor = record?.floor ?: return
         if (record.syncedTo == null || row == null) return
         val before = lowered[walletId]
-        if (before != null && floor >= before) return
+        if (before != null && before.first == generation && floor >= before.second) return
         try {
             if (cache != null && cache.generation != generation) return
             val current = store.get(walletId, row.network)
             if (current == null || current <= floor) {
-                lowered[walletId] = floor
+                lowered[walletId] = generation to floor
                 return
             }
             if (cache != null && cache.generation != generation) return
             if (store.lower(walletId, row.network, floor, clock.nowMs()) > 0) {
-                lowered[walletId] = floor
+                lowered[walletId] = generation to floor
                 logger.i(TAG, "start choice lowered wallet=$walletId from=$current to=$floor")
             }
         } catch (e: CancellationException) {

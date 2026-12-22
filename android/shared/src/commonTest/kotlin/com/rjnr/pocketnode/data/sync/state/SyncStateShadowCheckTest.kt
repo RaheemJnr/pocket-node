@@ -543,6 +543,19 @@ class SyncStateShadowCheckStartLoweringTest {
     }
 
     @Test
+    fun `a start raised by a later registration is lowered again on the same floor`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        // The user picks a later exact start: the registration writes it and invalidates the cache.
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.cache.invalidate()
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(listOf(100L, 100L), rig.writes)
+        assertEquals(100L, rig.start())
+        assertEquals(2, rig.logger.containing("start choice lowered").size)
+    }
+
+    @Test
     fun `a failed write does not break the read and is logged`() = runTest {
         val rig = Rig(start = 5_000, failing = true)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
