@@ -21,7 +21,7 @@ use ckb_types::{
     prelude::{IntoBlockView, IntoHeaderView, IntoTransactionView, *},
     H256,
 };
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -302,6 +302,21 @@ pub fn fetch_header(hash_str: &str) -> Result<String, BridgeError> {
     to_json(&fetch_status)
 }
 
+/// One entry of the `set_scripts` payload: a `ScriptStatus` plus app flags.
+#[derive(serde::Deserialize)]
+pub(crate) struct Registration {
+    #[serde(flatten)]
+    pub(crate) status: ScriptStatus,
+    #[serde(default)]
+    history_recovery: bool,
+    /// The user chose an earlier start for this script: lower its sync
+    /// record to the registration before registering (see
+    /// `rescan_sync_records`). Absent or false changes nothing. Unknown
+    /// fields are ignored, so an older library accepts this payload.
+    #[serde(default)]
+    rescan: bool,
+}
+
 /// Replace, extend or delete the filter scripts the node syncs for.
 ///
 /// `command` is 0 = All (replace), 1 = Partial (merge), 2 = Delete.
@@ -311,13 +326,6 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
         return Err(BridgeError::NotInitialized);
     }
 
-    #[derive(serde::Deserialize)]
-    struct Registration {
-        #[serde(flatten)]
-        status: ScriptStatus,
-        #[serde(default)]
-        history_recovery: bool,
-    }
     let scripts_json: Vec<Registration> = serde_json::from_str(scripts_str).map_err(|e| {
         error!("Failed to parse scripts JSON: {}", e);
         BridgeError::Internal(format!("failed to parse scripts JSON: {}", e))
@@ -325,6 +333,7 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
 
     // Convert service::ScriptStatus to storage::ScriptStatus
     let recovery: Vec<bool> = scripts_json.iter().map(|s| s.history_recovery).collect();
+    let rescan: Vec<bool> = scripts_json.iter().map(|s| s.rescan).collect();
     let mut scripts: Vec<storage::ScriptStatus> = scripts_json
         .into_iter()
         .map(|registration| { let s = registration.status; storage::ScriptStatus {
@@ -355,6 +364,7 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
         BridgeError::Storage("storage not initialized".to_owned())
     })?;
 
+    let mut rescan_error = None;
     set_scripts_ordered(
         || {
             PEERS.get().cloned().ok_or_else(|| {
@@ -363,14 +373,66 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
             })
         },
         || {
+            // The app does not combine `history_recovery` with `rescan` today.
+            // If it ever did, the rescan below would use the block number after
+            // this rewrite, which is the one the registration stores.
+            debug_assert!(
+                !recovery.iter().zip(&rescan).any(|(r, s)| *r && *s),
+                "history_recovery and rescan are not combined"
+            );
             for (status, recovery) in scripts.iter_mut().zip(recovery) {
                 if recovery {
                     status.block_number = swc.storage().history_recovery_resume_start(status);
                 }
             }
-            swc.storage().update_filter_scripts(scripts, cmd.into())
+            match rescan_before_register(swc.storage(), &scripts, &rescan) {
+                Ok(()) => swc.storage().update_filter_scripts(scripts, cmd.into()),
+                Err(e) => rescan_error = Some(e),
+            }
         },
-    )
+    )?;
+    rescan_error.map_or(Ok(()), Err)
+}
+
+/// Lower the sync record of every script flagged `rescan` to its registration
+/// block (`block_number` is the cursor the record uses, so it is passed as is).
+/// Runs inside `set_scripts_ordered`'s write section, before
+/// `update_filter_scripts`. All flagged scripts are lowered in one commit; an
+/// error is returned (nothing changed) so the caller skips the registration:
+/// nothing has been written for this set, so `set_scripts` reports "not
+/// landed" cleanly.
+pub(crate) fn rescan_before_register<S: LightClientStorage + ?Sized>(
+    storage: &S,
+    scripts: &[storage::ScriptStatus],
+    rescan: &[bool],
+) -> Result<(), BridgeError> {
+    use crate::storage::sync_record::SyncRecordStorage;
+    let flagged: Vec<_> = scripts
+        .iter()
+        .zip(rescan)
+        .filter(|(_, flagged)| **flagged)
+        .map(|(status, _)| {
+            (
+                &status.script,
+                &status.script_type,
+                status.block_number,
+            )
+        })
+        .collect();
+    if flagged.is_empty() {
+        return Ok(());
+    }
+    match storage.rescan_sync_records(&flagged) {
+        Ok(0) => Ok(()),
+        Ok(count) => {
+            info!("sync record lowered for {} rescanned script(s)", count);
+            Ok(())
+        }
+        Err(e) => {
+            error!("sync record rescan failed: {}", e);
+            Err(BridgeError::Storage(format!("sync record rescan failed: {e}")))
+        }
+    }
 }
 
 /// Core of `set_scripts`: every fallible step runs before the storage write,
@@ -1216,6 +1278,23 @@ mod tests {
     use crate::protocols::Peers;
     use ckb_types::packed::Byte32;
     use std::cell::Cell;
+
+    const REGISTRATION: &str = r#"{"script":{"code_hash":"0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8","hash_type":"type","args":"0x50878ce52a68feb47237c29574d82288f58b5d21"},"script_type":"lock","block_number":"0x10""#;
+
+    #[test]
+    fn registration_json_rescan_is_optional_and_unknown_fields_are_ignored() {
+        let parse = |extra: &str| {
+            let json = format!("[{REGISTRATION}{extra}}}]");
+            serde_json::from_str::<Vec<Registration>>(&json).unwrap()
+        };
+        assert!(!parse("")[0].rescan);
+        assert!(!parse(r#","rescan":false"#)[0].rescan);
+        assert!(parse(r#","rescan":true"#)[0].rescan);
+        let both = parse(r#","rescan":true,"history_recovery":true,"future_field":1"#);
+        assert!(both[0].rescan && both[0].history_recovery);
+        assert_eq!(u64::from(both[0].status.block_number), 0x10);
+        assert!(!parse(r#","future_field":"x""#)[0].rescan);
+    }
 
     fn test_peers() -> Arc<Peers> {
         Arc::new(Peers::new(4, 2000, (0, Byte32::zero()), 0))

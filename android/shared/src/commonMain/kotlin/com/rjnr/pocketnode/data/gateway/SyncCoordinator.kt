@@ -743,7 +743,16 @@ class SyncCoordinator(
         } else {
             statuses
         }
-        val jsonStr = json.encodeToString(effectiveStatuses)
+        // Only a wallet whose start the user just changed asks for a rescan;
+        // an ordinary resume never does.
+        val flaggedStatuses = effectiveStatuses.zip(walletIds).map { (status, walletId) ->
+            if (walletId.isNotEmpty() && walletId in exactStartWalletIds) {
+                status.copy(rescan = true)
+            } else {
+                status
+            }
+        }
+        val jsonStr = json.encodeToString(flaggedStatuses)
         // Diagnostic for the production sync-stall reports (#150). Logs every
         // (walletId, startBlock) pair just before the JNI handoff. If a user
         // reports "stayed at 0", this line tells us deterministically what

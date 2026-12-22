@@ -158,6 +158,60 @@ class SyncCoordinatorLightStartTest {
         assertEquals(30_000L, lightStart("A"))
         assertEquals(2_000L, lightStart("B"))
     }
+
+    private fun lastSetScriptsEntries(): List<kotlinx.serialization.json.JsonObject> {
+        val payload = fake.callsTo("setScripts").last().args.first() as String
+        return Json.parseToJsonElement(payload).let { it as kotlinx.serialization.json.JsonArray }
+            .map { it as kotlinx.serialization.json.JsonObject }
+    }
+
+    private fun registerBoth(exact: Set<String>) = runTest {
+        val statuses = listOf(
+            JniScriptStatus(script(1), "lock", "0x" + 30_000L.toString(16)),
+            JniScriptStatus(script(2), "lock", "0x" + 30_000L.toString(16)),
+        )
+        coordinator.withRegistrationLock {
+            setScriptsLocked(
+                statuses, listOf("A", "B"), SyncCoordinator.CMD_SET_SCRIPTS_ALL, network,
+                exactStartWalletIds = exact,
+            )
+        }
+    }
+
+    @Test
+    fun `only an exact-start wallet's script asks the light client for a rescan`() {
+        registerBoth(exact = setOf("A"))
+        val (a, b) = lastSetScriptsEntries()
+        assertEquals("true", a["rescan"]?.toString())
+        assertNull(b["rescan"], "the field is absent, not false")
+    }
+
+    @Test
+    fun `an ordinary registration never carries the rescan field`() {
+        registerBoth(exact = emptySet())
+        lastSetScriptsEntries().forEach { assertNull(it["rescan"]) }
+    }
+
+    @Test
+    fun `an ordinary resume through registerAllWalletScripts never asks for a rescan`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+        val payload = fake.callsTo("setScripts").last().args.first() as String
+        assertEquals(false, payload.contains("rescan"))
+    }
+
+    @Test
+    fun `an explicit resync through registerAllWalletScripts asks for a rescan`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        coordinator.registerAllWalletScripts(
+            context("A", saved = mapOf("A" to 50_000L), override = "A" to SyncMode.RECENT),
+        )
+        val payload = fake.callsTo("setScripts").last().args.first() as String
+        assertEquals(true, payload.contains("\"rescan\":true"))
+    }
+
     private fun cacheARead() {
         val ok = assertIs<SyncStateResult.Ok>(
             SyncStateParser.parseEnvelope(SyncStateJson.response(SyncStateJson.entry(argsFor(1), floor = 99))),

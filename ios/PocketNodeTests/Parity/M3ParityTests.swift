@@ -743,7 +743,8 @@ final class M3ParityTests: XCTestCase {
             ),
             scriptType: "lock",
             blockNumber: blockNumberHex,
-            historyRecovery: false
+            historyRecovery: false,
+            rescan: false
         )
     }
 }
