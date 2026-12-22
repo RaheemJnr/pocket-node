@@ -533,13 +533,23 @@ class SyncStateShadowCheckStartLoweringTest {
     fun `the same read twice writes once and a lower floor writes again`() = runTest {
         val rig = Rig(start = 5_000)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
-        // The start rose again (an older build's drift): the same floor is not written twice.
-        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         assertEquals(listOf(100L), rig.writes)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 50))
         assertEquals(listOf(100L, 50L), rig.writes)
         assertEquals(50L, rig.start())
+    }
+
+    @Test
+    fun `a start raised within the same generation is lowered again`() = runTest {
+        val rig = Rig(start = 5_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        // A registration that invalidated the cache before this generation was read
+        // writes its later start only now: the next check must still see it.
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
+        assertEquals(listOf(100L, 100L), rig.writes)
+        assertEquals(100L, rig.start())
     }
 
     @Test
