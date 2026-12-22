@@ -763,30 +763,25 @@ class GatewayRepository @Inject constructor(
             logger.d(TAG, "Force resync requested, recalculating from sync mode")
             firstTimeBlock
         } else {
-            val resume = if (unseededCursor != null) {
-                syncCoordinator.syncPositions.resumeStartFrom(
-                    walletId, currentNetwork, info.script,
-                    modeStart = historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork),
-                    freshRead = null,
-                    cursor = unseededCursor,
-                    unseeded = true,
-                )
-            } else {
-                syncCoordinator.syncPositions.resumeStartFrom(
-                    walletId, currentNetwork, info.script,
-                    modeStart = firstTimeBlock.toLongOrNull() ?: 0L,
-                    freshRead = null,
-                    // 0 is "not listed" here (and a transient genesis reading).
-                    cursor = getExistingScriptBlock().takeIf { it > 0L },
-                    unseeded = false,
-                )
-            }
+            // The mode start with the same guards the safety check below
+            // applies (a start past the tip, a 0 outside Full history), so
+            // the first-time block is unchanged and both paths agree.
+            val modeStart = historicalStartBlock(syncMode, customBlockHeight, tipHeight, currentNetwork)
+            val resume = syncCoordinator.syncPositions.resumeStartFrom(
+                walletId, currentNetwork, info.script,
+                modeStart = modeStart,
+                freshRead = null,
+                // Unseeded: the native cursor caps the own start. Otherwise 0
+                // is "not listed" here (and a transient genesis reading).
+                cursor = unseededCursor ?: getExistingScriptBlock().takeIf { it > 0L },
+                unseeded = unseededCursor != null,
+            )
             if (resume.reason == SyncPositions.REASON_MODE) {
                 logger.d(TAG, "First time sync, calculating from mode: $syncMode")
-                firstTimeBlock
-            } else {
-                resume.block.toString()
             }
+            // The rule's block as is, whatever its label: never swapped for a
+            // higher value. 0 comes only from a mode start of 0 (Full history).
+            resume.block.toString()
         }
 
         // Safety check: if blockNum is in the future, reset to a RECENT block height.

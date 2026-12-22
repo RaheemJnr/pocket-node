@@ -64,9 +64,11 @@ class SyncPositions(
     private val historyRecovery: HistoryRecoveryRoomDao?,
     private val logger: Logger,
     private val queryContext: CoroutineContext = Dispatchers.Default,
+    // The caller's reader (SyncCoordinator passes its own), so an old native
+    // library without get_sync_state is probed and logged once per process.
+    private val reader: SyncStateReader = SyncStateReader(lightClient, logger, queryContext),
 ) {
 
-    private val reader = SyncStateReader(lightClient, logger, queryContext)
     private val json = Json { ignoreUnknownKeys = true }
 
     @OptIn(ExperimentalAtomicApi::class)
@@ -78,8 +80,15 @@ class SyncPositions(
      * start its sync mode gives (0 for Full history). Logs the decision once.
      */
     @Throws(Throwable::class)
-    suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart =
-        resumeStartFrom(walletId, network, script, modeStart, freshRead = null, cursor = readCursor(script), unseeded = false)
+    suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart {
+        val registration = readRegistration(script)
+        return resumeStartFrom(
+            walletId, network, script, modeStart,
+            freshRead = null,
+            cursor = registration?.cursor,
+            unseeded = registration?.unseeded == true,
+        )
+    }
 
     /**
      * [resumeStart] for a caller that already read, in this same decision,
@@ -115,11 +124,16 @@ class SyncPositions(
     /**
      * How far [walletId] has really synced on [network]: steps 1 to 3 of the
      * rule (record, cursor, legacy saved point), reading the cursor and the
-     * record now. Null when none of them is known. Does not log the decision.
+     * record now. Null when none of them is known, and for a script the light
+     * client reports `history_unseeded`: it claims no coverage, exactly as in
+     * [resumeStartFrom]. Does not log the decision.
      */
     @Throws(Throwable::class)
-    suspend fun syncPosition(walletId: String, network: NetworkType, script: Script): ResumeStart? =
-        position(walletId, network, script.args, reader.readLock(script.args), readCursor(script))
+    suspend fun syncPosition(walletId: String, network: NetworkType, script: Script): ResumeStart? {
+        val registration = readRegistration(script)
+        if (registration?.unseeded == true) return null
+        return position(walletId, network, script.args, reader.readLock(script.args), registration?.cursor)
+    }
 
     /**
      * Steps 1 to 3 for a caller holding this decision's fresh [read] and
@@ -167,8 +181,10 @@ class SyncPositions(
         )[walletId] ?: 0L
         val capped = if (cap != null) minOf(own, cap) else own
         val block = if (capped == 0L && modeStart != 0L) 1L else capped
-        val hasChoice = intent != null || txHints.any { it.block != null } || daoHint != null
-        return ResumeStart(block, if (hasChoice && block != modeStart) REASON_START_CHOICE else REASON_MODE)
+        // REASON_MODE means exactly the mode start: a block the cursor cap or
+        // the genesis rule moved off it is never labelled mode, so no caller
+        // can swap it back for the (higher) mode start.
+        return ResumeStart(block, if (block == modeStart) REASON_MODE else REASON_START_CHOICE)
     }
 
     private suspend fun earliestCachedTxBlock(walletId: String, network: String): Long? = try {
@@ -187,14 +203,18 @@ class SyncPositions(
         val script: Script,
         @SerialName("script_type") val scriptType: String = "lock",
         @SerialName("block_number") val blockNumber: String = "0x0",
+        @SerialName("history_unseeded") val historyUnseeded: Boolean = false,
     )
 
     /**
-     * [script]'s `get_scripts` cursor, or null when it is not registered, the
-     * read fails, or the light client reports 0 (transient: a genesis pass
-     * pending).
+     * [script]'s `get_scripts` entry. For an unseeded script [cursor] is its
+     * native cursor as reported (it only caps the start); otherwise it is
+     * null for a reported 0 (transient: a genesis pass pending).
      */
-    private suspend fun readCursor(script: Script): Long? {
+    private class Registration(val cursor: Long?, val unseeded: Boolean)
+
+    /** [script]'s registration, or null when it is not registered or the read fails. */
+    private suspend fun readRegistration(script: Script): Registration? {
         val raw = try {
             withContext(queryContext) { lightClient.getScripts() }
         } catch (e: CancellationException) {
@@ -203,12 +223,18 @@ class SyncPositions(
             null
         } ?: return null
         return try {
-            json.decodeFromString<List<Registered>>(raw).firstOrNull {
+            val entry = json.decodeFromString<List<Registered>>(raw).firstOrNull {
                 it.scriptType == "lock" &&
                     it.script.codeHash.equals(script.codeHash, ignoreCase = true) &&
                     it.script.hashType == script.hashType &&
                     it.script.args.equals(script.args, ignoreCase = true)
-            }?.blockNumber?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0L }
+            } ?: return null
+            val block = entry.blockNumber.removePrefix("0x").toLongOrNull(16)
+            if (entry.historyUnseeded) {
+                Registration(block ?: 0L, unseeded = true)
+            } else {
+                Registration(block?.takeIf { it > 0L }, unseeded = false)
+            }
         } catch (e: Exception) {
             null
         }

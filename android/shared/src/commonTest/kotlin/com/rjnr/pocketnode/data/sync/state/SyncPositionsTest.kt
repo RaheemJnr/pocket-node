@@ -297,4 +297,76 @@ class SyncPositionsTest {
         assertEquals(listOf("resume start wallet=A reason=record block=30000"), decisions.map { it.msg })
         assertFalse(logger.lines.any { ARGS_A.removePrefix("0x") in it.msg.lowercase() })
     }
+
+    // --- review K2: unseeded scripts and the shared reader ---
+
+    private fun unseededCursor(block: Long) = api.enqueue(
+        "getScripts",
+        """[{"script":${SyncStateJson.script(ARGS_A)},"script_type":"lock",""" +
+            """"block_number":"0x${block.toString(16)}","history_unseeded":true}]""",
+    )
+
+    @Test
+    fun `an unseeded script with no row starts at its cursor and is not labelled mode`() = runTest {
+        // No start choice and no hints: the cursor cap is the only thing
+        // below the mode start. A "mode" label would let a caller swap the
+        // capped block back for the mode start, above the native cursor.
+        val start = positions.resumeStartFrom("A", network, script, 900_000L, null, cursor = 40_000, unseeded = true)
+
+        assertEquals(ResumeStart(40_000, REASON_START_CHOICE), start)
+    }
+
+    @Test
+    fun `mode is the reason only when the block is exactly the mode start`() = runTest {
+        noRecord()
+        assertEquals(ResumeStart(modeStart, REASON_MODE), resume())
+
+        // A genesis start outside Full history becomes 1: not the mode start.
+        val genesis = positions.resumeStartFrom("A", network, script, 5L, null, cursor = 0, unseeded = true)
+        assertEquals(ResumeStart(1, REASON_START_CHOICE), genesis)
+    }
+
+    @Test
+    fun `resumeStart reads the unseeded flag itself and caps at the native cursor`() = runTest {
+        record(syncedTo = 30_000)
+        unseededCursor(40_000)
+        row(intent = 60_000, saved = 50_000)
+
+        assertEquals(ResumeStart(40_000, REASON_START_CHOICE), resume())
+        assertTrue(api.callsTo("callRpc").isEmpty(), "no record is read for an unseeded script")
+    }
+
+    @Test
+    fun `sync position counts nothing for an unseeded script`() = runTest {
+        record(syncedTo = 30_000)
+        unseededCursor(40_000)
+        row(intent = 1_000, saved = 50_000)
+
+        assertNull(positions.syncPosition("A", network, script))
+        assertTrue(api.callsTo("callRpc").isEmpty())
+    }
+
+    @Test
+    fun `sync position uses the record and cursor of a seeded script`() = runTest {
+        record(syncedTo = 30_000)
+        cursor(35_000)
+
+        assertEquals(ResumeStart(30_000, REASON_RECORD), positions.syncPosition("A", network, script))
+    }
+
+    @Test
+    fun `a shared reader probes an old native library once`() = runTest {
+        api.enqueue("callRpc", SyncStateJson.error(SyncStateParser.METHOD_NOT_FOUND))
+        val reader = SyncStateReader(api, logger, Dispatchers.Unconfined)
+        val shared = SyncPositions(
+            api, rows, SyncProgressStartStore(rows), EmptyTransactionStore, null, logger, Dispatchers.Unconfined,
+            reader = reader,
+        )
+        reader.read()
+        cursor(30_000)
+
+        assertEquals(ResumeStart(30_000, REASON_CURSOR), shared.resumeStart("A", network, script, modeStart))
+        assertEquals(1, api.callsTo("callRpc").size, "the shared reader is already off")
+        assertEquals(1, logger.containing("get_sync_state is not in this light client build").size)
+    }
 }

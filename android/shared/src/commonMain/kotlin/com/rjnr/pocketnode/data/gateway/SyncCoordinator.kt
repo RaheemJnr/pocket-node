@@ -282,6 +282,7 @@ class SyncCoordinator(
         historyRecovery = historyRecovery,
         logger = logger,
         queryContext = queryContext,
+        reader = syncStateReader,
     )
 
     /** The wallet's lock args from its cached address, or null when the address does not decode. */
