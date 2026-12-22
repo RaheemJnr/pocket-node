@@ -6,6 +6,7 @@ import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.storage.SyncProgressRecord
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.CatchUp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +103,15 @@ class SyncStateShadowCheck(
      * the check logs-only, as in tests that do not care.
      */
     private val cache: SyncStateCache? = null,
+    /**
+     * Where a wallet's start choice is lowered to its proven record (see
+     * [lowerStartChoice]). Null (the default) lowers nothing.
+     */
+    private val startStore: SyncStartStore? = null,
 ) {
+
+    /** Per wallet: the lowest floor written to [startStore] by this process. */
+    private val lowered = mutableMapOf<String, Long>()
 
     /** A disagreement seen on [count] consecutive checks with the same [detail]. */
     private class Streak(val detail: String, val count: Int)
@@ -148,8 +157,10 @@ class SyncStateShadowCheck(
             val startMs = clock.nowMs()
             val result = reader.read()
             recordRpcTime(clock.nowMs() - startMs)
+            var published = true
             when (result) {
-                is SyncStateResult.Ok -> cache?.recordSuccess(result.state, clock.nowMs(), generation)
+                is SyncStateResult.Ok ->
+                    published = cache?.recordSuccess(result.state, clock.nowMs(), generation) ?: true
                 is SyncStateResult.RpcError -> cache?.recordFailure(
                     if (result.code == SyncStateParser.METHOD_NOT_FOUND) {
                         SyncStateCache.FAILURE_METHOD_MISSING
@@ -165,7 +176,7 @@ class SyncStateShadowCheck(
                     val (scriptsJson, tipJson) = withContext(queryContext) {
                         api.getScripts() to api.getTipHeader()
                     }
-                    compare(result.state, given, parseScripts(scriptsJson), parseTip(tipJson))
+                    compare(result.state, given, parseScripts(scriptsJson), parseTip(tipJson), published)
                 }
                 // -32601: the reader has turned itself off and logged it once.
                 is SyncStateResult.RpcError -> if (result.code != SyncStateParser.METHOD_NOT_FOUND) {
@@ -195,11 +206,12 @@ class SyncStateShadowCheck(
         logger.w(TAG, "sync state check skipped: $cause")
     }
 
-    private fun compare(
+    private suspend fun compare(
         state: SyncState,
         inputs: SyncStateCheckInputs,
         cursors: List<JniScriptStatus>?,
         tip: Pair<Long, Long>?,
+        published: Boolean,
     ) {
         checks++
         val now = clock.nowMs()
@@ -218,6 +230,8 @@ class SyncStateShadowCheck(
             val walletId = inputs.walletIdForArgs(args)?.takeIf { it.isNotEmpty() } ?: continue
             if (!seen.add(walletId)) continue
             val row = rows[walletId]
+            // Not for a read a registration superseded while it was in flight.
+            if (published) lowerStartChoice(walletId, record, row)
             val saved = row?.localSavedBlockNumber?.takeIf { it > 0 }
             val cursor = record?.legacyCursor
             val appReady = if (record != null && tip != null && cursor != null) {
@@ -258,6 +272,38 @@ class SyncStateShadowCheck(
             readyFlips = 0
             rpcMinMs = null
             rpcMaxMs = null
+        }
+    }
+
+    /**
+     * Lowers the wallet's start choice to its proven record's floor when the
+     * choice sits above it: older builds let the choice drift up to the saved
+     * point, and the record's floor is the true start. Never raises it, and
+     * writes nothing for an unknown or unproven record (no floor or no
+     * `synced_to`). A floor of X means blocks above X were scanned and a
+     * registration at X seeds floor X (storage/sync_record.rs), so registering
+     * from the lowered choice rescans from the same place. At most one write
+     * per wallet per process, unless the floor drops again. A failure is
+     * logged and ignored: the read has already been published.
+     */
+    private suspend fun lowerStartChoice(walletId: String, record: ScriptSyncState?, row: SyncProgressRecord?) {
+        val store = startStore ?: return
+        val floor = record?.floor ?: return
+        if (record.syncedTo == null || row == null) return
+        val old = row.lightStartBlockNumber
+        if (floor >= old) return
+        val before = lowered[walletId]
+        if (before != null && floor >= before) return
+        try {
+            val matched = store.lower(walletId, row.network, floor, clock.nowMs())
+            if (matched > 0) {
+                lowered[walletId] = floor
+                logger.i(TAG, "start choice lowered wallet=$walletId from=$old to=$floor")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logger.w(TAG, "start choice not lowered wallet=$walletId: ${e::class.simpleName}")
         }
     }
 

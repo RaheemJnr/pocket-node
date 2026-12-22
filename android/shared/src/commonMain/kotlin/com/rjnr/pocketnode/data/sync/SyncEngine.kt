@@ -13,6 +13,7 @@ import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.toFromBlock
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.contract.SyncProgressTracker
 import com.rjnr.pocketnode.data.sync.state.SyncRecordStarts
 import com.rjnr.pocketnode.data.sync.state.SyncStateCache
@@ -75,6 +76,11 @@ class SyncEngine(
     private val logger: Logger,
     private val clock: Clock = SystemClock,
     private val queryContext: CoroutineContext = Dispatchers.Default,
+    /**
+     * Where the shadow check lowers each wallet's start choice to its proven
+     * record (sync diet step 4). Null lowers nothing.
+     */
+    startStore: SyncStartStore? = null,
 ) {
 
     /**
@@ -109,6 +115,7 @@ class SyncEngine(
             clock = clock,
             queryContext = queryContext,
             cache = syncStateCache,
+            startStore = startStore,
         ),
     )
 

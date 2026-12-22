@@ -533,7 +533,8 @@ final class SyncService: SyncStatusProviding {
         self.chainCacheGate = RoomKmpChainCacheGate.companion.forDatabase(database: database)
         let progressStore = RoomKmpSyncProgressStore(dao: database.syncProgress())
         self.progressStore = progressStore
-        self.startStore = SyncProgressStartStore(store: progressStore)
+        let startStore = SyncProgressStartStore(store: progressStore)
+        self.startStore = startStore
         // The wallet list, pushed in from `wallet.json` on every activation.
         // One instance for the coordinator, the ledger and the service, so all
         // three see the same wallets.
@@ -568,7 +569,8 @@ final class SyncService: SyncStatusProviding {
             json: runtime.json,
             logger: log,
             clock: SystemClock.shared,
-            queryContext: io.ioContext
+            queryContext: io.ioContext,
+            startStore: startStore
         )
         let coordinator = SyncCoordinator(
             walletRegistry: directory,

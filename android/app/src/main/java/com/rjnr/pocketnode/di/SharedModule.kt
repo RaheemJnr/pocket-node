@@ -139,12 +139,14 @@ object SharedModule {
         syncPreferences: SyncPreferences,
         json: Json,
         logger: Logger,
+        startStore: SyncStartStore,
     ): SyncEngine = SyncEngine(
         lightClient,
         syncPreferences,
         json,
         logger,
         queryContext = Dispatchers.IO,
+        startStore = startStore,
     )
 
     /** The engine's own cache of the light client's sync record, for readers outside the engine. */
