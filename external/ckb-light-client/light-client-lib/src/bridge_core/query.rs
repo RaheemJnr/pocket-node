@@ -311,7 +311,7 @@ pub(crate) struct Registration {
     history_recovery: bool,
     /// The user chose an earlier start for this script: lower its sync
     /// record to the registration before registering (see
-    /// `rescan_sync_record`). Absent or false changes nothing. Unknown
+    /// `rescan_sync_records`). Absent or false changes nothing. Unknown
     /// fields are ignored, so an older library accepts this payload.
     #[serde(default)]
     rescan: bool,
@@ -397,27 +397,42 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
 /// Lower the sync record of every script flagged `rescan` to its registration
 /// block (`block_number` is the cursor the record uses, so it is passed as is).
 /// Runs inside `set_scripts_ordered`'s write section, before
-/// `update_filter_scripts`. An error is returned so the caller skips the
-/// registration: nothing has been written for this set, so `set_scripts`
-/// reports "not landed" cleanly.
+/// `update_filter_scripts`. All flagged scripts are lowered in one commit; an
+/// error is returned (nothing changed) so the caller skips the registration:
+/// nothing has been written for this set, so `set_scripts` reports "not
+/// landed" cleanly.
 pub(crate) fn rescan_before_register<S: LightClientStorage + ?Sized>(
     storage: &S,
     scripts: &[storage::ScriptStatus],
     rescan: &[bool],
 ) -> Result<(), BridgeError> {
     use crate::storage::sync_record::SyncRecordStorage;
-    for (status, _) in scripts.iter().zip(rescan).filter(|(_, flagged)| **flagged) {
-        match storage.rescan_sync_record(&status.script, &status.script_type, status.block_number)
-        {
-            Ok(true) => info!("sync record lowered to block {}", status.block_number),
-            Ok(false) => {}
-            Err(e) => {
-                error!("sync record rescan failed: {}", e);
-                return Err(BridgeError::Storage(format!("sync record rescan failed: {e}")));
-            }
+    let flagged: Vec<_> = scripts
+        .iter()
+        .zip(rescan)
+        .filter(|(_, flagged)| **flagged)
+        .map(|(status, _)| {
+            (
+                &status.script,
+                &status.script_type,
+                status.block_number,
+            )
+        })
+        .collect();
+    if flagged.is_empty() {
+        return Ok(());
+    }
+    match storage.rescan_sync_records(&flagged) {
+        Ok(0) => Ok(()),
+        Ok(count) => {
+            info!("sync record lowered for {} rescanned script(s)", count);
+            Ok(())
+        }
+        Err(e) => {
+            error!("sync record rescan failed: {}", e);
+            Err(BridgeError::Storage(format!("sync record rescan failed: {e}")))
         }
     }
-    Ok(())
 }
 
 /// Core of `set_scripts`: every fallible step runs before the storage write,

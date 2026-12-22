@@ -309,9 +309,12 @@ fn rescan_resets_floor_and_synced_to() {
     let lock = script(6);
     let (store, _dir) = scoped_store("sync-rescan", &lock, 100);
     advance(&store, &lock, 300);
-    assert!(store
-        .rescan_sync_record(&lock, &ScriptType::Lock, 7)
-        .unwrap());
+    assert_eq!(
+        store
+            .rescan_sync_records(&[(&lock, &ScriptType::Lock, 7)])
+            .unwrap(),
+        1
+    );
     assert_eq!(record(&store, &lock), Some((7, 7)));
     // The record's rescan does not touch the old keys.
     assert_eq!(cursor(&store, &lock), Some(300));
@@ -1548,4 +1551,78 @@ fn a_failing_rescan_is_an_error_and_writes_nothing() {
         .fail_commit
         .store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(record(&faulty.inner, &lock), Some((100, 300)));
+}
+
+/// A dormant (unregistered) proven record keeps its coverage when lowered: it
+/// stays proven, and the registration registers from it instead of reseeding.
+#[test]
+fn rescan_of_an_unregistered_proven_record_keeps_the_floor_and_the_proof() {
+    let lock = script(55);
+    let (store, _dir) = scoped_store("sync-rescan-dormant", &lock, 0);
+    advance(&store, &lock, 300);
+    store.update_filter_scripts(vec![status(&script(56), 10)], SetScriptsCommand::All);
+    assert_eq!(cursor(&store, &lock), None);
+    assert_eq!(proven(&store, &lock), Some((0, 300)));
+    rescan(&store, &lock, 150);
+    assert_eq!(proven(&store, &lock), Some((0, 150)), "still proven");
+    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
+    assert_eq!(proven(&store, &lock), Some((0, 150)));
+}
+
+/// Only a proven record is lowered: an unproven one (its old keys moved
+/// without it) is left alone and the registration reseeds as before.
+#[test]
+fn rescan_ignores_a_record_the_old_keys_do_not_prove() {
+    let lock = script(57);
+    let (store, _dir) = scoped_store("sync-rescan-unproven", &lock, 100);
+    advance(&store, &lock, 200);
+    downgrade_cursor_to_120(&store, &lock);
+    assert_eq!(proven(&store, &lock), None);
+    let raw = record(&store, &lock);
+    rescan(&store, &lock, 40);
+    assert_eq!(record(&store, &lock), raw, "left as it was");
+    assert_eq!(proven(&store, &lock), None);
+}
+
+/// A failed record read is an error, not a no-op: nothing is lowered and the
+/// set must not register.
+#[test]
+fn a_record_read_error_fails_the_rescan() {
+    let lock = script(58);
+    let (store, _dir) = scoped_store("sync-rescan-read-error", &lock, 100);
+    advance(&store, &lock, 300);
+    let mut faulty = Faulty::new(store);
+    faulty.fail_record_reads = true;
+    let result =
+        crate::bridge_core::query::rescan_before_register(&faulty, &[status(&lock, 40)], &[true]);
+    assert!(result.is_err());
+    assert_eq!(record(&faulty.inner, &lock), Some((100, 300)));
+}
+
+/// Two flagged scripts are lowered in one commit: when it fails, neither moved.
+#[test]
+fn flagged_rescans_commit_once_or_not_at_all() {
+    let a = script(59);
+    let b = script(60);
+    let (store, _dir) = scoped_store("sync-rescan-atomic", &a, 100);
+    store.update_filter_scripts(vec![status(&b, 100)], SetScriptsCommand::Partial);
+    advance(&store, &a, 300);
+    advance(&store, &b, 300);
+    let faulty = Faulty::new(store);
+    faulty
+        .fail_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let scripts = [status(&a, 40), status(&b, 40)];
+    assert!(
+        crate::bridge_core::query::rescan_before_register(&faulty, &scripts, &[true, true])
+            .is_err()
+    );
+    assert_eq!(record(&faulty.inner, &a), Some((100, 300)));
+    assert_eq!(record(&faulty.inner, &b), Some((100, 300)));
+    faulty
+        .fail_commit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::bridge_core::query::rescan_before_register(&faulty, &scripts, &[true, true]).unwrap();
+    assert_eq!(record(&faulty.inner, &a), Some((40, 40)));
+    assert_eq!(record(&faulty.inner, &b), Some((40, 40)));
 }

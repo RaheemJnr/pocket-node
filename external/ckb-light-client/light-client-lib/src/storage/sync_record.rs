@@ -915,17 +915,25 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         }
     }
 
-    /// `rescan(script, from)`: the only call that lowers a record without a
+    /// `rescan(scripts)`: the only call that lowers a record without a
     /// deletion. Sets synced_to = `from` and floor = min(floor, `from`) (cursor
     /// convention, the same number a registration of the script carries as
-    /// `block_number`), and returns whether it changed the record. Called from
+    /// `block_number`), and returns how many records it changed. Called from
     /// `set_scripts` for a script the app flags `rescan` (the user chose an
     /// earlier start). The floor never rises: the coverage from the old floor
     /// up to `from` was real and stays claimed.
     ///
-    /// It only lowers: with no record, or `from` at or above `synced_to`, it
-    /// does nothing and returns false, because raising a record would claim
-    /// blocks nobody scanned.
+    /// It only lowers, and only a PROVEN record (the same check readers use:
+    /// the old keys prove it, or this build unregistered the script and the
+    /// epoch matches). With no record, an unproven one, or `from` at or above
+    /// `synced_to`, it does nothing for that script (the registration reseeds
+    /// as before): raising a record, or vouching for an unproven one, would
+    /// claim blocks nobody scanned. A lowered unregistered record keeps its
+    /// `unregistered` mark and anchor, so it stays proven until the
+    /// registration lands and then registers from it.
+    ///
+    /// All scripts are staged and committed in ONE batch after every check
+    /// succeeds: a storage error on any script leaves every record as it was.
     ///
     /// A rescan to block 0 of a record that does not cover genesis withholds
     /// the record instead (it reads as unknown): genesis is indexed by the
@@ -942,26 +950,49 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     /// registration at `from` finds cursor == `synced_to` and keeps the record.
     /// If the registration then fails, the record stays low: that only causes
     /// extra scanning, never skipped blocks.
-    fn rescan_sync_record(
+    fn rescan_sync_records(
         &self,
-        script: &Script,
-        kind: &ScriptType,
-        from: u64,
-    ) -> crate::error::Result<bool> {
-        let suffix = script_suffix(script, kind);
-        let record = match self.sync_record_by_suffix(&suffix) {
-            Some(record) if from < record.synced_to => record,
-            _ => return Ok(false),
-        };
-        let anchor = self.sync_anchor(&suffix)?;
+        scripts: &[(&Script, &ScriptType, u64)],
+    ) -> crate::error::Result<usize> {
         let mut stage = SyncStage::default();
-        if from == 0 && record.floor != 0 {
-            stage.withhold(&suffix);
-        } else {
-            self.put_sync_record(&mut stage, &suffix, (record.floor.min(from), from), anchor);
+        let mut lowered = 0;
+        for (script, kind, from) in scripts {
+            let suffix = script_suffix(script, kind);
+            let record = match stage.records.get(&suffix) {
+                // Staged earlier in this batch (a duplicate entry): trusted.
+                Some(staged) => staged.clone(),
+                None => {
+                    let Some(raw) = super::StorageBackend::get(self, sync_record_key(&suffix))?
+                    else {
+                        continue;
+                    };
+                    let committed = self.sync_anchor(&suffix)?;
+                    let registered = committed.cursor.is_some();
+                    SyncRecord::decode(&raw)
+                        .filter(|record| record.proven_by(&committed, registered))
+                }
+            };
+            let Some(record) = record else { continue };
+            if *from >= record.synced_to {
+                continue;
+            }
+            if *from == 0 && record.floor != 0 {
+                stage.withhold(&suffix);
+            } else {
+                stage.put(
+                    &suffix,
+                    SyncRecord {
+                        floor: record.floor.min(*from),
+                        synced_to: *from,
+                        resume_gap: false,
+                        ..record
+                    },
+                );
+            }
+            lowered += 1;
         }
         stage.commit(self.batch())?;
-        Ok(true)
+        Ok(lowered)
     }
 
     /// Store-open backfill and stale check, best effort: errors are logged and
