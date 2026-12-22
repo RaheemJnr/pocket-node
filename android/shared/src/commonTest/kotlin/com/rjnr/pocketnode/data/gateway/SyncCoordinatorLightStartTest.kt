@@ -253,4 +253,25 @@ class SyncCoordinatorLightStartTest {
         assertEquals(1, fake.callsTo("setScripts").size, "the set landed")
         assertNull(cache.latest, "invalidated before the failing write")
     }
+
+    /**
+     * K3: the saved point no longer advances. A registered wallet with no
+     * proven record is measured by the cursor the last poll tick noted, so one
+     * that keeps up with the leader stays in the BALANCED set.
+     */
+    @Test
+    fun `BALANCED keeps a wallet with no proven record whose cursor keeps up`() = runTest {
+        val a = wallet("A", 1)
+        val b = wallet("B", 2)
+        rows.rows["A" to network.name] = SyncProgressRecord("A", network.name, 1_000L, 200_000L, 0L)
+        rows.rows["B" to network.name] = SyncProgressRecord("B", network.name, 1_000L, 1_000L, 0L)
+
+        val frozen = coordinator.applyBalancedFilter(listOf(a, b), "A", network)
+        assertEquals(listOf("A"), frozen.map { it.walletId }, "a frozen saved point drops B")
+
+        coordinator.noteCursors(mapOf("A" to 200_000L, "B" to 199_000L))
+        val kept = coordinator.applyBalancedFilter(listOf(a, b), "A", network)
+        assertEquals(listOf("A", "B"), kept.map { it.walletId }, "this tick's cursor keeps B")
+        assertEquals(1_000L, rows.rows["B" to network.name]?.localSavedBlockNumber, "and nothing is written")
+    }
 }

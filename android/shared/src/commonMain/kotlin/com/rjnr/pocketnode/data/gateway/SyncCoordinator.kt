@@ -1009,6 +1009,11 @@ class SyncCoordinator(
         } else {
             emptyMap()
         }
+        // The cursors the last poll tick noted ([noteCursors]), in memory: no
+        // extra chain read. Since K3 nothing advances the saved point, so a
+        // registered wallet with no proven record is measured by its cursor,
+        // not by a frozen saved point that would drop it for good.
+        val cursors = lastSeenCursors
         val progress = wallets.associate { wallet ->
             // K4: remove legacy_saved
             val legacySaved: suspend () -> Long = {
@@ -1019,7 +1024,9 @@ class SyncCoordinator(
                     syncPositions.position(
                         wallet.walletId, network, lockArgsOf(wallet), syncRead,
                         cursor = null,
-                        legacySaved = legacySaved,
+                        // Record first (inside position), then this tick's
+                        // cursor, then the legacy saved point.
+                        legacySaved = { cursors[wallet.walletId]?.takeIf { it > 0L } ?: legacySaved() },
                     )?.block ?: 0L
                 } else {
                     legacySaved()
