@@ -252,6 +252,7 @@ class SyncCoordinatorRegistrationStartTest {
         directory.replace(listOf(wallet("A", 1)), "A")
         row("A", lightStart = 1_000L, saved = 50_000L)
         syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+        fake.enqueue("getScripts", "[]")
 
         val start = coordinator.syncPositions.resumeStart("A", network, script(1), tip - 200_000L)
 
@@ -264,6 +265,7 @@ class SyncCoordinatorRegistrationStartTest {
         directory.replace(listOf(wallet("A", 1)), "A")
         row("A", lightStart = 1_000L, saved = 50_000L)
         fake.enqueue("callRpc", SyncStateJson.error(-32603))
+        fake.enqueue("getScripts", "[]")
 
         val start = coordinator.syncPositions.resumeStart("A", network, script(1), tip - 200_000L)
 

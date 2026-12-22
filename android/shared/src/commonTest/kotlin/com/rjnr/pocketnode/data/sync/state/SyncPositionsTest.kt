@@ -58,6 +58,9 @@ class SyncPositionsTest {
 
     private fun cursor(block: Long) = api.enqueue("getScripts", SyncStateJson.scripts(ARGS_A to block))
 
+    /** A get_scripts read that worked and does not list the script. */
+    private fun notRegistered() = api.enqueue("getScripts", "[]")
+
     private fun row(intent: Long, saved: Long) {
         rows.rows["A" to network.name] = SyncProgressRecord("A", network.name, intent, saved, 0L)
     }
@@ -86,6 +89,7 @@ class SyncPositionsTest {
     @Test
     fun `a proven record of a script not registered gives synced_to`() = runTest {
         record(syncedTo = 30_000)
+        notRegistered()
         row(intent = 1_000, saved = 50_000)
 
         assertEquals(ResumeStart(30_000, REASON_RECORD), resume())
@@ -181,7 +185,7 @@ class SyncPositionsTest {
             api.reset()
             rows.rows.clear()
             if (syncedTo != null) record(syncedTo) else noRecord()
-            if (cur != null) cursor(cur)
+            if (cur != null) cursor(cur) else notRegistered()
             if (saved != null || intent != null) row(intent = intent ?: 0, saved = saved ?: 0)
             val got = resume().block
             val label = "record=$syncedTo cursor=$cur saved=$saved intent=$intent got=$got"
@@ -203,6 +207,7 @@ class SyncPositionsTest {
         val stale = SyncStateParser.parseEnvelope(SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 900)))
         cache.recordSuccess((stale as SyncStateResult.Ok).state, readAtMs = 0L)
         record(syncedTo = 500)
+        notRegistered()
 
         assertEquals(ResumeStart(500, REASON_RECORD), resume())
         assertEquals(900L, cache.lockRecord(ARGS_A)?.syncedTo, "the cache is not what decided")
@@ -245,6 +250,7 @@ class SyncPositionsTest {
     @Test
     fun `a record at genesis resumes from 1 outside Full history and 0 in it`() = runTest {
         record(syncedTo = 0)
+        notRegistered()
         assertEquals(ResumeStart(1, REASON_RECORD), resume())
         assertEquals(ResumeStart(0, REASON_RECORD), positions.resumeStart("A", network, script, 0L))
     }
@@ -291,6 +297,7 @@ class SyncPositionsTest {
     @Test
     fun `each decision is logged once with the wallet id only`() = runTest {
         record(syncedTo = 30_000)
+        notRegistered()
         resume()
 
         val decisions = logger.containing("resume start wallet=A")
@@ -352,6 +359,51 @@ class SyncPositionsTest {
         cursor(35_000)
 
         assertEquals(ResumeStart(30_000, REASON_RECORD), positions.syncPosition("A", network, script))
+    }
+
+    // --- a failed get_scripts read is not "not registered" ---
+
+    @Test
+    fun `a failed get_scripts read never uses an uncapped record`() = runTest {
+        // synced_to 40_000 while the real cursor is 35_000 (a rescan in
+        // progress); the cursor read fails, so the record cannot be capped.
+        row(intent = 1_000, saved = 30_000)
+        for (failure in listOf<String?>(null, "not json")) {
+            api.reset()
+            record(syncedTo = 40_000)
+            api.enqueue("getScripts", failure)
+            assertEquals(ResumeStart(30_000, REASON_LEGACY_SAVED), resume(), "answer=$failure")
+        }
+    }
+
+    @Test
+    fun `a throwing get_scripts read falls to the own start with no saved point`() = runTest {
+        val throwing = object : FakeLightClientApi() {
+            override fun getScripts(): String? = throw IllegalStateException("native")
+        }
+        throwing.enqueue("callRpc", SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = 40_000)))
+        row(intent = 5_000, saved = 0)
+        val own = SyncPositions(throwing, rows, SyncProgressStartStore(rows), EmptyTransactionStore, null, logger, Dispatchers.Unconfined)
+
+        assertEquals(ResumeStart(5_000, REASON_START_CHOICE), own.resumeStart("A", network, script, modeStart))
+        assertTrue(throwing.callsTo("callRpc").isEmpty(), "the record is not read when it cannot be capped")
+    }
+
+    @Test
+    fun `sync position is null when the get_scripts read fails`() = runTest {
+        record(syncedTo = 40_000)
+        row(intent = 1_000, saved = 30_000)
+
+        assertNull(positions.syncPosition("A", network, script))
+    }
+
+    @Test
+    fun `sync position of a script not registered is its record alone`() = runTest {
+        record(syncedTo = 40_000)
+        notRegistered()
+        row(intent = 1_000, saved = 30_000)
+
+        assertEquals(ResumeStart(40_000, REASON_RECORD), positions.syncPosition("A", network, script))
     }
 
     @Test

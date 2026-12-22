@@ -80,15 +80,27 @@ class SyncPositions(
      * start its sync mode gives (0 for Full history). Logs the decision once.
      */
     @Throws(Throwable::class)
-    suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart {
-        val registration = readRegistration(script)
-        return resumeStartFrom(
-            walletId, network, script, modeStart,
-            freshRead = null,
-            cursor = registration?.cursor,
-            unseeded = registration?.unseeded == true,
-        )
-    }
+    suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart =
+        when (val registration = readRegistration(script)) {
+            // No cursor to cap the record with, and no way to tell whether the
+            // script is unseeded: skip record and cursor and fall to the lower
+            // steps (legacy saved point, own start), never an uncapped record.
+            RegistrationRead.Failed -> resumeStartFrom(
+                walletId, network, script, modeStart,
+                freshRead = SyncStateResult.Unavailable(GET_SCRIPTS_FAILED),
+                cursor = null,
+                unseeded = false,
+            )
+            RegistrationRead.NotRegistered -> resumeStartFrom(
+                walletId, network, script, modeStart, freshRead = null, cursor = null, unseeded = false,
+            )
+            is RegistrationRead.Registered -> resumeStartFrom(
+                walletId, network, script, modeStart,
+                freshRead = null,
+                cursor = registration.cursor,
+                unseeded = registration.unseeded,
+            )
+        }
 
     /**
      * [resumeStart] for a caller that already read, in this same decision,
@@ -126,13 +138,19 @@ class SyncPositions(
      * rule (record, cursor, legacy saved point), reading the cursor and the
      * record now. Null when none of them is known, and for a script the light
      * client reports `history_unseeded`: it claims no coverage, exactly as in
-     * [resumeStartFrom]. Does not log the decision.
+     * [resumeStartFrom]. Also null when the `get_scripts` read failed: a
+     * record with no cursor to cap it could claim more than the scan covers.
+     * A script that is simply not registered is measured by its record alone.
+     * Does not log the decision.
      */
     @Throws(Throwable::class)
     suspend fun syncPosition(walletId: String, network: NetworkType, script: Script): ResumeStart? {
-        val registration = readRegistration(script)
-        if (registration?.unseeded == true) return null
-        return position(walletId, network, script.args, reader.readLock(script.args), registration?.cursor)
+        val cursor = when (val registration = readRegistration(script)) {
+            RegistrationRead.Failed -> return null
+            RegistrationRead.NotRegistered -> null
+            is RegistrationRead.Registered -> if (registration.unseeded) return null else registration.cursor
+        }
+        return position(walletId, network, script.args, reader.readLock(script.args), cursor)
     }
 
     /**
@@ -206,37 +224,45 @@ class SyncPositions(
         @SerialName("history_unseeded") val historyUnseeded: Boolean = false,
     )
 
-    /**
-     * [script]'s `get_scripts` entry. For an unseeded script [cursor] is its
-     * native cursor as reported (it only caps the start); otherwise it is
-     * null for a reported 0 (transient: a genesis pass pending).
-     */
-    private class Registration(val cursor: Long?, val unseeded: Boolean)
+    /** What one `get_scripts` read says about a script. */
+    private sealed interface RegistrationRead {
+        /** The read threw, answered null or did not decode: nothing is known. */
+        data object Failed : RegistrationRead
 
-    /** [script]'s registration, or null when it is not registered or the read fails. */
-    private suspend fun readRegistration(script: Script): Registration? {
+        /** The read worked and the script is not in the registered set. */
+        data object NotRegistered : RegistrationRead
+
+        /**
+         * The script's entry. For an unseeded script [cursor] is its native
+         * cursor as reported (it only caps the start); otherwise it is null
+         * for a reported 0 (transient: a genesis pass pending).
+         */
+        class Registered(val cursor: Long?, val unseeded: Boolean) : RegistrationRead
+    }
+
+    private suspend fun readRegistration(script: Script): RegistrationRead {
         val raw = try {
             withContext(queryContext) { lightClient.getScripts() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             null
-        } ?: return null
+        } ?: return RegistrationRead.Failed
         return try {
             val entry = json.decodeFromString<List<Registered>>(raw).firstOrNull {
                 it.scriptType == "lock" &&
                     it.script.codeHash.equals(script.codeHash, ignoreCase = true) &&
                     it.script.hashType == script.hashType &&
                     it.script.args.equals(script.args, ignoreCase = true)
-            } ?: return null
+            } ?: return RegistrationRead.NotRegistered
             val block = entry.blockNumber.removePrefix("0x").toLongOrNull(16)
             if (entry.historyUnseeded) {
-                Registration(block ?: 0L, unseeded = true)
+                RegistrationRead.Registered(block ?: 0L, unseeded = true)
             } else {
-                Registration(block?.takeIf { it > 0L }, unseeded = false)
+                RegistrationRead.Registered(block?.takeIf { it > 0L }, unseeded = false)
             }
         } catch (e: Exception) {
-            null
+            RegistrationRead.Failed
         }
     }
 
@@ -274,6 +300,7 @@ class SyncPositions(
 
     companion object {
         private const val TAG = "SyncPositions"
+        private const val GET_SCRIPTS_FAILED = "get_scripts read failed"
 
         const val REASON_RECORD = "record"
         const val REASON_CURSOR = "cursor"

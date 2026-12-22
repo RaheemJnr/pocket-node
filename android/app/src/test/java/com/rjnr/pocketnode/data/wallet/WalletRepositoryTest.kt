@@ -577,8 +577,12 @@ class WalletRepositoryTest {
      */
     private fun parentPosition(): ParentSyncPosition {
         val store = com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(db.syncProgressDao())
+        // get_scripts works and lists nothing; the record read is unavailable.
+        val light = io.mockk.mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true) {
+            io.mockk.every { getScripts() } returns "[]"
+        }
         val positions = com.rjnr.pocketnode.data.sync.state.SyncPositions(
-            io.mockk.mockk(relaxed = true), store,
+            light, store,
             com.rjnr.pocketnode.data.storage.SyncProgressStartStore(store),
             com.rjnr.pocketnode.data.storage.EmptyTransactionStore, null, NoopLogger,
             kotlin.coroutines.EmptyCoroutineContext,
