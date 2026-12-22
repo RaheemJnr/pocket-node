@@ -25,6 +25,16 @@ class SecurityVaultOperationsTest {
             assertTrue(f.store.verifyPassphrase("new independent wallet passphrase".toCharArray()))
         }
     }
+    @Test fun `the unrecovered wallets text appears only for UNRECOVERED_WALLETS`() = walletOperationTest {
+        WalletVaultIntegrationFixture().use { f ->
+            f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)
+            val operations = SecurityVaultOperations(f.coordinator, f.store, f.db.walletDao())
+            f.phrase("a different wallet passphrase")
+            val text = UiMessageText.resolve(operations.change(f.activity).message!!)
+            assertTrue(text, text.contains("not your current wallet passphrase"))
+            assertFalse(text, text.contains("waiting for recovery"))
+        }
+    }
     @Test fun `forgotten reset with no device wrap explains recovery and preserves active profile`() = walletOperationTest {
         WalletVaultIntegrationFixture().use { f ->
             f.wallet(); f.phrase(); f.coordinator.recoverExisting(f.activity, "a", f.material)

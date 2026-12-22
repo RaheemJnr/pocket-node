@@ -101,6 +101,33 @@ class WalletKeyReaderTest {
             db.close()
         }
     }
+    @Test fun `a refused app PIN on a legacy V1 wallet is WRONG_APP_PIN`() = runTest {
+        val dao = mockk<com.rjnr.pocketnode.data.database.dao.KeyMaterialDao>()
+        coEvery { dao.getByWalletId("w") } returns KeyMaterialEntity("w", byteArrayOf(1), null, ByteArray(12), "raw_key", false, 0, 1)
+        val pin = mockk<com.rjnr.pocketnode.data.auth.PinManager>()
+        every { pin.hasPin() } returns true
+        every { pin.verifyPinFromChars(any()) } returns false
+        val prompt = mockk<com.rjnr.pocketnode.data.vault.VaultPrompt>()
+        coEvery { prompt.requestLegacyPin(any(), any(), any()) } returns "000000".toCharArray()
+        val reader = WalletKeyReader(dao, mockk(), mockk(), mockk(), mockk(relaxed = true), mockk(), pin, prompt,
+            WalletUnlockPreference(ApplicationProvider.getApplicationContext()))
+        val activity = org.robolectric.Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val result = reader.readKeyMaterial(activity, "w", "Send", "Authenticate")
+        assertEquals(com.rjnr.pocketnode.data.vault.WalletAccessCause.WRONG_APP_PIN, (result as WalletKeyReader.MaterialResult.NotAvailable).cause)
+    }
+
+    @Test fun `a V2 wallet with the passphrase unlock preference is NEEDS_ANOTHER_ROUTE`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dao = mockk<com.rjnr.pocketnode.data.database.dao.KeyMaterialDao>()
+        coEvery { dao.getByWalletId("w") } returns KeyMaterialEntity("w", byteArrayOf(1), null, ByteArray(12), "raw_key", false, 0, 2)
+        val encryption = mockk<KeystoreEncryptionManager>()
+        every { encryption.newDecryptCipherV2(any()) } returns mockk<javax.crypto.Cipher>()
+        val preference = WalletUnlockPreference(context).also { it.set(com.rjnr.pocketnode.data.vault.VaultReadPreference.PASSPHRASE) }
+        val reader = WalletKeyReader(dao, mockk(), encryption, mockk(), mockk(relaxed = true), mockk(), mockk(), mockk(), preference)
+        val activity = org.robolectric.Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val result = reader.readPrivateKey(activity, "w", "Send", "Authenticate")
+        assertEquals(com.rjnr.pocketnode.data.vault.WalletAccessCause.NEEDS_ANOTHER_ROUTE, (result as WalletKeyReader.Result.NotAvailable).cause)
+    }
     @Test fun `replacement PIN cannot authorize reading a legacy software source`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val pin = com.rjnr.pocketnode.data.auth.PinManager(context,

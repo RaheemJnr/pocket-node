@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
+import com.rjnr.pocketnode.data.vault.WalletAccessCause
 import com.rjnr.pocketnode.data.crypto.writeBackup
 
 import android.content.Context
@@ -815,7 +816,7 @@ class RecoveredKeyRestorerTest {
         val source = keyMaterialDao.getByWalletId("w1")!!
         val boundary = mockk<WalletKeyReader>()
         for (result in listOf(WalletKeyReader.MaterialResult.AuthError(1, "Temporary"),
-            WalletKeyReader.MaterialResult.NotAvailable("Try again"), WalletKeyReader.MaterialResult.Cancelled)) {
+            WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE), WalletKeyReader.MaterialResult.Cancelled)) {
             coEvery { boundary.authenticateCapturedV2Source(any(), any()) } returns result
             val outcome = newRestorer(boundary).restore(activity, "w1", material(), false)
             if (result == WalletKeyReader.MaterialResult.Cancelled) assertEquals(RecoveredKeyRestorer.Outcome.Cancelled, outcome)
@@ -839,8 +840,8 @@ class RecoveredKeyRestorerTest {
     @Test fun `pending archived V2 full phrase decline preserves envelope`() = archivedExternalV2(full = true, consent = false)
     @Test fun `pending archived V2 raw key decline preserves envelope`() = archivedExternalV2(full = false, consent = false)
     @Test fun `pending archived V2 full phrase cancelled auth preserves envelope`() = archivedExternalV2(full = true, failure = WalletKeyReader.MaterialResult.Cancelled)
-    @Test fun `pending archived V2 raw key transient auth preserves envelope`() = archivedExternalV2(full = false, failure = WalletKeyReader.MaterialResult.NotAvailable("retry"))
-    @Test fun `pending archived V2 full phrase transient auth preserves envelope`() = archivedExternalV2(full = true, failure = WalletKeyReader.MaterialResult.NotAvailable("retry"))
+    @Test fun `pending archived V2 raw key transient auth preserves envelope`() = archivedExternalV2(full = false, failure = WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE))
+    @Test fun `pending archived V2 full phrase transient auth preserves envelope`() = archivedExternalV2(full = true, failure = WalletKeyReader.MaterialResult.NotAvailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE))
     @Test fun `pending archived V2 raw key cancelled auth preserves envelope`() = archivedExternalV2(full = false, failure = WalletKeyReader.MaterialResult.Cancelled)
     @Test fun `pending archived V2 replacement during consent rejects proof`() = archivedExternalV2(full = true, change = "archive")
     @Test fun `pending V3 envelope replacement during consent rejects proof`() = archivedExternalV2(full = true, change = "envelope")

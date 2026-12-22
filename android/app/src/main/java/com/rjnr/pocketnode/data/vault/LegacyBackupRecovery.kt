@@ -57,7 +57,7 @@ class LegacyBackupRecovery @Inject constructor(
                     } finally { pin.fill('\u0000') }
                 } else captured.mapValues { (_, values) -> values.map { null } }
                 // A PIN that opens no copy at all is a wrong PIN: stop here instead of carrying on to other prompts.
-                if (hasBackup && copies.values.flatten().filterNotNull().all { it.material == null }) return@run unavailable(allowArchive, activity)
+                if (hasBackup && copies.values.flatten().filterNotNull().all { it.material == null }) return@run unavailable(allowArchive, activity, WalletAccessCause.WRONG_APP_PIN)
                 val backups = withContext(Dispatchers.IO) {
                     copies.values.flatten().filterNotNull().mapNotNull { it.material }.filter { validator.validate(it, wallet) }
                 }
@@ -76,7 +76,7 @@ class LegacyBackupRecovery @Inject constructor(
                         } finally { extracted.privateKey.fill(0) }
                         com.rjnr.pocketnode.data.wallet.WalletKeyReader.MaterialResult.Cancelled -> return@run VaultAccessResult.Cancelled
                         com.rjnr.pocketnode.data.wallet.WalletKeyReader.MaterialResult.KeyInvalidated -> inaccessible += row
-                        else -> return@run VaultAccessResult.Unavailable(activity.getString(R.string.legacy_backup_recovery_existing_wallet_authentication_must_finish))
+                        else -> return@run VaultAccessResult.Unavailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE)
                     }
                 }
                 val readableArchived = if (allowArchive && original != null) scoped.second?.takeIf { it.kdfVersion == 1 }?.let { row ->
@@ -131,7 +131,8 @@ class LegacyBackupRecovery @Inject constructor(
     } catch (error: CancellationException) { throw error }
       catch (_: Exception) { unavailable(allowArchive, activity) }
 
-    private fun unavailable(resume: Boolean, activity: androidx.fragment.app.FragmentActivity) = VaultAccessResult.Unavailable(
-        if (resume) activity.getString(R.string.recovered_key_restorer_legacy_source_authentication_or_cleanup)
-        else activity.getString(R.string.legacy_backup_recovery_no_matching_backup_could_be))
+    /** [cause] is WRONG_APP_PIN only where a backup existed and no copy opened with the entered PIN. */
+    @Suppress("UNUSED_PARAMETER")
+    private fun unavailable(resume: Boolean, activity: androidx.fragment.app.FragmentActivity,
+        cause: WalletAccessCause = WalletAccessCause.NEEDS_ANOTHER_ROUTE) = VaultAccessResult.Unavailable(cause)
 }

@@ -2,6 +2,7 @@ package com.rjnr.pocketnode.ui.security
 
 import com.rjnr.pocketnode.R
 import androidx.fragment.app.FragmentActivity
+import com.rjnr.pocketnode.data.vault.messageRes
 import androidx.lifecycle.Lifecycle
 import com.rjnr.pocketnode.ui.screens.auth.ReauthLockEvents
 import kotlinx.coroutines.CancellationException
@@ -64,6 +65,7 @@ class WalletBackupOperations @Inject constructor(
                     } finally { secret.fill('\u0000') }
                 }
                 WalletKeyReader.MaterialResult.Cancelled -> Outcome.Cancelled
+                is WalletKeyReader.MaterialResult.NotAvailable -> Outcome.Failed(activity.getString(material.cause.messageRes()))
                 else -> Outcome.Failed(activity.getString(R.string.wallet_backup_operations_could_not_authenticate_this_wallet))
             }
         } catch (e: CancellationException) { throw e }

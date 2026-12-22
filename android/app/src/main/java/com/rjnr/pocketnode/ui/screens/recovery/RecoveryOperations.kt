@@ -6,7 +6,7 @@ import androidx.lifecycle.Lifecycle
 import com.rjnr.pocketnode.core.crypto.hexToByteArray
 import com.rjnr.pocketnode.data.crypto.KeyBackupManager
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.vault.VaultFailureKind
+import com.rjnr.pocketnode.data.vault.messageRes
 import com.rjnr.pocketnode.data.wallet.RecoveryStateStore
 import com.rjnr.pocketnode.data.vault.VaultAccessResult
 import com.rjnr.pocketnode.data.vault.VaultReadPreference
@@ -63,16 +63,7 @@ class RecoveryOperations @Inject constructor(
             }
             VaultAccessResult.Cancelled -> RecoveredKeyRestorer.Outcome.Cancelled
             VaultAccessResult.CleanupRequired -> { recoveryState.removeUnverified(id); RecoveredKeyRestorer.Outcome.CleanupRequired }
-            is VaultAccessResult.Unavailable -> RecoveredKeyRestorer.Outcome.Failed(when (result.kind) {
-                VaultFailureKind.MISSING_DEVICE_KEY, VaultFailureKind.INVALIDATED_DEVICE_KEY, VaultFailureKind.NO_DEVICE_WRAP,
-                VaultFailureKind.NO_DEVICE_LOCK, VaultFailureKind.UNSUPPORTED_DEVICE_AUTH ->
-                    activity.getString(R.string.recovery_operations_device_access_is_unavailable_choose)
-                VaultFailureKind.CREDENTIAL_OR_WRAP_INTEGRITY ->
-                    activity.getString(R.string.recovery_operations_the_credential_did_not_authenticate)
-                VaultFailureKind.PAYLOAD_INTEGRITY, VaultFailureKind.MALFORMED_OR_UNSUPPORTED, VaultFailureKind.VERIFICATION_FAILED ->
-                    activity.getString(R.string.recovery_operations_saved_data_could_not_be)
-                else -> activity.getString(R.string.recovery_operations_authentication_is_temporarily_unavailable_retry)
-            })
+            is VaultAccessResult.Unavailable -> RecoveredKeyRestorer.Outcome.Failed(activity.getString(result.cause.messageRes()))
             else -> RecoveredKeyRestorer.Outcome.Failed(activity.getString(R.string.recovery_operations_authentication_did_not_complete_retry))
         }
     }

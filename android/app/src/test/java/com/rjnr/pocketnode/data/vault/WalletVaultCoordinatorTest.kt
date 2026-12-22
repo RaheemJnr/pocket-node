@@ -419,6 +419,52 @@ class WalletVaultCoordinatorTest {
         assertEquals(VaultAccessResult.Cancelled, coordinator.enrollDevice(activity, "a"))
         assertArrayEquals(prior, WalletEnvelopeCodec.encode(store.get("a")!!))
     }
+    @Test fun `a wrong passphrase on enrol is WRONG_PASSPHRASE`() = operationTest {
+        active(deviceWrap = true); chooseWrap = true
+        phrase("incorrect long wallet phrase")
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WRONG_PASSPHRASE, result.cause)
+    }
+    @Test fun `entered material for another wallet is WALLET_MISMATCH`() = operationTest {
+        wallet(); phrase()
+        val other = material.copy(privateKey = "00".repeat(31) + "02")
+        val result = coordinator.recoverExisting(activity, "a", other) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_MISMATCH, result.cause)
+    }
+    @Test fun `a concurrent change is WALLET_CHANGED`() = operationTest {
+        active(); chooseWrap = true; phrase()
+        onWrap = { store.rotate(pass.toCharArray(), next.toCharArray()) }
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_CHANGED, result.cause)
+    }
+    @Test fun `a legacy mode validation failure is RECORD_DAMAGED not WALLET_MISMATCH`() = operationTest {
+        wallet(); phrase()
+        val other = material.copy(privateKey = "00".repeat(31) + "02")
+        val result = coordinator.protectLegacy(activity, "a", other, byteArrayOf(1)) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.RECORD_DAMAGED, result.cause)
+    }
+    @Test fun `turning on screen lock unlock on a phone with no screen lock is NO_USABLE_SCREEN_LOCK`() = operationTest {
+        active(); phrase() // no device wrap yet, and the test phone reports no device lock
+        val result = coordinator.enrollDevice(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.NO_USABLE_SCREEN_LOCK, result.cause)
+    }
+    @Test fun `a legacy enrol whose key material row changed after it was read is WALLET_CHANGED`() = operationTest {
+        wallet(); phrase()
+        db.keyMaterialDao().upsert(KeyMaterialEntity("a", byteArrayOf(8), null, byteArrayOf(7), "raw_key", false, 1, 1))
+        val result = coordinator.protectLegacy(activity, "a", material, byteArrayOf(9)) as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.WALLET_CHANGED, result.cause)
+    }
+    @Test fun `a source witness that no longer matches the stored rows is WALLET_CHANGED`() = operationTest {
+        val row = wallet(); phrase()
+        val captured = KeyMaterialEntity("a", byteArrayOf(8), null, byteArrayOf(7), "raw_key", false, 1, 2)
+        val result = coordinator.recoverWithAuthenticatedSource(activity, "a", material, LegacySourceAuthentication(row, captured, null))
+        assertEquals(WalletAccessCause.WALLET_CHANGED, (result as VaultAccessResult.Unavailable).cause)
+    }
+    @Test fun `a lost phone key with a passphrase behind it is DEVICE_KEY_LOST`() = operationTest {
+        active(deviceWrap = true); deviceKeys.clear(); unwrapResult = DeviceVaultResult.Unavailable("missing-device-key"); phrase()
+        val result = coordinator.readForRecovery(activity, "a") as VaultAccessResult.Unavailable
+        assertEquals(WalletAccessCause.DEVICE_KEY_LOST, result.cause)
+    }
     @Test fun `reenrollment generation CAS cannot overwrite concurrent rotation`() = operationTest {
         active(); chooseWrap = true; phrase()
         onWrap = { store.rotate(pass.toCharArray(), next.toCharArray()) }

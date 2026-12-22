@@ -45,7 +45,7 @@ class WalletKeyReader @Inject constructor(
         /** Auth framework reported an error (not user-cancel). */
         data class AuthError(val errorCode: Int, val message: CharSequence) : Result()
         /** Wallet row missing, decrypt failed, or unknown kdfVersion. */
-        data class NotAvailable(val reason: String, val kind: com.rjnr.pocketnode.data.vault.VaultFailureKind = com.rjnr.pocketnode.data.vault.VaultFailureKind.UNKNOWN) : Result()
+        data class NotAvailable(val cause: WalletAccessCause, val kind: VaultFailureKind = VaultFailureKind.UNKNOWN) : Result()
         /**
          * The V2 Keystore key is missing or invalidated, for example after
          * removing the device screen lock or changing biometric enrollment.
@@ -69,7 +69,7 @@ class WalletKeyReader @Inject constructor(
         }
         object Cancelled : MaterialResult()
         data class AuthError(val errorCode: Int, val message: CharSequence) : MaterialResult()
-        data class NotAvailable(val reason: String, val kind: com.rjnr.pocketnode.data.vault.VaultFailureKind = com.rjnr.pocketnode.data.vault.VaultFailureKind.UNKNOWN) : MaterialResult()
+        data class NotAvailable(val cause: WalletAccessCause, val kind: VaultFailureKind = VaultFailureKind.UNKNOWN) : MaterialResult()
         object KeyInvalidated : MaterialResult()
     }
 
@@ -78,26 +78,26 @@ class WalletKeyReader @Inject constructor(
             is MaterialResult.Success -> Result.Success(result.privateKey)
             MaterialResult.Cancelled -> Result.Cancelled
             is MaterialResult.AuthError -> Result.AuthError(result.errorCode, result.message)
-            is MaterialResult.NotAvailable -> Result.NotAvailable(result.reason, result.kind)
+            is MaterialResult.NotAvailable -> Result.NotAvailable(result.cause, result.kind)
             MaterialResult.KeyInvalidated -> Result.KeyInvalidated
         }
 
     suspend fun readKeyMaterial(activity: FragmentActivity, walletId: String, promptTitle: String, promptSubtitle: String): MaterialResult {
         val source = keyMaterialDao.getByWalletId(walletId)
-            ?: return unavailable(walletId, activity.getString(R.string.wallet_key_reader_wallet_keys_are_missing_recover))
+            ?: return unavailable(walletId, WalletAccessCause.NO_WAY_IN)
         val access = when (source.kdfVersion) {
             3 -> coordinator.read(activity, walletId, promptTitle, promptSubtitle, unlockPreference.get())
             1, 2 -> {
                 val extracted = extractLegacy(activity, walletId, source, promptTitle, promptSubtitle)
                 if (extracted !is MaterialResult.Success) return extracted
                 try {
-                    if (keyMaterialDao.getByWalletId(walletId) != source) return MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_wallet_changed_try_again))
+                    if (keyMaterialDao.getByWalletId(walletId) != source) return MaterialResult.NotAvailable(WalletAccessCause.WALLET_CHANGED)
                     val hex = extracted.privateKey.joinToString("") { "%02x".format(it) }
                     coordinator.protectLegacy(activity, walletId, KeyMaterial(hex, extracted.mnemonic,
                         if (extracted.mnemonic == null) "raw_key" else extracted.walletType, source.mnemonicBackedUp), source.iv)
                 } finally { extracted.privateKey.fill(0) }
             }
-            else -> return MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_unsupported_wallet_key_version))
+            else -> return MaterialResult.NotAvailable(WalletAccessCause.RECORD_DAMAGED)
         }
         return when (access) {
             is VaultAccessResult.Success -> {
@@ -110,9 +110,9 @@ class WalletKeyReader @Inject constructor(
                     backedUp, access.backupWitness, access.cleanupPending)
             }
             VaultAccessResult.Cancelled -> MaterialResult.Cancelled
-            VaultAccessResult.CleanupRequired -> MaterialResult.NotAvailable(activity.getString(R.string.recovery_wallet_protection_is_saved_but))
-            VaultAccessResult.NoVault -> unavailable(walletId, activity.getString(R.string.wallet_key_reader_wallet_vault_is_missing_recover))
-            is VaultAccessResult.Unavailable -> MaterialResult.NotAvailable(access.reason, access.kind)
+            VaultAccessResult.CleanupRequired -> MaterialResult.NotAvailable(WalletAccessCause.NEEDS_ANOTHER_ROUTE)
+            VaultAccessResult.NoVault -> unavailable(walletId, WalletAccessCause.NO_WAY_IN)
+            is VaultAccessResult.Unavailable -> MaterialResult.NotAvailable(access.cause, access.kind)
         }
     }
 
@@ -140,7 +140,7 @@ class WalletKeyReader @Inject constructor(
                             activity.getString(R.string.wallet_key_reader_enter_your_existing_app_pin))
                             ?: return@run MaterialResult.Cancelled
                         try {
-                            if (!pin.verifyPinFromChars(entered)) return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_app_pin_was_not_accepted))
+                            if (!pin.verifyPinFromChars(entered)) return@run MaterialResult.NotAvailable(WalletAccessCause.WRONG_APP_PIN)
                         } finally { entered.fill('\u0000') }
                     }
                     legacy.readDecryptedKey(walletId)
@@ -152,10 +152,10 @@ class WalletKeyReader @Inject constructor(
                             isKeyInvalidation(it)
                         }
                         if (invalidated) { recovery.addUnverified(walletId); recovery.markIncomplete(); return@run MaterialResult.KeyInvalidated }
-                        return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_device_authentication_is_temporarily_unavailable))
+                        return@run MaterialResult.NotAvailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE)
                     }
                     val mode = when (readPreference) {
-                        VaultReadPreference.PASSPHRASE -> return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_this_legacy_wallet_needs_its))
+                        VaultReadPreference.PASSPHRASE -> return@run MaterialResult.NotAvailable(WalletAccessCause.NEEDS_ANOTHER_ROUTE)
                         VaultReadPreference.CREDENTIAL_ONLY -> VaultDevicePromptMode.CREDENTIAL_ONLY
                         VaultReadPreference.BIOMETRIC_ONLY -> VaultDevicePromptMode.BIOMETRIC_ONLY
                         VaultReadPreference.DEFAULT -> if (auth.isBiometricEnrolled()) VaultDevicePromptMode.BIOMETRIC_ONLY
@@ -170,11 +170,11 @@ class WalletKeyReader @Inject constructor(
                         AuthManager.CipherAuthResult.Cancelled -> return@run MaterialResult.Cancelled
                         is AuthManager.CipherAuthResult.Error -> return@run MaterialResult.AuthError(authenticated.errorCode, authenticated.errString)
                         is AuthManager.CipherAuthResult.Success -> {
-                            if (authenticated.cipher !== cipher) return@run MaterialResult.NotAvailable(activity.getString(R.string.wallet_key_reader_authentication_did_not_authorize_this))
+                            if (authenticated.cipher !== cipher) return@run MaterialResult.NotAvailable(WalletAccessCause.DEVICE_AUTH_TEMPORARILY_UNAVAILABLE)
                             legacy.readCapturedV2Source(source, authenticated.cipher)
                         }
                     }
-                } ?: return@run unavailable(walletId, activity.getString(R.string.wallet_key_reader_legacy_keys_are_unreadable_recover))
+                } ?: return@run unavailable(walletId, WalletAccessCause.NO_WAY_IN)
                 val key = data.privateKeyHex.hexToByteArray().also { ownedKey = it }
                 MaterialResult.Success(key, data.mnemonic, data.walletType, source.mnemonicBackedUp)
             }
@@ -183,9 +183,9 @@ class WalletKeyReader @Inject constructor(
         } finally { ownedKey?.fill(0) }
     }
 
-    private fun unavailable(walletId: String, reason: String): MaterialResult {
+    private fun unavailable(walletId: String, cause: WalletAccessCause): MaterialResult {
         recovery.addUnverified(walletId)
         recovery.markIncomplete()
-        return MaterialResult.NotAvailable(reason)
+        return MaterialResult.NotAvailable(cause)
     }
 }
