@@ -23,7 +23,9 @@ import kotlin.coroutines.CoroutineContext
  * no longer in the list). Both platforms answer it from
  * `SyncCoordinator.getWalletIdForScript`, the map the progress fan-out uses.
  *
- * [progress] is every `sync_progress` row for the active network.
+ * [progress] is every `sync_progress` row for the active network. Only its
+ * start choice (`lightStartBlockNumber`) is read; the saved sync point is not
+ * compared since sync diet step 4 (K3) stopped advancing it.
  */
 class SyncStateCheckInputs(
     val walletIdForArgs: (String) -> String?,
@@ -42,8 +44,7 @@ class SyncStateCheckInputs(
  * (one hold of the light client store, so they describe one state): the
  * record (`synced_to`, `floor`, `ready_for_send`, `tip`) and `legacy_cursor`,
  * the script's cursor (what `get_scripts` reports as its block number). From
- * the app: the saved block (`sync_progress.localSavedBlockNumber`, ignored
- * when 0) and light start (`sync_progress.lightStartBlockNumber`). The only
+ * the app: the light start (`sync_progress.lightStartBlockNumber`). The only
  * separate reads are the tip header (for its timestamp) and `get_scripts`
  * (only to notice a registered script the record list does not have).
  *
@@ -52,15 +53,13 @@ class SyncStateCheckInputs(
  * disagreement or logs "agrees again". The labels:
  *  - [RECORD_AHEAD]: `synced_to` is above `legacy_cursor`. Needs both.
  *    Logged only after [AHEAD_CHECKS] consecutive checks.
- *  - [RECORD_MISSING]: `synced_to` is null while `legacy_cursor` is above 0 or
- *    the app has a saved block, or the script is registered (in `get_scripts`)
+ *  - [RECORD_MISSING]: `synced_to` is null while `legacy_cursor` is above 0,
+ *    or the script is registered (in `get_scripts`)
  *    but not in the record list. That last case compares two reads, and a
  *    script registered or dropped between them looks the same, so this kind is
  *    logged only after [MISSING_CHECKS] consecutive checks.
  *  - [RECORD_BEHIND]: `synced_to` is more than [BEHIND_WINDOW] blocks below
- *    max(`legacy_cursor`, saved block). Needs both record values. The saved
- *    block is the highest cursor the app has seen, so this also fires after a
- *    rewind the record followed.
+ *    `legacy_cursor`. Needs both record values.
  *  - [FLOOR_MISMATCH]: `floor` differs from the light start. Needs both.
  *    Expected where the light client clamped a requested start or kept an
  *    earlier one and the app still holds the start it asked for.
@@ -231,7 +230,6 @@ class SyncStateShadowCheck(
             if (!seen.add(walletId)) continue
             val row = rows[walletId]
             if (published) lowerStartChoice(walletId, record, row, generation)
-            val saved = row?.localSavedBlockNumber?.takeIf { it > 0 }
             val cursor = record?.legacyCursor
             val appReady = if (record != null && tip != null && cursor != null) {
                 CatchUp.isTipFresh(now, tip.second) && CatchUp.isScriptCaughtUp(record.tip, cursor)
@@ -239,8 +237,8 @@ class SyncStateShadowCheck(
                 null
             }
             countReadyFlip(walletId, record?.readyForSend, appReady)
-            val decided = decide(record, saved, row, appReady)
-            report(walletId, decided, record, saved, row, appReady)
+            val decided = decide(record, row, appReady)
+            report(walletId, decided, record, row, appReady)
         }
         // Wallets not compared this time (unregistered, or gone) drop their
         // state quietly, but only when the registered list was read: a failed
@@ -340,7 +338,6 @@ class SyncStateShadowCheck(
      */
     private fun decide(
         record: ScriptSyncState?,
-        saved: Long?,
         row: SyncProgressRecord?,
         appReady: Boolean?,
     ): Map<String, String?> {
@@ -352,10 +349,10 @@ class SyncStateShadowCheck(
         }
         val syncedTo = record.syncedTo
         val cursor = record.legacyCursor
-        decided[RECORD_MISSING] = if (syncedTo == null && ((cursor ?: 0L) > 0L || saved != null)) "" else null
+        decided[RECORD_MISSING] = if (syncedTo == null && (cursor ?: 0L) > 0L) "" else null
         if (syncedTo != null && cursor != null) {
             decided[RECORD_AHEAD] = if (syncedTo > cursor) "" else null
-            decided[RECORD_BEHIND] = if (maxOf(cursor, saved ?: 0L) - syncedTo > BEHIND_WINDOW) "" else null
+            decided[RECORD_BEHIND] = if (cursor - syncedTo > BEHIND_WINDOW) "" else null
         }
         val floor = record.floor
         if (floor != null && row != null) {
@@ -376,7 +373,6 @@ class SyncStateShadowCheck(
         walletId: String,
         decided: Map<String, String?>,
         record: ScriptSyncState?,
-        saved: Long?,
         row: SyncProgressRecord?,
         appReady: Boolean?,
     ) {
@@ -400,7 +396,7 @@ class SyncStateShadowCheck(
             logger.i(
                 TAG,
                 "sync state disagrees wallet=$walletId kind=$kind$side " +
-                    "synced_to=${record?.syncedTo} cursor=${record?.legacyCursor} saved=$saved floor=${record?.floor} " +
+                    "synced_to=${record?.syncedTo} cursor=${record?.legacyCursor} floor=${record?.floor} " +
                     "light_start=${row?.lightStartBlockNumber} record_ready=${record?.readyForSend} app_ready=$appReady",
             )
         }
@@ -450,7 +446,7 @@ class SyncStateShadowCheck(
         const val FLOOR_MISMATCH = "floor_mismatch"
         const val READY_DISAGREES = "ready_disagrees"
 
-        /** How far the record may trail the app's block before it is worth a line. */
+        /** How far the record may trail the cursor before it is worth a line. */
         const val BEHIND_WINDOW = 1_000L
 
         /** Consecutive checks a ready disagreement must hold before it is logged. */
