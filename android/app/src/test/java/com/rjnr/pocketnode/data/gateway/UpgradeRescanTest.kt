@@ -23,8 +23,10 @@ import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
-import com.rjnr.pocketnode.data.sync.state.SyncState
-import com.rjnr.pocketnode.data.sync.state.SyncStateCache
+import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
+import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
+import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -252,7 +254,14 @@ class UpgradeRescanTest {
         }
         val coordinator = SyncCoordinator(
             walletRegistry = registry,
-            syncProgressStore = mockk<SyncProgressStore>(relaxed = true) { coEvery { updateLightStart(any(), any(), any(), any()) } returns 1 },
+            // Reads the real rows (the legacy saved point is the resume
+            // source here: no record, no cursor); writes stay no-ops.
+            syncProgressStore = mockk<SyncProgressStore>(relaxed = true) {
+                coEvery { updateLightStart(any(), any(), any(), any()) } returns 1
+                coEvery { getAllForNetwork(any()) } coAnswers {
+                    RoomSyncProgressStore(db.syncProgressDao()).getAllForNetwork(firstArg())
+                }
+            },
             subAccountCandidateStore = mockk(relaxed = true),
             transactionStore = mockk(relaxed = true),
             lightClient = light,
@@ -285,10 +294,34 @@ class UpgradeRescanTest {
     private val day = 86_400_000L
 
     private val light = mockk<LightClientApi>(relaxed = true)
-    private val cache = SyncStateCache()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs, light, json, cache).apply {
+    /** The record a fresh `get_sync_state` read answers with; null: none. */
+    private var freshRecord: ScriptSyncState? = null
+    private val positionsLight = mockk<LightClientApi>(relaxed = true) {
+        every { callRpc(any()) } answers { syncStateResponse(freshRecord) }
+        every { getScripts() } returns "[]"
+    }
+
+    private fun positions(): SyncPositions {
+        val store = RoomSyncProgressStore(db.syncProgressDao())
+        return SyncPositions(
+            positionsLight, store, SyncProgressStartStore(store), EmptyTransactionStore, null, NoopLogger,
+            EmptyCoroutineContext,
+        )
+    }
+
+    private fun jsonHex(n: Long?) = if (n == null) "null" else "\"0x${n.toString(16)}\""
+
+    private fun syncStateResponse(r: ScriptSyncState?): String {
+        val scripts = if (r == null) "" else
+            """{"script":{"code_hash":"${r.codeHash}","hash_type":"${r.hashType}","args":"${r.args}"},""" +
+                """"script_type":"${r.scriptType}","floor":${jsonHex(r.floor)},"synced_to":${jsonHex(r.syncedTo)},""" +
+                """"tip":${jsonHex(r.tip)},"ready_for_send":null,"legacy_cursor":null,"legacy_floor":null}"""
+        return """{"jsonrpc":"2.0","id":1,"result":{"scripts":[$scripts],"divergences":{}}}"""
+    }
+
+    private fun advisor() = UpgradeRescanAdvisor(context, db, prefs, light, json, positions()).apply {
         // Virtual time: delays and the budget run on the test scheduler.
         lookupContext = EmptyCoroutineContext
     }
@@ -352,15 +385,11 @@ class UpgradeRescanTest {
 
     // ---- Synced near the tip: the light client's record, else the saved block ----
 
-    /** Puts a record for [walletId]'s lock into the cache, as the shadow check does. */
+    /** Makes a fresh sync record read answer with this record for [walletId]'s lock. */
     private suspend fun record(walletId: String, floor: Long? = 1L, syncedTo: Long? = tip) {
         val wallet = db.walletDao().getById(walletId)!!
         val args = WalletDerivation.lockScriptFromAddress(wallet.testnetAddress).args
-        val state = SyncState(
-            listOf(ScriptSyncState(Script.SECP256K1_CODE_HASH, "type", args, "lock", floor, syncedTo, tip, null, null, null)),
-            emptyMap(),
-        )
-        assertTrue(cache.recordSuccess(state, 1L))
+        freshRecord = ScriptSyncState(Script.SECP256K1_CODE_HASH, "type", args, "lock", floor, syncedTo, tip, null, null, null)
     }
 
     @Test fun `banner offered when the record is near the tip even if the saved block is far behind`() = runTest {
@@ -469,7 +498,7 @@ class UpgradeRescanTest {
                     record("fetchHeader")
                     header(18_500_000L)
                 }
-                val production = UpgradeRescanAdvisor(context, db, prefs, light, json, SyncStateCache())
+                val production = UpgradeRescanAdvisor(context, db, prefs, light, json, positions())
                 kotlinx.coroutines.withContext(main.asCoroutineDispatcher()) {
                     assertTrue(Thread.currentThread().name.startsWith("fake-main"))
                     production.planScan("w", NetworkType.TESTNET)

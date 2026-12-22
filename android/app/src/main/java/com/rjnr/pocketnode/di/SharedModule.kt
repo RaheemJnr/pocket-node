@@ -565,6 +565,15 @@ object SharedModule {
         syncStateCache = syncEngine.syncStateCache,
     )
 
+    /**
+     * The one rule for where a wallet resumes syncing (sync diet step 4),
+     * the coordinator's own instance so every caller shares it.
+     */
+    @Provides
+    @Singleton
+    fun provideSyncPositions(coordinator: SyncCoordinator): com.rjnr.pocketnode.data.sync.state.SyncPositions =
+        coordinator.syncPositions
+
     // --- Preference domains (#461) ---
     // One SharedPreferences-backed object behind six narrow interfaces, so a
     // consumer depends on the settings it actually touches. iOS binds the same

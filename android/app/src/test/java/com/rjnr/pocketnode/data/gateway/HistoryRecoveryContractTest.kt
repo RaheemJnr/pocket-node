@@ -119,7 +119,8 @@ class HistoryRecoveryContractTest {
             every { getScripts() } returns "[]"
             every { setScripts(capture(payloads), any()) } returns true
         }
-        val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+        // No record and no cursor: each wallet resumes from its legacy saved point, read from the store.
+        val coordinator = SyncCoordinator(registry(), savedStore(saved), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
             activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { saved[it] ?: 0L }, onScriptsRegistered = {}))
@@ -166,6 +167,13 @@ class HistoryRecoveryContractTest {
         assertTrue("starts at or below the native cursor 500, got $start", start in 1..500)
     }
 
+    /** A store holding these saved points (start choice equal to the saved point); writes are no-ops. */
+    private fun savedStore(saved: Map<String, Long>) = mockk<SyncProgressStore>(relaxed = true) {
+        coEvery { getAllForNetwork("MAINNET") } returns saved.map { (id, block) ->
+            SyncProgressRecord(id, "MAINNET", block, block, 0L)
+        }
+    }
+
     @Test fun `an unseeded script registers from the wallet's own start`() = runTest {
         db.historyRecovery().recordEpoch("MAINNET", generation)
         db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('active', 'MAINNET', 'old', '0x${15_000_000L.toString(16)}', NULL, NULL, 'in', NULL)")
@@ -178,7 +186,8 @@ class HistoryRecoveryContractTest {
                 "]"
             every { setScripts(capture(payloads), any()) } returns true
         }
-        val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+        val saved = mapOf("active" to 19_100_000L, "inactive" to 19_100_000L)
+        val coordinator = SyncCoordinator(registry(), savedStore(saved), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
             activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 19_100_000L }, onScriptsRegistered = {}))

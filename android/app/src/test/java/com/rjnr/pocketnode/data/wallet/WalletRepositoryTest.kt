@@ -567,7 +567,28 @@ class WalletRepositoryTest {
         db.pendingDaoWithdrawDao(), db.pendingDaoUnlockDao(), db.keyMaterialDao(),
         db.subAccountCandidateDao(), SubAccountDiscovery(mnemonicManager, keyManager), walletPreferences, NoopLogger, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(),
         scriptCursorProbe = probe,
+        parentSyncPosition = parentPosition(),
     )
+
+    /**
+     * The production rule (SyncPositions) over this test's database, with a
+     * light client that knows no record and no cursor: the parent's position
+     * is its legacy saved point.
+     */
+    private fun parentPosition(): ParentSyncPosition {
+        val store = com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(db.syncProgressDao())
+        // get_scripts works and lists nothing; the record read is unavailable.
+        val light = io.mockk.mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true) {
+            io.mockk.every { getScripts() } returns "[]"
+        }
+        val positions = com.rjnr.pocketnode.data.sync.state.SyncPositions(
+            light, store,
+            com.rjnr.pocketnode.data.storage.SyncProgressStartStore(store),
+            com.rjnr.pocketnode.data.storage.EmptyTransactionStore, null, NoopLogger,
+            kotlin.coroutines.EmptyCoroutineContext,
+        )
+        return ParentSyncPosition { id, net, lock -> positions.syncPosition(id, net, lock)?.block }
+    }
 
     @Test
     fun `restored candidate starts at its live cursor when below parent`() = runTest {

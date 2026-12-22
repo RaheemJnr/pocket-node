@@ -88,7 +88,10 @@ class GatewayRepositoryResyncStrategyTest {
             return tipJson
         }
 
-        override fun getScripts(): String? = null
+        /** The `get_scripts` answer; null reads as nothing registered. */
+        @Volatile var scriptsAnswer: String? = null
+
+        override fun getScripts(): String? = scriptsAnswer
 
         /** The `get_sync_state` answer; null (the relaxed default) reads as unavailable. */
         @Volatile var syncStateAnswer: String? = null
@@ -290,6 +293,22 @@ class GatewayRepositoryResyncStrategyTest {
 
         // No get_scripts cursor (the read-only client answers null): synced_to alone.
         assertEquals(mapOf(activeScript.args to 19_000_123L), registeredBlocks())
+    }
+
+    /**
+     * K2 review B1: an unseeded script with no row and no history registers
+     * from its native cursor, never from the (higher) mode start.
+     */
+    @Test
+    fun `ACTIVE_ONLY unseeded registration with no row starts at its native cursor`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        db.syncProgressDao().deleteForWallet(ACTIVE)
+        bridge.scriptsAnswer = """[{"script":${json.encodeToString(Script.serializer(), activeScript)},""" +
+            """"script_type":"lock","block_number":"0x${40_000L.toString(16)}","history_unseeded":true}]"""
+
+        repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
+
+        assertEquals(mapOf(activeScript.args to 40_000L), registeredBlocks())
     }
 
     @Test

@@ -27,9 +27,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * Sync diet step 3c: a resuming wallet registers from its proven sync record
- * (the lower of `synced_to` and its `get_scripts` cursor), not the saved point
- * a row-deleting rewind leaves too high. Anything unproven keeps the saved point.
+ * Sync diet step 3c and step 4 (K2): a resuming wallet registers by the one
+ * resume rule (SyncPositions): its proven sync record (the lower of
+ * `synced_to` and its `get_scripts` cursor), else its cursor, else the legacy
+ * saved point, never the saved point a row-deleting rewind leaves too high.
  */
 class SyncCoordinatorRegistrationStartTest {
 
@@ -113,10 +114,7 @@ class SyncCoordinatorRegistrationStartTest {
 
         assertEquals(35_000L, registeredStarts()[argsFor(1)])
         assertEquals(1, fake.callsTo("callRpc").size, "one sync record read per pass")
-        assertTrue(
-            logger.containing("registration start wallet=A record=40000 cursor=35000 saved=50000 used=35000")
-                .isNotEmpty(),
-        )
+        assertTrue(logger.containing("resume start wallet=A reason=record block=35000").isNotEmpty())
         assertNull(cache.latest, "the registration read is never published into the cache")
     }
 
@@ -146,29 +144,44 @@ class SyncCoordinatorRegistrationStartTest {
     }
 
     @Test
-    fun `an rpc error falls back to the saved point`() = runTest {
+    fun `an rpc error falls back to the cursor not the higher saved point`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
         fake.enqueue("callRpc", SyncStateJson.error(-32603))
         cursors(1 to 30_000L)
 
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
 
-        assertEquals(50_000L, registeredStarts()[argsFor(1)])
-        assertTrue(logger.containing("registration start fallback wallet=A reason=rpc_error").isNotEmpty())
+        assertEquals(30_000L, registeredStarts()[argsFor(1)])
+        assertTrue(logger.containing("sync record not used wallet=A reason=rpc_error").isNotEmpty())
+        assertTrue(logger.containing("resume start wallet=A reason=cursor block=30000").isNotEmpty())
     }
 
     @Test
-    fun `an old native library without get_sync_state falls back to the saved point`() = runTest {
+    fun `an rpc error with no cursor falls back to the legacy saved point`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
+        fake.enqueue("callRpc", SyncStateJson.error(-32603))
+
+        coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
+
+        assertEquals(50_000L, registeredStarts()[argsFor(1)])
+        assertTrue(logger.containing("resume start wallet=A reason=legacy_saved block=50000").isNotEmpty())
+    }
+
+    @Test
+    fun `an old native library without get_sync_state falls back to the cursor`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        row("A", lightStart = 1_000L, saved = 50_000L)
         fake.enqueue("callRpc", SyncStateJson.error(SyncStateParser.METHOD_NOT_FOUND))
         cursors(1 to 30_000L)
 
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
 
-        assertEquals(50_000L, registeredStarts()[argsFor(1)])
+        assertEquals(30_000L, registeredStarts()[argsFor(1)])
         assertEquals(1, fake.callsTo("callRpc").size, "the reader turns off after -32601")
-        assertEquals(1, logger.containing("registration start fallback wallet=A reason=method_missing").size)
+        assertEquals(1, logger.containing("sync record not used wallet=A reason=method_missing").size)
     }
 
     @Test
@@ -196,12 +209,11 @@ class SyncCoordinatorRegistrationStartTest {
             """[{"script":${SyncStateJson.script(argsFor(1))},"script_type":"lock",""" +
                 """"block_number":"0x${40_000L.toString(16)}","history_unseeded":true}]""",
         )
-        val expected = coordinator.unseededOwnStart("A", network, tip - 200_000L, 40_000L)
-
         coordinator.registerAllWalletScripts(context("A", saved = mapOf("A" to 50_000L)))
 
-        assertEquals(1_000L, expected)
-        assertEquals(expected, registeredStarts()[argsFor(1)])
+        // The lowest of its start choice (1_000), its mode start and its
+        // native cursor; the record, the cursor and the saved point do not count.
+        assertEquals(1_000L, registeredStarts()[argsFor(1)])
     }
 
     @Test
@@ -236,26 +248,29 @@ class SyncCoordinatorRegistrationStartTest {
     }
 
     @Test
-    fun `a wallet the full read does not list resumes from its own record`() = runTest {
+    fun `a wallet resumes from its own record read`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
-        syncState()
+        row("A", lightStart = 1_000L, saved = 50_000L)
         syncState(SyncStateJson.entry(argsFor(1), syncedTo = 30_000))
+        fake.enqueue("getScripts", "[]")
 
-        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+        val start = coordinator.syncPositions.resumeStart("A", network, script(1), tip - 200_000L)
 
-        assertEquals(30_000L, start)
+        assertEquals(30_000L, start.block)
+        assertEquals(listOf(SyncStateParser.lockRequest(argsFor(1))), fake.callsTo("callRpc").map { it.args[0] })
     }
 
     @Test
-    fun `a failed own read falls back to the saved point`() = runTest {
+    fun `a failed own read with no cursor falls back to the legacy saved point`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
-        syncState()
+        row("A", lightStart = 1_000L, saved = 50_000L)
         fake.enqueue("callRpc", SyncStateJson.error(-32603))
+        fake.enqueue("getScripts", "[]")
 
-        val start = coordinator.resumeStartFromRecord("A", argsFor(1), cursor = null, saved = 50_000L, today = 50_000L)
+        val start = coordinator.syncPositions.resumeStart("A", network, script(1), tip - 200_000L)
 
-        assertEquals(50_000L, start)
-        assertTrue(logger.containing("registration start fallback wallet=A reason=script_missing").isNotEmpty())
+        assertEquals(50_000L, start.block)
+        assertTrue(logger.containing("sync record not used wallet=A reason=rpc_error").isNotEmpty())
     }
 
     private fun fullReads() = fake.callsTo("callRpc").count { it.args[0] == SyncStateParser.REQUEST_ALL }

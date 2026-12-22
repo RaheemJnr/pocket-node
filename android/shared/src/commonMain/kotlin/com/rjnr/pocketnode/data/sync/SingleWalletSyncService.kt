@@ -461,10 +461,11 @@ class SingleWalletSyncService(
      * Second and later launches: re-register every wallet that has a stored
      * sync mode from what this device already synced.
      *
-     * The resume block is each wallet's `localSavedBlockNumber`, which the
-     * poll advances (see [recordProgress]) and which [registerWallet] resets to
-     * a newly chosen start. So this resumes where the device actually got to,
-     * and a mode change is not quietly undone by it.
+     * The resume block is each wallet's sync position by the one resume rule
+     * (SyncPositions: the proven sync record, else the cursor, else the legacy
+     * saved point the poll advances, see [recordProgress]). So this resumes
+     * where the device actually got to, and a mode change is not quietly
+     * undone by it.
      *
      * A switch of the active wallet while this was in flight makes it a quiet
      * no-op: the switch's own registration supersedes it. Other registration
@@ -538,7 +539,11 @@ class SingleWalletSyncService(
         return slot.walletId to slot.network.name
     }
 
-    /** The last block fully processed for [id], or 0 when nothing is recorded. */
+    /**
+     * The last block fully processed for [id], or 0 when nothing is recorded.
+     * K4: remove legacy_saved. Only the BALANCED filter's legacy step reads it
+     * now (through the context); resume starts come from SyncPositions.
+     */
     private suspend fun savedBlockFor(id: String, network: NetworkType): Long =
         syncProgressStore.getAllForNetwork(network.name)
             .firstOrNull { it.walletId == id }
