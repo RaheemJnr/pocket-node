@@ -44,12 +44,6 @@ enum HomeCopy {
     static func percent(_ value: Int) -> String {
         String(localized: "home.sync_percent", defaultValue: "\(value)%", comment: "Home sync card progress percentage. The argument is a whole number from 0 to 100")
     }
-    static var nodeSyncTitle: String {
-        String(localized: "home.node_sync_title", defaultValue: "Node sync", comment: "Home sync card title while the node revalidates history")
-    }
-    static var nodeCaughtUp: String {
-        String(localized: "home.node_caught_up", defaultValue: "Node caught up", comment: "Home sync card: the node is caught up while history revalidates")
-    }
     static var synced: String {
         String(localized: "home.synced", defaultValue: "Synced", comment: "Home sync card: caught up with the chain")
     }

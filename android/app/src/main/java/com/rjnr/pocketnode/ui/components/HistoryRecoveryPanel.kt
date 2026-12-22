@@ -19,10 +19,6 @@ fun HistoryRecoveryPanel(model: RecoveryPresentation) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(model.title, style = MaterialTheme.typography.titleSmall)
             Text(model.explanation, style = MaterialTheme.typography.bodySmall)
-            if (model.isRevalidating) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-                Text(stringResource(R.string.history_recovery_checking), style = MaterialTheme.typography.labelSmall)
-            }
             if (model.transactions.isNotEmpty() || model.daoHints.isNotEmpty()) {
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(stringResource(if (expanded) R.string.history_recovery_hide else R.string.history_recovery_show))

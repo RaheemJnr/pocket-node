@@ -190,7 +190,7 @@ struct HomeView: View {
     private var syncCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 0) {
-                Text(model.recovery?.isRevalidating == true ? HomeCopy.nodeSyncTitle : HomeCopy.syncTitle)
+                Text(HomeCopy.syncTitle)
                     .font(.headline)
 
                 HelpButton(identifier: "home.syncHelp") { education = .sync }
@@ -377,7 +377,7 @@ struct HomeView: View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(theme.primary)
-            Text(model.recovery?.isRevalidating == true ? HomeCopy.nodeCaughtUp : HomeCopy.synced)
+            Text(HomeCopy.synced)
                 .font(.subheadline)
         }
         .accessibilityIdentifier("home.syncSynced")

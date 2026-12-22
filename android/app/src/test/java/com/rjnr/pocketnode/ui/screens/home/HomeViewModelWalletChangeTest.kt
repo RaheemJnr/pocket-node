@@ -558,7 +558,6 @@ class HomeViewModelWalletChangeTest {
         vm.switchWallet("B")
         settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "b-history" &&
             activity.recovery.value.transactions.singleOrNull()?.identity == "b-history" }
-        assertFalse(vm.uiState.value.recovery.isRevalidating)
         assertEquals("b-history", vm.uiState.value.recovery.transactions.single().identity)
         (gateway.network as MutableStateFlow).value = NetworkType.MAINNET
         settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "main-history" &&

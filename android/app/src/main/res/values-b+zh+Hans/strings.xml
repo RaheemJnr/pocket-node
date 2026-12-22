@@ -1345,10 +1345,8 @@
     <string name="upgrade_rescan_banner_action_scan">扫描</string>
     <string name="upgrade_rescan_banner_action_dismiss">暂不</string>
     <string name="home_balance_updating_label">更新中...</string>
-    <string name="home_history_revalidating">正在重新验证历史记录</string>
     <string name="home_no_verified_activity">暂无已验证的活动</string>
     <string name="home_retained_history_listed">保留的历史记录将单独列出，直至验证完成</string>
-    <string name="history_recovery_checking">正在检查钱包历史记录</string>
     <string name="history_recovery_hide">隐藏保留的记录</string>
     <string name="history_recovery_show">显示保留的记录</string>
     <string name="screen_lock_warning_phrase">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的助记词，以防忘记密码短语。</string>

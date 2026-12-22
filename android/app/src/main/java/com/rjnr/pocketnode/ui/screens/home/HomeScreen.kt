@@ -461,9 +461,7 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    if (uiState.recovery.isRevalidating) {
-                        Text(stringResource(R.string.home_history_revalidating), style = MaterialTheme.typography.labelSmall)
-                    } else if (uiState.isSyncing) {
+                    if (uiState.isSyncing) {
                         SyncingChip()
                     } else {
                         SyncedChip()

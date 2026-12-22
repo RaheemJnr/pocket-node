@@ -16,9 +16,8 @@ class RecoveryPresentationTest {
         assertTrue(row.details.contains("unverified"))
         assertFalse(row.details.contains("Pending"))
     }
-    @Test fun `unreconfirmed archive stays historical and never claims revalidation`() {
+    @Test fun `unreconfirmed archive stays historical and reads as awaiting verification`() {
         val model = RecoveryPresentation.from(listOf(archive()), emptyList())
-        assertFalse(model.isRevalidating)
         assertEquals(1, model.transactions.size)
         assertTrue(model.explanation.contains("awaiting verification"))
         assertFalse(RecoveryPresentation.from(emptyList(), emptyList()).isVisible)

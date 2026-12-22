@@ -10,9 +10,6 @@ import Foundation
 /// apps have to say the same thing. Every string below is the Android string
 /// verbatim, minus the two em dashes Android uses as placeholders.
 enum ActivityCopy {
-    static var recoveryChecking: String {
-        String(localized: "activity.recovery_checking", defaultValue: "Checking wallet history", comment: "Activity: progress label while wallet history is rechecked")
-    }
     static var recoveryHide: String {
         String(localized: "activity.recovery_hide", defaultValue: "Hide retained records", comment: "Activity: collapses retained history records")
     }
