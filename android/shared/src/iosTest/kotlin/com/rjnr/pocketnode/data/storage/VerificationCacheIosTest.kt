@@ -51,6 +51,26 @@ class VerificationCacheIosTest {
         assertEquals(listOf(pending), db.pendingBroadcasts().getActive("inactive", "MAINNET"))
     }
 
+    @Test fun aHandoffLowersRowsAndNeverRaisesOrDeletesThem() = runTest {
+        // Sync diet step 4 (K3). A genesis row outside Full history used to be
+        // rewritten as (1, 1); it now keeps its lower (0, 0).
+        db.syncProgress().upsert(SyncProgressRow("genesis", "MAINNET", 0, 0, 1))
+        // A Full history wallet whose own start is genesis used to lose its
+        // row; it is now kept and lowered to (0, 0), never left at 5000.
+        db.syncProgress().upsert(SyncProgressRow("full", "MAINNET", 100, 5_000, 1))
+        // An ordinary wallet is lowered to its own start, the lower of its two values.
+        db.syncProgress().upsert(SyncProgressRow("plain", "MAINNET", 300, 23_000_000, 1))
+
+        repeat(2) { db.verificationCache().invalidate("MAINNET", "g".repeat(32), mapOf("full" to 0L)) }
+
+        val genesis = db.syncProgress().get("genesis", "MAINNET")!!
+        assertEquals(0L to 0L, genesis.lightStartBlockNumber to genesis.localSavedBlockNumber)
+        val full = assertNotNull(db.syncProgress().get("full", "MAINNET"), "no row is deleted")
+        assertEquals(0L to 0L, full.lightStartBlockNumber to full.localSavedBlockNumber)
+        val plain = db.syncProgress().get("plain", "MAINNET")!!
+        assertEquals(300L to 300L, plain.lightStartBlockNumber to plain.localSavedBlockNumber)
+    }
+
     private fun cell(txHash: String, status: String, network: String = "MAINNET") = DaoCellRow(
         txHash = txHash, index = "0x0", capacity = 10_200_000_000L, status = status,
         depositBlockNumber = 100L, depositBlockHash = "0xdb", depositEpochHex = "0xe1",
