@@ -1009,11 +1009,28 @@ class SyncCoordinator(
         } else {
             emptyMap()
         }
-        // The cursors the last poll tick noted ([noteCursors]), in memory: no
-        // extra chain read. Since K3 nothing advances the saved point, so a
-        // registered wallet with no proven record is measured by its cursor,
-        // not by a frozen saved point that would drop it for good.
-        val cursors = lastSeenCursors
+        // The cursors the last poll tick noted ([noteCursors]), in memory.
+        // Since K3 nothing advances the saved point, so a registered wallet
+        // with no proven record is measured by its cursor, not by a frozen
+        // saved point that would drop it for good. Before the first poll of a
+        // process (a cold start registers first) a wallet may have none yet:
+        // then the light client's own cursors are read once, here, so a
+        // caught-up wallet is not dropped for where it started.
+        val cursors = lastSeenCursors.let { seen ->
+            if (wallets.all { seen.containsKey(it.walletId) }) {
+                seen
+            } else {
+                val native = registeredScripts().lockCursors
+                wallets.mapNotNull { wallet ->
+                    val script = try {
+                        WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress })
+                    } catch (e: Exception) {
+                        null
+                    }
+                    script?.let { native[it] }?.let { wallet.walletId to it }
+                }.toMap() + seen
+            }
+        }
         val progress = wallets.associate { wallet ->
             // K4: remove legacy_saved
             val legacySaved: suspend () -> Long = {
