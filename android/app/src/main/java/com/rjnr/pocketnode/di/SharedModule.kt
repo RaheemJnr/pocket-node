@@ -55,7 +55,9 @@ import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
+import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
 import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.BroadcastWatchdog
@@ -168,6 +170,11 @@ object SharedModule {
     @Provides
     @Singleton
     fun provideSyncProgressStore(impl: RoomSyncProgressStore): SyncProgressStore = impl
+
+    /** The wallets' start choices, over the same `sync_progress` rows (sync diet step 4). */
+    @Provides
+    @Singleton
+    fun provideSyncStartStore(store: SyncProgressStore): SyncStartStore = SyncProgressStartStore(store)
 
     @Provides
     @Singleton

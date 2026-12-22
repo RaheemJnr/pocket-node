@@ -71,6 +71,10 @@ class FakeSyncProgressStore(
         rows[key] = existing.copy(localSavedBlockNumber = block, updatedAt = ts)
         return 1
     }
+
+    override suspend fun delete(walletId: String, network: String) {
+        rows.remove(walletId to network)
+    }
 }
 
 class FakeWalletRegistry(

@@ -45,6 +45,8 @@ class RoomKmpSyncProgressStore(
         ts: Long,
     ): Int = dao.updateLocalSaved(walletId, network, block, ts)
 
+    override suspend fun delete(walletId: String, network: String) = dao.delete(walletId, network)
+
     // The same two calls, for Swift: a failure is thrown as an error it can
     // catch, instead of an uncaught Kotlin exception that ends the process.
 

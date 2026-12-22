@@ -81,4 +81,7 @@ interface SyncProgressStore {
         block: Long,
         ts: Long,
     ): Int
+
+    /** Removes the row for ([walletId], [network]); a no-op when there is none. */
+    suspend fun delete(walletId: String, network: String)
 }
