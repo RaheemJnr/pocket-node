@@ -1308,11 +1308,18 @@ fn cell_row_check_is_exact_and_a_read_error_counts_as_rows() {
 }
 
 fn rescan(store: &Storage, lock: &Script, start: u64) {
-    crate::bridge_core::query::rescan_before_register(
-        store,
-        &[status(lock, start)],
-        &[true],
-    );
+    crate::bridge_core::query::rescan_before_register(store, &[status(lock, start)], &[true])
+        .unwrap();
+}
+
+/// The record as a reader trusts it: only while the old keys prove it.
+fn proven(store: &Storage, lock: &Script) -> Option<(u64, u64)> {
+    store
+        .proven_sync_record(
+            &crate::storage::sync_record::SyncStage::default(),
+            &script_suffix(lock, &ScriptType::Lock),
+        )
+        .map(|r| (r.floor, r.synced_to))
 }
 
 /// What a registration below the record leaves without a rescan: with rows the
@@ -1387,7 +1394,8 @@ fn without_a_rescan_flag_nothing_changes() {
     let lock = script(44);
     let (store, _dir) = scoped_store("sync-rescan-absent", &lock, 100);
     advance(&store, &lock, 300);
-    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false]);
+    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false])
+        .unwrap();
     assert_eq!(record(&store, &lock), Some((100, 300)));
     let before = counts();
     store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
@@ -1408,7 +1416,136 @@ fn rescan_at_or_above_the_record_is_a_no_op() {
     }
     rescan(&store, &script(46), 5);
     assert_eq!(record(&store, &script(46)), None);
-    // Just below the record does lower it.
+    // Just below the record lowers synced_to; the floor never rises.
     rescan(&store, &lock, 299);
-    assert_eq!(record(&store, &lock), Some((299, 299)));
+    assert_eq!(record(&store, &lock), Some((100, 299)));
+}
+
+/// The floor never rises: a rescan to X between the floor and synced_to keeps
+/// the old floor, and one below the floor lowers both.
+#[test]
+fn rescan_keeps_the_old_floor_when_it_is_lower() {
+    let lock = script(47);
+    let (store, _dir) = scoped_store("sync-rescan-floor", &lock, 0);
+    advance(&store, &lock, 300);
+    assert_eq!(record(&store, &lock), Some((0, 300)));
+    rescan(&store, &lock, 150);
+    assert_eq!(record(&store, &lock), Some((0, 150)));
+    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
+    assert_eq!(proven(&store, &lock), Some((0, 150)));
+
+    let other = script(48);
+    let (store, _dir) = scoped_store("sync-rescan-floor-low", &other, 100);
+    advance(&store, &other, 300);
+    rescan(&store, &other, 40);
+    assert_eq!(record(&store, &other), Some((40, 40)));
+}
+
+/// The record a reader trusts (proven by the old keys) is the lowered one
+/// after rescan plus registration, for both commands.
+#[test]
+fn the_proven_record_is_the_lowered_one_after_rescan_and_registration() {
+    for partial in [true, false] {
+        let lock = script(49);
+        let (store, _dir) = scoped_store("sync-rescan-proven", &lock, 100);
+        advance(&store, &lock, 300);
+        rescan(&store, &lock, 40);
+        assert_eq!(proven(&store, &lock), Some((40, 40)), "after rescan");
+        let command = if partial {
+            SetScriptsCommand::Partial
+        } else {
+            SetScriptsCommand::All
+        };
+        store.update_filter_scripts(vec![status(&lock, 40)], command);
+        assert_eq!(proven(&store, &lock), Some((40, 40)), "partial {partial}");
+    }
+}
+
+/// A cursor write from the old cursor between the rescan and the registration
+/// does not carry the record forward: it is not contiguous with the lowered one.
+#[test]
+fn a_cursor_advance_from_the_old_cursor_after_a_rescan_does_not_raise_the_record() {
+    let lock = script(50);
+    let (store, _dir) = scoped_store("sync-rescan-interleave", &lock, 100);
+    advance(&store, &lock, 300);
+    rescan(&store, &lock, 40);
+    store.update_block_number(310);
+    assert_eq!(record(&store, &lock), Some((40, 40)));
+    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
+    assert_eq!(cursor(&store, &lock), Some(40));
+    assert_eq!(proven(&store, &lock), Some((40, 40)));
+}
+
+fn genesis_marker(lock: &Script) -> Vec<u8> {
+    [
+        Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
+        script_suffix(lock, &ScriptType::Lock),
+    ]
+    .concat()
+}
+
+/// A rescan to block 0 must not claim genesis: the record is withheld, the
+/// registration at 0 applies the genesis-pending rule, and after a failed
+/// marker clear and a reopen the record is unknown with the marker present.
+/// Without the failure the script ends in the normal genesis-covered state.
+#[test]
+fn a_rescan_to_block_zero_keeps_the_genesis_pending_rule() {
+    let lock = script(51);
+    let (store, dir) = scoped_store("sync-rescan-genesis", &lock, 100);
+    advance(&store, &lock, 300);
+    rescan(&store, &lock, 0);
+    assert_eq!(record(&store, &lock), None, "withheld, not (0, 0)");
+    let mut faulty = Faulty::new(store);
+    faulty.fail_genesis_clear = true;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        faulty.update_filter_scripts(vec![status(&lock, 0)], SetScriptsCommand::Partial);
+    }));
+    assert!(crashed.is_err(), "the marker clear failed");
+    drop(faulty);
+    let store = Storage::new(dir.path().join("store.db"));
+    assert!(StorageBackend::get(&store, genesis_marker(&lock))
+        .unwrap()
+        .is_some());
+    assert_eq!(record(&store, &lock), None);
+    assert_eq!(proven(&store, &lock), None);
+
+    let other = script(52);
+    let (store, _dir) = scoped_store("sync-rescan-genesis-ok", &other, 100);
+    advance(&store, &other, 300);
+    rescan(&store, &other, 0);
+    store.update_filter_scripts(vec![status(&other, 0)], SetScriptsCommand::Partial);
+    assert!(StorageBackend::get(&store, genesis_marker(&other))
+        .unwrap()
+        .is_none());
+    assert_eq!(proven(&store, &other), Some((0, 0)));
+
+    // A record that already covers genesis is lowered normally.
+    let covered = script(53);
+    let (store, _dir) = scoped_store("sync-rescan-genesis-covered", &covered, 0);
+    advance(&store, &covered, 300);
+    rescan(&store, &covered, 0);
+    assert_eq!(record(&store, &covered), Some((0, 0)));
+}
+
+/// A failing record write makes the rescan step fail, so `set_scripts` skips
+/// the registration and reports it as not landed.
+#[test]
+fn a_failing_rescan_is_an_error_and_writes_nothing() {
+    let lock = script(54);
+    let (store, _dir) = scoped_store("sync-rescan-error", &lock, 100);
+    advance(&store, &lock, 300);
+    let faulty = Faulty::new(store);
+    faulty
+        .fail_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = crate::bridge_core::query::rescan_before_register(
+        &faulty,
+        &[status(&lock, 40)],
+        &[true],
+    );
+    assert!(result.is_err());
+    faulty
+        .fail_commit
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(record(&faulty.inner, &lock), Some((100, 300)));
 }

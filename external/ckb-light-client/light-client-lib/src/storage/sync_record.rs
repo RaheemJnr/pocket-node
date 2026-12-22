@@ -18,7 +18,8 @@
 //! The record states honestly what the stored data covers. Both values only
 //! move forward, with two exceptions:
 //! - `rescan_sync_record` (explicit user action: `set_scripts` with a script
-//!   flagged `rescan`; lowers only, never raises);
+//!   flagged `rescan`): `synced_to` drops to the new start and the floor to at
+//!   most it; nothing is ever raised;
 //! - a write that deletes a script's rows above block X (rows found by
 //!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 //!   no longer canonical, whether or not rows were found): `synced_to` drops to
@@ -915,14 +916,22 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
     }
 
     /// `rescan(script, from)`: the only call that lowers a record without a
-    /// deletion. Sets floor = synced_to = `from` (cursor convention, the same
-    /// number a registration of the script carries as `block_number`) and
-    /// returns whether it did. Called from `set_scripts` for a script the app
-    /// flags `rescan` (the user chose an earlier start).
+    /// deletion. Sets synced_to = `from` and floor = min(floor, `from`) (cursor
+    /// convention, the same number a registration of the script carries as
+    /// `block_number`), and returns whether it changed the record. Called from
+    /// `set_scripts` for a script the app flags `rescan` (the user chose an
+    /// earlier start). The floor never rises: the coverage from the old floor
+    /// up to `from` was real and stays claimed.
     ///
     /// It only lowers: with no record, or `from` at or above `synced_to`, it
     /// does nothing and returns false, because raising a record would claim
     /// blocks nobody scanned.
+    ///
+    /// A rescan to block 0 of a record that does not cover genesis withholds
+    /// the record instead (it reads as unknown): genesis is indexed by the
+    /// registration at block 0 and may still be pending, and a record claiming
+    /// (0, 0) would make that registration skip its genesis-pending rule.
+    /// The registration reseeds the record as for a script with none.
     ///
     /// Why it exists: a registration below the record that deletes no rows is
     /// `Divergence::RewindKept` and keeps the old record. If that rescan is then
@@ -940,13 +949,17 @@ pub(crate) trait SyncRecordStorage: LightClientStorage {
         from: u64,
     ) -> crate::error::Result<bool> {
         let suffix = script_suffix(script, kind);
-        match self.sync_record_by_suffix(&suffix) {
-            Some(record) if from < record.synced_to => {}
+        let record = match self.sync_record_by_suffix(&suffix) {
+            Some(record) if from < record.synced_to => record,
             _ => return Ok(false),
-        }
+        };
         let anchor = self.sync_anchor(&suffix)?;
         let mut stage = SyncStage::default();
-        self.put_sync_record(&mut stage, &suffix, (from, from), anchor);
+        if from == 0 && record.floor != 0 {
+            stage.withhold(&suffix);
+        } else {
+            self.put_sync_record(&mut stage, &suffix, (record.floor.min(from), from), anchor);
+        }
         stage.commit(self.batch())?;
         Ok(true)
     }

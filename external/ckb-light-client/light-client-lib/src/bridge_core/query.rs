@@ -364,6 +364,7 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
         BridgeError::Storage("storage not initialized".to_owned())
     })?;
 
+    let mut rescan_error = None;
     set_scripts_ordered(
         || {
             PEERS.get().cloned().ok_or_else(|| {
@@ -372,44 +373,51 @@ pub fn set_scripts(scripts_str: &str, command: i32) -> Result<(), BridgeError> {
             })
         },
         || {
+            // The app does not combine `history_recovery` with `rescan` today.
+            // If it ever did, the rescan below would use the block number after
+            // this rewrite, which is the one the registration stores.
+            debug_assert!(
+                !recovery.iter().zip(&rescan).any(|(r, s)| *r && *s),
+                "history_recovery and rescan are not combined"
+            );
             for (status, recovery) in scripts.iter_mut().zip(recovery) {
                 if recovery {
                     status.block_number = swc.storage().history_recovery_resume_start(status);
                 }
             }
-            rescan_before_register(swc.storage(), &scripts, &rescan);
-            swc.storage().update_filter_scripts(scripts, cmd.into())
+            match rescan_before_register(swc.storage(), &scripts, &rescan) {
+                Ok(()) => swc.storage().update_filter_scripts(scripts, cmd.into()),
+                Err(e) => rescan_error = Some(e),
+            }
         },
-    )
+    )?;
+    rescan_error.map_or(Ok(()), Err)
 }
 
 /// Lower the sync record of every script flagged `rescan` to its registration
 /// block (`block_number` is the cursor the record uses, so it is passed as is).
 /// Runs inside `set_scripts_ordered`'s write section, before
-/// `update_filter_scripts`. A failure is logged and the registration goes on
-/// with today's behaviour; the record then stays where it was.
-pub(crate) fn rescan_before_register(
-    storage: &Storage,
+/// `update_filter_scripts`. An error is returned so the caller skips the
+/// registration: nothing has been written for this set, so `set_scripts`
+/// reports "not landed" cleanly.
+pub(crate) fn rescan_before_register<S: LightClientStorage + ?Sized>(
+    storage: &S,
     scripts: &[storage::ScriptStatus],
     rescan: &[bool],
-) {
+) -> Result<(), BridgeError> {
     use crate::storage::sync_record::SyncRecordStorage;
-    for (index, (status, _)) in scripts
-        .iter()
-        .zip(rescan)
-        .filter(|(_, flagged)| **flagged)
-        .enumerate()
-    {
+    for (status, _) in scripts.iter().zip(rescan).filter(|(_, flagged)| **flagged) {
         match storage.rescan_sync_record(&status.script, &status.script_type, status.block_number)
         {
-            Ok(true) => info!(
-                "sync record lowered to block {} for rescanned script #{}",
-                status.block_number, index
-            ),
+            Ok(true) => info!("sync record lowered to block {}", status.block_number),
             Ok(false) => {}
-            Err(e) => warn!("sync record rescan failed for script #{}: {}", index, e),
+            Err(e) => {
+                error!("sync record rescan failed: {}", e);
+                return Err(BridgeError::Storage(format!("sync record rescan failed: {e}")));
+            }
         }
     }
+    Ok(())
 }
 
 /// Core of `set_scripts`: every fallible step runs before the storage write,

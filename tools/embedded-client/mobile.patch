@@ -11980,10 +11980,10 @@ index 0000000000000000000000000000000000000000..5448eb3c4700c8ba184561ea702384b3
 +pub use error::BridgeError;
 diff --git a/light-client-lib/src/bridge_core/query.rs b/light-client-lib/src/bridge_core/query.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..14fa10576bd330cc9ae66c330ec23e6b87d573fd
+index 0000000000000000000000000000000000000000..23600137b888c9e772a927dc9906bdbf15665a1a
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/query.rs
-@@ -0,0 +1,1805 @@
+@@ -0,0 +1,1813 @@
 +//! Platform-neutral query APIs
 +//!
 +//! Each function returns the exact JSON string the corresponding JNI export
@@ -12350,6 +12350,7 @@ index 0000000000000000000000000000000000000000..14fa10576bd330cc9ae66c330ec23e6b
 +        BridgeError::Storage("storage not initialized".to_owned())
 +    })?;
 +
++    let mut rescan_error = None;
 +    set_scripts_ordered(
 +        || {
 +            PEERS.get().cloned().ok_or_else(|| {
@@ -12358,44 +12359,51 @@ index 0000000000000000000000000000000000000000..14fa10576bd330cc9ae66c330ec23e6b
 +            })
 +        },
 +        || {
++            // The app does not combine `history_recovery` with `rescan` today.
++            // If it ever did, the rescan below would use the block number after
++            // this rewrite, which is the one the registration stores.
++            debug_assert!(
++                !recovery.iter().zip(&rescan).any(|(r, s)| *r && *s),
++                "history_recovery and rescan are not combined"
++            );
 +            for (status, recovery) in scripts.iter_mut().zip(recovery) {
 +                if recovery {
 +                    status.block_number = swc.storage().history_recovery_resume_start(status);
 +                }
 +            }
-+            rescan_before_register(swc.storage(), &scripts, &rescan);
-+            swc.storage().update_filter_scripts(scripts, cmd.into())
++            match rescan_before_register(swc.storage(), &scripts, &rescan) {
++                Ok(()) => swc.storage().update_filter_scripts(scripts, cmd.into()),
++                Err(e) => rescan_error = Some(e),
++            }
 +        },
-+    )
++    )?;
++    rescan_error.map_or(Ok(()), Err)
 +}
 +
 +/// Lower the sync record of every script flagged `rescan` to its registration
 +/// block (`block_number` is the cursor the record uses, so it is passed as is).
 +/// Runs inside `set_scripts_ordered`'s write section, before
-+/// `update_filter_scripts`. A failure is logged and the registration goes on
-+/// with today's behaviour; the record then stays where it was.
-+pub(crate) fn rescan_before_register(
-+    storage: &Storage,
++/// `update_filter_scripts`. An error is returned so the caller skips the
++/// registration: nothing has been written for this set, so `set_scripts`
++/// reports "not landed" cleanly.
++pub(crate) fn rescan_before_register<S: LightClientStorage + ?Sized>(
++    storage: &S,
 +    scripts: &[storage::ScriptStatus],
 +    rescan: &[bool],
-+) {
++) -> Result<(), BridgeError> {
 +    use crate::storage::sync_record::SyncRecordStorage;
-+    for (index, (status, _)) in scripts
-+        .iter()
-+        .zip(rescan)
-+        .filter(|(_, flagged)| **flagged)
-+        .enumerate()
-+    {
++    for (status, _) in scripts.iter().zip(rescan).filter(|(_, flagged)| **flagged) {
 +        match storage.rescan_sync_record(&status.script, &status.script_type, status.block_number)
 +        {
-+            Ok(true) => info!(
-+                "sync record lowered to block {} for rescanned script #{}",
-+                status.block_number, index
-+            ),
++            Ok(true) => info!("sync record lowered to block {}", status.block_number),
 +            Ok(false) => {}
-+            Err(e) => warn!("sync record rescan failed for script #{}: {}", index, e),
++            Err(e) => {
++                error!("sync record rescan failed: {}", e);
++                return Err(BridgeError::Storage(format!("sync record rescan failed: {e}")));
++            }
 +        }
 +    }
++    Ok(())
 +}
 +
 +/// Core of `set_scripts`: every fallible step runs before the storage write,
@@ -26280,10 +26288,10 @@ index d562a63d40b31644b084e68d46e71213f5be5625..66056a3a05ae27eb3b4f7f161d1062fd
      /// Get transaction with header by transaction hash
 diff --git a/light-client-lib/src/storage/sync_record.rs b/light-client-lib/src/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d817f9c17739b0edecb1bc1060899c2e24ed9a81
+index 0000000000000000000000000000000000000000..e3faeae68db73d715faf29bf42a10c2fd8f3d74b
 --- /dev/null
 +++ b/light-client-lib/src/storage/sync_record.rs
-@@ -0,0 +1,1097 @@
+@@ -0,0 +1,1110 @@
 +//! One sync record per registered script (`SYNC_V1`), kept next to the older
 +//! per-script keys (FILTER_SCRIPTS, HISTORY_REGISTRATION_V1, SCAN_STATE_V2).
 +//!
@@ -26304,7 +26312,8 @@ index 0000000000000000000000000000000000000000..d817f9c17739b0edecb1bc1060899c2e
 +//! The record states honestly what the stored data covers. Both values only
 +//! move forward, with two exceptions:
 +//! - `rescan_sync_record` (explicit user action: `set_scripts` with a script
-+//!   flagged `rescan`; lowers only, never raises);
++//!   flagged `rescan`): `synced_to` drops to the new start and the floor to at
++//!   most it; nothing is ever raised;
 +//! - a write that deletes a script's rows above block X (rows found by
 +//!   `rollback_script_to_block`), or a reorg rollback (blocks above the fork are
 +//!   no longer canonical, whether or not rows were found): `synced_to` drops to
@@ -27201,14 +27210,22 @@ index 0000000000000000000000000000000000000000..d817f9c17739b0edecb1bc1060899c2e
 +    }
 +
 +    /// `rescan(script, from)`: the only call that lowers a record without a
-+    /// deletion. Sets floor = synced_to = `from` (cursor convention, the same
-+    /// number a registration of the script carries as `block_number`) and
-+    /// returns whether it did. Called from `set_scripts` for a script the app
-+    /// flags `rescan` (the user chose an earlier start).
++    /// deletion. Sets synced_to = `from` and floor = min(floor, `from`) (cursor
++    /// convention, the same number a registration of the script carries as
++    /// `block_number`), and returns whether it changed the record. Called from
++    /// `set_scripts` for a script the app flags `rescan` (the user chose an
++    /// earlier start). The floor never rises: the coverage from the old floor
++    /// up to `from` was real and stays claimed.
 +    ///
 +    /// It only lowers: with no record, or `from` at or above `synced_to`, it
 +    /// does nothing and returns false, because raising a record would claim
 +    /// blocks nobody scanned.
++    ///
++    /// A rescan to block 0 of a record that does not cover genesis withholds
++    /// the record instead (it reads as unknown): genesis is indexed by the
++    /// registration at block 0 and may still be pending, and a record claiming
++    /// (0, 0) would make that registration skip its genesis-pending rule.
++    /// The registration reseeds the record as for a script with none.
 +    ///
 +    /// Why it exists: a registration below the record that deletes no rows is
 +    /// `Divergence::RewindKept` and keeps the old record. If that rescan is then
@@ -27226,13 +27243,17 @@ index 0000000000000000000000000000000000000000..d817f9c17739b0edecb1bc1060899c2e
 +        from: u64,
 +    ) -> crate::error::Result<bool> {
 +        let suffix = script_suffix(script, kind);
-+        match self.sync_record_by_suffix(&suffix) {
-+            Some(record) if from < record.synced_to => {}
++        let record = match self.sync_record_by_suffix(&suffix) {
++            Some(record) if from < record.synced_to => record,
 +            _ => return Ok(false),
-+        }
++        };
 +        let anchor = self.sync_anchor(&suffix)?;
 +        let mut stage = SyncStage::default();
-+        self.put_sync_record(&mut stage, &suffix, (from, from), anchor);
++        if from == 0 && record.floor != 0 {
++            stage.withhold(&suffix);
++        } else {
++            self.put_sync_record(&mut stage, &suffix, (record.floor.min(from), from), anchor);
++        }
 +        stage.commit(self.batch())?;
 +        Ok(true)
 +    }
@@ -30104,10 +30125,10 @@ index 0000000000000000000000000000000000000000..f3629a9db5af51001f2ba81b1e75cebc
 +}
 diff --git a/light-client-lib/src/tests/storage/sync_record.rs b/light-client-lib/src/tests/storage/sync_record.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7e56c6ae7a4ae7ba0c49c9433a1e739b7fb3231
+index 0000000000000000000000000000000000000000..5e873aeebc1908014ada51fc1d05aee77979b097
 --- /dev/null
 +++ b/light-client-lib/src/tests/storage/sync_record.rs
-@@ -0,0 +1,1414 @@
+@@ -0,0 +1,1551 @@
 +//! Sync record (SYNC_V1), shadow mode: written next to the old keys.
 +use super::{format_2_store, has_cell};
 +use crate::storage::scan::{ScanIdentity, ScanStorage, HISTORY_UNSEEDED, SCAN_EPOCH};
@@ -31418,11 +31439,18 @@ index 0000000000000000000000000000000000000000..f7e56c6ae7a4ae7ba0c49c9433a1e739
 +}
 +
 +fn rescan(store: &Storage, lock: &Script, start: u64) {
-+    crate::bridge_core::query::rescan_before_register(
-+        store,
-+        &[status(lock, start)],
-+        &[true],
-+    );
++    crate::bridge_core::query::rescan_before_register(store, &[status(lock, start)], &[true])
++        .unwrap();
++}
++
++/// The record as a reader trusts it: only while the old keys prove it.
++fn proven(store: &Storage, lock: &Script) -> Option<(u64, u64)> {
++    store
++        .proven_sync_record(
++            &crate::storage::sync_record::SyncStage::default(),
++            &script_suffix(lock, &ScriptType::Lock),
++        )
++        .map(|r| (r.floor, r.synced_to))
 +}
 +
 +/// What a registration below the record leaves without a rescan: with rows the
@@ -31497,7 +31525,8 @@ index 0000000000000000000000000000000000000000..f7e56c6ae7a4ae7ba0c49c9433a1e739
 +    let lock = script(44);
 +    let (store, _dir) = scoped_store("sync-rescan-absent", &lock, 100);
 +    advance(&store, &lock, 300);
-+    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false]);
++    crate::bridge_core::query::rescan_before_register(&store, &[status(&lock, 40)], &[false])
++        .unwrap();
 +    assert_eq!(record(&store, &lock), Some((100, 300)));
 +    let before = counts();
 +    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
@@ -31518,9 +31547,138 @@ index 0000000000000000000000000000000000000000..f7e56c6ae7a4ae7ba0c49c9433a1e739
 +    }
 +    rescan(&store, &script(46), 5);
 +    assert_eq!(record(&store, &script(46)), None);
-+    // Just below the record does lower it.
++    // Just below the record lowers synced_to; the floor never rises.
 +    rescan(&store, &lock, 299);
-+    assert_eq!(record(&store, &lock), Some((299, 299)));
++    assert_eq!(record(&store, &lock), Some((100, 299)));
++}
++
++/// The floor never rises: a rescan to X between the floor and synced_to keeps
++/// the old floor, and one below the floor lowers both.
++#[test]
++fn rescan_keeps_the_old_floor_when_it_is_lower() {
++    let lock = script(47);
++    let (store, _dir) = scoped_store("sync-rescan-floor", &lock, 0);
++    advance(&store, &lock, 300);
++    assert_eq!(record(&store, &lock), Some((0, 300)));
++    rescan(&store, &lock, 150);
++    assert_eq!(record(&store, &lock), Some((0, 150)));
++    store.update_filter_scripts(vec![status(&lock, 150)], SetScriptsCommand::Partial);
++    assert_eq!(proven(&store, &lock), Some((0, 150)));
++
++    let other = script(48);
++    let (store, _dir) = scoped_store("sync-rescan-floor-low", &other, 100);
++    advance(&store, &other, 300);
++    rescan(&store, &other, 40);
++    assert_eq!(record(&store, &other), Some((40, 40)));
++}
++
++/// The record a reader trusts (proven by the old keys) is the lowered one
++/// after rescan plus registration, for both commands.
++#[test]
++fn the_proven_record_is_the_lowered_one_after_rescan_and_registration() {
++    for partial in [true, false] {
++        let lock = script(49);
++        let (store, _dir) = scoped_store("sync-rescan-proven", &lock, 100);
++        advance(&store, &lock, 300);
++        rescan(&store, &lock, 40);
++        assert_eq!(proven(&store, &lock), Some((40, 40)), "after rescan");
++        let command = if partial {
++            SetScriptsCommand::Partial
++        } else {
++            SetScriptsCommand::All
++        };
++        store.update_filter_scripts(vec![status(&lock, 40)], command);
++        assert_eq!(proven(&store, &lock), Some((40, 40)), "partial {partial}");
++    }
++}
++
++/// A cursor write from the old cursor between the rescan and the registration
++/// does not carry the record forward: it is not contiguous with the lowered one.
++#[test]
++fn a_cursor_advance_from_the_old_cursor_after_a_rescan_does_not_raise_the_record() {
++    let lock = script(50);
++    let (store, _dir) = scoped_store("sync-rescan-interleave", &lock, 100);
++    advance(&store, &lock, 300);
++    rescan(&store, &lock, 40);
++    store.update_block_number(310);
++    assert_eq!(record(&store, &lock), Some((40, 40)));
++    store.update_filter_scripts(vec![status(&lock, 40)], SetScriptsCommand::Partial);
++    assert_eq!(cursor(&store, &lock), Some(40));
++    assert_eq!(proven(&store, &lock), Some((40, 40)));
++}
++
++fn genesis_marker(lock: &Script) -> Vec<u8> {
++    [
++        Key::Meta("HISTORY_GENESIS_PENDING_V1").into_vec(),
++        script_suffix(lock, &ScriptType::Lock),
++    ]
++    .concat()
++}
++
++/// A rescan to block 0 must not claim genesis: the record is withheld, the
++/// registration at 0 applies the genesis-pending rule, and after a failed
++/// marker clear and a reopen the record is unknown with the marker present.
++/// Without the failure the script ends in the normal genesis-covered state.
++#[test]
++fn a_rescan_to_block_zero_keeps_the_genesis_pending_rule() {
++    let lock = script(51);
++    let (store, dir) = scoped_store("sync-rescan-genesis", &lock, 100);
++    advance(&store, &lock, 300);
++    rescan(&store, &lock, 0);
++    assert_eq!(record(&store, &lock), None, "withheld, not (0, 0)");
++    let mut faulty = Faulty::new(store);
++    faulty.fail_genesis_clear = true;
++    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        faulty.update_filter_scripts(vec![status(&lock, 0)], SetScriptsCommand::Partial);
++    }));
++    assert!(crashed.is_err(), "the marker clear failed");
++    drop(faulty);
++    let store = Storage::new(dir.path().join("store.db"));
++    assert!(StorageBackend::get(&store, genesis_marker(&lock))
++        .unwrap()
++        .is_some());
++    assert_eq!(record(&store, &lock), None);
++    assert_eq!(proven(&store, &lock), None);
++
++    let other = script(52);
++    let (store, _dir) = scoped_store("sync-rescan-genesis-ok", &other, 100);
++    advance(&store, &other, 300);
++    rescan(&store, &other, 0);
++    store.update_filter_scripts(vec![status(&other, 0)], SetScriptsCommand::Partial);
++    assert!(StorageBackend::get(&store, genesis_marker(&other))
++        .unwrap()
++        .is_none());
++    assert_eq!(proven(&store, &other), Some((0, 0)));
++
++    // A record that already covers genesis is lowered normally.
++    let covered = script(53);
++    let (store, _dir) = scoped_store("sync-rescan-genesis-covered", &covered, 0);
++    advance(&store, &covered, 300);
++    rescan(&store, &covered, 0);
++    assert_eq!(record(&store, &covered), Some((0, 0)));
++}
++
++/// A failing record write makes the rescan step fail, so `set_scripts` skips
++/// the registration and reports it as not landed.
++#[test]
++fn a_failing_rescan_is_an_error_and_writes_nothing() {
++    let lock = script(54);
++    let (store, _dir) = scoped_store("sync-rescan-error", &lock, 100);
++    advance(&store, &lock, 300);
++    let faulty = Faulty::new(store);
++    faulty
++        .fail_commit
++        .store(true, std::sync::atomic::Ordering::SeqCst);
++    let result = crate::bridge_core::query::rescan_before_register(
++        &faulty,
++        &[status(&lock, 40)],
++        &[true],
++    );
++    assert!(result.is_err());
++    faulty
++        .fail_commit
++        .store(false, std::sync::atomic::Ordering::SeqCst);
++    assert_eq!(record(&faulty.inner, &lock), Some((100, 300)));
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
 index db9e610e8efe9f2330c4ce4a475e002b24399f2d..c7dd968ce2bd5712a736b431cd316411798fd3f2 100644
