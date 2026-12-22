@@ -214,7 +214,7 @@ class MultiWalletSyncServiceTest {
         assertTrue(preferences.hasCompletedInitialSync(walletId = "B"))
         val b = rows.rows["B" to network.name]
         assertEquals(tip - 200_000L, b?.lightStartBlockNumber)
-        assertEquals(tip - 200_000L, b?.localSavedBlockNumber, "B's row replaced in one write")
+        assertEquals(tip - 200_000L, b?.localSavedBlockNumber, "B's new row starts at its start")
         val a = rows.rows["A" to network.name]
         assertEquals(5_000L, a?.localSavedBlockNumber, "A's progress untouched")
         assertEquals(5_000L, a?.lightStartBlockNumber)
@@ -469,14 +469,15 @@ class MultiWalletSyncServiceTest {
     // MARK: - Poll fan-out
 
     @Test
-    fun `the poll advances every registered wallet`() = runTest {
+    fun `the poll notes every registered wallet and never advances the saved point`() = runTest {
         givenBothRegistered()
 
         val moved = service.recordProgress(listOf(status(argsA, 6_000L), status(argsB, 8_000L)), service.registrationEpoch)
 
         assertTrue(moved)
-        assertEquals(6_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
-        assertEquals(8_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
+        // Sync diet step 4 (K3): before, A went to 6000 and B to 8000.
+        assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
+        assertEquals(7_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
         assertEquals(5_000L, rows.rows["A" to network.name]?.lightStartBlockNumber, "the start is left alone")
     }
 
@@ -484,9 +485,10 @@ class MultiWalletSyncServiceTest {
     fun `the poll never rewinds a wallet`() = runTest {
         givenBothRegistered()
 
-        val moved = service.recordProgress(listOf(status(argsA, 4_000L), status(argsB, 6_000L)), service.registrationEpoch)
+        // A first sighting counts as a move (no in-memory state), and still
+        // writes nothing.
+        assertTrue(service.recordProgress(listOf(status(argsA, 4_000L), status(argsB, 6_000L)), service.registrationEpoch))
 
-        assertFalse(moved)
         assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
         assertEquals(7_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
     }
@@ -496,8 +498,27 @@ class MultiWalletSyncServiceTest {
         givenBothRegistered()
 
         assertTrue(service.recordProgress(listOf(status(argsA.uppercase().replace("0X", "0x"), 6_000L)), service.registrationEpoch))
+        // Mapped to A: the same cursor under A's exact args is not a move.
+        assertFalse(service.recordProgress(listOf(status(argsA, 6_000L)), service.registrationEpoch))
+    }
 
-        assertEquals(6_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
+    @Test
+    fun `a cursor move re-checks, no move does not, and a fresh process re-checks`() = runTest {
+        givenBothRegistered()
+        val epoch = service.registrationEpoch
+
+        assertTrue(service.recordProgress(listOf(status(argsA, 5_000L), status(argsB, 7_000L)), epoch), "first sighting")
+        assertFalse(service.recordProgress(listOf(status(argsA, 5_000L), status(argsB, 7_000L)), epoch), "no move")
+        assertTrue(service.recordProgress(listOf(status(argsA, 5_100L), status(argsB, 7_000L)), epoch), "A moved")
+        assertFalse(service.recordProgress(listOf(status(argsB, 7_000L)), epoch), "A absent keeps its last value")
+
+        // A restart: a new process's coordinator has no cursors, so the same
+        // numbers re-check rather than skip.
+        val restarted = SyncCoordinator(
+            directory, rows, candidateStore, EmptyTransactionStore, fake, preferences, json, NoopLogger, clock,
+        )
+        assertTrue(restarted.noteCursors(mapOf("A" to 5_100L, "B" to 7_000L)), "missing in-memory state means re-check")
+        assertFalse(restarted.noteCursors(mapOf("A" to 5_100L, "B" to 7_000L)))
     }
 
     @Test
@@ -600,6 +621,17 @@ class MultiWalletSyncServiceTest {
         polling.setWallets(listOf(recordA, recordB), activeA, "A", network)
         polling.reregisterFromSavedProgress { true }
 
+        fake.enqueue("getScripts", scriptsJson(status(argsA, 5_000L), status(argsB, 7_000L)))
+        val readsAtStart = countingRegistry.reads
+        polling.startPolling()
+        advanceTimeBy(10)
+        polling.stopPolling()
+        // K3: the first tick of a process has no cursors to compare with, so
+        // it re-checks (before, it compared with the saved point and did not).
+        assertEquals(readsAtStart + 1, countingRegistry.reads, "the first tick re-checks")
+
+        fake.reset()
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueue("getScripts", scriptsJson(status(argsA, 5_000L), status(argsB, 7_000L)))
         val readsBefore = countingRegistry.reads
         polling.startPolling()

@@ -81,20 +81,24 @@ class SyncProgressDaoTest {
     }
 
     @Test
-    fun `updateLocalSaved updates only that field`() = runTest {
-        dao.upsert(row(light = 100L, local = 100L, ts = 1L))
-        val rows = dao.updateLocalSaved("w-1", "MAINNET", 999L, 5L)
-        assertEquals(1, rows)
+    fun `lowerLocalSaved never raises the saved point and touches only that field`() = runTest {
+        dao.upsert(row(light = 100L, local = 500L, ts = 1L))
+        // K3: a higher value (this was the poll's advance) changes nothing.
+        assertEquals(1, dao.lowerLocalSaved("w-1", "MAINNET", 999L, 5L))
+        assertEquals(500L, dao.get("w-1", "MAINNET")!!.localSavedBlockNumber)
+
+        assertEquals(1, dao.lowerLocalSaved("w-1", "MAINNET", 0L, 6L))
         val r = dao.get("w-1", "MAINNET")!!
         assertEquals(100L, r.lightStartBlockNumber)        // unchanged
-        assertEquals(999L, r.localSavedBlockNumber)
-        assertEquals(5L, r.updatedAt)
+        assertEquals(0L, r.localSavedBlockNumber)
+        assertEquals(6L, r.updatedAt)
     }
 
     @Test
-    fun `updateLocalSaved returns 0 when row absent`() = runTest {
-        val rows = dao.updateLocalSaved("missing", "MAINNET", 999L, 1L)
+    fun `lowerLocalSaved returns 0 and inserts nothing when row absent`() = runTest {
+        val rows = dao.lowerLocalSaved("missing", "MAINNET", 999L, 1L)
         assertEquals(0, rows)
+        assertEquals(null, dao.get("missing", "MAINNET"))
     }
 
     @Test

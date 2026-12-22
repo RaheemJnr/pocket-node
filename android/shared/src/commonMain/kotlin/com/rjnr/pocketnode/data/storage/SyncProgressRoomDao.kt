@@ -45,11 +45,11 @@ interface SyncProgressRoomDao {
     suspend fun lowerLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int
 
     /**
-     * Atomic update of progress only, preserving `lightStartBlockNumber`.
-     * Returns rows affected (0 = no row, caller falls back to [upsert]).
+     * Lowers the saved point only, never raising it: `MIN(current, :block)`,
+     * preserving `lightStartBlockNumber`. Returns rows matched (0 = no row).
      *
-     * Again character for character the Android `SyncProgressDao.updateLocalSaved`.
+     * Again character for character the Android `SyncProgressDao.lowerLocalSaved`.
      */
-    @Query("UPDATE sync_progress SET localSavedBlockNumber = :block, updatedAt = :ts WHERE walletId = :walletId AND network = :network")
-    suspend fun updateLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int
+    @Query("UPDATE sync_progress SET localSavedBlockNumber = MIN(localSavedBlockNumber, :block), updatedAt = :ts WHERE walletId = :walletId AND network = :network")
+    suspend fun lowerLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int
 }

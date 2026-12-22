@@ -419,8 +419,8 @@ class RegistrationLockTest {
                 }
                 return real.updateLightStart(walletId, network, lightStart, ts)
             }
-            override suspend fun updateLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
-                val updated = real.updateLocalSaved(walletId, network, block, ts)
+            override suspend fun lowerLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
+                val updated = real.lowerLocalSaved(walletId, network, block, ts)
                 if (fail && !afterLanding && block == 0L && cancellation) throw CancellationException("cancelled before landing")
                 return updated
             }
@@ -440,7 +440,8 @@ class RegistrationLockTest {
         } else {
             assertEquals(original, current)
             assertEquals(landedBefore, bridge.landed.size)
-            assertEquals(tip, repository.getWalletSyncBlock(ACTIVE))
+            // K3: the zero stands; it was put back up to the poll's `tip` before.
+            assertEquals(0L, repository.getWalletSyncBlock(ACTIVE))
         }
     }
 
@@ -560,11 +561,12 @@ class RegistrationLockTest {
         assertEquals("the resync's reset stands", 0L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals("nothing saved for the other wallet either", OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
 
-        // With the lock free again the next tick saves progress as usual.
+        // With the lock free again the next tick still writes no saved point
+        // (K3: before, it raised them to CUSTOM_HEIGHT + 5 and OTHER_PROGRESS + 10).
         reportedScripts = statusesJson(activeScript to CUSTOM_HEIGHT + 5, otherScript to OTHER_PROGRESS + 10)
         repository.getAccountStatus().getOrThrow()
-        assertEquals(CUSTOM_HEIGHT + 5, repository.getWalletSyncBlock(ACTIVE))
-        assertEquals(OTHER_PROGRESS + 10, repository.getWalletSyncBlock(OTHER))
+        assertEquals(0L, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals(OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
     }
 
     /**
@@ -580,12 +582,12 @@ class RegistrationLockTest {
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
         repository.resyncAccount(SyncMode.CUSTOM, 5_000_000L).getOrThrow()
         reportedScripts = statusesJson(activeScript to 10_000_000L, otherScript to OTHER_PROGRESS)
-        repository.getAccountStatus().getOrThrow() // the poll saves the progress
+        repository.getAccountStatus().getOrThrow() // K3: the poll writes no saved point
 
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
 
         assertEquals(5_000_000L, db.syncProgressDao().get(ACTIVE, network.name)!!.lightStartBlockNumber)
-        assertEquals("it resumed from the saved point", 10_000_000L, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("the saved point is never advanced", 0L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals(5_000_000L, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
     }
 
@@ -658,13 +660,17 @@ class RegistrationLockTest {
     // Rollback: under the lock, and never after a landed set
     // ------------------------------------------------------------------
 
+    /**
+     * K3: the only saved-point write of a resync is the zero, under the lock.
+     * A refused set puts the prefs back but never raises the saved point.
+     */
     private fun assertRollbackRunsUnderLock(strategy: SyncStrategy) = runBlocking {
-        val rollbackLocked = Collections.synchronizedList(mutableListOf<Boolean>())
+        val writes = Collections.synchronizedList(mutableListOf<Pair<Long, Boolean>>())
         val real = db.syncProgressDao()
         val observing = object : SyncProgressDao by real {
-            override suspend fun updateLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
-                if (walletId == ACTIVE && block == ACTIVE_PROGRESS) rollbackLocked += coordinator.isRegistrationLocked
-                return real.updateLocalSaved(walletId, network, block, ts)
+            override suspend fun lowerLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
+                if (walletId == ACTIVE) writes += block to coordinator.isRegistrationLocked
+                return real.lowerLocalSaved(walletId, network, block, ts)
             }
         }
         build(repositoryDao = observing)
@@ -673,8 +679,8 @@ class RegistrationLockTest {
 
         assertTrue(repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).isFailure)
 
-        assertEquals("rolled back exactly once, under the registration lock", listOf(true), rollbackLocked.toList())
-        assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("zeroed once, under the registration lock, never put back", listOf(0L to true), writes.toList())
+        assertEquals(0L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
     }
 
@@ -744,8 +750,8 @@ class RegistrationLockTest {
     private fun cancelledZeroingDao(): SyncProgressDao {
         val real = db.syncProgressDao()
         return object : SyncProgressDao by real {
-            override suspend fun updateLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
-                val rows = real.updateLocalSaved(walletId, network, block, ts)
+            override suspend fun lowerLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
+                val rows = real.lowerLocalSaved(walletId, network, block, ts)
                 if (walletId == ACTIVE && block == 0L) throw CancellationException("user left Settings")
                 return rows
             }
@@ -759,16 +765,17 @@ class RegistrationLockTest {
         assertTrue(repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).isFailure)
 
         assertTrue("nothing reached the light client", bridge.setScriptsCalls.isEmpty())
-        assertEquals("progress put back", ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+        // K3: the zero stands (it was put back to ACTIVE_PROGRESS before); the prefs are undone.
+        assertEquals("the zero stands", 0L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
     }
 
     @Test
-    fun `an ALL_WALLETS resync cancelled after zeroing the progress puts it back`() =
+    fun `an ALL_WALLETS resync cancelled after zeroing the progress undoes the prefs`() =
         assertCancelledZeroingIsUndone(SyncStrategy.ALL_WALLETS)
 
     @Test
-    fun `an ACTIVE_ONLY resync cancelled after zeroing the progress puts it back`() =
+    fun `an ACTIVE_ONLY resync cancelled after zeroing the progress undoes the prefs`() =
         assertCancelledZeroingIsUndone(SyncStrategy.ACTIVE_ONLY)
 
     // ------------------------------------------------------------------
@@ -1110,7 +1117,7 @@ class RegistrationLockTest {
         repository.onWalletDeleted(OTHER)
 
         assertEquals(null, db.syncProgressDao().get(OTHER, network.name))
-        assertEquals(ACTIVE_PROGRESS + 10, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("K3: never advanced by the poll", ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
     }
 
     /** F1, the poll guard: the new set was refused, the old one is still registered, ticks keep coming. */
@@ -1128,7 +1135,7 @@ class RegistrationLockTest {
         repository.getAccountStatus().getOrThrow()
 
         assertEquals(null, db.syncProgressDao().get(OTHER, network.name))
-        assertEquals(ACTIVE_PROGRESS + 10, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("K3: never advanced by the poll", ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
     }
 
     /** F1, the clean-up under the lock: whatever progress the deleted wallet still has is gone afterwards. */

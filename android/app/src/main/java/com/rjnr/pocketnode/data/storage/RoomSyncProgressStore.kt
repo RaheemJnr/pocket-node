@@ -30,12 +30,12 @@ class RoomSyncProgressStore @Inject constructor(
         ts: Long,
     ): Int = dao.lowerLightStart(walletId, network, lightStart, ts)
 
-    override suspend fun updateLocalSaved(
+    override suspend fun lowerLocalSaved(
         walletId: String,
         network: String,
         block: Long,
         ts: Long,
-    ): Int = dao.updateLocalSaved(walletId, network, block, ts)
+    ): Int = dao.lowerLocalSaved(walletId, network, block, ts)
 }
 
 internal fun SyncProgressEntity.toRecord() = SyncProgressRecord(

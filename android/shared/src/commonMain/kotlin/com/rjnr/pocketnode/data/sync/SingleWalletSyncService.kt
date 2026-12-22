@@ -409,18 +409,27 @@ class SingleWalletSyncService(
                 // The coordinator's bookkeeping wrote the row through
                 // `updateLightStart`, which deliberately keeps
                 // `localSavedBlockNumber`. Right for a re-registration, wrong
-                // for a new mode: replace the row in one write, the same thing
-                // Android does by zeroing it first.
+                // for a new mode: the start choice becomes the landed start,
+                // and the saved point (legacy, K4 removes it) only falls to
+                // it, never rises (sync diet step 4, K3), each in one atomic
+                // statement. A later start keeps the lower saved point;
+                // Android zeroes it instead. A wallet with no row (the
+                // coordinator's own write failed) gets one at its start.
                 landedStart?.let { start ->
-                    syncProgressStore.upsert(
-                        SyncProgressRecord(
-                            walletId = target,
-                            network = net.name,
-                            lightStartBlockNumber = start,
-                            localSavedBlockNumber = start,
-                            updatedAt = clock.nowMs(),
+                    val now = clock.nowMs()
+                    if (syncProgressStore.lowerLocalSaved(target, net.name, start, now) == 0) {
+                        syncProgressStore.upsert(
+                            SyncProgressRecord(
+                                walletId = target,
+                                network = net.name,
+                                lightStartBlockNumber = start,
+                                localSavedBlockNumber = start,
+                                updatedAt = now,
+                            )
                         )
-                    )
+                    } else {
+                        startStore.setExact(target, net.name, start, now)
+                    }
                 }
             },
         )
@@ -569,17 +578,18 @@ class SingleWalletSyncService(
     }
 
     /**
-     * The poll: one chain read per tick, every registered wallet's progress
-     * written back, then the active wallet's numbers.
+     * The poll: one chain read per tick, every registered wallet's cursor
+     * noted, then the active wallet's numbers.
      *
      * Android does the same inline in `GatewayRepository.getAccountStatus`.
-     * Without the write-back `localSavedBlockNumber` never moves off the block
-     * a wallet registered at, and every launch re-registers from there: the
-     * sync appears to restart from scratch each time the app is opened.
+     * Nothing is written back (sync diet step 4, K3): a launch resumes from the
+     * light client's sync record or cursor ([SyncPositions]), not from a saved
+     * point the poll used to advance.
      *
-     * Under BALANCED, a tick that moved any wallet re-evaluates the eligible
-     * set, after the registration lock is released (the re-registration takes
-     * it itself), as Android does.
+     * Under BALANCED, a tick where any wallet's cursor moved (or the first
+     * tick of the process) re-evaluates the eligible set, after the
+     * registration lock is released (the re-registration takes it itself),
+     * as Android does.
      */
     private val progressRecordingSource: SyncPollSource = object : SyncPollSource {
 
@@ -613,7 +623,7 @@ class SingleWalletSyncService(
             // numbers belong to the previous slot or range. No sample, no
             // publish; the next tick reads against the current one.
             if (activeSlot != slot || registrationEpoch != epoch) throw StalePollException()
-            // Skipped, like the progress write, while a registration holds
+            // Skipped, like the cursor check, while a registration holds
             // the lock (moved == null): its scripts are mid-change.
             if (moved != null) reconcileCandidates(state)
             if (moved == true && syncPreferences.getSyncStrategy() == SyncStrategy.BALANCED) {
@@ -632,28 +642,23 @@ class SingleWalletSyncService(
     }
 
     /**
-     * Advance each registered wallet's saved progress to the block the light
-     * client reports for its script, where that is ahead.
+     * Notes each registered wallet's scan cursor with the coordinator
+     * ([SyncCoordinator.noteCursors]) and answers whether any moved, which
+     * drives the BALANCED re-check. Writes nothing: since sync diet step 4
+     * (K3) the poll no longer advances the saved sync point.
      *
      * The script's wallet comes from the coordinator's args map (the exact
      * args, then their lowercase form). Discovery candidates (registered with
-     * an empty id) and wallets no longer in the list are skipped, so no row is
-     * ever created for something that is not a wallet.
-     *
-     * The higher-only guard and the update-then-upsert order are both
-     * Android's. Higher-only because the light client can report a lower block
-     * for a script mid-rescan, and rewriting the row with it would throw away
-     * real progress. Update-then-upsert because the atomic statement preserves
-     * a `lightStartBlockNumber` written by a registration landing beside this
-     * write.
+     * an empty id) and wallets no longer in the list are skipped.
      *
      * [epoch] is the registration generation the poll was read against. A
      * mismatch means a set landed (or the active wallet changed) in between,
      * so these blocks belong to a range that no longer applies and none is
-     * written: the higher-only guard would make it permanent.
+     * noted.
      *
-     * @return whether any row moved. False when a registration holds the lock:
-     *   the poll never queues behind one (#539), it skips the tick.
+     * @return whether any wallet's cursor moved. False when a registration
+     *   holds the lock: the poll never queues behind one (#539), it skips the
+     *   tick.
      */
     internal suspend fun recordProgress(scripts: List<JniScriptStatus>, epoch: Long): Boolean =
         recordProgressOrNull(scripts, epoch) ?: false
@@ -665,7 +670,7 @@ class SingleWalletSyncService(
         // between the check and the writes.
         val ran = coordinator.tryWithRegistrationLock { recordProgressLocked(scripts, epoch) }
         if (ran == null) {
-            logger.d(TAG, "a registration holds the lock; skipping this poll's progress write")
+            logger.d(TAG, "a registration holds the lock; skipping this poll's cursor check")
         }
         return ran
     }
@@ -696,13 +701,9 @@ class SingleWalletSyncService(
             logger.d(TAG, "dropping a poll from before the last registration")
             return false
         }
-        val network = activeSlot?.network ?: return false
+        if (activeSlot == null) return false
         if (scripts.isEmpty()) return false
-        val saved = syncProgressStore.getAllForNetwork(network.name)
-            .associate { it.walletId to it.localSavedBlockNumber }
-            .toMutableMap()
-        val now = clock.nowMs()
-        var moved = false
+        val cursors = mutableMapOf<String, Long>()
         for (status in scripts) {
             val args = status.script.args
             val id = coordinator.getWalletIdForScript(args)
@@ -710,27 +711,13 @@ class SingleWalletSyncService(
                 ?: continue
             if (id.isEmpty() || !directory.contains(id)) continue
             // Parsed exactly the way `SyncEngine.computeStatus` derives the
-            // script's block, so the active wallet's saved value is the
-            // number the poll reports.
+            // script's block, so the cursor noted is the number the poll
+            // reports.
             val block = status.blockNumber.removePrefix("0x").toLongOrNull(16) ?: 0L
-            if (block <= 0L || block <= (saved[id] ?: 0L)) continue
-
-            val updated = syncProgressStore.updateLocalSaved(id, network.name, block, now)
-            if (updated == 0) {
-                syncProgressStore.upsert(
-                    SyncProgressRecord(
-                        walletId = id,
-                        network = network.name,
-                        lightStartBlockNumber = block,
-                        localSavedBlockNumber = block,
-                        updatedAt = now,
-                    )
-                )
-            }
-            saved[id] = block
-            moved = true
+            if (block <= 0L) continue
+            cursors[id] = block
         }
-        return moved
+        return coordinator.noteCursors(cursors)
     }
 
     /**

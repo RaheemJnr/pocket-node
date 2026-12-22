@@ -10,8 +10,7 @@ package com.rjnr.pocketnode.data.storage
  *
  * `updateLightStart` forwards to the DAO's `UPDATE`, which is the whole point
  * of the seam having that member: a read-modify-write here would reopen the
- * race between script registration and the sync poll's progress writes that
- * the atomic statement closes.
+ * race between two registrations that the atomic statement closes.
  */
 class RoomKmpSyncProgressStore(
     private val dao: SyncProgressRoomDao,
@@ -38,12 +37,12 @@ class RoomKmpSyncProgressStore(
         ts: Long,
     ): Int = dao.lowerLightStart(walletId, network, lightStart, ts)
 
-    override suspend fun updateLocalSaved(
+    override suspend fun lowerLocalSaved(
         walletId: String,
         network: String,
         block: Long,
         ts: Long,
-    ): Int = dao.updateLocalSaved(walletId, network, block, ts)
+    ): Int = dao.lowerLocalSaved(walletId, network, block, ts)
 
     // The same two calls, for Swift: a failure is thrown as an error it can
     // catch, instead of an uncaught Kotlin exception that ends the process.

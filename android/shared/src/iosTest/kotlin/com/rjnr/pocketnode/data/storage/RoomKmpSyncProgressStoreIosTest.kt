@@ -92,6 +92,22 @@ class RoomKmpSyncProgressStoreIosTest {
     }
 
     @Test
+    fun `lowerLocalSaved never raises the saved point and never inserts`() = runTest {
+        assertEquals(0, store.lowerLocalSaved("nobody", "TESTNET", 500L, 7L), "no row, no insert")
+        assertTrue(store.getAllForNetwork("TESTNET").isEmpty())
+        store.upsert(record(lightStart = 1_000L, localSaved = 2_000L))
+
+        assertEquals(1, store.lowerLocalSaved("wallet-a", "TESTNET", 2_500L, 7L))
+        assertEquals(2_000L, store.getAllForNetwork("TESTNET").single().localSavedBlockNumber, "never raised")
+
+        assertEquals(1, store.lowerLocalSaved("wallet-a", "TESTNET", 0L, 8L))
+        val row = store.getAllForNetwork("TESTNET").single()
+        assertEquals(0L, row.localSavedBlockNumber)
+        assertEquals(1_000L, row.lightStartBlockNumber, "the start is left alone")
+        assertEquals(8L, row.updatedAt)
+    }
+
+    @Test
     fun `lowerLightStart keeps the lower start and leaves the processed block alone`() = runTest {
         assertEquals(0, store.lowerLightStart("nobody", "TESTNET", 500L, 7L), "no row, no insert")
         store.upsert(record(lightStart = 1_000L, localSaved = 2_000L))

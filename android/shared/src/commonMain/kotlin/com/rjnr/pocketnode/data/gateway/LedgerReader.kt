@@ -260,12 +260,11 @@ class LedgerReader(
                             )
                         )
                         requestPartialRescan(scriptStatuses)
-                        // Deliberately NOT persisted via setWalletSyncBlock: the
+                        // Deliberately NOT persisted in sync_progress: the
                         // light client's own storage carries the rewind for this
-                        // session, and the sync poll's monotonic write records
-                        // progress as it advances. Persisting the regression made
-                        // it survive restarts — re-registering from the rewound
-                        // block forever (#332).
+                        // session. Persisting the regression made it survive
+                        // restarts, re-registering from the rewound block
+                        // forever (#332).
                         logger.d(TAG, "✅ Rescan triggered (partial) - balance should update on next refresh")
                     }
                 }
