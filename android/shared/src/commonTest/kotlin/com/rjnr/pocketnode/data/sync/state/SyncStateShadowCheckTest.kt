@@ -122,11 +122,11 @@ class SyncStateShadowCheckTest {
     }
 
     @Test
-    fun `record missing while the app has a block`() = runTest {
+    fun `record missing while the cursor is above 0`() = runTest {
         val rig = Rig()
-        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null, legacyCursor = 1_000)))
         assertTrue(rig.disagreements().isEmpty(), "needs ${SyncStateShadowCheck.MISSING_CHECKS} checks")
-        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null, legacyCursor = 1_000)))
         assertTrue("kind=record_missing" in rig.disagreements().single().msg)
     }
 
