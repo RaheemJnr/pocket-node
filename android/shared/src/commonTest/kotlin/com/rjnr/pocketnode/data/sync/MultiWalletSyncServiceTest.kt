@@ -503,7 +503,7 @@ class MultiWalletSyncServiceTest {
     }
 
     @Test
-    fun `a cursor move re-checks, no move does not, and a fresh process re-checks`() = runTest {
+    fun `a cursor move re-checks and no move does not and a fresh process re-checks`() = runTest {
         givenBothRegistered()
         val epoch = service.registrationEpoch
 
