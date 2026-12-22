@@ -36,8 +36,6 @@ class RoomSyncProgressStore @Inject constructor(
         block: Long,
         ts: Long,
     ): Int = dao.updateLocalSaved(walletId, network, block, ts)
-
-    override suspend fun delete(walletId: String, network: String) = dao.delete(walletId, network)
 }
 
 internal fun SyncProgressEntity.toRecord() = SyncProgressRecord(

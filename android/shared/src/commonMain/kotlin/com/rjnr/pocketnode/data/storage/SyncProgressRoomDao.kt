@@ -52,7 +52,4 @@ interface SyncProgressRoomDao {
      */
     @Query("UPDATE sync_progress SET localSavedBlockNumber = :block, updatedAt = :ts WHERE walletId = :walletId AND network = :network")
     suspend fun updateLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int
-
-    @Query("DELETE FROM sync_progress WHERE walletId = :walletId AND network = :network")
-    suspend fun delete(walletId: String, network: String)
 }

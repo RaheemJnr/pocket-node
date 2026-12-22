@@ -41,12 +41,4 @@ class SyncProgressStartStoreTest {
         assertEquals(100L, starts.get("a", "MAINNET"))
         assertEquals(0, starts.setExact("zzz", "MAINNET", 1, 7L))
     }
-
-    @Test
-    fun deleteRemovesOnlyThatWalletAndNetwork() = runTest {
-        starts.delete("a", "MAINNET")
-        assertNull(starts.get("a", "MAINNET"))
-        assertEquals(10L, starts.get("a", "TESTNET"))
-        assertEquals(700L, starts.get("b", "MAINNET"))
-    }
 }

@@ -133,8 +133,9 @@ class RestoreHintExporter @Inject constructor(
      * so the export makes no light client call of its own. A sub-account with no mode
      * of its own falls back to its root's mode-derived start, and a root with
      * none to 0. Heights are then rounded down to
-     * [RestoreHintFormat.HEIGHT_GRANULARITY]; every step only moves a start
-     * earlier.
+     * [RestoreHintFormat.HEIGHT_GRANULARITY], which only moves a start
+     * earlier. The record, when known, replaces the saved start even if it is
+     * higher; only the mode-derived start and the rounding can lower it.
      */
     suspend fun buildPayload(
         root: WalletEntity,
