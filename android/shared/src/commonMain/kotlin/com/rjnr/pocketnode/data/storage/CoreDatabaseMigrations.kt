@@ -51,7 +51,10 @@ internal val CORE_MIGRATION_5_6: Migration = object : Migration(5, 6) {
     override fun migrate(connection: SQLiteConnection) {
         connection.execSQL(SyncStartMigration.CREATE_TABLE)
         val hasProgress = connection.prepare(SyncStartMigration.HAS_PROGRESS).use { it.step() }
-        if (hasProgress) connection.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+        if (hasProgress) {
+            connection.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+            connection.execSQL(SyncStartMigration.LOWER_FROM_PROGRESS)
+        }
         connection.execSQL(SyncStartMigration.DROP_PROGRESS)
     }
 }

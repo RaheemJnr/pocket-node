@@ -476,8 +476,8 @@ class WalletRepository @Inject constructor(
                     // lowest height across networks), so it may belong to the
                     // other chain and is not used here. With no usable cursor no
                     // start is seeded and the child registers from the copied
-                    // mode's start (the parent's start choice is not its
-                    // coverage, so it is no fallback). A cursor read on another
+                    // mode's start. A parent with no sync position (no record,
+                    // no cursor) is measured by its start choice. A cursor read on another
                     // network (a switch committed in between) is not usable. The
                     // other network's start is never copied.
                     //
@@ -496,8 +496,12 @@ class WalletRepository @Inject constructor(
                                 val parentLock = runCatching {
                                     WalletDerivation.lockScriptFromAddress(parent.testnetAddress.ifBlank { parent.mainnetAddress })
                                 }.getOrNull() ?: return@let
+                                // With no record and no cursor the parent's start
+                                // choice stands in: the migration folded the old
+                                // saved point into it, so it is never above it.
+                                val position = parentSyncPosition.blockOf(parentWalletId, net, parentLock)
                                 val start = DiscoveredProgress.childStart(
-                                    parentSaved = parentSyncPosition.blockOf(parentWalletId, net, parentLock),
+                                    parentPosition = position ?: parentRow.startBlock,
                                     cursor = cursor,
                                     registeredFromBlock = 0L,
                                 ) ?: return@let

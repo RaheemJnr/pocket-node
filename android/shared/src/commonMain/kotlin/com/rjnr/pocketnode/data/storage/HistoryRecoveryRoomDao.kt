@@ -50,7 +50,7 @@ const val OWN_START_MARGIN = 1_000L
 
 /**
  * Each wallet's own start after a chain-cache handoff: the lowest of its
- * mode-derived start, its recorded start choice ([progressStarts]), its
+ * mode-derived start, its recorded start choice ([recordedStarts]), its
  * earliest archived transaction block and its earliest archived DAO deposit
  * (each archive hint minus [OWN_START_MARGIN]), clamped at 0. These are
  * positions, never evidence, so they are safe to keep across a wipe.
@@ -64,7 +64,7 @@ const val OWN_START_MARGIN = 1_000L
  */
 fun walletOwnStarts(
     /** Per wallet: its recorded start choice (`sync_start`). */
-    progressStarts: Map<String, Long>,
+    recordedStarts: Map<String, Long>,
     archiveHints: List<WalletBlockHint>,
     daoHints: Map<String, Long>,
     modeStarts: Map<String, Long>,
@@ -73,12 +73,12 @@ fun walletOwnStarts(
         .mapNotNull { hint -> hint.block?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0 }?.let { hint.walletId to it } }
         .groupBy({ it.first }, { it.second })
         .mapValues { (_, blocks) -> blocks.min() }
-    val wallets = progressStarts.keys + txHints.keys + daoHints.keys + modeStarts.keys
+    val wallets = recordedStarts.keys + txHints.keys + daoHints.keys + modeStarts.keys
     val result = mutableMapOf<String, Long>()
     for (walletId in wallets) {
         val candidates = listOfNotNull(
             modeStarts[walletId],
-            progressStarts[walletId],
+            recordedStarts[walletId],
             txHints[walletId]?.let { it - OWN_START_MARGIN },
             daoHints[walletId]?.takeIf { it > 0 }?.let { it - OWN_START_MARGIN },
         ).map { it.coerceAtLeast(0L) }
@@ -171,7 +171,7 @@ interface HistoryRecoveryRoomDao {
     suspend fun rebaseStarts(network: String, modeStarts: Map<String, Long>, now: Long) {
         val recorded = recordedStarts(network).associate { it.walletId to it.height }
         val starts = walletOwnStarts(
-            progressStarts = recorded,
+            recordedStarts = recorded,
             archiveHints = archiveBlockHints(network),
             daoHints = daoDepositHints(network).associate { it.walletId to it.height },
             modeStarts = modeStarts,

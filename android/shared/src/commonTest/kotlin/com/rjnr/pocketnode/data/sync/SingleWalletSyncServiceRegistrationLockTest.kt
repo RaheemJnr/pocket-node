@@ -111,9 +111,11 @@ class SingleWalletSyncServiceRegistrationLockTest {
     ) : SyncStartStore by inner {
         var beforeSetExact: (suspend () -> Unit)? = null
         var failUpdateLightStart = false
+        var failEverySetExact = false
 
         override suspend fun setExact(walletId: String, network: String, block: Long, ts: Long): Int {
             beforeSetExact?.let { beforeSetExact = null; it() }
+            if (failEverySetExact) throw IllegalStateException("disk full")
             if (failUpdateLightStart) {
                 failUpdateLightStart = false
                 throw IllegalStateException("disk full")
@@ -249,6 +251,23 @@ class SingleWalletSyncServiceRegistrationLockTest {
         assertEquals("0x0", lastRegisteredBlockHex())
         assertEquals(0L, rows.rows[key]?.startBlock)
         assertEquals(SyncMode.FULL_HISTORY, preferences.getSyncModeOrNull(walletId = walletId))
+    }
+
+    @Test
+    fun `a failed exact write after a landed set still leaves the start at or below the landed start`() = runTest {
+        registerRecent()
+
+        // Every exact write fails: the coordinator's and the one after the set
+        // landed. The start must still fall to where the light client runs
+        // from, never stay at the older higher RECENT start.
+        store.failEverySetExact = true
+        assertFailsWith<IllegalStateException> {
+            service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true }
+        }
+
+        assertEquals("0x0", lastRegisteredBlockHex())
+        val start = assertNotNull(rows.rows[key]?.startBlock)
+        assertTrue(start <= 0L, "start $start is above the landed start 0")
     }
 
     @Test

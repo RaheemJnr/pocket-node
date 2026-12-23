@@ -293,19 +293,19 @@ final class SyncServiceDiscoveryTests: XCTestCase {
         XCTAssertNil(start(of: "C3", at: db), "no candidate at that index")
     }
 
-    /// With no sync record and no cursor the parent has no position: its start
-    /// choice is not its coverage, so nothing is seeded.
-    func testNothingIsCopiedWhenTheParentHasNoSyncPosition() async throws {
+    /// With no sync record and no cursor the parent's start choice stands in for
+    /// its position: the account is seeded at the parent's start, not left unseeded.
+    func testTheParentStartStandsInWhenTheParentHasNoSyncPosition() async throws {
         let sync = makeSync()
         activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
         let db = path(.testnet)
-        execute("UPDATE sub_account_candidates SET registeredFromBlock = 100000 WHERE accountIndex = 1", at: db)
+        execute("UPDATE sub_account_candidates SET registeredFromBlock = 400000 WHERE accountIndex = 1", at: db)
         execute("INSERT INTO sync_start VALUES ('P', 'TESTNET', 250000, 3)", at: db)
 
         await sync.copyProgress(from: "P", to: "C1", accountIndex: 1)
 
-        XCTAssertNil(start(of: "C1", at: db))
+        XCTAssertEqual(start(of: "C1", at: db), 250_000)
     }
 
     func testTheScanNotNeededMarkRoundTripsPerWallet() {
@@ -321,7 +321,7 @@ final class SyncServiceDiscoveryTests: XCTestCase {
     func testCopyProgressUsesTheThrowingStartStore() throws {
         let source = try String(contentsOf: SourceFiles.app("Services/Sync/SyncService.swift"), encoding: .utf8)
         let start = try XCTUnwrap(source.range(of: "func copyProgress(from parentId: String"))
-        let body = String(source[start.lowerBound...].prefix(2200))
+        let body = String(source[start.lowerBound...].prefix(3000))
         XCTAssertTrue(body.contains("startStore.get("))
         XCTAssertTrue(body.contains("startStore.seed("))
         XCTAssertTrue(body.contains("startStore.lower("))

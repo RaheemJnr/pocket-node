@@ -194,7 +194,7 @@ class SyncPositions(
             listOfNotNull(earliestCachedTxBlock(walletId, network.name)?.let { WalletBlockHint(walletId, "0x" + it.toString(16)) })
         val daoHint = historyRecovery?.daoDepositHints(network.name).orEmpty().firstOrNull { it.walletId == walletId }
         val own = walletOwnStarts(
-            progressStarts = intent?.let { mapOf(walletId to it) }.orEmpty(),
+            recordedStarts = intent?.let { mapOf(walletId to it) }.orEmpty(),
             archiveHints = txHints,
             daoHints = daoHint?.let { mapOf(walletId to it.height) }.orEmpty(),
             modeStarts = mapOf(walletId to modeStart),

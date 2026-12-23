@@ -22,7 +22,7 @@ import java.io.File
 /**
  * MIGRATION_22_23 against real v22 files built from the exported `22.json`: every `sync_progress`
  * row becomes a `sync_start` row holding the lower of its start and a nonzero saved point, an
- * existing `sync_start` row is never replaced, and `sync_progress` is dropped. Each file opens
+ * existing `sync_start` row is only ever lowered, and `sync_progress` is dropped. Each file opens
  * through Room, whose schema validation runs on open.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -125,16 +125,23 @@ class Migration22To23Test {
     }
 
     @Test
-    fun `an existing sync_start row is kept and never overwritten`() {
+    fun `an existing sync_start row is only ever lowered`() {
         write { db ->
             db.execSQL(SyncStartMigration.CREATE_TABLE)
             db.execSQL("INSERT INTO sync_start VALUES ('w1', 'TESTNET', 7000, 1)")
+            db.execSQL("INSERT INTO sync_start VALUES ('w3', 'TESTNET', 100, 4)")
+            db.execSQL("INSERT INTO sync_progress VALUES ('w3', 'TESTNET', 1000, 500, 5)")
             db.execSQL("INSERT INTO sync_progress VALUES ('w1', 'TESTNET', 1000, 500, 2)")
             db.execSQL("INSERT INTO sync_progress VALUES ('w2', 'TESTNET', 1000, 500, 3)")
         }
 
         assertEquals(
-            listOf(SyncStartRow("w1", "TESTNET", 7_000L, 1L), SyncStartRow("w2", "TESTNET", 500L, 3L)),
+            // w1 falls to the copied 500; w3's lower start stays; w2 is copied.
+            listOf(
+                SyncStartRow("w1", "TESTNET", 500L, 1L),
+                SyncStartRow("w2", "TESTNET", 500L, 3L),
+                SyncStartRow("w3", "TESTNET", 100L, 4L),
+            ),
             migrate(),
         )
     }

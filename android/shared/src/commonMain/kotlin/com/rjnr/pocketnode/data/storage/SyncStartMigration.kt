@@ -9,8 +9,9 @@ package com.rjnr.pocketnode.data.storage
  *
  * Safe on a database where it half ran or where `sync_progress` is missing:
  * the table is created only if missing, the copy runs only when
- * `sync_progress` exists ([HAS_PROGRESS] answers a row) and never replaces a
- * start already in `sync_start`, and the drop is `IF EXISTS`.
+ * `sync_progress` exists ([HAS_PROGRESS] answers a row), a start already in
+ * `sync_start` is only ever lowered to the copied value ([LOWER_FROM_PROGRESS]),
+ * never replaced or raised, and the drop is `IF EXISTS`.
  *
  * The copied start is the lower of the old start choice and the old saved
  * point, so the saved point's coverage is kept as a start (it replaces the
@@ -33,6 +34,17 @@ object SyncStartMigration {
             "SELECT walletId, network, " +
             "MIN(lightStartBlockNumber, COALESCE(NULLIF(localSavedBlockNumber, 0), lightStartBlockNumber)), " +
             "updatedAt FROM sync_progress"
+
+    /**
+     * Lowers a start that was already in `sync_start` (so the copy above left
+     * it) to the copied value when that is lower. The `EXISTS` guard keeps a
+     * row with no `sync_progress` match out: `MIN` with a NULL answers NULL.
+     */
+    const val LOWER_FROM_PROGRESS =
+        "UPDATE sync_start SET startBlock = MIN(startBlock, (" +
+            "SELECT MIN(p.lightStartBlockNumber, COALESCE(NULLIF(p.localSavedBlockNumber, 0), p.lightStartBlockNumber)) " +
+            "FROM sync_progress p WHERE p.walletId = sync_start.walletId AND p.network = sync_start.network)) " +
+            "WHERE EXISTS (SELECT 1 FROM sync_progress p WHERE p.walletId = sync_start.walletId AND p.network = sync_start.network)"
 
     const val DROP_PROGRESS = "DROP TABLE IF EXISTS sync_progress"
 }

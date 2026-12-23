@@ -513,10 +513,10 @@ class WalletRepositoryTest {
      * height and its own scan progress, never above its own cursor.
      */
     private suspend fun restoreWithProgress(
-        parentSaved: Long,
+        parentSaved: Long?,
         registeredFrom: Long,
         cursor: Long?,
-        parentStart: Long = parentSaved,
+        parentStart: Long = parentSaved ?: 0L,
         switchTo: NetworkType? = null,
         snapshot: CursorSnapshot? = null,
     ): com.rjnr.pocketnode.data.storage.SyncStartRow? {
@@ -537,7 +537,7 @@ class WalletRepositoryTest {
         for (net in listOf("MAINNET", "TESTNET")) {
             db.syncStartDao().seed(parent.walletId, net, parentStart, 0L)
         }
-        parentAt(parent, parentSaved)
+        if (parentSaved != null) parentAt(parent, parentSaved) else parentLock = null
         walletPreferences.setSelectedNetwork(NetworkType.TESTNET)
         val sub = newRepoWithCursor(ScriptCursorProbe { args ->
             // A network switch committed between the cursor read and the write.
@@ -611,6 +611,14 @@ class WalletRepositoryTest {
         assertEquals(120_000L, row.startBlock)
         // Heights are chain-specific: the non-active network gets no row.
         assertNull(db.syncStartDao().get(lastRestoredWalletId!!, "MAINNET"))
+    }
+
+    @Test
+    fun `restored candidate starts at the parent's start when the parent has no sync position`() = runTest {
+        // No record and no cursor for the parent: its start choice stands in,
+        // and is never above the old saved point the migration folded into it.
+        val row = restoreWithProgress(parentSaved = null, registeredFrom = 0L, cursor = 400_000L, parentStart = 250_000L)!!
+        assertEquals(250_000L, row.startBlock)
     }
 
     @Test

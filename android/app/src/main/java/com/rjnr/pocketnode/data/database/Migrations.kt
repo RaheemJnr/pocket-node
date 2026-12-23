@@ -708,14 +708,17 @@ val MIGRATION_20_21 = object : Migration(20, 21) {
  * lowered to its old saved point when that is known (a saved point of 0 means "unknown" and is
  * ignored), and `sync_progress` is dropped. The statements are the shared database's 5 -> 6 ones
  * ([SyncStartMigration]). Room runs the migration in one transaction; it is safe on a database
- * where it half ran (the table is created only if missing, an existing start is never replaced)
+ * where it half ran (the table is created only if missing, an existing start is only ever lowered)
  * and on one with no `sync_progress` at all.
  */
 val MIGRATION_22_23 = object : Migration(22, 23) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(SyncStartMigration.CREATE_TABLE)
         val hasProgress = db.query(SyncStartMigration.HAS_PROGRESS).use { it.moveToFirst() }
-        if (hasProgress) db.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+        if (hasProgress) {
+            db.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+            db.execSQL(SyncStartMigration.LOWER_FROM_PROGRESS)
+        }
         db.execSQL(SyncStartMigration.DROP_PROGRESS)
     }
 }

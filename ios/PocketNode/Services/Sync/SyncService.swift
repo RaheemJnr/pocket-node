@@ -1664,7 +1664,8 @@ extension SyncService {
     /// two: a candidate is found on its first matching transaction while its
     /// scan can still be far behind the parent's. See ``DiscoveredProgress``.
     ///
-    /// Nothing is seeded when the parent has no start or no known position, or when neither the
+    /// A parent with no sync position is measured by its start choice.
+    /// Nothing is seeded when the parent has no start, or when neither the
     /// cursor nor the registration start is known: the account then registers
     /// from its copied mode's start. An existing start of the account is only
     /// ever lowered (seeded, then lowered). A manually added account does not
@@ -1696,8 +1697,11 @@ extension SyncService {
             let parentPosition = try await coordinator.syncPositions.syncPosition(
                 walletId: parentId, network: network, script: parentLock
             )
+            // With no record and no cursor the parent's start choice stands
+            // in: the migration folded the old saved point into it, so it is
+            // never above it.
             guard let start = DiscoveredProgress.shared.childStart(
-                parentSaved: parentPosition.map { KotlinLong(longLong: $0.block) },
+                parentPosition: KotlinLong(longLong: parentPosition?.block ?? parentStart),
                 cursor: cursor,
                 registeredFromBlock: slot?.registeredFromBlock ?? 0
             )?.int64Value else { return }

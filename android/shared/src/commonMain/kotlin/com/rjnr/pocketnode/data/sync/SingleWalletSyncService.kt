@@ -402,12 +402,16 @@ class SingleWalletSyncService(
                 // The coordinator's bookkeeping wrote the start choice
                 // already (exactly, as this wallet has a mode override). Set
                 // again here from the landed start, which the light client
-                // may have clamped lower. Seeded first, so a wallet with no
-                // row (the coordinator's own write failed) gets one at its
-                // start even if the exact write fails too.
+                // may have clamped lower. Seeded, then lowered, before the
+                // exact write: a wallet with no row (the coordinator's own
+                // write failed) gets one at its start, and an older higher
+                // start already falls to the landed one, so a failed exact
+                // write never leaves the start above where the light client
+                // runs from.
                 landedStart?.let { start ->
                     val now = clock.nowMs()
                     startStore.seed(target, net.name, start, now)
+                    startStore.lower(target, net.name, start, now)
                     startStore.setExact(target, net.name, start, now)
                 }
             },

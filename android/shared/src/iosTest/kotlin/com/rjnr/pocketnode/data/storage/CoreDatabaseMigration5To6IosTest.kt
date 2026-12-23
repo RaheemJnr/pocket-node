@@ -75,15 +75,22 @@ class CoreDatabaseMigration5To6IosTest {
     }
 
     @Test
-    fun `an existing sync_start row is kept and never overwritten`() = runTest {
+    fun `an existing sync_start row is only ever lowered`() = runTest {
         writeVersion5(keepSyncStart = true) { c ->
             c.execSQL("INSERT INTO sync_start VALUES ('w1', 'TESTNET', 7000, 1)")
+            c.execSQL("INSERT INTO sync_start VALUES ('w3', 'TESTNET', 100, 4)")
+            c.execSQL("INSERT INTO sync_progress VALUES ('w3', 'TESTNET', 1000, 500, 5)")
             c.execSQL("INSERT INTO sync_progress VALUES ('w1', 'TESTNET', 1000, 500, 2)")
             c.execSQL("INSERT INTO sync_progress VALUES ('w2', 'TESTNET', 1000, 500, 3)")
         }
 
         assertEquals(
-            listOf(SyncStartRow("w1", "TESTNET", 7_000L, 1L), SyncStartRow("w2", "TESTNET", 500L, 3L)),
+            // w1 falls to the copied 500; w3's lower start stays; w2 is copied.
+            listOf(
+                SyncStartRow("w1", "TESTNET", 500L, 1L),
+                SyncStartRow("w2", "TESTNET", 500L, 3L),
+                SyncStartRow("w3", "TESTNET", 100L, 4L),
+            ),
             openAndReadStarts().sortedBy { it.walletId },
         )
         assertMigrated()
