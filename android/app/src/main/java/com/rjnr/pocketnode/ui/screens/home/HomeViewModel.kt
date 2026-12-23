@@ -378,15 +378,23 @@ class HomeViewModel @Inject constructor(
             coachmarkClockTick,
         ) { seen, progress, nowMs ->
             val catching = progress.isSyncing && progress.percentage < 100
-            shouldShowSyncCoachmark(
+            val show = shouldShowSyncCoachmark(
                 seen = seen,
                 isCatchingUp = catching,
                 firstCatchingUpAtMs = progress.firstCatchingUpAtMs,
                 nowMs = nowMs,
             )
+            // Settings changes the sync mode without telling this screen, and the tip
+            // picks its text from the mode: while the tip is up, follow the saved one.
+            show to if (show) repository.getSavedSyncMode() to repository.getSavedCustomBlockHeight() else null
         }
             .distinctUntilChanged()
-            .onEach { show -> _uiState.update { it.copy(showSyncCoachmark = show) } }
+            .onEach { (show, saved) ->
+                _uiState.update {
+                    if (saved == null) it.copy(showSyncCoachmark = show)
+                    else it.copy(showSyncCoachmark = show, currentSyncMode = saved.first, savedCustomBlockHeight = saved.second)
+                }
+            }
             .launchIn(viewModelScope)
     }
 
