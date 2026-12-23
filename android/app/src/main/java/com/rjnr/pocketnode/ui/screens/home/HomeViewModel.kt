@@ -1012,13 +1012,9 @@ class HomeViewModel @Inject constructor(
                 loadWalletType()
                 refreshSecurityState()
                 refreshWalletBalances(_uiState.value.wallets)
-                // Clear stale transactions and refresh from new wallet
-                _uiState.update { it.copy(
-                    isSwitchingWallet = false,
-                    transactions = emptyList(),
-                    currentSyncMode = newSyncMode,
-                    savedCustomBlockHeight = newCustomHeight
-                ) }
+                // Clear stale transactions and refresh from new wallet. The sync mode is not
+                // written again here: a newer saved mode may have been published meanwhile.
+                _uiState.update { it.copy(isSwitchingWallet = false, transactions = emptyList()) }
                 refresh()
             } catch (e: Exception) {
                 logger.e(TAG, "Failed to switch wallet", e)
