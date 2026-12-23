@@ -468,7 +468,7 @@ class SingleWalletSyncServiceTest {
     }
 
     @Test
-    fun `the poll advances the saved progress when the script has moved on`() = runTest {
+    fun `the poll never advances the saved progress when the script has moved on`() = runTest {
         progressStore.rows[walletId to network.name] = SyncProgressRecord(
             walletId = walletId,
             network = network.name,
@@ -481,13 +481,14 @@ class SingleWalletSyncServiceTest {
         fake.enqueue("getScripts", scriptsAt(900L))
         val polling = makeService(StandardTestDispatcher(testScheduler))
         activate(polling)
-        // The poll writes progress for the scripts this process registered.
         registerFromSavedProgress(polling)
         polling.startPolling()
         advanceTimeBy(10)
         polling.stopPolling()
 
-        assertEquals(900L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+        // Sync diet step 4 (K3): the saved point is no longer advanced (it
+        // was 900 before); the resume comes from the record or the cursor.
+        assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
         assertEquals(
             500L,
             progressStore.rows[walletId to network.name]?.lightStartBlockNumber,
@@ -497,7 +498,7 @@ class SingleWalletSyncServiceTest {
     }
 
     @Test
-    fun `a poll read before a re-registration does not write after it`() = runTest {
+    fun `a poll read before a re-registration notes nothing and no poll writes the saved point`() = runTest {
         assertTrue(register(SyncMode.RECENT))
         // What a poll already in flight is carrying: the epoch as it was when
         // its `readChainSyncState` ran, and a block from the RECENT range.
@@ -508,7 +509,7 @@ class SingleWalletSyncServiceTest {
         assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
         assertEquals(0L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
-        service.recordProgress(statusesAt(staleBlock), epochDuringPoll)
+        assertFalse(service.recordProgress(statusesAt(staleBlock), epochDuringPoll), "a stale read is dropped")
 
         assertEquals(
             0L,
@@ -516,10 +517,62 @@ class SingleWalletSyncServiceTest {
             "the old range's block would be higher than the reset row forever",
         )
 
-        // And the guard is what stopped it: the same block on the current
-        // epoch is written.
-        service.recordProgress(statusesAt(staleBlock), service.registrationEpoch)
-        assertEquals(staleBlock, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+        // The same block on the current epoch is noted as a move (the first
+        // sighting in this process) but, since K3, still never written.
+        assertTrue(service.recordProgress(statusesAt(staleBlock), service.registrationEpoch))
+        assertEquals(0L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+    }
+
+    @Test
+    fun `a 1_8_10 row keeps its saved point across polls and resumes from the record`() = runTest {
+        progressStore.rows[walletId to network.name] = SyncProgressRecord(
+            walletId = walletId,
+            network = network.name,
+            lightStartBlockNumber = 22_000_000L,
+            localSavedBlockNumber = 23_000_000L,
+            updatedAt = 1L,
+        )
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
+        activate()
+        registerFromSavedProgress(service)
+
+        for (i in 1..3) service.recordProgress(statusesAt(23_000_000L + 200L * i), service.registrationEpoch)
+
+        assertEquals(23_000_000L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "never raised")
+        // K2: the proven record wins over the legacy saved point.
+        fake.reset()
+        fake.enqueue(
+            "callRpc",
+            com.rjnr.pocketnode.data.sync.state.SyncStateJson.response(
+                com.rjnr.pocketnode.data.sync.state.SyncStateJson.entry(scriptArgs, floor = 100, syncedTo = 23_000_500L),
+            ),
+        )
+        fake.enqueue("getScripts", scriptsAt(23_000_600L))
+        val resume = coordinator.syncPositions.resumeStart(
+            walletId, network,
+            Script("0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8", "type", scriptArgs),
+            modeStart = tip - 200_000L,
+        )
+        assertEquals(
+            com.rjnr.pocketnode.data.sync.state.ResumeStart(
+                23_000_500L, com.rjnr.pocketnode.data.sync.state.SyncPositions.REASON_RECORD,
+            ),
+            resume,
+        )
+    }
+
+    @Test
+    fun `a resync to a later start never raises the saved point`() = runTest {
+        assertTrue(register(SyncMode.RECENT))
+        val earlier = tip - 200_000L
+        assertEquals(earlier, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+
+        fake.calls.clear()
+        assertTrue(service.registerWallet(SyncMode.CUSTOM, tip - 100_000L, walletId) { true })
+
+        val row = progressStore.rows[walletId to network.name]
+        assertEquals(tip - 100_000L, row?.lightStartBlockNumber, "the start choice is the user's new pick")
+        assertEquals(earlier, row?.localSavedBlockNumber, "K3: the saved point keeps the lower value")
     }
 
     @Test
@@ -643,7 +696,7 @@ class SingleWalletSyncServiceTest {
         advanceTimeBy(60_000)
         polling.stopPolling()
 
-        assertEquals(900L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "progress still written")
+        assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "the saved point is never advanced")
         assertTrue(fake.callsTo("getTipHeader").size > 1, "and the loop kept polling after the failure")
         polling.close()
     }

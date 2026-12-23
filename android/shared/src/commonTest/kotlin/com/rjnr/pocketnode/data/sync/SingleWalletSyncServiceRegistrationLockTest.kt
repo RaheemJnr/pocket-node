@@ -112,6 +112,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
     ) : SyncProgressStore by inner {
         var beforeGetAll: (suspend () -> Unit)? = null
         var beforeUpsert: (suspend () -> Unit)? = null
+        var beforeLowerLocalSaved: (suspend () -> Unit)? = null
         var failUpdateLightStart = false
 
         override suspend fun getAllForNetwork(network: String): List<SyncProgressRecord> {
@@ -122,6 +123,11 @@ class SingleWalletSyncServiceRegistrationLockTest {
         override suspend fun upsert(record: SyncProgressRecord) {
             beforeUpsert?.let { beforeUpsert = null; it() }
             inner.upsert(record)
+        }
+
+        override suspend fun lowerLocalSaved(walletId: String, network: String, block: Long, ts: Long): Int {
+            beforeLowerLocalSaved?.let { beforeLowerLocalSaved = null; it() }
+            return inner.lowerLocalSaved(walletId, network, block, ts)
         }
 
         override suspend fun updateLightStart(
@@ -199,16 +205,11 @@ class SingleWalletSyncServiceRegistrationLockTest {
         val epochDuringPoll = service.registrationEpoch
         val staleBlock = tip - 100_000L
 
-        // The registration lands while the poll is between its epoch check
-        // and its write (the store read in between suspends on a real disk).
-        var registration: Job? = null
-        store.beforeGetAll = {
-            registration = startNow {
-                assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
-            }
-        }
-        service.recordProgress(statusesAt(staleBlock), epochDuringPoll)
-        assertNotNull(registration).join()
+        // The registration lands before the poll reaches its cursor check.
+        // Since K3 the poll writes nothing either way; this pins that.
+        assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
+        assertFalse(service.recordProgress(statusesAt(staleBlock), epochDuringPoll))
+        assertTrue(service.recordProgress(statusesAt(staleBlock), service.registrationEpoch))
 
         val row = rows.rows[key]
         assertEquals(0L, row?.localSavedBlockNumber, "the All history reset stands")
@@ -223,7 +224,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
         // Activation's re-register reaches the lock while the mode change is
         // still writing its inputs.
         var reregistration: Job? = null
-        store.beforeUpsert = {
+        store.beforeLowerLocalSaved = {
             reregistration = startNow { service.reregisterFromSavedProgress { true } }
         }
         assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
@@ -239,7 +240,7 @@ class SingleWalletSyncServiceRegistrationLockTest {
     }
 
     @Test
-    fun `the poll skips its write while a registration holds the lock`() = runTest {
+    fun `the poll skips its cursor check while a registration holds the lock`() = runTest {
         registerRecent()
         val epoch = service.registrationEpoch
         val block = tip - 100_000L
@@ -247,9 +248,10 @@ class SingleWalletSyncServiceRegistrationLockTest {
         coordinator.withRegistrationLock { assertFalse(service.recordProgress(statusesAt(block), epoch)) }
         assertEquals(tip - 200_000L, rows.rows[key]?.localSavedBlockNumber, "skipped, not queued")
 
-        // Control: the same write with the lock free lands.
+        // Control: with the lock free the move is noted, and since K3 the
+        // saved point still never rises (it was written as `block` before).
         assertTrue(service.recordProgress(statusesAt(block), epoch))
-        assertEquals(block, rows.rows[key]?.localSavedBlockNumber)
+        assertEquals(tip - 200_000L, rows.rows[key]?.localSavedBlockNumber)
     }
 
     @Test

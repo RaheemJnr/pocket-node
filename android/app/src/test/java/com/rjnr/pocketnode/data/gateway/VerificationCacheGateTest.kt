@@ -257,6 +257,26 @@ class VerificationCacheGateTest {
         assertEquals(3_000L, progress.localSavedBlockNumber)
         assertEquals(3_000L, progress.lightStartBlockNumber)
     }
+    /**
+     * Sync diet step 4 (K3): the handoff lowers each row and never raises or
+     * deletes one. A genesis row outside Full history was rewritten as (1, 1)
+     * before; it now keeps (0, 0). Running it twice changes nothing more.
+     */
+    @Test fun `handoff lowers rows and never raises or deletes them`() = runTest {
+        db.syncProgressDao().upsert(SyncProgressEntity("genesis", "MAINNET", 0, 0, 1))
+        db.syncProgressDao().upsert(SyncProgressEntity("ahead", "MAINNET", 300, 23_000_000, 1))
+        val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
+        gate.reconcile(client(), NetworkType.MAINNET)
+        gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
+
+        val genesis = db.syncProgressDao().get("genesis", "MAINNET")!!
+        assertEquals(0L, genesis.lightStartBlockNumber)
+        assertEquals(0L, genesis.localSavedBlockNumber)
+        val ahead = db.syncProgressDao().get("ahead", "MAINNET")!!
+        assertEquals(300L, ahead.lightStartBlockNumber)
+        assertEquals(300L, ahead.localSavedBlockNumber)
+        assertEquals(2, db.syncProgressDao().getAllForNetwork("MAINNET").size)
+    }
     @Test fun `malformed epoch leaves gate closed and data untouched`() = runTest {
         seed()
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))

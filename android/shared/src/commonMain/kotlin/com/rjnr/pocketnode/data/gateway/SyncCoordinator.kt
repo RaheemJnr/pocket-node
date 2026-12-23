@@ -633,6 +633,34 @@ class SyncCoordinator(
     private var lastBalancedEligibleSet: Set<String> = emptySet()
 
     /**
+     * Per wallet: the scan cursor the sync poll last reported, in memory only.
+     * Drives the BALANCED re-check ([noteCursors]) now that the poll no longer
+     * advances the saved sync point (sync diet step 4, K3).
+     */
+    @Volatile
+    private var lastSeenCursors: Map<String, Long> = emptyMap()
+
+    /**
+     * Records this poll's scan cursor per wallet and answers whether any of
+     * them moved since the last call: a cursor that differs from the one last
+     * seen, or a wallet seen for the first time in this process. True means
+     * the BALANCED set is worth re-checking ([maybeReregisterBalanced]).
+     *
+     * Nothing is persisted, so the first poll after a restart re-checks every
+     * wallet it reports: missing state means "re-check", never "skip". A
+     * cursor that moves down (a rescan) also counts, which only re-checks more
+     * often than the old saved-point rule did. Wallets absent from [cursors]
+     * keep their last value. Callers pass only real wallets' cursors.
+     */
+    fun noteCursors(cursors: Map<String, Long>): Boolean {
+        if (cursors.isEmpty()) return false
+        val before = lastSeenCursors
+        val moved = cursors.any { (walletId, cursor) -> before[walletId] != cursor }
+        if (moved) lastSeenCursors = before + cursors
+        return moved
+    }
+
+    /**
      * Look up the walletId that registered the lock script with `args`,
      * or null if unknown. Drives the sync poll's per-wallet progress
      * fan-out.
@@ -804,9 +832,9 @@ class SyncCoordinator(
             if (startBlock != requestedStart) {
                 logger.i(TAG, "setScripts walletId=$walletId: light client runs from $startBlock, not the requested $requestedStart")
             }
-            // Atomic UPDATE preserves localSavedBlockNumber under concurrent writes
-            // from the sync poll's setWalletSyncBlock. Falls through to upsert only
-            // when no row exists yet (no race possible — nothing to overwrite).
+            // Atomic UPDATE preserves localSavedBlockNumber. Falls through to
+            // upsert only when no row exists yet (no race possible, nothing to
+            // overwrite): a new row's saved point is its start, never above it.
             //
             // The light start is the wallet's start intent, so an ordinary
             // registration (which resumes from the saved point) may only
@@ -945,7 +973,9 @@ class SyncCoordinator(
      * A wallet's position is the resume rule's first steps
      * ([SyncPositions.position]) without a cursor: its proven record's
      * `synced_to`, else its legacy saved point, else 0 (an unknown wallet is
-     * dropped until it is active, as before). No cursor, so the poll's cheap
+     * dropped until it is active, as before). Since K3 nothing advances the
+     * saved point, so a wallet measured by it (no record, old native library)
+     * can only look further behind than it is, never ahead. No cursor, so the poll's cheap
      * pre-check ([maybeReregisterBalanced]) needs no extra chain read per tick
      * and decides exactly as the registration it triggers.
      *
@@ -979,6 +1009,28 @@ class SyncCoordinator(
         } else {
             emptyMap()
         }
+        // The cursors the last poll tick noted ([noteCursors]), in memory.
+        // Since K3 nothing advances the saved point, so a registered wallet
+        // with no proven record is measured by its cursor, not by a frozen
+        // saved point that would drop it for good. Before the first poll of a
+        // process (a cold start registers first) a wallet may have none yet:
+        // then the light client's own cursors are read once, here, so a
+        // caught-up wallet is not dropped for where it started.
+        val cursors = lastSeenCursors.let { seen ->
+            if (wallets.all { seen.containsKey(it.walletId) }) {
+                seen
+            } else {
+                val native = registeredScripts().lockCursors
+                wallets.mapNotNull { wallet ->
+                    val script = try {
+                        WalletDerivation.lockScriptFromAddress(wallet.testnetAddress.ifBlank { wallet.mainnetAddress })
+                    } catch (e: Exception) {
+                        null
+                    }
+                    script?.let { native[it] }?.let { wallet.walletId to it }
+                }.toMap() + seen
+            }
+        }
         val progress = wallets.associate { wallet ->
             // K4: remove legacy_saved
             val legacySaved: suspend () -> Long = {
@@ -989,7 +1041,9 @@ class SyncCoordinator(
                     syncPositions.position(
                         wallet.walletId, network, lockArgsOf(wallet), syncRead,
                         cursor = null,
-                        legacySaved = legacySaved,
+                        // Record first (inside position), then this tick's
+                        // cursor, then the legacy saved point.
+                        legacySaved = { cursors[wallet.walletId]?.takeIf { it > 0L } ?: legacySaved() },
                     )?.block ?: 0L
                 } else {
                     legacySaved()
@@ -1015,7 +1069,8 @@ class SyncCoordinator(
     /**
      * Cheap BALANCED re-evaluation: compute the eligible set, compare to
      * [lastBalancedEligibleSet]; only re-issue setScripts when it changed.
-     * Caller must already be on a coroutine context.
+     * Caller must already be on a coroutine context. The sync poll calls it
+     * when [noteCursors] reports a moved cursor.
      *
      * The comparison here is only a cheap pre-check. The registration itself
      * recomputes the set under the registration lock and compares again

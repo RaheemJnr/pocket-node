@@ -54,7 +54,7 @@ data class SyncSnapshot(
  *    into the numbers the UI shows.
  *
  * Splitting the read from the derivation is what lets Android keep everything
- * it does between them (the per-wallet `setWalletSyncBlock` loop, the BALANCED
+ * it does between them (the per-wallet cursor check, the BALANCED
  * re-registration and the sub-account reconcile) exactly where it was, while
  * iOS, which has none of that, drives both halves back to back through
  * [SingleWalletSyncPollSource].

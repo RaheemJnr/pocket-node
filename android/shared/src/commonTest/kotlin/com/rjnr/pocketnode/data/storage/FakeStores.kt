@@ -60,7 +60,7 @@ class FakeSyncProgressStore(
         return 1
     }
 
-    override suspend fun updateLocalSaved(
+    override suspend fun lowerLocalSaved(
         walletId: String,
         network: String,
         block: Long,
@@ -68,7 +68,7 @@ class FakeSyncProgressStore(
     ): Int {
         val key = walletId to network
         val existing = rows[key] ?: return 0
-        rows[key] = existing.copy(localSavedBlockNumber = block, updatedAt = ts)
+        rows[key] = existing.copy(localSavedBlockNumber = minOf(existing.localSavedBlockNumber, block), updatedAt = ts)
         return 1
     }
 }

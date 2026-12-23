@@ -185,6 +185,28 @@ class UpgradeRescanTest {
         assertFalse(flags.needsFullHistory("recent", "TESTNET"))
     }
 
+    /**
+     * Sync diet step 4 (K3): a resync zeroes the saved point and nothing raises
+     * it again, so 0 means "unknown". The handoff keeps a New wallet or Recent
+     * wallet at its start choice, never genesis; Full history stays at 0.
+     */
+    @Test fun `a zero saved point is unknown and never pulls the handoff to genesis`() = runTest {
+        wallet("new", "aa", SyncMode.NEW_WALLET)
+        wallet("recent", "bb", SyncMode.RECENT)
+        wallet("full", "cc", SyncMode.FULL_HISTORY)
+        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 19_000_000, 0, 1))
+        db.syncProgressDao().upsert(SyncProgressEntity("recent", "TESTNET", 18_900_000, 0, 1))
+        db.syncProgressDao().upsert(SyncProgressEntity("full", "TESTNET", 0, 0, 1))
+        VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
+        val rows = db.syncProgressDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
+        assertEquals(19_000_000L, rows.getValue("new").lightStartBlockNumber)
+        assertEquals(18_900_000L, rows.getValue("recent").lightStartBlockNumber)
+        assertEquals(0L, rows.getValue("full").lightStartBlockNumber)
+        val flags = UpgradeRescanFlags(context)
+        assertEquals(19_000_000L, flags.proofSeed("new", "TESTNET"))
+        assertEquals(18_900_000L, flags.proofSeed("recent", "TESTNET"))
+    }
+
     // Round 9 (N3): a handoff that crashed after the Room commit and before the
     // generation write is retried; the retry must not erase the first pass's proof seed.
     @Test fun `a crash retry of the handoff keeps the proof seed`() = runTest {

@@ -122,11 +122,11 @@ class SyncStateShadowCheckTest {
     }
 
     @Test
-    fun `record missing while the app has a block`() = runTest {
+    fun `record missing while the cursor is above 0`() = runTest {
         val rig = Rig()
-        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null, legacyCursor = 1_000)))
         assertTrue(rig.disagreements().isEmpty(), "needs ${SyncStateShadowCheck.MISSING_CHECKS} checks")
-        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null)))
+        rig.runTimes(1, rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, syncedTo = null, floor = null, legacyCursor = 1_000)))
         assertTrue("kind=record_missing" in rig.disagreements().single().msg)
     }
 
@@ -141,18 +141,60 @@ class SyncStateShadowCheckTest {
     }
 
     @Test
-    fun `record behind the saved block`() = runTest {
+    fun `record behind the cursor`() = runTest {
+        // K3: measured against the cursor only. The saved block no longer
+        // advances, so it is neither compared nor printed.
         val rig = Rig()
-        rig.progress = listOf(rig.row("wallet-a", start = 100, saved = 2_001))
-        rig.answer(scripts = SyncStateJson.scripts(ARGS_A to 1_000L), tip = 2_005)
+        rig.answer(
+            rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, legacyCursor = 2_001)),
+            scripts = SyncStateJson.scripts(ARGS_A to 2_001L),
+            tip = 2_005,
+        )
         rig.run()
-        assertTrue(rig.disagreements().any { "kind=record_behind" in it.msg }, rig.logger.lines.toString())
+        val line = rig.disagreements().single { "kind=record_behind" in it.msg }.msg
+        assertTrue("synced_to=1000 cursor=2001 floor=100 light_start=100" in line, line)
+        assertFalse("saved=" in line, line)
 
         val within = Rig()
-        within.progress = listOf(within.row("wallet-a", start = 100, saved = 2_000))
-        within.answer(scripts = SyncStateJson.scripts(ARGS_A to 1_000L), tip = 2_005)
+        within.answer(
+            rpc = SyncStateJson.response(SyncStateJson.entry(ARGS_A, legacyCursor = 2_000)),
+            scripts = SyncStateJson.scripts(ARGS_A to 2_000L),
+            tip = 2_005,
+        )
         within.run()
         assertFalse(within.disagreements().any { "kind=record_behind" in it.msg }, "exactly the window is fine")
+    }
+
+    @Test
+    fun `a saved block far ahead of the record is not a disagreement`() = runTest {
+        // A 1.8.10 row whose saved point stopped advancing at K3, or one far
+        // above: neither is compared any more.
+        val rig = Rig()
+        rig.progress = listOf(rig.row("wallet-a", start = 100, saved = 23_000_000))
+        rig.runTimes(3)
+        assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
+    }
+
+    @Test
+    fun `the lines still parse with the release gate format`() = runTest {
+        val rig = Rig()
+        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 1_000))
+        rig.answer()
+        rig.run()
+        // tools/release-gate lib/synclog.py: "sync state disagrees " lines with
+        // kind=, floor=<n> and light_start=<n> (app_late: floor below
+        // light_start), and "sync state summary " with checks=, wallets= and
+        // rpc_ms=<min>/<max>/<last>.
+        val line = rig.disagreements().single().msg
+        assertTrue(line.startsWith("sync state disagrees "), line)
+        assertTrue(Regex("""\bkind=floor_mismatch\b""").containsMatchIn(line), line)
+        assertEquals("100", Regex("""\bfloor=(\d+)""").find(line)?.groupValues?.get(1), line)
+        assertEquals("90", Regex("""\blight_start=(\d+)""").find(line)?.groupValues?.get(1), line)
+        val summary = rig.logger.containing("sync state summary").single().msg
+        assertTrue(summary.startsWith("sync state summary "), summary)
+        assertTrue(Regex("""\bchecks=\d+""").containsMatchIn(summary), summary)
+        assertTrue(Regex("""\bwallets=\d+""").containsMatchIn(summary), summary)
+        assertTrue(Regex("""\brpc_ms=[\d-]+/\d+/""").containsMatchIn(summary), summary)
     }
 
     @Test
@@ -359,7 +401,7 @@ class SyncStateShadowCheckTest {
             3,
             rpc = SyncStateJson.response(
                 SyncStateJson.entry(ARGS_A, syncedTo = 1_002, ready = false, legacyCursor = 1_000),
-                SyncStateJson.entry(ARGS_B, syncedTo = null, floor = null),
+                SyncStateJson.entry(ARGS_B, syncedTo = null, floor = null, legacyCursor = 900),
                 divergences = mapOf("stale_rebuilt" to 3),
             ),
             scripts = SyncStateJson.scripts(ARGS_A to 1_000L, ARGS_B to 900L),
@@ -368,7 +410,8 @@ class SyncStateShadowCheckTest {
         rig.run()
         rig.answer(rpc = "garbage")
         rig.run()
-        assertTrue(rig.disagreements().size >= 5, rig.logger.lines.toString())
+        // K3: 4, not 5: record_behind against the saved block is gone.
+        assertTrue(rig.disagreements().size >= 4, rig.logger.lines.toString())
         val forbidden = listOf(ARGS_A, ARGS_B, CODE_HASH).flatMap { listOf(it, it.removePrefix("0x"), it.removePrefix("0x").take(16)) } +
             listOf("ckb1", "ckt1", "script=", "hash=")
         for (line in rig.logger.lines) {

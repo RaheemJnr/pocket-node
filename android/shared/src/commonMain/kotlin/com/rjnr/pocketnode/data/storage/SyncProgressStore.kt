@@ -66,16 +66,16 @@ interface SyncProgressStore {
     ): Int
 
     /**
-     * The mirror of [updateLightStart]: an atomic update of the progress only,
-     * preserving `lightStartBlockNumber`. Returns rows affected, 0 meaning no
-     * row exists yet and the caller falls back to [upsert].
+     * Lowers the saved sync point to [block] when [block] is lower; never
+     * raises it. `lightStartBlockNumber` is kept. Returns rows matched, 0
+     * meaning no row exists (nothing is created).
      *
-     * This is the write the sync poll makes on every tick, so it has to be the
-     * one that cannot clobber a registration landing beside it. Android's
-     * `GatewayRepository.setWalletSyncBlock` has always used the same statement
-     * for the same reason.
+     * Sync diet step 4 (K3): nothing advances the saved point any more. It is
+     * read only by the legacy fallback of the resume rule (K4 removes it), so
+     * the only writes left are the ones that lower it: a resync to an earlier
+     * start, a handoff that rebases a wallet to its own start.
      */
-    suspend fun updateLocalSaved(
+    suspend fun lowerLocalSaved(
         walletId: String,
         network: String,
         block: Long,

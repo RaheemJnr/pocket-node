@@ -107,11 +107,11 @@ class VerificationCacheGate @Inject constructor(
      *   recorded. 1.8.7.1's upgrade-scan flags are untouched, so its banner
      *   (for rows the 1.8.6 -> 1.8.7 wipe hid) and its done flags still apply.
      * - A new generation (a 1.8.6 store whose evidence the light client wiped,
-     *   or a store it set aside): cached chain claims go (headers, sync
-     *   positions), the saved balance stays as a last known figure, history is
+     *   or a store it set aside): cached chain claims go (headers; sync
+     *   positions are lowered), the saved balance stays as a last known figure, history is
      *   quarantined, and each wallet keeps its POSITION. This is the 1.8.7.1
-     *   part B handoff ([ownStarts], [upgradeOwnStart]): progress is reseeded
-     *   at the wallet's own start, and a seeded wallet owes the background
+     *   part B handoff ([ownStarts], [upgradeOwnStart]): progress is lowered
+     *   to the wallet's own start, and a seeded wallet owes the background
      *   proof. Never from the tip and never from genesis unless Full history.
      */
     suspend fun reconcile(client: LightClientApi, network: NetworkType) {
@@ -162,14 +162,22 @@ class VerificationCacheGate @Inject constructor(
                     // display-only last known figure, never evidence, and a new
                     // generation does not make it less "last known". It stays
                     // until a live read replaces it.
-                    for (table in listOf("sync_progress", "header_cache")) {
-                        db.execSQL("DELETE FROM $table WHERE network = ?", arrayOf(network.name))
-                    }
+                    db.execSQL("DELETE FROM header_cache WHERE network = ?", arrayOf(network.name))
+                    // Sync diet step 4 (K3): each wallet's row is lowered to its
+                    // own start, never deleted or raised. The start choice
+                    // (SyncStartStore's column) and the legacy saved point both
+                    // keep the lower of their value and the seed, so a retried
+                    // handoff is a no-op. Every wallet with a row has a seed
+                    // (its row is evidence); one without a row gets it here.
                     val now = System.currentTimeMillis()
                     for (seed in seeds) {
                         val block = seed.savedBlock ?: continue
                         db.execSQL(
-                            "INSERT OR REPLACE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (?, ?, ?, ?, ?)",
+                            "UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, ?), localSavedBlockNumber = MIN(localSavedBlockNumber, ?), updatedAt = ? WHERE walletId = ? AND network = ?",
+                            arrayOf<Any?>(block, block, now, seed.walletId, network.name),
+                        )
+                        db.execSQL(
+                            "INSERT OR IGNORE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (?, ?, ?, ?, ?)",
                             arrayOf<Any?>(seed.walletId, network.name, block, block, now),
                         )
                     }
@@ -255,7 +263,13 @@ class VerificationCacheGate @Inject constructor(
         val net = network.name
         val previous = mutableMapOf<String, Long>()
         db.query("SELECT walletId, lightStartBlockNumber, localSavedBlockNumber FROM sync_progress WHERE network = ?", arrayOf<Any?>(net)).use { c ->
-            while (c.moveToNext()) previous[c.getString(0)] = minOf(c.getLong(1), c.getLong(2)).coerceAtLeast(0L)
+            // A saved point of 0 means "unknown" (a resync zeroes it and, since
+            // K3, nothing raises it again): it never pulls the start down.
+            while (c.moveToNext()) {
+                val start = c.getLong(1)
+                val saved = c.getLong(2)
+                previous[c.getString(0)] = (if (saved == 0L) start else minOf(start, saved)).coerceAtLeast(0L)
+            }
         }
         val walletIds = linkedSetOf<String>()
         db.query("SELECT walletId FROM wallets").use { c -> while (c.moveToNext()) walletIds += c.getString(0) }

@@ -344,11 +344,13 @@ class GatewayRepositoryResyncStrategyTest {
 
     /**
      * Review S1: the ALL / BALANCED branch writes the prefs and zeroes the
-     * progress before registering, so a failed registration must put all of
-     * it back, or the mode the UI reports as failed applies on next startup.
+     * progress before registering, so a failed registration must put the
+     * prefs back, or the mode the UI reports as failed applies on next
+     * startup. Sync diet step 4 (K3): the zeroed saved point stays zero; it
+     * only ever falls, and a zero resumes lower, never higher.
      */
     @Test
-    fun `a failed ALL_WALLETS resync leaves prefs and saved progress exactly as before`() = runBlocking {
+    fun `a failed ALL_WALLETS resync leaves prefs as before and the saved point zeroed`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
         walletPreferences.setInitialSyncCompleted(false, walletId = ACTIVE)
         bridge.setScriptsReturn = false
@@ -359,7 +361,7 @@ class GatewayRepositoryResyncStrategyTest {
         assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
         assertEquals(null, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         assertEquals(false, walletPreferences.hasCompletedInitialSync(walletId = ACTIVE))
-        assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals(0L, repository.getWalletSyncBlock(ACTIVE))
         assertEquals(OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
     }
 
@@ -376,7 +378,7 @@ class GatewayRepositoryResyncStrategyTest {
         assertEquals(null, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
         assertEquals(1_234L, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         assertEquals(true, walletPreferences.hasCompletedInitialSync(walletId = ACTIVE))
-        assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("the zero stands (K3)", 0L, repository.getWalletSyncBlock(ACTIVE))
     }
 
     /**

@@ -7,7 +7,6 @@ import com.rjnr.pocketnode.data.database.DatabaseMaintenanceUtil
 import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
 import com.rjnr.pocketnode.data.database.dao.WalletDao
 import com.rjnr.pocketnode.data.database.entity.PendingBroadcastEntity
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.sync.SyncEngine
@@ -314,39 +313,22 @@ class GatewayRepository @Inject constructor(
     }
 
     /**
-     * Persist the last fully-processed block for a wallet on a given network.
-     * If no sync_progress row exists, creates one (lightStartBlockNumber seeded to `block`).
-     * If a row exists, updates only `localSavedBlockNumber` and `updatedAt`.
+     * Lower the saved sync point of a wallet on a given network to [block],
+     * never raising it, keeping `lightStartBlockNumber`. A wallet with no
+     * sync_progress row gets none: there is no saved point to lower.
      *
-     * [onlyIfWalletExists] (the sync poll): never create a row for a wallet
-     * that is no longer in the wallets table. Until the set without it lands,
-     * the light client still reports a deleted wallet's script, and the poll
-     * would bring its progress row back (#563 review F1). Checked only when
-     * no row exists, so the usual tick costs no extra query.
+     * Sync diet step 4 (K3): nothing advances the saved point any more. It is
+     * read only by the legacy fallback of the resume rule and the BALANCED
+     * filter (K4 removes it), so it may only stay put or fall: too low costs a
+     * rescan, too high would skip blocks.
      */
-    suspend fun setWalletSyncBlock(
+    suspend fun lowerWalletSyncBlock(
         walletId: String,
         block: Long,
         network: NetworkType = currentNetwork,
-        onlyIfWalletExists: Boolean = false,
     ) {
         if (walletId.isEmpty()) return
-        val now = System.currentTimeMillis()
-        // Atomic UPDATE first preserves any concurrently-written lightStartBlockNumber
-        // (e.g. setScriptsAndRecord landing between get and upsert).
-        val rowsUpdated = syncProgressDao.updateLocalSaved(walletId, network.name, block, now)
-        if (rowsUpdated == 0) {
-            if (onlyIfWalletExists && walletDao.getById(walletId) == null) return
-            syncProgressDao.upsert(
-                SyncProgressEntity(
-                    walletId = walletId,
-                    network = network.name,
-                    lightStartBlockNumber = block,
-                    localSavedBlockNumber = block,
-                    updatedAt = now
-                )
-            )
-        }
+        syncProgressDao.lowerLocalSaved(walletId, network.name, block, System.currentTimeMillis())
     }
 
     /**
@@ -901,9 +883,6 @@ class GatewayRepository @Inject constructor(
             if (isCurrentCellCountSource(countResync)) cellCountReadinessTracker.resyncLanded(countResync)
         }
         _isRegistered.value = false
-        // Snapshot for the rollbacks below, taken under the registration
-        // lock right before the progress is zeroed (#539).
-        var previousSyncBlock = 0L
         // 1.8.7.1: the upgrade-scan done flag follows the order sets land in.
         // Called from the landing callbacks below, under the registration
         // lock, so two overlapping resyncs cannot record out of order.
@@ -959,12 +938,15 @@ class GatewayRepository @Inject constructor(
                             // the choice atomically with the set.
                             beforeSetScripts = {
                                 if (activeWalletId != walletId) throw ActiveWalletChangedException()
-                                // Snapshot, then flag, then write: a write
-                                // that throws or is cancelled midway is still
-                                // undone (the rollback is idempotent).
-                                previousSyncBlock = getWalletSyncBlock(walletId)
+                                // Flag, then write: a write that throws or is
+                                // cancelled midway is still undone (the
+                                // rollback is idempotent). The saved point is
+                                // zeroed and stays zeroed even if the set does
+                                // not land: it only ever falls (K3), and a
+                                // zero only sends the legacy fallback to the
+                                // wallet's own start, a lower resume.
                                 persisted = true
-                                setWalletSyncBlock(walletId, 0L)
+                                lowerWalletSyncBlock(walletId, 0L)
                                 walletPreferences.setSyncMode(syncMode, walletId = wId)
                                 if (syncMode == SyncMode.CUSTOM) {
                                     walletPreferences.setCustomBlockHeight(customBlockHeight, walletId = wId)
@@ -986,7 +968,6 @@ class GatewayRepository @Inject constructor(
                                     }
                                     walletPreferences.setCustomBlockHeight(previousHeight, walletId = wId)
                                     walletPreferences.setInitialSyncCompleted(previousInitialSync, walletId = wId)
-                                    setWalletSyncBlock(walletId, previousSyncBlock)
                                 }
                             },
                         ),
@@ -996,24 +977,18 @@ class GatewayRepository @Inject constructor(
             SyncStrategy.ACTIVE_ONLY -> {
                 // Clear saved sync progress when explicitly resyncing
                 // (per-wallet), under the registration lock right before the
-                // set, and put it back there if the set does not land (#539).
-                var zeroed = false
+                // set (#539). Not put back if the set does not land: the
+                // saved point only ever falls (K3, see above).
                 registerAccount(
                     syncMode, customBlockHeight, savePreference = true, forceResync = true,
                     expectedWalletId = walletId,
                     beforeSet = {
-                        // Snapshot, then flag, then write (see above).
-                        previousSyncBlock = getWalletSyncBlock(walletId)
-                        zeroed = true
-                        setWalletSyncBlock(walletId, 0L)
+                        lowerWalletSyncBlock(walletId, 0L)
                         bindCountResync()
                     },
                     onSetLanded = {
                         countResyncLanded()
                         recordUpgradeResyncLanded()
-                    },
-                    onNotLanded = {
-                        if (zeroed) setWalletSyncBlock(walletId, previousSyncBlock)
                     },
                 )
             }
@@ -1263,17 +1238,16 @@ class GatewayRepository @Inject constructor(
         // same hex parsing, same null-degrades-to-empty contract.
 
         //
-        // Persist progress for EVERY registered wallet, not just the active one.
-        // Under BALANCED with 3 wallets registered, the light client advances all
-        // their scripts; if we only saved the active wallet's progress, the others'
-        // localSavedBlockNumber rows would go stale and applyBalancedFilter would
-        // mis-classify them as laggards based on stale data.
+        // Note the cursor of EVERY registered wallet, not just the active one,
+        // with the coordinator (SyncCoordinator.noteCursors): any that moved
+        // (or the first poll of the process) re-checks the BALANCED set. The
+        // poll no longer writes the saved sync point (sync diet step 4, K3);
+        // the BALANCED filter weighs wallets by their sync record.
         //
-        // The node read and the writes run as one step under the
-        // registration lock (#539 S-A): a read taken before a resync's set
-        // lands must not be written over the progress that resync reset. The
-        // poll only tries the lock; while a registration holds it this tick
-        // saves nothing (the next one will) and never queues behind it.
+        // The node read and the check run as one step under the registration
+        // lock (#539 S-A). The poll only tries the lock; while a registration
+        // holds it this tick checks nothing (the next one will) and never
+        // queues behind it.
         val persisted = syncCoordinator.tryWithRegistrationLock {
             val countActivation = cellCountReadiness.value
             val lockedState = syncEngine.readChainSyncState()
@@ -1291,28 +1265,23 @@ class GatewayRepository @Inject constructor(
                 } else countActivation
                 cellCountReadinessTracker.observe(observation, lockedState)
             }
-            var updated = false
+            val cursors = mutableMapOf<String, Long>()
             lockedState.scripts.forEach { script ->
-                val walletId = syncCoordinator.getWalletIdForScript(script.script.args) ?: return@forEach
+                val walletId = syncCoordinator.getWalletIdForScript(script.script.args)
+                    ?.takeIf { it.isNotEmpty() } ?: return@forEach
                 val block = script.blockNumber.removePrefix("0x").toLongOrNull(16) ?: return@forEach
-                if (block > getWalletSyncBlock(walletId)) {
-                    setWalletSyncBlock(walletId, block, onlyIfWalletExists = true)
-                    updated = true
-                    if (walletId == activeWalletId) {
-                        logger.d(TAG, "💾 Saved sync progress: block $block (wallet=$walletId)")
-                    }
-                }
+                if (block > 0L) cursors[walletId] = block
             }
-            lockedState to updated
+            lockedState to syncCoordinator.noteCursors(cursors)
         }
         val state = persisted?.first ?: syncEngine.readChainSyncState().also {
-            logger.d(TAG, "Registration in flight: sync progress not saved this poll (#539)")
+            logger.d(TAG, "Registration in flight: cursors not checked this poll (#539)")
         }
         val tipNumber = state.tipNumber
         val scripts = state.scripts
 
         if (persisted != null) {
-            // BALANCED: re-evaluate eligible set once after all updates landed.
+            // BALANCED: re-evaluate the eligible set once when a cursor moved.
             // Outside the lock: it may register, which takes the lock itself.
             if (persisted.second && walletPreferences.getSyncStrategy() == SyncStrategy.BALANCED) {
                 maybeReregisterBalanced()
@@ -1322,7 +1291,7 @@ class GatewayRepository @Inject constructor(
             // Their scripts ride along in `scripts` (registered with empty
             // walletId, so the wallet loop above skips them). Throttled
             // internally; never allowed to break the status poll. Skipped
-            // with the progress writes while a registration is in flight.
+            // with the cursor check while a registration is in flight.
             runCatching {
                 subAccountReconciler.reconcile(
                     scannedByArgs = scripts.associate { s ->

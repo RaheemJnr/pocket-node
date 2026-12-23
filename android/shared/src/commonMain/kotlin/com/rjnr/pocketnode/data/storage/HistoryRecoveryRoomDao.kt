@@ -132,24 +132,41 @@ interface HistoryRecoveryRoomDao {
     @Query("SELECT walletId, MIN(depositBlockHint) AS height FROM dao_history_archive WHERE network = :network AND depositBlockHint IS NOT NULL GROUP BY walletId")
     suspend fun daoDepositHints(network: String): List<WalletHeight>
 
-    /** The lower of each wallet's registration start and its saved progress. */
-    @Query("SELECT walletId, MIN(lightStartBlockNumber, localSavedBlockNumber) AS height FROM sync_progress WHERE network = :network")
+    /**
+     * The lower of each wallet's registration start and its saved progress. A
+     * saved point of 0 means "unknown" (a resync zeroes it and, since K3,
+     * nothing raises it again), so it falls back to the start rather than
+     * pulling the wallet down to genesis. A bare NULLIF inside MIN would
+     * return NULL in SQLite, hence the COALESCE.
+     */
+    @Query("SELECT walletId, MIN(lightStartBlockNumber, COALESCE(NULLIF(localSavedBlockNumber, 0), lightStartBlockNumber)) AS height FROM sync_progress WHERE network = :network")
     suspend fun progressStarts(network: String): List<WalletHeight>
 
-    @Query("DELETE FROM sync_progress WHERE network = :network")
-    suspend fun clearNetworkProgress(network: String)
+    /**
+     * Lowers a wallet's start choice and saved point to [start], each keeping
+     * the lower of its value and [start]; never raises either. Returns rows
+     * matched (0 = no row).
+     */
+    @Query("UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, :start), localSavedBlockNumber = MIN(localSavedBlockNumber, :start), updatedAt = :now WHERE walletId = :walletId AND network = :network")
+    suspend fun lowerProgress(walletId: String, network: String, start: Long, now: Long): Int
 
-    @Query("INSERT OR REPLACE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
+    /** Creates a wallet's row at [start]; an existing row is never replaced (lower it with [lowerProgress]). */
+    @Query("INSERT OR IGNORE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
     suspend fun seedProgress(walletId: String, network: String, start: Long, now: Long)
 
     /**
      * A chain-cache handoff (a new verification generation: a 1.8.6 store's
      * evidence was wiped, or a store was set aside) keeps each wallet's
      * POSITION while its evidence is re-verified: every wallet's progress is
-     * rebased to its own start ([walletOwnStarts]) so it rescans from there,
+     * lowered to its own start ([walletOwnStarts]) so it rescans from there,
      * never from the tip and never from genesis unless Full history. Call
      * after [captureArchive] so the archived hints are current. [modeStarts]
      * is each wallet's mode-derived start where known (0 for Full history).
+     *
+     * Sync diet step 4 (K3): no row is deleted and no value raised. A row is
+     * lowered to its own start (to 0 for a Full history wallet whose own start
+     * is genesis, which [walletOwnStarts] leaves out); a wallet with a start
+     * and no row gets one. Running it twice changes nothing more.
      *
      * Limit (as in #631): this runs before the light client starts, so the
      * tip is usually unknown and tip-relative mode starts (New wallet,
@@ -160,13 +177,16 @@ interface HistoryRecoveryRoomDao {
      */
     @Transaction
     suspend fun rebaseProgress(network: String, modeStarts: Map<String, Long>, now: Long) {
+        val progress = progressStarts(network).associate { it.walletId to it.height }
         val starts = walletOwnStarts(
-            progressStarts = progressStarts(network).associate { it.walletId to it.height },
+            progressStarts = progress,
             archiveHints = archiveBlockHints(network),
             daoHints = daoDepositHints(network).associate { it.walletId to it.height },
             modeStarts = modeStarts,
         )
-        clearNetworkProgress(network)
-        for ((walletId, start) in starts) seedProgress(walletId, network, start, now)
+        for (walletId in progress.keys) lowerProgress(walletId, network, starts[walletId] ?: 0L, now)
+        for ((walletId, start) in starts) {
+            if (walletId !in progress) seedProgress(walletId, network, start, now)
+        }
     }
 }
