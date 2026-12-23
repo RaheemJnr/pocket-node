@@ -29,8 +29,9 @@ import java.io.File
  *  - the last ios/m4 Android build's v21 (event tables, NO archive tables), built from the same
  *    `21.json` minus the archive tables plus the event tables from `22.json`.
  *
- * Both must open at v22 with only MIGRATION_21_22 (Room's own schema validation runs on open), keep
- * every wallet's sync point and saved balance, and end with the same tables. The m4 file also gets
+ * Both must open with MIGRATION_21_22 (then MIGRATION_22_23 to today's v23; Room's own schema
+ * validation runs on open), keep every wallet's sync point and saved balance, and end with the same
+ * tables. The m4 file also gets
  * the archive copy main's 20 -> 21 would have written; the 1.8.10 file keeps its archive rows as
  * they were.
  */
@@ -92,7 +93,7 @@ class Migration21To22Test {
     }
 
     private fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name)
-        .addMigrations(MIGRATION_21_22)
+        .addMigrations(MIGRATION_21_22, MIGRATION_22_23)
         .allowMainThreadQueries()
         .build()
 
@@ -106,10 +107,10 @@ class Migration21To22Test {
         strings("SELECT name FROM sqlite_master WHERE type = 'table'").toSet()
 
     private fun assertWalletsKept(db: AppDatabase) {
-        assertEquals(listOf(7000L), db.longs("SELECT lightStartBlockNumber FROM sync_progress WHERE walletId = 'w1' AND network = 'MAINNET'"))
-        assertEquals(listOf(7500L), db.longs("SELECT localSavedBlockNumber FROM sync_progress WHERE walletId = 'w1' AND network = 'MAINNET'"))
-        assertEquals(listOf(0L), db.longs("SELECT lightStartBlockNumber FROM sync_progress WHERE walletId = 'w2'"))
-        assertEquals(2L, db.longs("SELECT COUNT(*) FROM sync_progress").single())
+        // 22 -> 23 keeps the lower of the start and the saved point.
+        assertEquals(listOf(7000L), db.longs("SELECT startBlock FROM sync_start WHERE walletId = 'w1' AND network = 'MAINNET'"))
+        assertEquals(listOf(0L), db.longs("SELECT startBlock FROM sync_start WHERE walletId = 'w2'"))
+        assertEquals(2L, db.longs("SELECT COUNT(*) FROM sync_start").single())
         assertEquals(listOf("0x174876e800"), db.strings("SELECT capacity FROM balance_cache WHERE walletId = 'w1'"))
         assertEquals(listOf("CONFIRMED"), db.strings("SELECT status FROM transactions WHERE txHash = '0xtx'"))
     }

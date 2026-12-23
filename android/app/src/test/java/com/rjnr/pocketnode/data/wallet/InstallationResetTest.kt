@@ -52,7 +52,7 @@ class InstallationResetTest {
         val reset = LocalWalletReset(repo, keys, db.keyMaterialDao(), backup, mockk(relaxed = true),
             mockk(relaxed = true), pin, RecoveryStateStore(context))
         fun migrator(dao: WalletDao = db.walletDao()) = WalletMigrationHelper(dao, keys, preferences, db,
-            db.syncProgressDao(), legacy, NoopLogger)
+            db.syncStartDao(), legacy, NoopLogger)
         override fun close() { db.close() }
     }
 

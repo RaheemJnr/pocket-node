@@ -1,7 +1,6 @@
 package com.rjnr.pocketnode.data.restorehint
 
-import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
+import com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore
 import android.content.Context
 import androidx.fragment.app.FragmentActivity
 import androidx.room.Room
@@ -12,7 +11,6 @@ import com.rjnr.pocketnode.data.crypto.KeystoreEncryptionManager
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
 import com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.TransactionEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.LightClientReadOnly
@@ -82,7 +80,7 @@ class RestoreHintExporterTest {
 
     private fun exporter() = RestoreHintExporter(
         walletDao = db.walletDao(),
-        syncStartStore = SyncProgressStartStore(RoomSyncProgressStore(db.syncProgressDao())),
+        syncStartStore = RoomKmpSyncStartStore(db.syncStartDao()),
         transactionDao = db.transactionDao(),
         subAccountCandidateDao = db.subAccountCandidateDao(),
         syncPreferences = prefs,
@@ -123,7 +121,7 @@ class RestoreHintExporterTest {
     )
 
     private suspend fun progress(walletId: String, lightStart: Long, net: NetworkType = network) =
-        db.syncProgressDao().upsert(SyncProgressEntity(walletId, net.name, lightStart, lightStart + 10, 0L))
+        db.syncStartDao().seed(walletId, net.name, lightStart, 0L)
 
     private fun candidate(index: Int, state: String, registeredFrom: Long) = SubAccountCandidateEntity(
         parentWalletId = "root", derivationPath = "m/44'/309'/$index'/0/0", accountIndex = index,
@@ -378,7 +376,7 @@ class RestoreHintExporterTest {
         }
         coEvery { walletKeyReader.readKeyMaterial(activity, "raw", any(), any()) } returns
             WalletKeyReader.MaterialResult.Success(key, null, "raw_key", false)
-        val exporter = RestoreHintExporter(wallets, SyncProgressStartStore(RoomSyncProgressStore(db.syncProgressDao())), db.transactionDao(), db.subAccountCandidateDao(),
+        val exporter = RestoreHintExporter(wallets, RoomKmpSyncStartStore(db.syncStartDao()), db.transactionDao(), db.subAccountCandidateDao(),
             prefs, lightClient, walletKeyReader, Json { ignoreUnknownKeys = true }, NoopLogger, verificationCacheGate = com.rjnr.pocketnode.data.gateway.readyVerificationGate(),
             recordStarts = recordStarts)
         val running = launch { exporter.export(activity, network) }

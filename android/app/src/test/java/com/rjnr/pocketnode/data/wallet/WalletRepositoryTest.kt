@@ -519,7 +519,7 @@ class WalletRepositoryTest {
         parentStart: Long = parentSaved,
         switchTo: NetworkType? = null,
         snapshot: CursorSnapshot? = null,
-    ): com.rjnr.pocketnode.data.database.entity.SyncProgressEntity? {
+    ): com.rjnr.pocketnode.data.storage.SyncStartRow? {
         val words = mnemonicManager.generateMnemonic(MnemonicManager.WordCount.TWELVE)
         val parent = repo.importFromMnemonic(
             words = words,
@@ -535,12 +535,9 @@ class WalletRepositoryTest {
         lastCandidateArgs = db.subAccountCandidateDao().getForParent(parent.walletId)
             .first { it.derivationPath == path }.scriptArgs
         for (net in listOf("MAINNET", "TESTNET")) {
-            db.syncProgressDao().upsert(
-                com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(
-                    parent.walletId, net, parentStart, parentSaved, 0L,
-                )
-            )
+            db.syncStartDao().seed(parent.walletId, net, parentStart, 0L)
         }
+        parentAt(parent, parentSaved)
         walletPreferences.setSelectedNetwork(NetworkType.TESTNET)
         val sub = newRepoWithCursor(ScriptCursorProbe { args ->
             // A network switch committed between the cursor read and the write.
@@ -555,11 +552,21 @@ class WalletRepositoryTest {
             persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
         ).getOrThrow()
         lastRestoredWalletId = sub.walletId
-        return db.syncProgressDao().get(sub.walletId, (switchTo ?: NetworkType.TESTNET).name)
+        return db.syncStartDao().get(sub.walletId, (switchTo ?: NetworkType.TESTNET).name)
     }
 
     private var lastRestoredWalletId: String? = null
     private var lastCandidateArgs: String? = null
+
+    /** The parent lock script the light client reports, and its cursor. */
+    private var parentLock: com.rjnr.pocketnode.data.gateway.models.Script? = null
+    private var parentCursor: Long? = null
+
+    /** The light client lists [parent]'s lock with its cursor at [block]. */
+    private fun parentAt(parent: com.rjnr.pocketnode.data.database.entity.WalletEntity, block: Long) {
+        parentLock = WalletDerivation.lockScriptFromAddress(parent.testnetAddress.ifBlank { parent.mainnetAddress })
+        parentCursor = block
+    }
 
     private fun newRepoWithCursor(probe: ScriptCursorProbe) = WalletRepository(
         walletDao, keyManager, walletPreferences, walletPreferences, mnemonicManager, db,
@@ -572,18 +579,26 @@ class WalletRepositoryTest {
 
     /**
      * The production rule (SyncPositions) over this test's database, with a
-     * light client that knows no record and no cursor: the parent's position
-     * is its legacy saved point.
+     * light client that knows no record: the parent's position is its cursor
+     * (see [parentAt]), or none.
      */
     private fun parentPosition(): ParentSyncPosition {
-        val store = com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(db.syncProgressDao())
-        // get_scripts works and lists nothing; the record read is unavailable.
+        val store = com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore(db.syncStartDao())
+        // get_scripts lists the parent's lock at its cursor; the record read is unavailable.
         val light = io.mockk.mockk<com.rjnr.pocketnode.data.gateway.LightClientApi>(relaxed = true) {
-            io.mockk.every { getScripts() } returns "[]"
+            io.mockk.every { getScripts() } answers {
+                val lock = parentLock
+                val cursor = parentCursor
+                if (lock == null || cursor == null) "[]" else {
+                    val script = kotlinx.serialization.json.Json.encodeToString(
+                        com.rjnr.pocketnode.data.gateway.models.Script.serializer(), lock,
+                    )
+                    """[{"script":$script,"script_type":"lock","block_number":"0x${cursor.toString(16)}"}]"""
+                }
+            }
         }
         val positions = com.rjnr.pocketnode.data.sync.state.SyncPositions(
             light, store,
-            com.rjnr.pocketnode.data.storage.SyncProgressStartStore(store),
             com.rjnr.pocketnode.data.storage.EmptyTransactionStore, null, NoopLogger,
             kotlin.coroutines.EmptyCoroutineContext,
         )
@@ -593,10 +608,9 @@ class WalletRepositoryTest {
     @Test
     fun `restored candidate starts at its live cursor when below parent`() = runTest {
         val row = restoreWithProgress(parentSaved = 299_000L, registeredFrom = 100_000L, cursor = 120_000L)!!
-        assertEquals(120_000L, row.localSavedBlockNumber)
-        assertEquals(120_000L, row.lightStartBlockNumber)
+        assertEquals(120_000L, row.startBlock)
         // Heights are chain-specific: the non-active network gets no row.
-        assertNull(db.syncProgressDao().get(lastRestoredWalletId!!, "MAINNET"))
+        assertNull(db.syncStartDao().get(lastRestoredWalletId!!, "MAINNET"))
     }
 
     @Test
@@ -619,7 +633,7 @@ class WalletRepositoryTest {
                 parentStart = 150_000L, switchTo = NetworkType.MAINNET,
             )
         )
-        assertNull(db.syncProgressDao().get(lastRestoredWalletId!!, "TESTNET"))
+        assertNull(db.syncStartDao().get(lastRestoredWalletId!!, "TESTNET"))
     }
 
     @Test
@@ -630,8 +644,7 @@ class WalletRepositoryTest {
             parentSaved = 299_000L, registeredFrom = 0L, cursor = null,
             snapshot = CursorSnapshot(NetworkType.TESTNET, mapOf("any" to 130_000L)),
         )!!
-        assertEquals(130_000L, row.localSavedBlockNumber)
-        assertEquals(130_000L, row.lightStartBlockNumber)
+        assertEquals(130_000L, row.startBlock)
     }
 
     @Test
@@ -667,9 +680,8 @@ class WalletRepositoryTest {
         val childScriptJson = json.encodeToString(com.rjnr.pocketnode.data.gateway.models.Script.serializer(), childScript)
         val generation = "a".repeat(32)
         db.historyRecovery().recordEpoch("TESTNET", generation)
-        db.syncProgressDao().upsert(
-            com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(parent.walletId, "TESTNET", 299_000L, 299_000L, 0L)
-        )
+        db.syncStartDao().seed(parent.walletId, "TESTNET", 299_000L, 0L)
+        parentAt(parent, 299_000L)
         walletPreferences.setSelectedNetwork(NetworkType.TESTNET)
 
         val child = newRepoWithCursor(ScriptCursorProbe { a -> a.associateWith { 120_000L } }).createSubAccount(
@@ -684,7 +696,7 @@ class WalletRepositoryTest {
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity.STATE_RESTORED,
             db.subAccountCandidateDao().getForParent(parent.walletId).first { it.derivationPath == path }.state,
         )
-        val seeded = db.syncProgressDao().get(child.walletId, "TESTNET")!!.localSavedBlockNumber
+        val seeded = db.syncStartDao().get(child.walletId, "TESTNET")!!.startBlock
         assertEquals(120_000L, seeded)
 
         val payloads = mutableListOf<String>()
@@ -797,9 +809,7 @@ class WalletRepositoryTest {
             persistKeys = { walletId, bundle -> fakePersistV2(walletId, bundle) },
         ).getOrThrow()
         for (id in listOf(keep.walletId, gone.walletId)) {
-            db.syncProgressDao().upsert(
-                com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(id, "TESTNET", 1L, 1L, 0L)
-            )
+            db.syncStartDao().seed(id, "TESTNET", 1L, 0L)
         }
         val keepSlots = db.subAccountCandidateDao().getForParent(keep.walletId).size
         assertTrue(keepSlots > 0)
@@ -808,9 +818,9 @@ class WalletRepositoryTest {
         repo.deleteWallet(gone.walletId)
 
         assertTrue(db.subAccountCandidateDao().getForParent(gone.walletId).isEmpty())
-        assertNull(db.syncProgressDao().get(gone.walletId, "TESTNET"))
+        assertNull(db.syncStartDao().get(gone.walletId, "TESTNET"))
         assertEquals(keepSlots, db.subAccountCandidateDao().getForParent(keep.walletId).size)
-        assertNotNull(db.syncProgressDao().get(keep.walletId, "TESTNET"))
+        assertNotNull(db.syncStartDao().get(keep.walletId, "TESTNET"))
     }
 
     @Test
@@ -1258,9 +1268,7 @@ class WalletRepositoryTest {
         ).getOrThrow()
         val ids = listOf(first.walletId, second.walletId)
         ids.forEachIndexed { i, id ->
-            db.syncProgressDao().upsert(
-                com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(id, "TESTNET", 1L, 1L, 0L)
-            )
+            db.syncStartDao().seed(id, "TESTNET", 1L, 0L)
             db.pendingBroadcastDao().insert(failedBroadcast("0x" + "c$i".repeat(32), id))
             seedEventRows(id)
         }
@@ -1276,7 +1284,7 @@ class WalletRepositoryTest {
         assertEquals(0, walletDao.count())
         assertEquals(0, db.keyMaterialDao().count())
         ids.forEachIndexed { i, id ->
-            assertNull(db.syncProgressDao().get(id, "TESTNET"))
+            assertNull(db.syncStartDao().get(id, "TESTNET"))
             assertTrue(db.subAccountCandidateDao().getForParent(id).isEmpty())
             assertNull(db.pendingBroadcastDao().getFailedRow("0x" + "c$i".repeat(32)))
             for (network in listOf("MAINNET", "TESTNET")) {

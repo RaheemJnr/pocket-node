@@ -2,6 +2,7 @@ package com.rjnr.pocketnode.data.database
 
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.rjnr.pocketnode.data.storage.SyncStartMigration
 
 /**
  * v1 → v2: Add header_cache and dao_cells tables (Phase 2 of Issue #40).
@@ -699,5 +700,22 @@ val MIGRATION_20_21 = object : Migration(20, 21) {
         // No recovery jobs: an upgrade keeps every wallet's sync point. The
         // archive copies above are the only data this step writes; a later
         // chain-cache handoff reads them to find each wallet's own start.
+    }
+}
+
+/**
+ * Sync diet step 4 (K4): `sync_start` replaces `sync_progress`. Each wallet's start moves across,
+ * lowered to its old saved point when that is known (a saved point of 0 means "unknown" and is
+ * ignored), and `sync_progress` is dropped. The statements are the shared database's 5 -> 6 ones
+ * ([SyncStartMigration]). Room runs the migration in one transaction; it is safe on a database
+ * where it half ran (the table is created only if missing, an existing start is never replaced)
+ * and on one with no `sync_progress` at all.
+ */
+val MIGRATION_22_23 = object : Migration(22, 23) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(SyncStartMigration.CREATE_TABLE)
+        val hasProgress = db.query(SyncStartMigration.HAS_PROGRESS).use { it.moveToFirst() }
+        if (hasProgress) db.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+        db.execSQL(SyncStartMigration.DROP_PROGRESS)
     }
 }

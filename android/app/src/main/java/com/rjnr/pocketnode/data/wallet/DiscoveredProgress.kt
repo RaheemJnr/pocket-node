@@ -36,7 +36,7 @@ fun interface ScriptCursorProbe {
 /**
  * How far a parent wallet has really synced on a network, by the one resume
  * rule (`SyncPositions.syncPosition`: the proven sync record, else the
- * cursor, else the legacy saved point), or null when none is known. A
+ * cursor), or null when neither is known. A
  * discovered child starts no higher than this.
  */
 fun interface ParentSyncPosition {

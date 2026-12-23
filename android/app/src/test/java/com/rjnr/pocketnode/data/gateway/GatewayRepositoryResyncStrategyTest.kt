@@ -7,16 +7,15 @@ import com.nervosnetwork.ckblightclient.LightClientNative
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.RoomSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
+import com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.data.wallet.KeyManager
 import com.rjnr.pocketnode.data.wallet.MnemonicManager
@@ -174,9 +173,9 @@ class GatewayRepositoryResyncStrategyTest {
         runBlocking {
             seedWallet(ACTIVE, activeScript, lastActiveAt = 2L)
             seedWallet(OTHER, otherScript, lastActiveAt = 1L)
-            // Both wallets mid-sync; the other wallet's progress must survive.
-            seedProgress(ACTIVE, ACTIVE_PROGRESS)
-            seedProgress(OTHER, OTHER_PROGRESS)
+            // Both wallets mid-sync; the other wallet's start must survive.
+            seedStart(ACTIVE, ACTIVE_PROGRESS)
+            seedStart(OTHER, OTHER_PROGRESS)
             // Sets the active wallet's lock script, which registerAccount needs.
             repository.initializeWallet().getOrThrow()
         }
@@ -186,7 +185,7 @@ class GatewayRepositoryResyncStrategyTest {
 
     private fun newCoordinator(logger: com.rjnr.pocketnode.core.log.Logger) = SyncCoordinator(
         RoomWalletRegistry(db.walletDao()),
-        RoomSyncProgressStore(db.syncProgressDao()),
+        RoomKmpSyncStartStore(db.syncStartDao()),
         RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
         RoomTransactionStore(
             db.transactionDao(),
@@ -216,13 +215,21 @@ class GatewayRepositoryResyncStrategyTest {
         )
     }
 
-    private suspend fun seedProgress(id: String, block: Long) {
-        db.syncProgressDao().upsert(
-            SyncProgressEntity(
-                walletId = id, network = network.name,
-                lightStartBlockNumber = block, localSavedBlockNumber = block, updatedAt = 0L,
-            )
-        )
+    /** Sets the wallet's start choice to exactly [block] (a test fixture). */
+    private suspend fun seedStart(id: String, block: Long) {
+        db.syncStartDao().seed(id, network.name, block, 0L)
+        db.syncStartDao().setExact(id, network.name, block, 0L)
+    }
+
+    /** The wallet's start choice on this test's network, 0 when it has none. */
+    private suspend fun startOf(id: String): Long = db.syncStartDao().get(id, network.name)?.startBlock ?: 0L
+
+    /** The light client lists these lock scripts at these cursors. */
+    private fun cursors(vararg entries: Pair<Script, Long>) {
+        bridge.scriptsAnswer = entries.joinToString(",", "[", "]") { (script, block) ->
+            """{"script":${json.encodeToString(Script.serializer(), script)},"script_type":"lock",""" +
+                """"block_number":"0x${block.toString(16)}"}"""
+        }
     }
 
     /** Block number each lock args was registered from, from the single setScripts call. */
@@ -243,7 +250,7 @@ class GatewayRepositoryResyncStrategyTest {
         val blocks = registeredBlocks()
         assertEquals("both wallets must stay registered", setOf(activeScript.args, otherScript.args), blocks.keys)
         assertEquals("active wallet restarts from the new mode", CUSTOM_HEIGHT, blocks[activeScript.args])
-        assertEquals("other wallet resumes its own progress", OTHER_PROGRESS, blocks[otherScript.args])
+        assertEquals("other wallet resumes its own start", OTHER_PROGRESS, blocks[otherScript.args])
         assertEquals(SyncMode.CUSTOM, walletPreferences.getSyncMode(walletId = ACTIVE))
         assertEquals(CUSTOM_HEIGHT, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         assertEquals("other wallet's mode untouched", SyncMode.RECENT, walletPreferences.getSyncMode(walletId = OTHER))
@@ -259,21 +266,6 @@ class GatewayRepositoryResyncStrategyTest {
         assertResyncKeepsOtherWallet(SyncStrategy.BALANCED)
 
     @Test
-    fun `resync rewinds the active wallet even if the sync poll re-saves its old progress mid-registration`() =
-        runBlocking {
-            walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
-            // The poll's getAccountStatus writes the light client's current
-            // (old) block back for the active wallet after resync zeroed it.
-            bridge.onTipRead = { seedProgress(ACTIVE, ACTIVE_PROGRESS) }
-
-            repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).getOrThrow()
-
-            val blocks = registeredBlocks()
-            assertEquals(CUSTOM_HEIGHT, blocks[activeScript.args])
-            assertEquals(OTHER_PROGRESS, blocks[otherScript.args])
-        }
-
-    @Test
     fun `ACTIVE_ONLY resync keeps the single-wallet path and registers only the active wallet`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
 
@@ -283,9 +275,9 @@ class GatewayRepositoryResyncStrategyTest {
         assertEquals(SyncMode.CUSTOM, walletPreferences.getSyncMode(walletId = ACTIVE))
     }
 
-    /** Sync diet step 3c: registerAccount resumes from a proven sync record below the saved point. */
+    /** Sync diet step 3c: registerAccount resumes from a proven sync record below its start. */
     @Test
-    fun `ACTIVE_ONLY registration resumes from a proven sync record below the saved point`() = runBlocking {
+    fun `ACTIVE_ONLY registration resumes from a proven sync record below its start`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
         bridge.syncStateAnswer = syncStateWith(activeScript.args, syncedTo = 19_000_123L)
 
@@ -302,7 +294,7 @@ class GatewayRepositoryResyncStrategyTest {
     @Test
     fun `ACTIVE_ONLY unseeded registration with no row starts at its native cursor`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
-        db.syncProgressDao().deleteForWallet(ACTIVE)
+        db.syncStartDao().deleteForWallet(ACTIVE)
         bridge.scriptsAnswer = """[{"script":${json.encodeToString(Script.serializer(), activeScript)},""" +
             """"script_type":"lock","block_number":"0x${40_000L.toString(16)}","history_unseeded":true}]"""
 
@@ -322,7 +314,7 @@ class GatewayRepositoryResyncStrategyTest {
     }
 
     @Test
-    fun `ACTIVE_ONLY registration keeps the saved point when the sync record is unavailable`() = runBlocking {
+    fun `ACTIVE_ONLY registration resumes from its own start when the sync record is unavailable`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
 
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
@@ -343,14 +335,13 @@ class GatewayRepositoryResyncStrategyTest {
     }
 
     /**
-     * Review S1: the ALL / BALANCED branch writes the prefs and zeroes the
-     * progress before registering, so a failed registration must put the
-     * prefs back, or the mode the UI reports as failed applies on next
-     * startup. Sync diet step 4 (K3): the zeroed saved point stays zero; it
-     * only ever falls, and a zero resumes lower, never higher.
+     * Review S1: the ALL / BALANCED branch writes the prefs before
+     * registering, so a failed registration must put the prefs back, or the
+     * mode the UI reports as failed applies on next startup. The new start
+     * is written only once the set lands, so a failed one leaves it as it was.
      */
     @Test
-    fun `a failed ALL_WALLETS resync leaves prefs as before and the saved point zeroed`() = runBlocking {
+    fun `a failed ALL_WALLETS resync leaves prefs and starts as before`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
         walletPreferences.setInitialSyncCompleted(false, walletId = ACTIVE)
         bridge.setScriptsReturn = false
@@ -361,8 +352,8 @@ class GatewayRepositoryResyncStrategyTest {
         assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
         assertEquals(null, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         assertEquals(false, walletPreferences.hasCompletedInitialSync(walletId = ACTIVE))
-        assertEquals(0L, repository.getWalletSyncBlock(ACTIVE))
-        assertEquals(OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
+        assertEquals(ACTIVE_PROGRESS, startOf(ACTIVE))
+        assertEquals(OTHER_PROGRESS, startOf(OTHER))
     }
 
     @Test
@@ -378,7 +369,7 @@ class GatewayRepositoryResyncStrategyTest {
         assertEquals(null, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
         assertEquals(1_234L, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         assertEquals(true, walletPreferences.hasCompletedInitialSync(walletId = ACTIVE))
-        assertEquals("the zero stands (K3)", 0L, repository.getWalletSyncBlock(ACTIVE))
+        assertEquals("the start stands", ACTIVE_PROGRESS, startOf(ACTIVE))
     }
 
     /**
@@ -400,10 +391,10 @@ class GatewayRepositoryResyncStrategyTest {
 
             assertTrue(repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).isFailure)
 
-            assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+            assertEquals(ACTIVE_PROGRESS, startOf(ACTIVE))
             assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
             assertEquals(null, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
-            assertEquals("other wallet's progress untouched", OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
+            assertEquals("other wallet's start untouched", OTHER_PROGRESS, startOf(OTHER))
             assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = OTHER))
             assertEquals(null, walletPreferences.getCustomBlockHeight(walletId = OTHER))
         }
@@ -420,8 +411,9 @@ class GatewayRepositoryResyncStrategyTest {
             walletPreferences.setSyncStrategy(SyncStrategy.BALANCED)
             // C leads; B (OTHER) lags C by far more than the BALANCED threshold.
             seedWallet("wallet-c", script("cc"), lastActiveAt = 3L)
-            seedProgress("wallet-c", ACTIVE_PROGRESS)
-            seedProgress(OTHER, 1_000_000L)
+            seedStart("wallet-c", ACTIVE_PROGRESS)
+            // BALANCED measures by cursor: B is far behind A and C.
+            cursors(activeScript to ACTIVE_PROGRESS, script("cc") to ACTIVE_PROGRESS, otherScript to 1_000_000L)
             val laggard = db.walletDao().getById(OTHER)!!
             // One-shot: switch to B while A's registration waits for the tip.
             bridge.onTipRead = {
@@ -436,7 +428,7 @@ class GatewayRepositoryResyncStrategyTest {
             val blocks = registeredBlocks()
             assertTrue("switched-to wallet must stay registered", otherScript.args in blocks.keys)
             // A was rolled back to where it was.
-            assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+            assertEquals(ACTIVE_PROGRESS, startOf(ACTIVE))
             assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
         }
 
@@ -452,8 +444,9 @@ class GatewayRepositoryResyncStrategyTest {
     fun `a switch landing between the resync's check and its set cannot be overwritten`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.BALANCED)
         seedWallet("wallet-c", script("cc"), lastActiveAt = 3L)
-        seedProgress("wallet-c", ACTIVE_PROGRESS)
-        seedProgress(OTHER, 1_000_000L) // B lags C far beyond the threshold
+        seedStart("wallet-c", ACTIVE_PROGRESS)
+        // B lags C far beyond the threshold, measured by cursor.
+        cursors(activeScript to ACTIVE_PROGRESS, script("cc") to ACTIVE_PROGRESS, otherScript to 1_000_000L)
         val laggard = db.walletDao().getById(OTHER)!!
         var switchJob: kotlinx.coroutines.Job? = null
         // Signalled when B's registration logs "Registering N wallet
@@ -490,11 +483,11 @@ class GatewayRepositoryResyncStrategyTest {
     /**
      * Review S1: the resync persists nothing before its set lands. A switch
      * during the resync's tip wait must see the resynced wallet X at its
-     * saved progress and old mode, and the aborted resync must leave X as
+     * start and old mode, and the aborted resync must leave X as
      * it was, so the light client and the prefs agree.
      */
     @Test
-    fun `a switch during the resync's tip wait registers the wallet at its saved state and the abort changes nothing`() =
+    fun `a switch during the resync's tip wait registers the wallet at its start and the abort changes nothing`() =
         runBlocking {
             walletPreferences.setSyncStrategy(SyncStrategy.ALL_WALLETS)
             val other = db.walletDao().getById(OTHER)!!
@@ -510,7 +503,7 @@ class GatewayRepositoryResyncStrategyTest {
             val blocks = registeredBlocks()
             assertEquals(ACTIVE_PROGRESS, blocks[activeScript.args])
             assertEquals(OTHER_PROGRESS, blocks[otherScript.args])
-            assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
+            assertEquals(ACTIVE_PROGRESS, startOf(ACTIVE))
             assertEquals(SyncMode.RECENT, walletPreferences.getSyncModeOrNull(walletId = ACTIVE))
             assertEquals(null, walletPreferences.getCustomBlockHeight(walletId = ACTIVE))
         }
@@ -537,7 +530,7 @@ class GatewayRepositoryResyncStrategyTest {
     @Test
     fun `a BALANCED re-registration racing a switch to laggard B lands only a set recomputed for B`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.BALANCED)
-        seedProgress(OTHER, 1_000_000L) // B lags A (19.5M) far beyond the threshold
+        cursors(activeScript to ACTIVE_PROGRESS, otherScript to 1_000_000L) // B lags A (19.5M) far beyond the threshold
         var live = ACTIVE
         val coordinator = newCoordinator(NoopLogger)
         // The switch lands while the re-registration waits for the tip.
@@ -548,7 +541,6 @@ class GatewayRepositoryResyncStrategyTest {
                 network = network,
                 activeWalletId = ACTIVE,
                 awaitNodeReady = { true },
-                getWalletSyncBlock = { id -> repository.getWalletSyncBlock(id) },
                 onScriptsRegistered = {},
                 liveActiveWalletId = { live },
             ),
@@ -566,7 +558,7 @@ class GatewayRepositoryResyncStrategyTest {
     @Test
     fun `a switch between the BALANCED pre-check and its registration lands only a set recomputed for B`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.BALANCED)
-        seedProgress(OTHER, 1_000_000L) // B lags A (19.5M) far beyond the threshold
+        cursors(activeScript to ACTIVE_PROGRESS, otherScript to 1_000_000L) // B lags A (19.5M) far beyond the threshold
         var live = ACTIVE
         val coordinator = newCoordinator(NoopLogger)
 
@@ -577,7 +569,6 @@ class GatewayRepositoryResyncStrategyTest {
                 // The switch lands after the filter, during the node wait,
                 // before registerAllWalletScripts reads the active wallet.
                 awaitNodeReady = { live = OTHER; true },
-                getWalletSyncBlock = { id -> repository.getWalletSyncBlock(id) },
                 onScriptsRegistered = {},
                 liveActiveWalletId = { live },
             ),
@@ -586,23 +577,23 @@ class GatewayRepositoryResyncStrategyTest {
         assertOnlyLiveSetsLanded()
     }
 
-    /** Review S3: an ACTIVE_ONLY resync that fails puts the wallet's saved progress back. */
+    /** Review S3: an ACTIVE_ONLY resync that fails leaves the wallet's start as it was. */
     @Test
-    fun `a failed ACTIVE_ONLY resync restores the wallet's saved progress`() = runBlocking {
+    fun `a failed ACTIVE_ONLY resync leaves the wallet's start as it was`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
         coEvery { nodeLifecycle.awaitNodeReady() } returns false
 
         assertTrue(repository.resyncAccount(SyncMode.CUSTOM, CUSTOM_HEIGHT).isFailure)
 
-        assertEquals(ACTIVE_PROGRESS, repository.getWalletSyncBlock(ACTIVE))
-        assertEquals(OTHER_PROGRESS, repository.getWalletSyncBlock(OTHER))
+        assertEquals(ACTIVE_PROGRESS, startOf(ACTIVE))
+        assertEquals(OTHER_PROGRESS, startOf(OTHER))
     }
 
     /** Codex on b90260a (1): BALANCED keeps the LIVE active wallet, not the context's snapshot. */
     @Test
     fun `BALANCED keeps the live active wallet even when the context snapshot names another`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.BALANCED)
-        seedProgress(OTHER, 1_000_000L) // lags ACTIVE (19.5M) by far more than the threshold
+        cursors(activeScript to ACTIVE_PROGRESS, otherScript to 1_000_000L) // lags ACTIVE (19.5M) by far more than the threshold
         val coordinator = newCoordinator(NoopLogger)
 
         coordinator.registerAllWalletScripts(
@@ -610,7 +601,6 @@ class GatewayRepositoryResyncStrategyTest {
                 network = network,
                 activeWalletId = ACTIVE, // stale snapshot
                 awaitNodeReady = { true },
-                getWalletSyncBlock = { id -> repository.getWalletSyncBlock(id) },
                 onScriptsRegistered = {},
                 liveActiveWalletId = { OTHER },
             ),

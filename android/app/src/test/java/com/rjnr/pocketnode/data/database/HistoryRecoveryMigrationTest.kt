@@ -48,7 +48,7 @@ class HistoryRecoveryMigrationTest {
                 override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
             }).build())
         helper.writableDatabase; helper.close()
-        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22).build()
+        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23).build()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${"a".repeat(32)}"}}""" }
         try {
             var database = open()
@@ -71,12 +71,13 @@ class HistoryRecoveryMigrationTest {
                 assertEquals("0xf42400", archive.getValue("historic").blockNumberHint)
                 assertEquals("42", archive.getValue("historic").balanceChangeHint)
                 assertNull(archive.getValue("erased").timestampHint)
-                // The repeated handoff rebases progress to the wallet's own start
+                // The repeated handoff rebases the start to the wallet's own start
                 // (min of its previous registration start and archived activity),
-                // and queues nothing.
+                // and queues nothing. 22 -> 23 folded each saved point into the
+                // start as the lower of the two.
                 assertEquals(0, jobRows(database))
-                assertEquals(12_000_000L, database.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-                assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
+                assertEquals(12_000_000L, database.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
+                assertEquals(100L, database.syncStartDao().get("inactive", "TESTNET")!!.startBlock)
                 assertEquals("UNVERIFIED", database.transactionDao().getByTxHash("historic")!!.status)
             } finally { database.close() }
         } finally { context.deleteDatabase(name) }

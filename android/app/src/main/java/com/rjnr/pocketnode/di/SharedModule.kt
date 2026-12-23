@@ -51,12 +51,10 @@ import com.rjnr.pocketnode.data.storage.RoomPendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.RoomPendingDaoUnlockStore
 import com.rjnr.pocketnode.data.storage.RoomPendingDaoWithdrawStore
 import com.rjnr.pocketnode.data.storage.RoomSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
+import com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRegistry
@@ -169,14 +167,11 @@ object SharedModule {
     // iOS binds them in a later M3 issue; nothing in AppContainer.swift
     // implements them yet.
 
+    /** The wallets' start choices, over the app's `sync_start` table (sync diet step 4). */
     @Provides
     @Singleton
-    fun provideSyncProgressStore(impl: RoomSyncProgressStore): SyncProgressStore = impl
-
-    /** The wallets' start choices, over the same `sync_progress` rows (sync diet step 4). */
-    @Provides
-    @Singleton
-    fun provideSyncStartStore(store: SyncProgressStore): SyncStartStore = SyncProgressStartStore(store)
+    fun provideSyncStartStore(database: com.rjnr.pocketnode.data.database.AppDatabase): SyncStartStore =
+        RoomKmpSyncStartStore(database.syncStartDao())
 
     @Provides
     @Singleton
@@ -542,7 +537,7 @@ object SharedModule {
     @Singleton
     fun provideSyncCoordinator(
         walletRegistry: WalletRegistry,
-        syncProgressStore: SyncProgressStore,
+        syncStartStore: SyncStartStore,
         subAccountCandidateStore: SubAccountCandidateStore,
         transactionStore: TransactionStore,
         lightClient: LightClientApi,
@@ -553,7 +548,7 @@ object SharedModule {
         syncEngine: SyncEngine,
     ): SyncCoordinator = SyncCoordinator(
         walletRegistry,
-        syncProgressStore,
+        syncStartStore,
         subAccountCandidateStore,
         transactionStore,
         lightClient,

@@ -459,14 +459,12 @@ class WalletRepository @Inject constructor(
                     // Also inherit the parent's sync POSITION. The candidate
                     // script already scanned the window alongside the parent
                     // during discovery (its matched txs sit in light-client
-                    // storage); without a progress row the fresh wallet
+                    // storage); without a start of its own the fresh wallet
                     // registered from the window start and re-scanned ~200k
                     // blocks the device had just covered (device-test 2026-07).
                     //
                     // The parent's position is the one resume rule
-                    // (ParentSyncPosition: record, cursor, legacy saved point),
-                    // never its saved point alone, which a row-deleting rewind
-                    // leaves too high.
+                    // (ParentSyncPosition: record, then cursor).
                     //
                     // #623: never start the child above its own scan progress.
                     // The candidate may have turned FOUND while its cursor was
@@ -477,21 +475,24 @@ class WalletRepository @Inject constructor(
                     // registeredFromBlock has no network column (it keeps the
                     // lowest height across networks), so it may belong to the
                     // other chain and is not used here. With no usable cursor no
-                    // row is copied and the child registers from the copied
-                    // mode's start (the parent's lightStartBlockNumber is the last
-                    // re-registration point, not its coverage, so it is no
-                    // fallback). A cursor read on another network (a switch
-                    // committed in between) is not usable. The other network's
-                    // row is never copied.
+                    // start is seeded and the child registers from the copied
+                    // mode's start (the parent's start choice is not its
+                    // coverage, so it is no fallback). A cursor read on another
+                    // network (a switch committed in between) is not usable. The
+                    // other network's start is never copied.
+                    //
+                    // The child's start is the lower of the parent's start
+                    // choice and that position, seeded insert-or-ignore and
+                    // then lowered, so an existing start only ever falls.
                     // The cursor was read before the wallet was committed (see
                     // discoveredCursor), so nothing below can be cancelled
                     // half-way through activation.
                     kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     try {
-                        val spDao = appDatabase.syncProgressDao()
+                        val startDao = appDatabase.syncStartDao()
                         for (net in listOf(walletPreferences.getSelectedNetwork())) {
                             val cursor = discoveredCursor.takeIf { net == cursorNetwork }
-                            spDao.get(parentWalletId, net.name)?.let { parentRow ->
+                            startDao.get(parentWalletId, net.name)?.let { parentRow ->
                                 val parentLock = runCatching {
                                     WalletDerivation.lockScriptFromAddress(parent.testnetAddress.ifBlank { parent.mainnetAddress })
                                 }.getOrNull() ?: return@let
@@ -500,14 +501,10 @@ class WalletRepository @Inject constructor(
                                     cursor = cursor,
                                     registeredFromBlock = 0L,
                                 ) ?: return@let
-                                spDao.upsert(
-                                    parentRow.copy(
-                                        walletId = walletId,
-                                        lightStartBlockNumber = minOf(parentRow.lightStartBlockNumber, start),
-                                        localSavedBlockNumber = start,
-                                        updatedAt = System.currentTimeMillis(),
-                                    )
-                                )
+                                val childStart = minOf(parentRow.startBlock, start)
+                                val now = System.currentTimeMillis()
+                                startDao.seed(walletId, net.name, childStart, now)
+                                startDao.lower(walletId, net.name, childStart, now)
                             }
                         }
                     } catch (e: Exception) {
@@ -640,13 +637,13 @@ class WalletRepository @Inject constructor(
                 pendingDaoWithdrawDao.deleteByWalletAndNetwork(walletId, network)
                 pendingDaoUnlockDao.deleteByWalletAndNetwork(walletId, network)
             }
-            // #563: its sync progress and the discovery slots recorded on
+            // #563: its start choice and the discovery slots recorded on
             // import are this wallet's rows too. Left behind, a wallet
             // removed right after import (Cancel on the sync sheet) would
             // leave them orphaned.
             appDatabase.daoRecoveryDao().deleteGuardsForWallet(walletId)
             appDatabase.daoRecoveryDao().deleteBudgetsForWallet(walletId)
-            appDatabase.syncProgressDao().deleteForWallet(walletId)
+            appDatabase.syncStartDao().deleteForWallet(walletId)
             subAccountCandidateDao.deleteForParent(walletId)
             // Its send records (pending, broadcast and failed) go with it.
             appDatabase.pendingBroadcastDao().deleteForWallet(walletId)
@@ -806,7 +803,7 @@ class WalletRepository @Inject constructor(
         const val RESTORE_MARK_ATTEMPTS = 3
         val SECRET_TABLES = listOf("wallets", "key_material", "wallet_vault", "wallet_vault_legacy", "wallet_passphrase_profile")
         val RESET_TABLES = SECRET_TABLES + listOf("wallet_pending_cleanup", "history_archive", "dao_history_archive", "history_recovery_jobs", "history_script_recovery_jobs", "history_recovery_epochs", "transactions", "balance_cache", "dao_cells", "pending_dao_withdraws",
-            "pending_dao_unlocks", "dao_recovery_guards", "dao_recovery_retry_budget", "sync_progress", "sub_account_candidates", "pending_broadcasts",
+            "pending_dao_unlocks", "dao_recovery_guards", "dao_recovery_retry_budget", "sync_start", "sub_account_candidates", "pending_broadcasts",
             "event_watch", "event_claims")
     }
 
