@@ -32,7 +32,7 @@ import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakePendingDaoUnlockStore
 import com.rjnr.pocketnode.data.storage.FakePendingDaoWithdrawStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.HeaderCache
@@ -219,7 +219,7 @@ class DaoSendHarness(
     private val uiPreferences = FakeUiPreferences()
 
     /** The sync-progress table the coordinator records registrations in. */
-    val progressStore = FakeSyncProgressStore()
+    val progressStore = FakeSyncStartStore()
 
     val ledger = LedgerReader(
         lightClient = api,
@@ -236,7 +236,7 @@ class DaoSendHarness(
 
     val coordinator = SyncCoordinator(
         walletRegistry = FakeWalletRegistry(),
-        syncProgressStore = progressStore,
+        syncStartStore = progressStore,
         subAccountCandidateStore = FakeSubAccountCandidateStore(),
         transactionStore = transactions,
         lightClient = api,

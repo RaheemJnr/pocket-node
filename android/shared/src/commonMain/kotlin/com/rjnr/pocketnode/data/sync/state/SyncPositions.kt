@@ -5,7 +5,6 @@ import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.storage.HistoryRecoveryRoomDao
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletBlockHint
@@ -35,12 +34,14 @@ data class ResumeStart(val block: Long, val reason: String)
  *     the lower of `synced_to` and the script's `get_scripts` cursor, or
  *     `synced_to` alone when the script is not registered;
  *  2. the cursor, when there is no proven record;
- *  3. the saved sync point (`sync_progress.localSavedBlockNumber`), only with
- *     neither of the above. Legacy, kept for this release only;
- *  4. the wallet's own start: the lowest of its start choice
+ *  3. the wallet's own start: the lowest of its start choice
  *     ([SyncStartStore]), its earliest archived or cached transaction and its
  *     earliest archived DAO deposit (each minus a margin), and its mode start;
- *  5. the mode start, when nothing above is known.
+ *  4. the mode start, when nothing above is known.
+ *
+ * There is no saved sync point any more (sync diet step 4, K4): the migration
+ * that dropped it folded it into the start choice, so its coverage is kept as
+ * a start, never as a resume position.
  *
  * Each step falls LOWER than real coverage, never higher: too low only costs a
  * slower rescan, too high hides funds. Nothing here takes the higher of two
@@ -50,15 +51,13 @@ data class ResumeStart(val block: Long, val reason: String)
  * unproven falls through to the next step and is never retried.
  *
  * A script the light client reports `history_unseeded` claims no coverage, so
- * neither its record, its cursor nor the saved point count: it registers from
+ * neither its record nor its cursor count: it registers from
  * its own start, never above its cursor.
  *
  * Log lines carry the wallet's internal id only, never a script or address.
  */
 class SyncPositions(
     private val lightClient: LightClientApi,
-    // K4: remove legacy_saved. Read only for the saved sync point.
-    private val syncProgressStore: SyncProgressStore,
     private val syncStartStore: SyncStartStore,
     private val transactionStore: TransactionStore,
     private val historyRecovery: HistoryRecoveryRoomDao?,
@@ -97,8 +96,7 @@ class SyncPositions(
     /**
      * [resumeStart] when the `get_scripts` read failed: no cursor to cap the
      * record with, and no way to tell whether the script is unseeded. Resumes
-     * from the lowest known of the proven `synced_to` and the legacy saved
-     * point, so it never lands above either; own start when neither is known.
+     * from the proven `synced_to`; own start when it is not known.
      */
     private suspend fun resumeStartWithoutScripts(
         walletId: String,
@@ -107,14 +105,11 @@ class SyncPositions(
         modeStart: Long,
     ): ResumeStart {
         val syncedTo = provenSyncedTo(walletId, script.args, reader.readLock(script.args))
-        // K4: remove legacy_saved
-        val saved = savedBlock(walletId, network).takeIf { it > 0L }
-        val chosen = when {
-            syncedTo != null && (saved == null || syncedTo <= saved) ->
-                // A genesis record: same rule as in [resumeStartFrom].
-                ResumeStart(if (syncedTo == 0L && modeStart != 0L) 1L else syncedTo, REASON_RECORD)
-            saved != null -> ResumeStart(saved, REASON_LEGACY_SAVED)
-            else -> ownStart(walletId, network, modeStart, cap = null)
+        val chosen = if (syncedTo != null) {
+            // A genesis record: same rule as in [resumeStartFrom].
+            ResumeStart(if (syncedTo == 0L && modeStart != 0L) 1L else syncedTo, REASON_RECORD)
+        } else {
+            ownStart(walletId, network, modeStart, cap = null)
         }
         logger.i(TAG, "resume start wallet=$walletId reason=${chosen.reason} block=${chosen.block} get_scripts=failed")
         return chosen
@@ -138,7 +133,7 @@ class SyncPositions(
         cursor: Long?,
         unseeded: Boolean,
     ): ResumeStart {
-        val position = if (unseeded) null else position(walletId, network, script.args, freshRead ?: reader.readLock(script.args), cursor)
+        val position = if (unseeded) null else position(walletId, script.args, freshRead ?: reader.readLock(script.args), cursor)
         val chosen = if (position != null) {
             // A proven record at genesis (Full history, nothing scanned yet):
             // a 0 is "no progress" to every caller, which would resolve it to
@@ -152,8 +147,8 @@ class SyncPositions(
     }
 
     /**
-     * How far [walletId] has really synced on [network]: steps 1 to 3 of the
-     * rule (record, cursor, legacy saved point), reading the cursor and the
+     * How far [walletId] has really synced on [network]: steps 1 and 2 of the
+     * rule (record, cursor), reading the cursor and the
      * record now. Null when none of them is known, and for a script the light
      * client reports `history_unseeded`: it claims no coverage, exactly as in
      * [resumeStartFrom]. Also null when the `get_scripts` read failed: a
@@ -168,39 +163,28 @@ class SyncPositions(
             RegistrationRead.NotRegistered -> null
             is RegistrationRead.Registered -> if (registration.unseeded) return null else registration.cursor
         }
-        return position(walletId, network, script.args, reader.readLock(script.args), cursor)
+        return position(walletId, script.args, reader.readLock(script.args), cursor)
     }
 
     /**
-     * Steps 1 to 3 for a caller holding this decision's fresh [read] and
-     * [cursor]. [legacySaved] overrides the stored saved point (null: read
-     * the store).
+     * Steps 1 and 2 for a caller holding this decision's fresh [read] and
+     * [cursor]. Null when neither is known.
      */
-    internal suspend fun position(
+    internal fun position(
         walletId: String,
-        network: NetworkType,
         scriptArgs: String?,
         read: SyncStateResult?,
         cursor: Long?,
-        legacySaved: (suspend () -> Long)? = null,
     ): ResumeStart? {
         val syncedTo = scriptArgs?.let { provenSyncedTo(walletId, it, read) }
         if (syncedTo != null) {
             return ResumeStart(if (cursor != null) minOf(syncedTo, cursor) else syncedTo, REASON_RECORD)
         }
-        if (cursor != null && cursor > 0L) return ResumeStart(cursor, REASON_CURSOR)
-        // K4: remove legacy_saved
-        val saved = legacySaved?.invoke() ?: savedBlock(walletId, network)
-        return if (saved > 0L) ResumeStart(saved, REASON_LEGACY_SAVED) else null
+        return if (cursor != null && cursor > 0L) ResumeStart(cursor, REASON_CURSOR) else null
     }
 
-    // K4: remove legacy_saved
-    private suspend fun savedBlock(walletId: String, network: NetworkType): Long =
-        syncProgressStore.getAllForNetwork(network.name).firstOrNull { it.walletId == walletId }
-            ?.localSavedBlockNumber ?: 0L
-
     /**
-     * Step 4, then 5: the lowest of the start choice, the archived and cached
+     * Step 3, then 4: the lowest of the start choice, the archived and cached
      * transaction hints, the archived DAO deposit hint and [modeStart], never
      * above [cap]. 0 only for Full history; any other genesis start is 1.
      */
@@ -321,7 +305,6 @@ class SyncPositions(
 
         const val REASON_RECORD = "record"
         const val REASON_CURSOR = "cursor"
-        const val REASON_LEGACY_SAVED = "legacy_saved"
         const val REASON_START_CHOICE = "start_choice"
         const val REASON_MODE = "mode"
 

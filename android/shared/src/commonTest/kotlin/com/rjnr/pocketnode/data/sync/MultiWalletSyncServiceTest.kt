@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.data.sync
 
+import com.rjnr.pocketnode.data.storage.SyncStartRow
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
@@ -14,11 +16,9 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
@@ -83,7 +83,7 @@ class MultiWalletSyncServiceTest {
         .enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         .enqueueFlag("setScripts", true)
     private val preferences = FakeSyncPreferences()
-    private val rows = FakeSyncProgressStore()
+    private val rows = FakeSyncStartStore()
     private val store = HookedStore(rows)
     private val directory = SyncWalletDirectory()
     private val clock = FakeClock()
@@ -109,7 +109,7 @@ class MultiWalletSyncServiceTest {
 
     private val coordinator = SyncCoordinator(
         walletRegistry = countingRegistry,
-        syncProgressStore = store,
+        syncStartStore = store,
         subAccountCandidateStore = candidateStore,
         transactionStore = EmptyTransactionStore,
         lightClient = fake,
@@ -123,7 +123,7 @@ class MultiWalletSyncServiceTest {
     private val service = SingleWalletSyncService(
         coordinator = coordinator,
         engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined),
-        syncProgressStore = store,
+        startStore = store,
         directory = directory,
         syncPreferences = preferences,
         logger = NoopLogger,
@@ -135,18 +135,18 @@ class MultiWalletSyncServiceTest {
         service.close()
     }
 
-    /** [FakeSyncProgressStore] with a one-shot hook before the bulk read. */
-    private class HookedStore(private val inner: FakeSyncProgressStore) : SyncProgressStore by inner {
-        var beforeGetAll: (suspend () -> Unit)? = null
-        override suspend fun getAllForNetwork(network: String): List<SyncProgressRecord> {
-            beforeGetAll?.let { beforeGetAll = null; it() }
-            return inner.getAllForNetwork(network)
+    /** [FakeSyncStartStore] with a one-shot hook before a start is read. */
+    private class HookedStore(private val inner: FakeSyncStartStore) : SyncStartStore by inner {
+        var beforeGet: (suspend () -> Unit)? = null
+        override suspend fun get(walletId: String, network: String): Long? {
+            beforeGet?.let { beforeGet = null; it() }
+            return inner.get(walletId, network)
         }
     }
 
-    private fun row(id: String, lightStart: Long, localSaved: Long) {
+    private fun row(id: String, lightStart: Long) {
         rows.rows[id to network.name] =
-            SyncProgressRecord(id, network.name, lightStart, localSaved, updatedAt = 1L)
+            SyncStartRow(id, network.name, lightStart, updatedAt = 1L)
     }
 
     private fun activate(active: String, wallets: List<WalletRecord> = listOf(recordA, recordB)): Boolean =
@@ -164,17 +164,17 @@ class MultiWalletSyncServiceTest {
 
     private fun hex(block: Long) = "0x${block.toString(16)}"
 
-    /** A with RECENT and saved progress at 5000, B with no mode. */
+    /** A with RECENT and its start at 5000, B with no mode. */
     private fun givenAHasProgress() {
         preferences.setSyncMode(SyncMode.RECENT, walletId = "A")
-        row("A", lightStart = 5_000L, localSaved = 5_000L)
+        row("A", lightStart = 5_000L)
     }
 
-    /** Both wallets registered from saved progress: A at 5000, B at 7000. */
+    /** Both wallets registered from their starts: A at 5000, B at 7000. */
     private suspend fun givenBothRegistered(active: String = "A") {
         givenAHasProgress()
         preferences.setSyncMode(SyncMode.RECENT, walletId = "B")
-        row("B", lightStart = 7_000L, localSaved = 7_000L)
+        row("B", lightStart = 7_000L)
         activate(active)
         service.reregisterFromSavedProgress { true }
         assertEquals("A", coordinator.getWalletIdForScript(argsA))
@@ -213,18 +213,16 @@ class MultiWalletSyncServiceTest {
         assertEquals(SyncMode.RECENT, preferences.getSyncModeOrNull(walletId = "B"))
         assertTrue(preferences.hasCompletedInitialSync(walletId = "B"))
         val b = rows.rows["B" to network.name]
-        assertEquals(tip - 200_000L, b?.lightStartBlockNumber)
-        assertEquals(tip - 200_000L, b?.localSavedBlockNumber, "B's new row starts at its start")
+        assertEquals(tip - 200_000L, b?.startBlock)
         val a = rows.rows["A" to network.name]
-        assertEquals(5_000L, a?.localSavedBlockNumber, "A's progress untouched")
-        assertEquals(5_000L, a?.lightStartBlockNumber)
+        assertEquals(5_000L, a?.startBlock, "A's start untouched")
         assertTrue(service.isRegistered.value)
     }
 
     @Test
     fun `a refused set writes no prefs and leaves the rows alone`() = runTest {
         givenAHasProgress()
-        row("B", lightStart = 9_000L, localSaved = 9_500L)
+        row("B", lightStart = 9_000L)
         fake.reset()
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER).enqueueFlag("setScripts", false)
         activate("B")
@@ -259,9 +257,9 @@ class MultiWalletSyncServiceTest {
     fun `a switch while the set is computed aborts the choice`() = runTest {
         givenAHasProgress()
         activate("B")
-        // A's saved block is read under the lock; switching there is the
-        // last moment before the set.
-        store.beforeGetAll = { activate("A") }
+        // A's start is read under the lock (it resumes from its own start);
+        // switching there is the last moment before the set.
+        store.beforeGet = { activate("A") }
 
         assertFalse(service.registerWallet(SyncMode.RECENT, null, "B") { true })
 
@@ -469,16 +467,17 @@ class MultiWalletSyncServiceTest {
     // MARK: - Poll fan-out
 
     @Test
-    fun `the poll notes every registered wallet and never advances the saved point`() = runTest {
+    fun `the poll notes every registered wallet and writes no start`() = runTest {
         givenBothRegistered()
 
         val moved = service.recordProgress(listOf(status(argsA, 6_000L), status(argsB, 8_000L)), service.registrationEpoch)
 
         assertTrue(moved)
-        // Sync diet step 4 (K3): before, A went to 6000 and B to 8000.
-        assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
-        assertEquals(7_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
-        assertEquals(5_000L, rows.rows["A" to network.name]?.lightStartBlockNumber, "the start is left alone")
+        // Sync diet step 4: the poll writes nothing (before K3 a saved
+        // point went to 6000 and 8000).
+        assertEquals(5_000L, rows.rows["A" to network.name]?.startBlock)
+        assertEquals(7_000L, rows.rows["B" to network.name]?.startBlock)
+        assertEquals(5_000L, rows.rows["A" to network.name]?.startBlock, "the start is left alone")
     }
 
     @Test
@@ -489,8 +488,8 @@ class MultiWalletSyncServiceTest {
         // writes nothing.
         assertTrue(service.recordProgress(listOf(status(argsA, 4_000L), status(argsB, 6_000L)), service.registrationEpoch))
 
-        assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
-        assertEquals(7_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
+        assertEquals(5_000L, rows.rows["A" to network.name]?.startBlock)
+        assertEquals(7_000L, rows.rows["B" to network.name]?.startBlock)
     }
 
     @Test
@@ -596,8 +595,8 @@ class MultiWalletSyncServiceTest {
             service.recordProgress(listOf(status(argsA, 6_000L), status(argsB, 8_000L)), epochDuringPoll),
             "late results for the old active wallet are discarded",
         )
-        assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
-        assertEquals(7_000L, rows.rows["B" to network.name]?.localSavedBlockNumber)
+        assertEquals(5_000L, rows.rows["A" to network.name]?.startBlock)
+        assertEquals(7_000L, rows.rows["B" to network.name]?.startBlock)
     }
 
     @Test
@@ -610,7 +609,7 @@ class MultiWalletSyncServiceTest {
         }
 
         assertFalse(moved)
-        assertEquals(5_000L, rows.rows["A" to network.name]?.localSavedBlockNumber)
+        assertEquals(5_000L, rows.rows["A" to network.name]?.startBlock)
     }
 
     @Test
@@ -728,7 +727,7 @@ class MultiWalletSyncServiceTest {
     fun `ensureActiveRegistered swallows a switch that supersedes it`() = runTest {
         givenBothRegistered(active = "A")
         activate("B")
-        store.beforeGetAll = { activate("A") }
+        store.beforeGet = { activate("A") }
 
         service.ensureActiveRegistered { true }
 
@@ -738,7 +737,7 @@ class MultiWalletSyncServiceTest {
     @Test
     fun `prepareActiveWallet measures progress from the new wallet's start`() = runTest {
         // B started at 1000; halfway between that and the tip is 50%.
-        row("B", lightStart = 1_000L, localSaved = 1_000L)
+        row("B", lightStart = 1_000L)
         val halfway = 1_000L + (tip - 1_000L) / 2
         val polling = pollingService(StandardTestDispatcher(testScheduler))
         polling.setWallets(listOf(recordA, recordB), activeB, "B", network)
@@ -767,8 +766,8 @@ class MultiWalletSyncServiceTest {
 
     @Test
     fun `prepareActiveWallet measures progress from the record when it starts lower`() = runTest {
-        // The saved start climbed to 9000; the record covers B from 1000.
-        row("B", lightStart = 9_000L, localSaved = 9_000L)
+        // The start choice climbed to 9000; the record covers B from 1000.
+        row("B", lightStart = 9_000L)
         val halfway = 1_000L + (tip - 1_000L) / 2
         val dispatcher = StandardTestDispatcher(testScheduler)
         val engine = SyncEngine(fake, preferences, json, NoopLogger, clock, dispatcher)
@@ -887,7 +886,7 @@ class MultiWalletSyncServiceTest {
         )
         givenAHasProgress()
         preferences.setSyncMode(SyncMode.RECENT, walletId = "B")
-        row("B", lightStart = 7_000L, localSaved = 7_000L)
+        row("B", lightStart = 7_000L)
         concurrent.setWallets(listOf(recordA, recordB), activeA, "A", network)
 
         withContext(Dispatchers.Default) {
@@ -933,7 +932,7 @@ class MultiWalletSyncServiceTest {
         SingleWalletSyncService(
             coordinator = coordinator,
             engine = engine,
-            syncProgressStore = store,
+            startStore = store,
             directory = directory,
             syncPreferences = preferences,
             logger = NoopLogger,

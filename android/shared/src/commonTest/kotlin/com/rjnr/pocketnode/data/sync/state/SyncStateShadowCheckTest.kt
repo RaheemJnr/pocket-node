@@ -1,10 +1,9 @@
 package com.rjnr.pocketnode.data.sync.state
 
+import com.rjnr.pocketnode.data.storage.SyncStartRow
 import com.rjnr.pocketnode.core.time.FakeClock
 import com.rjnr.pocketnode.data.gateway.FakeLightClientApi
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.state.SyncStateJson.ARGS_A
 import com.rjnr.pocketnode.data.sync.state.SyncStateJson.ARGS_B
@@ -35,10 +34,10 @@ class SyncStateShadowCheckTest {
             cache = cache,
         )
         val wallets = mutableMapOf(ARGS_A to "wallet-a", ARGS_B to "wallet-b")
-        var progress = listOf(row("wallet-a", start = 100, saved = 1_000))
+        var progress = listOf(row("wallet-a", start = 100))
 
-        fun row(id: String, start: Long, saved: Long) =
-            SyncProgressRecord(id, "TESTNET", start, saved, 0L)
+        fun row(id: String, start: Long) =
+            SyncStartRow(id, "TESTNET", start, 0L)
 
         /** Script the next check's answers. The tip header is fresh unless [tipAgeMs] says otherwise. */
         fun answer(
@@ -55,7 +54,7 @@ class SyncStateShadowCheckTest {
             if (tipHeader) api.enqueue("getTipHeader", SyncStateJson.tipHeader(tip, clock.now - tipAgeMs))
         }
 
-        suspend fun run() = check.check { SyncStateCheckInputs({ wallets[it] }, progress) }
+        suspend fun run() = check.check { SyncStateCheckInputs({ wallets[it] }, "TESTNET", progress.starts()) }
 
         /** Answer the same way and check [times] times, a minute apart. */
         suspend fun runTimes(
@@ -166,19 +165,9 @@ class SyncStateShadowCheckTest {
     }
 
     @Test
-    fun `a saved block far ahead of the record is not a disagreement`() = runTest {
-        // A 1.8.10 row whose saved point stopped advancing at K3, or one far
-        // above: neither is compared any more.
-        val rig = Rig()
-        rig.progress = listOf(rig.row("wallet-a", start = 100, saved = 23_000_000))
-        rig.runTimes(3)
-        assertTrue(rig.disagreements().isEmpty(), rig.logger.lines.toString())
-    }
-
-    @Test
     fun `the lines still parse with the release gate format`() = runTest {
         val rig = Rig()
-        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 1_000))
+        rig.progress = listOf(rig.row("wallet-a", start = 90))
         rig.answer()
         rig.run()
         // tools/release-gate lib/synclog.py: "sync state disagrees " lines with
@@ -200,7 +189,7 @@ class SyncStateShadowCheckTest {
     @Test
     fun `floor differs from the light start`() = runTest {
         val rig = Rig()
-        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 1_000))
+        rig.progress = listOf(rig.row("wallet-a", start = 90))
         rig.answer()
         rig.run()
         val line = rig.disagreements().single().msg
@@ -378,15 +367,15 @@ class SyncStateShadowCheckTest {
             Json { ignoreUnknownKeys = true }, rig.logger, rig.clock, EmptyCoroutineContext,
         )
         repeat(3) {
-            check.check { SyncStateCheckInputs({ rig.wallets[it] }, rig.progress) }
+            check.check { SyncStateCheckInputs({ rig.wallets[it] }, "TESTNET", rig.progress.starts()) }
             rig.clock.advance(60_000)
         }
         assertEquals(1, rig.logger.containing("summary").size)
         assertTrue("rpc_ms=40/40/40" in rig.logger.containing("summary").single().msg)
 
-        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 1_000))
+        rig.progress = listOf(rig.row("wallet-a", start = 90))
         rig.clock.advance(SyncStateShadowCheck.SUMMARY_INTERVAL_MS)
-        check.check { SyncStateCheckInputs({ rig.wallets[it] }, rig.progress) }
+        check.check { SyncStateCheckInputs({ rig.wallets[it] }, "TESTNET", rig.progress.starts()) }
         val summaries = rig.logger.containing("summary")
         assertEquals(2, summaries.size)
         val last = summaries.last().msg
@@ -396,7 +385,7 @@ class SyncStateShadowCheckTest {
     @Test
     fun `no address or args or script hash in any line`() = runTest {
         val rig = Rig()
-        rig.progress = listOf(rig.row("wallet-a", start = 90, saved = 5_000), rig.row("wallet-b", start = 1, saved = 1))
+        rig.progress = listOf(rig.row("wallet-a", start = 90), rig.row("wallet-b", start = 1))
         rig.runTimes(
             3,
             rpc = SyncStateJson.response(
@@ -430,7 +419,7 @@ class SyncStateShadowCheckTest {
             SyncStateReader(throwing, rig.logger, EmptyCoroutineContext), throwing,
             Json { ignoreUnknownKeys = true }, rig.logger, rig.clock, EmptyCoroutineContext,
         )
-        repeat(3) { check.check { SyncStateCheckInputs({ "wallet-a" }, emptyList()) } }
+        repeat(3) { check.check { SyncStateCheckInputs({ "wallet-a" }, "TESTNET", emptyMap()) } }
         repeat(3) { check.check { throw IllegalStateException("inputs") } }
         val warnings = rig.logger.lines.filter { it.level == 'w' }
         assertEquals(1, warnings.size, warnings.toString())
@@ -492,11 +481,11 @@ class SyncStateShadowCheckStartLoweringTest {
         val clock = FakeClock()
         val api = FakeLightClientApi().apply { statusCode = 1 }
         val logger = RecordingLogger()
-        val rows = FakeSyncProgressStore(
-            if (hasRow) listOf(SyncProgressRecord("wallet-a", "TESTNET", start, 7_000, 0L)) else emptyList(),
+        val rows = FakeSyncStartStore(
+            if (hasRow) listOf(SyncStartRow("wallet-a", "TESTNET", start, 0L)) else emptyList(),
         )
         val cache = SyncStateCache()
-        private val real = SyncProgressStartStore(rows)
+        private val real = rows
         val writes = mutableListOf<Long>()
         private val store = object : SyncStartStore by real {
             override suspend fun get(walletId: String, network: String): Long? {
@@ -528,12 +517,12 @@ class SyncStateShadowCheckStartLoweringTest {
             api.enqueue("callRpc", SyncStateJson.response(entry))
             api.enqueue("getScripts", SyncStateJson.scripts(ARGS_A to 1_000L))
             api.enqueue("getTipHeader", SyncStateJson.tipHeader(1_005, clock.now))
-            val progress = rows.rows.values.toList()
-            check.check { SyncStateCheckInputs({ if (it == ARGS_A) "wallet-a" else null }, progress) }
+            val starts = rows.rows.values.toList().starts()
+            check.check { SyncStateCheckInputs({ if (it == ARGS_A) "wallet-a" else null }, "TESTNET", starts) }
             clock.advance(60_000)
         }
 
-        fun start() = rows.rows["wallet-a" to "TESTNET"]!!.lightStartBlockNumber
+        fun start() = rows.rows["wallet-a" to "TESTNET"]!!.startBlock
     }
 
     @Test
@@ -541,7 +530,6 @@ class SyncStateShadowCheckStartLoweringTest {
         val rig = Rig(start = 5_000)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         assertEquals(100L, rig.start())
-        assertEquals(7_000L, rig.rows.rows["wallet-a" to "TESTNET"]!!.localSavedBlockNumber)
         assertEquals(
             listOf("start choice lowered wallet=wallet-a from=5000 to=100"),
             rig.logger.containing("start choice lowered").map { it.msg },
@@ -567,7 +555,7 @@ class SyncStateShadowCheckStartLoweringTest {
         rig.api.reset()
         rig.api.statusCode = 1
         rig.api.enqueue("callRpc", SyncStateJson.error(-32603))
-        rig.check.check { SyncStateCheckInputs({ "wallet-a" }, rig.rows.rows.values.toList()) }
+        rig.check.check { SyncStateCheckInputs({ "wallet-a" }, "TESTNET", rig.rows.rows.values.toList().starts()) }
         assertTrue(rig.writes.isEmpty())
         assertEquals(5_000L, rig.start())
     }
@@ -589,7 +577,7 @@ class SyncStateShadowCheckStartLoweringTest {
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         // A registration that invalidated the cache before this generation was read
         // writes its later start only now: the next check must still see it.
-        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(startBlock = 4_000)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         assertEquals(listOf(100L, 100L), rig.writes)
         assertEquals(100L, rig.start())
@@ -600,7 +588,7 @@ class SyncStateShadowCheckStartLoweringTest {
         val rig = Rig(start = 5_000)
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         // The user picks a later exact start: the registration writes it and invalidates the cache.
-        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(lightStartBlockNumber = 4_000)
+        rig.rows.rows["wallet-a" to "TESTNET"] = rig.rows.rows["wallet-a" to "TESTNET"]!!.copy(startBlock = 4_000)
         rig.cache.invalidate()
         rig.run(SyncStateJson.entry(ARGS_A, floor = 100))
         assertEquals(listOf(100L, 100L), rig.writes)
@@ -635,3 +623,6 @@ class SyncStateShadowCheckStartLoweringTest {
         assertTrue(rig.logger.containing("start choice lowered").isEmpty())
     }
 }
+
+/** The shadow check's input shape: walletId to start. */
+private fun List<SyncStartRow>.starts(): Map<String, Long> = associate { it.walletId to it.startBlock }

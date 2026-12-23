@@ -18,7 +18,7 @@ import com.rjnr.pocketnode.data.storage.FakeBalanceCache
 import com.rjnr.pocketnode.data.storage.FakeHeaderCache
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
@@ -81,7 +81,7 @@ class SendMaxProtectedCellsTest {
                 FakeSubAccountCandidateStore(), prefs, FakeUiPreferences(), json, NoopLogger, q)
             val pipeline = SendPipeline(api, TransactionBuilder(NetworkValidator()), ledger, pending, tx,
                 SyncEngine(api, prefs, json, NoopLogger, queryContext = q),
-                SyncCoordinator(FakeWalletRegistry(), FakeSyncProgressStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json, NoopLogger, queryContext = q),
+                SyncCoordinator(FakeWalletRegistry(), FakeSyncStartStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json, NoopLogger, queryContext = q),
                 FakeUiPreferences(), json, NoopLogger, NoDaoRecoveryAdoption, queryContext = q)
             pending.insert(PendingBroadcastRecord(
                 txHash = "0x" + "99".repeat(32), walletId = "w1", network = "TESTNET", signedTxJson = "{}",

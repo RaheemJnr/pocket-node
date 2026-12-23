@@ -16,7 +16,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * The two files that both say `user_version = 3`, and the v4 file, each opened by this build (v5).
+ * The two files that both say `user_version = 3`, and the v4 file, each opened by this build (v6).
  *
  * Public main's iOS build has shipped a v3 made of the v2 tables plus the history archive tables
  * since 2026-12-06, with none of the wallet, DAO, contact or cache tables this branch's v3 added.
@@ -24,7 +24,9 @@ import kotlin.test.assertTrue
  * database), so 3->4 and 4->5 are manual and idempotent. Each test writes a real file from the
  * exported schema JSON (`room_master_table` identity hash included), seeds the rows a user would
  * have, opens it through [createIosPocketNodeCoreDatabase], and asserts the database opens, every
- * seeded row survived and every v5 table is usable.
+ * seeded row survived and every v6 table is usable. The walk ends at 5 -> 6, which folds each
+ * `sync_progress` row into `sync_start` (the lower of the start and a nonzero saved point) and drops
+ * `sync_progress`.
  */
 class CoreDatabaseV3VariantsIosTest {
 
@@ -56,7 +58,8 @@ class CoreDatabaseV3VariantsIosTest {
         }
         withRawConnection { c ->
             assertEquals(1L, count(c, "history_archive"), "the archive row from the public main file is untouched")
-            assertEquals(5L, scalar(c, "PRAGMA user_version"))
+            assertEquals(6L, scalar(c, "PRAGMA user_version"))
+            assertProgressDropped(c)
         }
     }
 
@@ -79,13 +82,15 @@ class CoreDatabaseV3VariantsIosTest {
         withRawConnection { c ->
             assertEquals(0L, count(c, "history_archive"), "the archive tables exist and start empty")
             assertEquals(0L, count(c, "history_recovery_jobs"))
-            assertEquals(5L, scalar(c, "PRAGMA user_version"))
+            assertEquals(6L, scalar(c, "PRAGMA user_version"))
+            assertProgressDropped(c)
         }
     }
 
     private fun seedSharedRows(c: SQLiteConnection) {
         c.execSQL("INSERT INTO sync_progress VALUES ('w1', 'TESTNET', 1000, 2000, 1726000000000)")
         c.execSQL("INSERT INTO sync_progress VALUES ('w2', 'TESTNET', 0, 0, 1726000000001)")
+        c.execSQL("INSERT INTO sync_progress VALUES ('w3', 'TESTNET', 5000, 3000, 1726000000002)")
         c.execSQL("INSERT INTO balance_cache VALUES ('w1', 'TESTNET', 'ckt1w1', '0x174876e800', '1000', '0x10', 5)")
         c.execSQL(
             "INSERT INTO transactions VALUES ('0xtx', '0x1', '0xbh', 1, '1', 'IN', '0', 1, NULL, 'TESTNET', 'CONFIRMED', 0, 1, 'w1', NULL)"
@@ -93,14 +98,29 @@ class CoreDatabaseV3VariantsIosTest {
     }
 
     private suspend fun assertSharedRowsSurvived(db: PocketNodeCoreDatabase) {
-        val w1 = assertNotNull(db.syncProgress().get("w1", "TESTNET"), "w1 keeps its sync point")
-        assertEquals(1_000L, w1.lightStartBlockNumber)
-        assertEquals(2_000L, w1.localSavedBlockNumber)
-        val w2 = assertNotNull(db.syncProgress().get("w2", "TESTNET"), "w2 keeps its sync point")
-        assertEquals(0L, w2.localSavedBlockNumber)
+        assertEquals(
+            SyncStartRow("w1", "TESTNET", 1_000L, 1_726_000_000_000L),
+            db.syncStart().get("w1", "TESTNET"),
+            "w1 keeps its start: the saved point above it is not a start",
+        )
+        assertEquals(SyncStartRow("w2", "TESTNET", 0L, 1_726_000_000_001L), db.syncStart().get("w2", "TESTNET"))
+        assertEquals(
+            SyncStartRow("w3", "TESTNET", 3_000L, 1_726_000_000_002L),
+            db.syncStart().get("w3", "TESTNET"),
+            "w3 resumes from its lower saved point",
+        )
         val balance = assertNotNull(db.balanceCache().getByWalletAndNetwork("w1", "TESTNET"), "the balance survived")
         assertEquals("0x174876e800", balance.capacity)
         assertNotNull(RoomKmpTransactionStore(db.transactions()).getByHash("0xtx", "TESTNET"), "the transaction survived")
+    }
+
+    private fun assertProgressDropped(c: SQLiteConnection) {
+        assertEquals(
+            0L,
+            scalar(c, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sync_progress'"),
+            "sync_progress is gone",
+        )
+        assertEquals(3L, count(c, "sync_start"))
     }
 
     private suspend fun assertEventStoreWorks(db: PocketNodeCoreDatabase) {

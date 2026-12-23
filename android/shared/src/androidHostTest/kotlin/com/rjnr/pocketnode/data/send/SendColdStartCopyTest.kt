@@ -12,7 +12,7 @@ import com.rjnr.pocketnode.data.storage.FakeBalanceCache
 import com.rjnr.pocketnode.data.storage.FakeHeaderCache
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.sync.SyncEngine
@@ -43,7 +43,7 @@ class SendColdStartCopyTest {
             FakeSubAccountCandidateStore(), prefs, FakeUiPreferences(), json, NoopLogger, q)
         val pipeline = SendPipeline(api, TransactionBuilder(NetworkValidator()), ledger, FakePendingBroadcastStore(), tx,
             SyncEngine(api, prefs, json, NoopLogger, queryContext = q),
-            SyncCoordinator(FakeWalletRegistry(), FakeSyncProgressStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json, NoopLogger, queryContext = q),
+            SyncCoordinator(FakeWalletRegistry(), FakeSyncStartStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json, NoopLogger, queryContext = q),
             FakeUiPreferences(), json, NoopLogger, NoDaoRecoveryAdoption, queryContext = q)
         val ctx = SendContext(NetworkType.TESTNET, "w1", script, { false }, this)
         val error = runCatching { pipeline.previewTransfer(ctx, address, listOf(RecipientOutput(toAddress, 100_00000000L))) }

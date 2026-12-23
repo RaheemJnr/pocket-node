@@ -21,11 +21,11 @@ class VerificationCacheIosTest {
         }
     }
 
-    @Test fun allWalletProgressIsRebasedAndLocalPendingSurvives() = runTest {
+    @Test fun allWalletStartsAreRebasedAndLocalPendingSurvives() = runTest {
         for (wallet in listOf("active", "inactive")) {
-            db.syncProgress().upsert(SyncProgressRow(wallet, "MAINNET", 100, 200, 1))
+            db.syncStart().seed(wallet, "MAINNET", 100, 1)
         }
-        db.syncProgress().upsert(SyncProgressRow("inactive", "TESTNET", 100, 200, 1))
+        db.syncStart().seed("inactive", "TESTNET", 100, 1)
         val remote = TransactionRow("remote", "0x64", "old-block", 1, "123", "in", "1", 5,
             "0x1", "MAINNET", "PENDING", false, 1, "inactive", 1)
         db.transactions().insert(remote)
@@ -34,15 +34,15 @@ class VerificationCacheIosTest {
         val pending = PendingBroadcastRow("local", "inactive", "MAINNET", "{}", "[]", "BROADCAST", 100, 0, 1, 1)
         db.pendingBroadcasts().insert(pending)
         repeat(2) { db.verificationCache().invalidate("MAINNET", "g".repeat(32), emptyMap()) }
-        // A real handoff rebases progress to the own start.
+        // A real handoff rebases each start to the own start.
         assertEquals("g".repeat(32), db.historyRecovery().generation("MAINNET"))
         assertEquals("123", db.historyRecovery().archive("inactive", "MAINNET").single().balanceChangeHint)
         // Own start: the active wallet's previous registration start (100);
         // the inactive wallet's archived history (block 100 minus the margin)
         // reaches genesis, which is stored as 1 outside Full history.
-        assertEquals(100L, db.syncProgress().get("active", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(1L, db.syncProgress().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(200L, db.syncProgress().get("inactive", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals(100L, db.syncStart().get("active", "MAINNET")!!.startBlock)
+        assertEquals(1L, db.syncStart().get("inactive", "MAINNET")!!.startBlock)
+        assertEquals(100L, db.syncStart().get("inactive", "TESTNET")!!.startBlock, "the other network is untouched")
         val quarantined = db.transactions().getByHash("remote", "MAINNET")!!
         assertEquals("UNVERIFIED", quarantined.status)
         assertEquals("0", quarantined.balanceChange)
@@ -51,45 +51,46 @@ class VerificationCacheIosTest {
         assertEquals(listOf(pending), db.pendingBroadcasts().getActive("inactive", "MAINNET"))
     }
 
-    @Test fun aHandoffLowersRowsAndNeverRaisesOrDeletesThem() = runTest {
-        // Sync diet step 4 (K3). A genesis row outside Full history used to be
-        // rewritten as (1, 1); it now keeps its lower (0, 0).
-        db.syncProgress().upsert(SyncProgressRow("genesis", "MAINNET", 0, 0, 1))
-        // A Full history wallet whose own start is genesis used to lose its
-        // row; it is now kept and lowered to (0, 0), never left at 5000.
-        db.syncProgress().upsert(SyncProgressRow("full", "MAINNET", 100, 5_000, 1))
-        // An ordinary wallet is lowered to its own start, the lower of its two values.
-        db.syncProgress().upsert(SyncProgressRow("plain", "MAINNET", 300, 23_000_000, 1))
+    @Test fun aHandoffLowersStartsAndNeverRaisesOrDeletesThem() = runTest {
+        // A genesis start outside Full history keeps its lower 0.
+        db.syncStart().seed("genesis", "MAINNET", 0, 1)
+        // A Full history wallet whose own start is genesis keeps its row, lowered to 0.
+        db.syncStart().seed("full", "MAINNET", 100, 1)
+        // An ordinary wallet keeps its own start.
+        db.syncStart().seed("plain", "MAINNET", 300, 1)
+        // A mode start above the recorded start never raises it.
+        db.syncStart().seed("high", "MAINNET", 400, 1)
 
-        repeat(2) { db.verificationCache().invalidate("MAINNET", "g".repeat(32), mapOf("full" to 0L)) }
+        repeat(2) {
+            db.verificationCache().invalidate("MAINNET", "g".repeat(32), mapOf("full" to 0L, "high" to 9_000L))
+        }
 
-        val genesis = db.syncProgress().get("genesis", "MAINNET")!!
-        assertEquals(0L to 0L, genesis.lightStartBlockNumber to genesis.localSavedBlockNumber)
-        val full = assertNotNull(db.syncProgress().get("full", "MAINNET"), "no row is deleted")
-        assertEquals(0L to 0L, full.lightStartBlockNumber to full.localSavedBlockNumber)
-        val plain = db.syncProgress().get("plain", "MAINNET")!!
-        assertEquals(300L to 300L, plain.lightStartBlockNumber to plain.localSavedBlockNumber)
+        assertEquals(0L, db.syncStart().get("genesis", "MAINNET")!!.startBlock)
+        assertEquals(0L, assertNotNull(db.syncStart().get("full", "MAINNET"), "no row is deleted").startBlock)
+        assertEquals(300L, db.syncStart().get("plain", "MAINNET")!!.startBlock)
+        assertEquals(400L, db.syncStart().get("high", "MAINNET")!!.startBlock, "only ever lowered")
+        assertEquals(4, db.syncStart().all().size, "a retry adds and deletes nothing")
     }
 
-    @Test fun aZeroSavedPointIsUnknownAndNeverPullsTheHandoffToGenesis() = runTest {
-        // A resync zeroes the saved point and nothing raises it again (K3).
-        db.syncProgress().upsert(SyncProgressRow("recent", "MAINNET", 18_900_000, 0, 1))
-        db.syncProgress().upsert(SyncProgressRow("full", "MAINNET", 0, 0, 1))
+    @Test fun aRetriedRebaseIsANoOp() = runTest {
+        db.syncStart().seed("recent", "MAINNET", 18_900_000, 1)
+        db.syncStart().seed("full", "MAINNET", 0, 1)
 
-        db.verificationCache().invalidate("MAINNET", "g".repeat(32), mapOf("full" to 0L))
+        db.historyRecovery().rebaseStarts("MAINNET", mapOf("full" to 0L), now = 2)
+        val first = db.syncStart().all()
+        db.historyRecovery().rebaseStarts("MAINNET", mapOf("full" to 0L), now = 2)
 
-        val recent = db.syncProgress().get("recent", "MAINNET")!!
-        assertEquals(18_900_000L, recent.lightStartBlockNumber, "the start choice, never genesis")
-        assertEquals(0L, recent.localSavedBlockNumber, "still unknown, never raised")
-        val full = db.syncProgress().get("full", "MAINNET")!!
-        assertEquals(0L to 0L, full.lightStartBlockNumber to full.localSavedBlockNumber)
+        assertEquals(first, db.syncStart().all())
+        assertEquals(18_900_000L, db.syncStart().get("recent", "MAINNET")!!.startBlock, "the start choice, never genesis")
+        assertEquals(0L, db.syncStart().get("full", "MAINNET")!!.startBlock)
     }
 
-    @Test fun seedProgressNeverReplacesARow() = runTest {
-        db.syncProgress().upsert(SyncProgressRow("w", "MAINNET", 100, 50, 1))
-        db.historyRecovery().seedProgress("w", "MAINNET", 900, 2)
-        val row = db.syncProgress().get("w", "MAINNET")!!
-        assertEquals(100L to 50L, row.lightStartBlockNumber to row.localSavedBlockNumber)
+    @Test fun seedStartNeverReplacesARow() = runTest {
+        db.syncStart().seed("w", "MAINNET", 100, 1)
+        db.historyRecovery().seedStart("w", "MAINNET", 900, 2)
+        assertEquals(SyncStartRow("w", "MAINNET", 100, 1), db.syncStart().get("w", "MAINNET"))
+        db.historyRecovery().seedStart("w", "MAINNET", 50, 3)
+        assertEquals(SyncStartRow("w", "MAINNET", 100, 1), db.syncStart().get("w", "MAINNET"), "nor lowers it")
     }
 
     private fun cell(txHash: String, status: String, network: String = "MAINNET") = DaoCellRow(

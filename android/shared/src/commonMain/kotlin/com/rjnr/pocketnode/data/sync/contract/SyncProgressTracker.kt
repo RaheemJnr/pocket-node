@@ -26,7 +26,7 @@ class SyncProgressTracker {
 
     /**
      * Seed the percentage baseline with the wallet's registered light-client
-     * start block (from `sync_progress.lightStartBlockNumber`). Called once
+     * start block (its start choice, `SyncStartStore`). Called once
      * per wallet activation, before the polling loop starts feeding samples.
      *
      * Previously the first sample's blockHeight was used as the baseline. On

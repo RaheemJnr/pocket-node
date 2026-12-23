@@ -50,20 +50,20 @@ const val OWN_START_MARGIN = 1_000L
 
 /**
  * Each wallet's own start after a chain-cache handoff: the lowest of its
- * mode-derived start, its previous registration start ([progressStarts]), its
+ * mode-derived start, its recorded start choice ([progressStarts]), its
  * earliest archived transaction block and its earliest archived DAO deposit
  * (each archive hint minus [OWN_START_MARGIN]), clamped at 0. These are
  * positions, never evidence, so they are safe to keep across a wipe.
  *
- * The result maps wallets to the saved block to seed. A wallet whose own
+ * The result maps wallets to the start to seed. A wallet whose own
  * start is 0 because its mode is Full history gets no entry: a missing row
  * registers from its mode start, which is genesis. Any other 0 is seeded as
- * 1, because a saved block of 0 means "no progress" and would register from
- * the mode start (the tip for New wallet). A wallet with nothing known gets
+ * 1: outside Full history a 0 reads as "nothing known" and would fall back
+ * to the mode start (the tip for New wallet). A wallet with nothing known gets
  * no entry and registers from its mode start.
  */
 fun walletOwnStarts(
-    /** Per wallet: the lower of its registration start and its saved progress. */
+    /** Per wallet: its recorded start choice (`sync_start`). */
     progressStarts: Map<String, Long>,
     archiveHints: List<WalletBlockHint>,
     daoHints: Map<String, Long>,
@@ -132,61 +132,53 @@ interface HistoryRecoveryRoomDao {
     @Query("SELECT walletId, MIN(depositBlockHint) AS height FROM dao_history_archive WHERE network = :network AND depositBlockHint IS NOT NULL GROUP BY walletId")
     suspend fun daoDepositHints(network: String): List<WalletHeight>
 
-    /**
-     * The lower of each wallet's registration start and its saved progress. A
-     * saved point of 0 means "unknown" (a resync zeroes it and, since K3,
-     * nothing raises it again), so it falls back to the start rather than
-     * pulling the wallet down to genesis. A bare NULLIF inside MIN would
-     * return NULL in SQLite, hence the COALESCE.
-     */
-    @Query("SELECT walletId, MIN(lightStartBlockNumber, COALESCE(NULLIF(localSavedBlockNumber, 0), lightStartBlockNumber)) AS height FROM sync_progress WHERE network = :network")
-    suspend fun progressStarts(network: String): List<WalletHeight>
+    /** Each wallet's start choice on [network] (`sync_start`). */
+    @Query("SELECT walletId, startBlock AS height FROM sync_start WHERE network = :network")
+    suspend fun recordedStarts(network: String): List<WalletHeight>
 
     /**
-     * Lowers a wallet's start choice and saved point to [start], each keeping
-     * the lower of its value and [start]; never raises either. Returns rows
-     * matched (0 = no row).
+     * Lowers a wallet's start choice to [start], keeping the lower of its
+     * value and [start]; never raises it. Returns rows matched (0 = no row).
      */
-    @Query("UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, :start), localSavedBlockNumber = MIN(localSavedBlockNumber, :start), updatedAt = :now WHERE walletId = :walletId AND network = :network")
-    suspend fun lowerProgress(walletId: String, network: String, start: Long, now: Long): Int
+    @Query("UPDATE sync_start SET startBlock = MIN(startBlock, :start), updatedAt = :now WHERE walletId = :walletId AND network = :network")
+    suspend fun lowerStart(walletId: String, network: String, start: Long, now: Long): Int
 
-    /** Creates a wallet's row at [start]; an existing row is never replaced (lower it with [lowerProgress]). */
-    @Query("INSERT OR IGNORE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (:walletId, :network, :start, :start, :now)")
-    suspend fun seedProgress(walletId: String, network: String, start: Long, now: Long)
+    /** Creates a wallet's start at [start]; an existing one is never replaced (lower it with [lowerStart]). */
+    @Query("INSERT OR IGNORE INTO sync_start (walletId, network, startBlock, updatedAt) VALUES (:walletId, :network, :start, :now)")
+    suspend fun seedStart(walletId: String, network: String, start: Long, now: Long)
 
     /**
      * A chain-cache handoff (a new verification generation: a 1.8.6 store's
      * evidence was wiped, or a store was set aside) keeps each wallet's
-     * POSITION while its evidence is re-verified: every wallet's progress is
+     * POSITION while its evidence is re-verified: every wallet's start is
      * lowered to its own start ([walletOwnStarts]) so it rescans from there,
      * never from the tip and never from genesis unless Full history. Call
      * after [captureArchive] so the archived hints are current. [modeStarts]
      * is each wallet's mode-derived start where known (0 for Full history).
      *
-     * Sync diet step 4 (K3): no row is deleted and no value raised. A row is
-     * lowered to its own start (to 0 for a Full history wallet whose own start
-     * is genesis, which [walletOwnStarts] leaves out); a wallet with a start
-     * and no row gets one. Running it twice changes nothing more.
+     * No row is deleted and no start raised. A start is lowered to its own
+     * start (to 0 for a Full history wallet whose own start is genesis, which
+     * [walletOwnStarts] leaves out); a wallet with an own start and no row
+     * gets one. Running it twice changes nothing more.
      *
      * Limit (as in #631): this runs before the light client starts, so the
      * tip is usually unknown and tip-relative mode starts (New wallet,
      * Recent) are not available. Those wallets fall back to the lowest of
-     * their registration start, saved progress and archived history; a wallet
-     * with none of these gets no row and registers from its mode start once
-     * the tip is known.
+     * their start choice and archived history; a wallet with neither gets no
+     * row and registers from its mode start once the tip is known.
      */
     @Transaction
-    suspend fun rebaseProgress(network: String, modeStarts: Map<String, Long>, now: Long) {
-        val progress = progressStarts(network).associate { it.walletId to it.height }
+    suspend fun rebaseStarts(network: String, modeStarts: Map<String, Long>, now: Long) {
+        val recorded = recordedStarts(network).associate { it.walletId to it.height }
         val starts = walletOwnStarts(
-            progressStarts = progress,
+            progressStarts = recorded,
             archiveHints = archiveBlockHints(network),
             daoHints = daoDepositHints(network).associate { it.walletId to it.height },
             modeStarts = modeStarts,
         )
-        for (walletId in progress.keys) lowerProgress(walletId, network, starts[walletId] ?: 0L, now)
+        for (walletId in recorded.keys) lowerStart(walletId, network, starts[walletId] ?: 0L, now)
         for ((walletId, start) in starts) {
-            if (walletId !in progress) seedProgress(walletId, network, start, now)
+            if (walletId !in recorded) seedStart(walletId, network, start, now)
         }
     }
 }
