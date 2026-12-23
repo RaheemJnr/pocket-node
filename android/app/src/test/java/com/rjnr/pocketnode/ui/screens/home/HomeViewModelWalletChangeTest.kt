@@ -97,6 +97,8 @@ class HomeViewModelWalletChangeTest {
     private val rowsReturned = AtomicInteger()
     /** Holds a refresh open at its peer read, so a second refresh can arrive meanwhile. */
     private var peersGate: CompletableDeferred<Unit>? = null
+    /** What the light client answers to a peer read; null (the default) leaves Home's count as it is. */
+    private var peersJson: String? = null
 
     private fun historyPage(owner: String): String {
         val lock = script(owner)
@@ -238,7 +240,7 @@ class HomeViewModelWalletChangeTest {
         coEvery { homeLight.getPeers() } coAnswers {
             refreshes.incrementAndGet()
             peersGate?.await()
-            null
+            peersJson
         }
         val context = ApplicationProvider.getApplicationContext<Context>()
         return HomeViewModel(
@@ -1291,5 +1293,27 @@ class HomeViewModelWalletChangeTest {
         settle { vm.uiState.value.hasMnemonicBackup }
 
         assertTrue(vm.uiState.value.hasMnemonicBackup)
+    }
+
+    /**
+     * A scan runs no full refresh, and the peer count was read only there: a count of 0 read
+     * at start, before any peer connected, stayed on Home for the whole scan.
+     */
+    @Test
+    fun `the peer count is read while a scan is running`() {
+        val vm = newViewModel()
+        vm.started()
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        peersJson = "[{},{},{}]"
+        // In the background nothing is read.
+        syncPoll(block = 10L)
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        recoveryLifetime.onStarted()
+        syncPoll(block = 20L)
+        settle { vm.uiState.value.peerCount == 3 }
+
+        assertEquals(3, vm.uiState.value.peerCount)
     }
 }
