@@ -464,7 +464,6 @@ fun CkbNavGraph(
                 },
                 onNavigateToReceive = { navController.navigate(Screen.Receive.route) },
                 onNavigateToNodeStatus = { navController.navigate(Screen.NodeStatus.route) },
-                onNavigateToBackup = { navController.navigate(Screen.MnemonicBackup.createRoute()) },
                 onNavigateToSecuritySettings = { navController.navigate(Screen.SecuritySettings.route) },
                 onNavigateToPinVerify = {
                     navController.navigate(Screen.PinEntry.createRoute("verify"))

@@ -17,3 +17,15 @@ fun isBgSyncStale(
     nowMs: Long,
     thresholdMs: Long = BG_SYNC_STALE_THRESHOLD_MS,
 ): Boolean = lastSyncedAtMs != null && (nowMs - lastSyncedAtMs) > thresholdMs
+
+/**
+ * Whether Home shows the stale notice at app open. A build that cannot run
+ * background sync (the Play build) never shows it: there is nothing to turn on
+ * or restart there, and the balance card already says "Updating..." until the
+ * first read lands.
+ */
+fun shouldShowBgSyncStaleNotice(
+    staleAtOpen: Boolean,
+    dismissed: Boolean,
+    canRunBackgroundSync: Boolean,
+): Boolean = canRunBackgroundSync && staleAtOpen && !dismissed

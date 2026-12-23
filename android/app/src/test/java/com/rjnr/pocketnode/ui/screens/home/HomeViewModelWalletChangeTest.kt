@@ -1243,4 +1243,33 @@ class HomeViewModelWalletChangeTest {
         assertTrue(vm.uiState.value.transactions.isEmpty())
         assertEquals(null, vm.uiState.value.error)
     }
+
+    /**
+     * Settings changes the sync mode on its own screen and never tells Home. The one-time
+     * sync tip picks its text from the mode, so it follows the saved mode: when it turns
+     * on, and when the mode changes while it is still on screen.
+     */
+    @Test
+    fun `the sync tip follows the mode Settings saved, not the one Home loaded`() {
+        val vm = newViewModel()
+        vm.started()
+        assertFalse(vm.uiState.value.syncCoachmarkLongScan)
+
+        prefs.setSyncMode(SyncMode.FULL_HISTORY, walletId = "A")
+        syncProgressFlow.value = SyncProgress(
+            isSyncing = true, syncedToBlock = 10L, tipBlockNumber = 1_000_000L, percentage = 1.0,
+            firstCatchingUpAtMs = 1L,
+        )
+        settle { vm.uiState.value.showSyncCoachmark }
+        assertTrue(vm.uiState.value.syncCoachmarkLongScan)
+
+        // The tip is still up when Settings saves another mode; the next sync poll carries it.
+        prefs.setSyncMode(SyncMode.RECENT, walletId = "A")
+        syncProgressFlow.value = SyncProgress(
+            isSyncing = true, syncedToBlock = 900_000L, tipBlockNumber = 1_000_000L, percentage = 90.0,
+            firstCatchingUpAtMs = 1L,
+        )
+        settle { !vm.uiState.value.syncCoachmarkLongScan }
+        assertTrue(vm.uiState.value.showSyncCoachmark)
+    }
 }
