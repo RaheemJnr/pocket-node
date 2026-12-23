@@ -1272,4 +1272,24 @@ class HomeViewModelWalletChangeTest {
         settle { !vm.uiState.value.syncCoachmarkLongScan }
         assertTrue(vm.uiState.value.showSyncCoachmark)
     }
+
+    /**
+     * A wallet imported from a private key has no recovery phrase, and its saved backup flag
+     * stays false for good. Home must not ask it to back one up: the banner could never leave.
+     */
+    @Test
+    fun `a private key wallet is not asked to back up a recovery phrase`() {
+        val vm = newViewModel()
+        vm.started()
+        // The control: a phrase wallet whose flag is false is asked.
+        assertFalse(vm.uiState.value.hasMnemonicBackup)
+
+        runBlocking {
+            db.walletDao().update(entity("A", "aa", true).copy(type = KeyManager.WALLET_TYPE_RAW_KEY, derivationPath = null))
+        }
+        vm.refreshSecurityState()
+        settle { vm.uiState.value.hasMnemonicBackup }
+
+        assertTrue(vm.uiState.value.hasMnemonicBackup)
+    }
 }

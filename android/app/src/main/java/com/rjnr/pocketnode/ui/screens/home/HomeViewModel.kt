@@ -925,7 +925,10 @@ class HomeViewModel @Inject constructor(
             // sub-account opened before it arrived was asked to back up.
             val activeWallet = walletRepository.getActive()
             val isSubAccount = activeWallet?.parentWalletId != null
-            val hasMnemonicBackup = isSubAccount || repository.hasMnemonicBackupForActiveWallet()
+            // A wallet imported from a private key has no recovery phrase: nothing to back up.
+            // Its saved flag is false and nothing ever sets it, so the banner would never leave.
+            val hasNoPhrase = activeWallet?.type == KeyManager.WALLET_TYPE_RAW_KEY
+            val hasMnemonicBackup = isSubAccount || hasNoPhrase || repository.hasMnemonicBackupForActiveWallet()
             _uiState.update {
                 it.copy(
                     hasPinOrBiometrics = hasPin || hasBiometrics,
