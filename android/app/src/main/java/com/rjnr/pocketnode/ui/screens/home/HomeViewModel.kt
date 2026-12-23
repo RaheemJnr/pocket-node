@@ -350,7 +350,12 @@ class HomeViewModel @Inject constructor(
                 lastSyncedAtMs = walletPreferences.getLastSyncedAt().takeIf { it > 0 },
                 nowMs = System.currentTimeMillis(),
             )
-            if (staleAtOpen && !walletPreferences.isBgSyncPillDismissed()) {
+            if (shouldShowBgSyncStaleNotice(
+                    staleAtOpen = staleAtOpen,
+                    dismissed = walletPreferences.isBgSyncPillDismissed(),
+                    canRunBackgroundSync = BuildConfig.BG_FGS_ENABLED,
+                )
+            ) {
                 _uiState.update {
                     it.copy(
                         showBgSyncStalePill = true,
@@ -994,6 +999,8 @@ class HomeViewModel @Inject constructor(
                 // Refresh per-wallet sync preferences for UI
                 val newSyncMode = repository.getSavedSyncMode()
                 val newCustomHeight = repository.getSavedCustomBlockHeight()
+                // Published before the awaits below: the sync tip picks its text from this mode.
+                _uiState.update { it.copy(currentSyncMode = newSyncMode, savedCustomBlockHeight = newCustomHeight) }
                 loadWalletType()
                 refreshSecurityState()
                 refreshWalletBalances(_uiState.value.wallets)
