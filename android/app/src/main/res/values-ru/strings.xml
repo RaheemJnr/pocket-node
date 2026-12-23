@@ -38,6 +38,7 @@
     <string name="edu_open_faq">Открыть FAQ</string>
     <string name="edu_got_it">Понятно</string>
     <string name="coachmark_sync_body">Настройка займёт около 2 минут. Телефон сам проверяет блокчейн, без промежуточного сервера.</string>
+    <string name="coachmark_sync_body_long">Идёт настройка. Телефон сам проверяет блокчейн, без промежуточного сервера. Длинная история занимает больше времени.</string>
     <string name="tx_status_broadcasting">Отправляется</string>
     <string name="tx_status_pending">Ожидает</string>
     <string name="tx_status_confirmed">Подтверждено</string>
@@ -205,7 +206,6 @@
     <string name="home_retry">Повторить</string>
     <string name="home_switch_cd">Переключить</string>
     <string name="home_dismiss_cd">Закрыть</string>
-    <string name="home_backup_now">Создать копию</string>
     <string name="home_copy_tx_cd">Скопировать хеш TX</string>
     <string name="home_explorer_cd">Открыть в обозревателе</string>
     <string name="home_retry_transaction">Повторить транзакцию</string>
@@ -440,8 +440,8 @@
     <string name="save_contact_dialog_save">Сохранить</string>
     <string name="save_contact_dialog_dismiss">Не сейчас</string>
     <string name="mnemonic_import_screen_lock_notice">Далее Android запросит блокировку экрана (отпечаток, лицо или PIN-код устройства), чтобы зашифровать ключи на этом устройстве.</string>
-    <string name="bg_sync_pill_title_off">Баланс может быть устаревшим</string>
-    <string name="bg_sync_pill_body_off">Фоновая синхронизация выключена, поэтому кошелёк обновляется только пока приложение открыто. Включите её, чтобы данные оставались актуальными.</string>
+    <string name="bg_sync_pill_title_off">Обновлять кошелёк в фоне?</string>
+    <string name="bg_sync_pill_body_off">Фоновая синхронизация выключена, поэтому кошелёк обновляется только пока приложение открыто. Включите её, чтобы данные обновлялись и при закрытом приложении.</string>
     <string name="bg_sync_pill_title_dead">Фоновая синхронизация прервана</string>
     <string name="bg_sync_pill_body_dead">Android или менеджер батареи устройства остановил фоновую синхронизацию, пока приложение было закрыто. Она перезапущена. Если это повторяется, разрешите Pocket Node работать без ограничений в настройках батареи.</string>
     <string name="bg_sync_pill_action_enable">Включить</string>
@@ -599,8 +599,6 @@
     <string name="home_address_copied_to_clipboard">Адрес скопирован в буфер обмена</string>
     <string name="home_finish_syncing_before_making_transactions">Дождитесь окончания синхронизации перед транзакциями</string>
     <string name="home_see_all">Показать все</string>
-    <string name="home_back_up_your_wallet">Создайте резервную копию</string>
-    <string name="home_your_recovery_phrase_hasnt_been">Для фразы восстановления ещё не создана резервная копия. Создайте её сейчас, чтобы защитить средства.</string>
     <string name="home_synced">✓ Синхронизировано</string>
     <string name="home_no_transactions_yet">Транзакций пока нет</string>
     <string name="home_your_transaction_history_will_appear">Здесь появится история транзакций</string>

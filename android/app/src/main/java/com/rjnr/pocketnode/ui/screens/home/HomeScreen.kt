@@ -86,10 +86,7 @@ import com.composables.icons.lucide.CircleHelp
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.ExternalLink
 import com.composables.icons.lucide.FileText
-import com.composables.icons.lucide.Info
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.TriangleAlert
-import com.composables.icons.lucide.X
 import com.rjnr.pocketnode.R
 import com.rjnr.pocketnode.core.format.formatCkbBalance
 import com.rjnr.pocketnode.core.format.formatCkbTrimmed
@@ -142,7 +139,6 @@ import kotlinx.coroutines.launch
 fun HomeScreen(
     onNavigateToSend: (recipient: String?, amountShannons: Long?) -> Unit = { _, _ -> },
     onNavigateToReceive: () -> Unit = {},
-    onNavigateToBackup: () -> Unit = {},
     onNavigateToDao: () -> Unit = {},
     onNavigateToActivity: () -> Unit = {},
     onNavigateToWalletManager: () -> Unit = {},
@@ -518,7 +514,6 @@ fun HomeScreen(
                     uiState = uiState,
                     refresh = { viewModel.refresh() },
                     padding = padding,
-                    onNavigateToBackup = onNavigateToBackup,
                     onNavigateToSend = onNavigateToSend,
                     onNavigateToReceive = onNavigateToReceive,
                     onNavigateToDao = onNavigateToDao,
@@ -527,7 +522,6 @@ fun HomeScreen(
                     onNavigateToNodeStatus = onNavigateToNodeStatus,
                     onNavigateToSettings = onNavigateToSettings,
                     onRequestNetworkSwitch = { viewModel.requestNetworkSwitch(it) },
-                    dismissBackupReminder = { viewModel.dismissBackupReminder() },
                     onToggleBalanceVisibility = { viewModel.toggleBalanceVisibility() },
                     clipboardManager = clipboardManager,
                     snackbarHostState = snackbarHostState,
@@ -585,6 +579,7 @@ fun HomeScreen(
         SyncCoachmark(
             show = uiState.showSyncCoachmark,
             anchorKey = "sync_card",
+            longScan = uiState.syncCoachmarkLongScan,
             onDismiss = { viewModel.onCoachmarkDismissed() },
         )
 
@@ -620,7 +615,6 @@ fun HomeScreenUI(
     uiState: HomeUiState,
     refresh: () -> Unit,
     padding: PaddingValues,
-    onNavigateToBackup: () -> Unit,
     onNavigateToSend: (recipient: String?, amountShannons: Long?) -> Unit,
     onNavigateToReceive: () -> Unit,
     onNavigateToDao: () -> Unit = {},
@@ -629,7 +623,6 @@ fun HomeScreenUI(
     onNavigateToNodeStatus: () -> Unit = {},
     onNavigateToSettings: () -> Unit = {},
     onRequestNetworkSwitch: (NetworkType) -> Unit = {},
-    dismissBackupReminder: () -> Unit,
     onToggleBalanceVisibility: () -> Unit,
     clipboardManager: androidx.compose.ui.platform.ClipboardManager,
     snackbarHostState: SnackbarHostState,
@@ -682,16 +675,6 @@ fun HomeScreenUI(
                     ),
                     onActionClick = onNavigateToSecurityChecklist
                 )
-            }
-
-            // Mnemonic Backup Reminder
-            if (uiState.showBackupReminder) {
-                item {
-                    BackupReminderBanner(
-                        onDismiss = { dismissBackupReminder() },
-                        onBackup = onNavigateToBackup
-                    )
-                }
             }
 
             item {
@@ -810,36 +793,6 @@ fun HomeScreenUI(
                         onTurnOn = onEventNotificationsTurnOn,
                         onDismiss = onEventNotificationsDismiss,
                     )
-                }
-            }
-
-            // Sync warning banner
-            if (uiState.isSyncing) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                Lucide.Info,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                stringResource(R.string.home_finish_syncing_before_making_transactions),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                        }
-                    }
                 }
             }
 
@@ -964,62 +917,6 @@ internal fun GapLimitSweepDialog(
 }
 
 @Composable
-private fun BackupReminderBanner(
-    onDismiss: () -> Unit,
-    onBackup: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer
-        ),
-        shape = RoundedCornerShape(12.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Lucide.TriangleAlert,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onErrorContainer
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = stringResource(R.string.home_back_up_your_wallet),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                    Icon(
-                        imageVector = Lucide.X,
-                        contentDescription = stringResource(R.string.home_dismiss_cd),
-                        tint = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.6f)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.home_your_recovery_phrase_hasnt_been),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onErrorContainer
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = onBackup,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError
-                ),
-                modifier = Modifier.align(Alignment.End)
-            ) {
-                Text(stringResource(R.string.home_backup_now))
-            }
-        }
-    }
-}
-
-@Composable
 private fun SyncProgressBar(
     syncProgress: Double,
     isSyncing: Boolean,
@@ -1060,6 +957,11 @@ private fun SyncProgressBar(
                 ?.toLongOrNull()?.let { formatBlockNumber(it) } ?: "—"
             Text(
                 text = catchingUpAnnotated(current = current, tip = tip),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = stringResource(R.string.home_finish_syncing_before_making_transactions),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1544,14 +1446,11 @@ private fun HomeScreenUIPreview() {
                         blockTimestampHex = "0x18c8d0a7a00"
                     )
                 ),
-                showBackupReminder = true
             ),
             refresh = {},
             padding = PaddingValues(0.dp),
-            onNavigateToBackup = {},
             onNavigateToSend = { _, _ -> },
             onNavigateToReceive = {},
-            dismissBackupReminder = {},
             onToggleBalanceVisibility = {},
             clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current,
             snackbarHostState = remember { SnackbarHostState() },
