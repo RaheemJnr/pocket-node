@@ -34,12 +34,16 @@ final class SyncServiceDiscoveryTests: XCTestCase {
     /// A testnet address whose lock decodes: the parent "P" of the copyProgress tests.
     private let parentAddress = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqgedakp7g0hm0cdlq298xuyqpvl4ja0cfqenlarn"
 
+    /// The light client ``makeSync()`` builds the service over.
+    private var api: GatedCapacityApi!
+
     /// A light client that is not running but answers `get_scripts` with an
     /// empty set: no script is registered and no sync record is readable, so
-    /// a parent's position is its saved point (the resume rule's legacy step).
+    /// a parent has no sync position until ``parentScanned(to:)`` gives it a cursor.
     private func makeSync() -> SyncService {
         let api = GatedCapacityApi()
         api.scriptsJson = "[]"
+        self.api = api
         let sync = SyncService(
             lightClient: LightClientService(network: .testnet, autoStart: false),
             api: api,
@@ -218,37 +222,43 @@ final class SyncServiceDiscoveryTests: XCTestCase {
 
     // MARK: - copyProgress (a restored account never starts above its own scan)
 
-    private func progress(of wallet: String, at path: String) -> (start: Int, saved: Int)? {
+    private func start(of wallet: String, at path: String) -> Int? {
         var db: OpaquePointer?
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement); sqlite3_close(db) }
         guard sqlite3_open(path, &db) == SQLITE_OK,
               sqlite3_prepare_v2(
-                db, "SELECT lightStartBlockNumber, localSavedBlockNumber FROM sync_progress WHERE walletId = '\(wallet)'",
+                db, "SELECT startBlock FROM sync_start WHERE walletId = '\(wallet)'",
                 -1, &statement, nil
               ) == SQLITE_OK,
               sqlite3_step(statement) == SQLITE_ROW
         else { return nil }
-        return (Int(sqlite3_column_int64(statement, 0)), Int(sqlite3_column_int64(statement, 1)))
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
-    /// The reviewer's probe: candidate registered at 100k, parent saved at 299k. The
-    /// light client is not running here, so the live cursor is unknown and the
-    /// registration start is the candidate's own progress.
+    /// The light client lists the parent's lock with its cursor at `block`.
+    private func parentScanned(to block: Int64) throws {
+        let lock = try XCTUnwrap(AddressUtils.shared.parseAddress(address: parentAddress))
+        api.scriptsJson = #"[{"script":{"code_hash":"\#(lock.codeHash)","hash_type":"\#(lock.hashType)","args":"\#(lock.args)"},"#
+            + #""script_type":"lock","block_number":"0x\#(String(block, radix: 16))"}]"#
+    }
+
+    /// The reviewer's probe: candidate registered at 100k, parent scanned to 299k. The
+    /// candidate's live cursor is unknown here, so the registration start is the
+    /// candidate's own progress.
     func testARestoredAccountStartsAtItsOwnRegistrationNotTheParentsHeight() async throws {
         let sync = makeSync()
         activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...2))
         let db = path(.testnet)
         execute("UPDATE sub_account_candidates SET registeredFromBlock = 100000 WHERE accountIndex = 1", at: db)
-        execute("INSERT INTO sync_progress VALUES ('P', 'TESTNET', 250000, 299000, 3)", at: db)
+        execute("INSERT INTO sync_start VALUES ('P', 'TESTNET', 250000, 3)", at: db)
+        try parentScanned(to: 299_000)
 
         await sync.copyProgress(from: "P", to: "C1", accountIndex: 1)
 
-        let child = try XCTUnwrap(progress(of: "C1", at: db))
-        XCTAssertLessThanOrEqual(child.saved, 120_000, "never the parent's 299000")
-        XCTAssertEqual(child.saved, 100_000)
-        XCTAssertEqual(child.start, 100_000)
+        let child = try XCTUnwrap(start(of: "C1", at: db))
+        XCTAssertEqual(child, 100_000, "never the parent's 299000 or its 250000 start")
     }
 
     func testAnAccountLevelWithTheParentTakesTheParentsHeight() async throws {
@@ -257,12 +267,13 @@ final class SyncServiceDiscoveryTests: XCTestCase {
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
         let db = path(.testnet)
         execute("UPDATE sub_account_candidates SET registeredFromBlock = 400000 WHERE accountIndex = 1", at: db)
-        execute("INSERT INTO sync_progress VALUES ('P', 'TESTNET', 250000, 299000, 3)", at: db)
+        execute("INSERT INTO sync_start VALUES ('P', 'TESTNET', 250000, 3)", at: db)
+        try parentScanned(to: 299_000)
 
         await sync.copyProgress(from: "P", to: "C1", accountIndex: 1)
 
-        XCTAssertEqual(progress(of: "C1", at: db)?.saved, 299_000)
-        XCTAssertEqual(progress(of: "C1", at: db)?.start, 250_000)
+        // The lower of the parent's position (299000) and the parent's start.
+        XCTAssertEqual(start(of: "C1", at: db), 250_000)
     }
 
     func testNothingIsCopiedWhenTheAccountsOwnProgressIsUnknownOrTheParentHasNoRow() async throws {
@@ -270,15 +281,31 @@ final class SyncServiceDiscoveryTests: XCTestCase {
         activateParent(sync)
         await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
         let db = path(.testnet)
-        execute("INSERT INTO sync_progress VALUES ('P', 'TESTNET', 250000, 299000, 3)", at: db)
+        execute("INSERT INTO sync_start VALUES ('P', 'TESTNET', 250000, 3)", at: db)
+        try parentScanned(to: 299_000)
 
         await sync.copyProgress(from: "P", to: "C1", accountIndex: 1)
-        XCTAssertNil(progress(of: "C1", at: db), "registeredFromBlock 0 and no cursor: no progress is copied")
+        XCTAssertNil(start(of: "C1", at: db), "registeredFromBlock 0 and no cursor: no start is seeded")
 
         await sync.copyProgress(from: "NOPE", to: "C2", accountIndex: 1)
-        XCTAssertNil(progress(of: "C2", at: db))
+        XCTAssertNil(start(of: "C2", at: db))
         await sync.copyProgress(from: "P", to: "C3", accountIndex: 9)
-        XCTAssertNil(progress(of: "C3", at: db), "no candidate at that index")
+        XCTAssertNil(start(of: "C3", at: db), "no candidate at that index")
+    }
+
+    /// With no sync record and no cursor the parent has no position: its start
+    /// choice is not its coverage, so nothing is seeded.
+    func testNothingIsCopiedWhenTheParentHasNoSyncPosition() async throws {
+        let sync = makeSync()
+        activateParent(sync)
+        await sync.recordCandidates(parentId: "P", candidates: candidates(1...1))
+        let db = path(.testnet)
+        execute("UPDATE sub_account_candidates SET registeredFromBlock = 100000 WHERE accountIndex = 1", at: db)
+        execute("INSERT INTO sync_start VALUES ('P', 'TESTNET', 250000, 3)", at: db)
+
+        await sync.copyProgress(from: "P", to: "C1", accountIndex: 1)
+
+        XCTAssertNil(start(of: "C1", at: db))
     }
 
     func testTheScanNotNeededMarkRoundTripsPerWallet() {
@@ -291,12 +318,13 @@ final class SyncServiceDiscoveryTests: XCTestCase {
         XCTAssertFalse(sync.isScanNotNeeded("other-\(id)"))
     }
 
-    func testCopyProgressUsesTheThrowingProgressWrappers() throws {
+    func testCopyProgressUsesTheThrowingStartStore() throws {
         let source = try String(contentsOf: SourceFiles.app("Services/Sync/SyncService.swift"), encoding: .utf8)
         let start = try XCTUnwrap(source.range(of: "func copyProgress(from parentId: String"))
         let body = String(source[start.lowerBound...].prefix(2200))
-        XCTAssertTrue(body.contains("progressStore.rowsFor("))
-        XCTAssertTrue(body.contains("progressStore.saveRow("))
+        XCTAssertTrue(body.contains("startStore.get("))
+        XCTAssertTrue(body.contains("startStore.seed("))
+        XCTAssertTrue(body.contains("startStore.lower("))
         XCTAssertFalse(body.contains("getAllForNetwork"))
         XCTAssertFalse(body.contains(".upsert("))
     }

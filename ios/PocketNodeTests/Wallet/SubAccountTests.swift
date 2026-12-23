@@ -458,14 +458,14 @@ final class SubAccountTests: XCTestCase {
     }
 
     /// F1: a manual add copies the parent's mode and height but no progress, so the
-    /// shared coordinator (`savedBlock > 0` wins, else the mode's start) registers
+    /// shared coordinator (no record and no cursor: its own start) registers
     /// the account from the copied start. A discovered account inherits progress.
     func testAManualAddCopiesNoProgressButADiscoveredAccountDoes() async throws {
         let parent = try await makeFirstWallet()
         prefs.setSyncMode(mode: .custom, network: .testnet, walletId: a.rawValue)
         prefs.setCustomBlockHeight(height: KotlinLong(longLong: 777), network: .testnet, walletId: a.rawValue)
         let manual = try await addAccount(c1)
-        XCTAssertEqual(progressCopies, [], "no sync_progress row for a manual add")
+        XCTAssertEqual(progressCopies, [], "no start is seeded for a manual add")
         XCTAssertEqual(prefs.getSyncModeOrNull(network: .testnet, walletId: manual.id), .custom)
         XCTAssertEqual(prefs.getCustomBlockHeight(network: .testnet, walletId: manual.id)?.int64Value, 777)
         XCTAssertNil(prefs.getSyncModeOrNull(network: .mainnet, walletId: manual.id), "the parent has none on mainnet")

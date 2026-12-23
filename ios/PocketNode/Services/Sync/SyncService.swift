@@ -320,11 +320,10 @@ final class SyncService: SyncStatusProviding {
     }
     private let service: SingleWalletSyncService
 
-    /// The `sync_progress` store the coordinator writes. Kept so the restore
-    /// hint export can read the wallet's light-client start (#559).
-    private let progressStore: RoomKmpSyncProgressStore
-    /// Each wallet's start choice, over the same `sync_progress` rows.
-    private let startStore: SyncProgressStartStore
+    /// Each wallet's start choice (`sync_start`), the store the coordinator
+    /// writes. Kept so the restore hint export can read the wallet's
+    /// light-client start (#559) and a discovered account can be seeded.
+    private let startStore: RoomKmpSyncStartStore
 
     /// The open network's discovery candidates (see ``recordCandidates(parentId:candidates:)``).
     private let candidateStore: RoomKmpSubAccountCandidateStore
@@ -531,9 +530,7 @@ final class SyncService: SyncStatusProviding {
         )
         self.historyRecovery = HistoryRecoveryReader(dao: database.historyRecovery())
         self.chainCacheGate = RoomKmpChainCacheGate.companion.forDatabase(database: database)
-        let progressStore = RoomKmpSyncProgressStore(dao: database.syncProgress())
-        self.progressStore = progressStore
-        let startStore = SyncProgressStartStore(store: progressStore)
+        let startStore = RoomKmpSyncStartStore(dao: database.syncStart())
         self.startStore = startStore
         // The wallet list, pushed in from `wallet.json` on every activation.
         // One instance for the coordinator, the ledger and the service, so all
@@ -574,7 +571,7 @@ final class SyncService: SyncStatusProviding {
         )
         let coordinator = SyncCoordinator(
             walletRegistry: directory,
-            syncProgressStore: progressStore,
+            syncStartStore: startStore,
             subAccountCandidateStore: candidates,
             transactionStore: transactionStore,
             lightClient: api,
@@ -593,7 +590,7 @@ final class SyncService: SyncStatusProviding {
         self.service = SingleWalletSyncService(
             coordinator: coordinator,
             engine: engine,
-            syncProgressStore: progressStore,
+            startStore: startStore,
             directory: directory,
             syncPreferences: preferences,
             logger: log,
@@ -1657,35 +1654,35 @@ extension SyncService {
         }
     }
 
-    /// Starts `childId`'s `sync_progress` on the open network for an account
-    /// found by discovery, at the LOWER of its parent's sync position (see
-    /// `SyncPositions.syncPosition`: record, cursor, legacy saved point) and where
+    /// Seeds `childId`'s start choice (`sync_start`) on the open network for an
+    /// account found by discovery, at the LOWER of its parent's start choice,
+    /// its parent's sync position (see `SyncPositions.syncPosition`: record,
+    /// then cursor) and where
     /// the account's own script scan got to (the light client's live cursor
     /// for the candidate script, else the block it was registered from).
     /// Copying the parent's height outright would skip the blocks between the
     /// two: a candidate is found on its first matching transaction while its
     /// scan can still be far behind the parent's. See ``DiscoveredProgress``.
     ///
-    /// Nothing is copied when the parent has no row or no known position, or when neither the
+    /// Nothing is seeded when the parent has no start or no known position, or when neither the
     /// cursor nor the registration start is known: the account then registers
-    /// from its copied mode's start. A manually added account does not use
-    /// this. Best effort, logged; the other network's row is not copied (its
-    /// database is not open in this process).
+    /// from its copied mode's start. An existing start of the account is only
+    /// ever lowered (seeded, then lowered). A manually added account does not
+    /// use this. Best effort, logged; the other network's start is not copied
+    /// (its database is not open in this process).
     func copyProgress(from parentId: String, to childId: String, accountIndex: Int) async {
         do {
-            let rows = try await progressStore.rowsFor(network: network.name)
-            guard let row = rows.first(where: { $0.walletId == parentId }) else { return }
+            guard let parentStart = try await startStore.get(walletId: parentId, network: network.name)?.int64Value else { return }
             let slot = try await candidateStore.slotsOf(parentId: parentId).first { Int($0.accountIndex) == accountIndex }
             var cursor: KotlinLong?
             if let slot {
                 cursor = try? await service.scriptCursor(scriptArgs: slot.scriptArgs)
             }
             // The parent's position by the one resume rule (the proven sync
-            // record, else its cursor, else the legacy saved point), never its
-            // saved point alone, which a row-deleting rewind leaves too high.
+            // record, else its cursor).
             // Best effort: with no parent in the wallet list or no readable
             // lock, nothing is copied and the account registers from its
-            // copied mode's start, as when the parent has no row.
+            // copied mode's start, as when the parent has no start.
             guard let parent = lastList?.records.first(where: { $0.id == parentId }) else {
                 logger.info("sub-account: the parent is not in the wallet list; the account's progress was not copied")
                 return
@@ -1704,13 +1701,10 @@ extension SyncService {
                 cursor: cursor,
                 registeredFromBlock: slot?.registeredFromBlock ?? 0
             )?.int64Value else { return }
-            try await progressStore.saveRow(record: SyncProgressRecord(
-                walletId: childId,
-                network: row.network,
-                lightStartBlockNumber: min(row.lightStartBlockNumber, start),
-                localSavedBlockNumber: start,
-                updatedAt: Int64((Date().timeIntervalSince1970 * 1000).rounded())
-            ))
+            let childStart = min(parentStart, start)
+            let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+            try await startStore.seed(walletId: childId, network: network.name, block: childStart, ts: now)
+            _ = try await startStore.lower(walletId: childId, network: network.name, block: childStart, ts: now)
         } catch {
             logger.error("sub-account: the account's progress could not be copied: \(error.localizedDescription, privacy: .public)")
         }
