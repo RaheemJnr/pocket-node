@@ -223,23 +223,33 @@ impl FilterProtocol {
                 let now = ckb_systemtime::unix_time_as_millis();
                 let (checkpoint, _) = self.storage.get_last_check_point();
                 for _ in 0..states.len() {
-                    let selected = write_lock!(self.scheduler).select(&states, tip, now);
-                    let Some(mut request) = selected else {
+                    let selected =
+                        write_lock!(self.scheduler).select_with_fallback(&states, tip, now);
+                    let Some((group, fallback)) = selected else {
                         break;
                     };
-                    let ready = if request.start <= self.peers.calc_check_point_number(checkpoint) {
-                        {
-                            request.window = self.scoped_window(request.start, request.epoch).await;
-                            request.window.is_some()
+                    // The group's lead may wait on a checkpoint window; then
+                    // the script whose turn it is leads its own request.
+                    let mut ready_request = None;
+                    for mut request in std::iter::once(group).chain(fallback) {
+                        let ready =
+                            if request.start <= self.peers.calc_check_point_number(checkpoint) {
+                                request.window =
+                                    self.scoped_window(request.start, request.epoch).await;
+                                request.window.is_some()
+                            } else {
+                                self.peers
+                                    .could_request_more_block_filters(checkpoint, request.start - 1)
+                                    .await
+                            };
+                        if ready {
+                            ready_request = Some(request);
+                            break;
                         }
-                    } else {
-                        self.peers
-                            .could_request_more_block_filters(checkpoint, request.start - 1)
-                            .await
-                    };
-                    if !ready {
-                        continue;
                     }
+                    let Some(request) = ready_request else {
+                        continue;
+                    };
                     let eligible: Vec<_> = proved
                         .iter()
                         .filter(|(_, state)| {

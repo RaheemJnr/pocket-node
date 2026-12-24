@@ -30,6 +30,19 @@ impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
     /// replacements and reorgs invalidate local outstanding request bindings.
     pub fn select(&mut self, states: &[ScanState], tip: u64, now_ms: u64) -> Option<ScanRequest> {
+        self.select_with_fallback(states, tip, now_ms)
+            .map(|(request, _)| request)
+    }
+    /// The group request, plus the script whose turn it is as its own lead
+    /// when that differs. The caller sends the fallback if the group's lead
+    /// cannot be requested yet (no checkpoint window), so a lagging script
+    /// below never holds back the one whose turn it is.
+    pub fn select_with_fallback(
+        &mut self,
+        states: &[ScanState],
+        tip: u64,
+        now_ms: u64,
+    ) -> Option<(ScanRequest, Option<ScanRequest>)> {
         self.queue
             .retain(|id| states.iter().any(|s| s.identity == *id));
         self.in_flight
@@ -94,12 +107,14 @@ impl ScanScheduler {
                 })
                 .copied()
                 .unwrap_or(state);
-            return Some(ScanRequest {
-                identity: lead.identity.clone(),
-                epoch: lead.epoch,
-                start: lead.settled + 1,
+            let request = |s: &ScanState| ScanRequest {
+                identity: s.identity.clone(),
+                epoch: s.epoch,
+                start: s.settled + 1,
                 window: None,
-            });
+            };
+            let fallback = (lead.identity != state.identity).then(|| request(state));
+            return Some((request(lead), fallback));
         }
         None
     }

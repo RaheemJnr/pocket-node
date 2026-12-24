@@ -427,3 +427,130 @@ async fn per_script_match_equals_single_hash_match() {
         }
     }
 }
+
+#[tokio::test]
+async fn live_script_settles_from_shared_reply_when_history_lags_within_batch() {
+    // History lags the live script by less than one batch: one request from
+    // the lagging script also settles the live one.
+    let mut cohort = Cohort::new("cohort-live-shared", &[10, 900], 901, |_| vec![]);
+    cohort.run().await;
+    assert_eq!(cohort.requests, vec![11], "one shared request");
+    let states = cohort.states();
+    assert_eq!((states[0].settled, states[1].settled), (901, 901));
+}
+
+#[tokio::test]
+async fn live_script_is_requested_when_lagging_lead_has_no_window() {
+    use crate::protocols::CHECK_POINT_INTERVAL;
+    let chain = MockChain::new_with_dummy_pow("cohort-lead-without-window");
+    let storage = chain.client_storage();
+    let finalized = CHECK_POINT_INTERVAL;
+    // Lagging script below the last finalized checkpoint (needs a window that
+    // is not cached); live script 900 blocks above it, past the checkpoint.
+    let (lagging, live) = (finalized - 500, finalized + 400);
+    let tip = live + 10;
+    let scripts: Vec<_> = (0..2).map(script).collect();
+    storage.update_filter_scripts(
+        scripts
+            .iter()
+            .zip([lagging, live])
+            .map(|(script, block_number)| ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number,
+            })
+            .collect(),
+        SetScriptsCommand::All,
+    );
+    let states = storage
+        .get_filter_scripts()
+        .into_iter()
+        .map(|s| {
+            ScanState::settled(
+                ScanIdentity::registered(storage, &s.script, s.script_type).unwrap(),
+                [7; 16],
+                s.block_number,
+                s.block_number,
+            )
+        })
+        .collect();
+    storage.install_scan_states([7; 16], states).unwrap();
+    let checkpoint = packed::Byte32::new([5; 32]);
+    storage.update_check_points(1, &[checkpoint.clone()]);
+    storage.update_max_check_point_index(1);
+    let empty = filter_with(&[]);
+    let mut parent = checkpoint;
+    let hashes: Vec<packed::Byte32> = (finalized + 1..=tip)
+        .map(|_| {
+            parent = ckb_types::utilities::calc_filter_hash(&parent, &empty).pack();
+            parent.clone()
+        })
+        .collect();
+    let peers: Arc<Peers> = chain.create_peers();
+    let peer = PeerIndex::new(3);
+    peers.add_peer(peer);
+    peers
+        .mock_prove_state(
+            peer,
+            VerifiableHeader::new(
+                HeaderBuilder::default()
+                    .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
+                    .number(tip)
+                    .build(),
+                Default::default(),
+                None,
+                Default::default(),
+            ),
+        )
+        .unwrap();
+    peers.mock_latest_block_filter_hashes(peer, finalized, hashes);
+    let mut protocol = chain.create_filter_protocol(peers);
+    let nc = MockNetworkContext::new(SupportProtocols::Filter);
+    protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
+    let starts: Vec<u64> = nc
+        .sent_messages()
+        .borrow()
+        .iter()
+        .filter_map(|(_, _, data)| {
+            match packed::BlockFilterMessageReader::from_slice(data)
+                .ok()?
+                .to_enum()
+            {
+                packed::BlockFilterMessageUnionReader::GetBlockFilters(req) => {
+                    Some(req.start_number().unpack())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![live + 1],
+        "the live script leads its own request while the lagging window is missing"
+    );
+    let response = packed::BlockFilters::new_builder()
+        .start_number(live + 1)
+        .block_hashes((live + 1..=tip).map(block_hash).collect::<Vec<_>>())
+        .filters(vec![empty; (tip - live) as usize])
+        .build();
+    protocol
+        .received(
+            nc.context(),
+            peer,
+            packed::BlockFilterMessage::new_builder()
+                .set(response)
+                .build()
+                .as_bytes(),
+        )
+        .await;
+    let cursors: Vec<u64> = storage
+        .get_filter_scripts()
+        .iter()
+        .map(|s| s.block_number)
+        .collect();
+    assert!(cursors.contains(&tip), "live script settles: {cursors:?}");
+    assert!(
+        cursors.contains(&lagging),
+        "lagging script waits: {cursors:?}"
+    );
+}
