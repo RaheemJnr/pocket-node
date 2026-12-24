@@ -1020,6 +1020,68 @@ async fn test_send_blocks_proof(param: TestParameter) {
                 .max(),
             Some(19)
         );
+        // Answer the shared request: the healthy lane settles past 20 too.
+        let peer = filter_nc
+            .sent_messages()
+            .borrow()
+            .iter()
+            .find_map(|(_, peer, data)| {
+                match packed::BlockFilterMessageReader::from_slice(data)
+                    .ok()?
+                    .to_enum()
+                {
+                    packed::BlockFilterMessageUnionReader::GetBlockFilters(r)
+                        if Unpack::<u64>::unpack(&r.start_number()) == 11 =>
+                    {
+                        Some(*peer)
+                    }
+                    _ => None,
+                }
+            })
+            .expect("request at 11");
+        let mut empty = Vec::new();
+        golomb_coded_set::GCSFilterWriter::new(
+            &mut empty,
+            golomb_coded_set::SipHasher24Builder::new(0, 0),
+            golomb_coded_set::M,
+            golomb_coded_set::P,
+        )
+        .finish()
+        .unwrap();
+        let empty = ckb_network::bytes::Bytes::from(empty).pack();
+        let mut parent = storage.get_last_check_point().1;
+        let hashes: Vec<packed::Byte32> = (1..=20)
+            .map(|_| {
+                parent = ckb_types::utilities::calc_filter_hash(&parent, &empty).pack();
+                parent.clone()
+            })
+            .collect();
+        peers.mock_latest_block_filter_hashes(peer, 0, hashes);
+        let response = packed::BlockFilters::new_builder()
+            .start_number(11u64)
+            .block_hashes(vec![packed::Byte32::default(); 10])
+            .filters(vec![empty; 10])
+            .build();
+        filter
+            .received(
+                filter_nc.context(),
+                peer,
+                packed::BlockFilterMessage::new_builder()
+                    .set(response)
+                    .build()
+                    .as_bytes(),
+            )
+            .await;
+        let healthy = packed::Script::new_builder().args(vec![1u8].pack()).build();
+        assert_eq!(
+            storage
+                .get_filter_scripts()
+                .iter()
+                .find(|s| s.script == healthy)
+                .map(|s| s.block_number),
+            Some(20),
+            "healthy lane settles from the shared reply"
+        );
     }
 }
 
