@@ -42,4 +42,17 @@ class BgSyncStalenessTest {
             isBgSyncStale(lastSyncedAtMs = 0L, nowMs = 16 * 60_000L, thresholdMs = 15 * 60_000L)
         )
     }
+
+    @Test
+    fun `stale notice shows only on a build that can run background sync`() {
+        assertTrue(shouldShowBgSyncStaleNotice(staleAtOpen = true, dismissed = false, canRunBackgroundSync = true))
+        // The Play build: nothing to turn on, so no notice.
+        assertFalse(shouldShowBgSyncStaleNotice(staleAtOpen = true, dismissed = false, canRunBackgroundSync = false))
+    }
+
+    @Test
+    fun `stale notice stays away when fresh or dismissed`() {
+        assertFalse(shouldShowBgSyncStaleNotice(staleAtOpen = false, dismissed = false, canRunBackgroundSync = true))
+        assertFalse(shouldShowBgSyncStaleNotice(staleAtOpen = true, dismissed = true, canRunBackgroundSync = true))
+    }
 }

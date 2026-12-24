@@ -37,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import javax.inject.Inject
@@ -211,7 +212,7 @@ class HomeViewModel @Inject constructor(
     }
 
     init {
-        checkBackupStatus()
+        loadWalletType()
         refreshSecurityState()
         // No self-update on Play builds (updater compiled out, permission stripped).
         if (BuildConfig.UPDATER_ENABLED) checkForUpdate()
@@ -350,7 +351,12 @@ class HomeViewModel @Inject constructor(
                 lastSyncedAtMs = walletPreferences.getLastSyncedAt().takeIf { it > 0 },
                 nowMs = System.currentTimeMillis(),
             )
-            if (staleAtOpen && !walletPreferences.isBgSyncPillDismissed()) {
+            if (shouldShowBgSyncStaleNotice(
+                    staleAtOpen = staleAtOpen,
+                    dismissed = walletPreferences.isBgSyncPillDismissed(),
+                    canRunBackgroundSync = BuildConfig.BG_FGS_ENABLED,
+                )
+            ) {
                 _uiState.update {
                     it.copy(
                         showBgSyncStalePill = true,
@@ -373,15 +379,23 @@ class HomeViewModel @Inject constructor(
             coachmarkClockTick,
         ) { seen, progress, nowMs ->
             val catching = progress.isSyncing && progress.percentage < 100
-            shouldShowSyncCoachmark(
+            val show = shouldShowSyncCoachmark(
                 seen = seen,
                 isCatchingUp = catching,
                 firstCatchingUpAtMs = progress.firstCatchingUpAtMs,
                 nowMs = nowMs,
             )
+            // Settings changes the sync mode without telling this screen, and the tip
+            // picks its text from the mode: while the tip is up, follow the saved one.
+            show to if (show) repository.getSavedSyncMode() to repository.getSavedCustomBlockHeight() else null
         }
             .distinctUntilChanged()
-            .onEach { show -> _uiState.update { it.copy(showSyncCoachmark = show) } }
+            .onEach { (show, saved) ->
+                _uiState.update {
+                    if (saved == null) it.copy(showSyncCoachmark = show)
+                    else it.copy(showSyncCoachmark = show, currentSyncMode = saved.first, savedCustomBlockHeight = saved.second)
+                }
+            }
             .launchIn(viewModelScope)
     }
 
@@ -519,6 +533,8 @@ class HomeViewModel @Inject constructor(
     // multiplying the refreshes per poll (#189).
     private val syncProgressJob = ReplaceableJob()
     @Volatile private var balanceRetryInFlight = false
+    @Volatile private var peerReadInFlight = false
+    private val peerReadLock = Mutex()
     private val refreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     // A refresh asked for while one was running (a wallet switch, a sweep, the
     // sync reaching the tip): run one more when the current one ends, so the
@@ -606,8 +622,39 @@ class HomeViewModel @Inject constructor(
                     retryLiveBalanceIfNeeded()
                     // The history refresh follows the same rule after a failed load.
                     if (historyBackoff.canAttempt()) syncingTxRefresh.trigger()
+                    // No full refresh runs during a scan, so the count read at start
+                    // (often 0, before any peer connected) stayed on screen for hours.
+                    refreshPeerCountWhileSyncing()
                 }
             }
+        }
+    }
+
+    /**
+     * Best-effort: the size of the peers JSON array. A failed read keeps the last count.
+     * The lock covers the read and the write: a refresh and a poll can both be here, and
+     * without it an older answer could land after a newer one.
+     */
+    private suspend fun readPeerCount() = peerReadLock.withLock {
+        try {
+            val peersJson = lightClient.getPeers()
+            if (peersJson != null) {
+                val count = Json.parseToJsonElement(peersJson).jsonArray.size
+                _uiState.update { it.copy(peerCount = count) }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Failed to refresh peer count", e)
+        }
+    }
+
+    /** No second poll read while one runs, foreground only, and not while a refresh (which reads it too) runs. */
+    private fun refreshPeerCountWhileSyncing() {
+        if (peerReadInFlight || refreshRunning.get() || !repository.appForeground.value) return
+        peerReadInFlight = true
+        viewModelScope.launch {
+            try { readPeerCount() } finally { peerReadInFlight = false }
         }
     }
 
@@ -641,16 +688,7 @@ class HomeViewModel @Inject constructor(
                     balanceFailed = true
                 }
 
-            // Refresh peer count (best-effort: parse JSON array size)
-            try {
-                val peersJson = lightClient.getPeers()
-                if (peersJson != null) {
-                    val count = Json.parseToJsonElement(peersJson).jsonArray.size
-                    _uiState.update { it.copy(peerCount = count) }
-                }
-            } catch (e: Exception) {
-                logger.w(TAG, "Failed to refresh peer count", e)
-            }
+            readPeerCount()
 
             refreshTransactionsOnly()
 
@@ -896,21 +934,10 @@ class HomeViewModel @Inject constructor(
         savedStateHandle[SAVED_KEY_SHOW_SYNC_OPTIONS] = false
     }
 
-    private fun checkBackupStatus() {
+    private fun loadWalletType() {
         viewModelScope.launch {
             val type = repository.getWalletType()
-            // Sub-accounts (parentWalletId != null) don't hold their own mnemonic —
-            // the parent wallet's backup covers them. Don't show backup reminder.
-            // Query Room directly: reading `_uiState.value.wallets` raced the
-            // async wallet-list load, so a sub-account opened before the list
-            // arrived was misclassified and got the "Back Up Your Wallet"
-            // banner (device-test report, 2026-07).
-            val activeWallet = walletRepository.getActive()
-            val isSubAccount = activeWallet?.parentWalletId != null
-            val needsBackup = type == KeyManager.WALLET_TYPE_MNEMONIC
-                && !isSubAccount
-                && !repository.hasMnemonicBackupForActiveWallet()
-            _uiState.update { it.copy(walletType = type, showBackupReminder = needsBackup) }
+            _uiState.update { it.copy(walletType = type) }
         }
     }
 
@@ -919,11 +946,14 @@ class HomeViewModel @Inject constructor(
             val hasPin = pinManager.hasPin()
             val hasBiometrics = authManager.isBiometricEnabled()
             // Sub-accounts inherit parent's backup status — treat as backed up.
-            // Room query, not _uiState.value.wallets — same load race as
-            // checkBackupStatus.
+            // Room query, not _uiState.value.wallets: that list loads late, so a
+            // sub-account opened before it arrived was asked to back up.
             val activeWallet = walletRepository.getActive()
             val isSubAccount = activeWallet?.parentWalletId != null
-            val hasMnemonicBackup = isSubAccount || repository.hasMnemonicBackupForActiveWallet()
+            // A wallet imported from a private key has no recovery phrase: nothing to back up.
+            // Its saved flag is false and nothing ever sets it, so the banner would never leave.
+            val hasNoPhrase = activeWallet?.type == KeyManager.WALLET_TYPE_RAW_KEY
+            val hasMnemonicBackup = isSubAccount || hasNoPhrase || repository.hasMnemonicBackupForActiveWallet()
             _uiState.update {
                 it.copy(
                     hasPinOrBiometrics = hasPin || hasBiometrics,
@@ -931,10 +961,6 @@ class HomeViewModel @Inject constructor(
                 )
             }
         }
-    }
-
-    fun dismissBackupReminder() {
-        _uiState.update { it.copy(showBackupReminder = false) }
     }
 
     fun toggleBalanceVisibility() {
@@ -978,7 +1004,7 @@ class HomeViewModel @Inject constructor(
                 savedCustomBlockHeight = repository.getSavedCustomBlockHeight(),
             )
         }
-        checkBackupStatus()
+        loadWalletType()
         refreshSecurityState()
         resetReadBackoffs()
         refresh()
@@ -1009,16 +1035,14 @@ class HomeViewModel @Inject constructor(
                 // Refresh per-wallet sync preferences for UI
                 val newSyncMode = repository.getSavedSyncMode()
                 val newCustomHeight = repository.getSavedCustomBlockHeight()
-                checkBackupStatus()
+                // Published before the awaits below: the sync tip picks its text from this mode.
+                _uiState.update { it.copy(currentSyncMode = newSyncMode, savedCustomBlockHeight = newCustomHeight) }
+                loadWalletType()
                 refreshSecurityState()
                 refreshWalletBalances(_uiState.value.wallets)
-                // Clear stale transactions and refresh from new wallet
-                _uiState.update { it.copy(
-                    isSwitchingWallet = false,
-                    transactions = emptyList(),
-                    currentSyncMode = newSyncMode,
-                    savedCustomBlockHeight = newCustomHeight
-                ) }
+                // Clear stale transactions and refresh from new wallet. The sync mode is not
+                // written again here: a newer saved mode may have been published meanwhile.
+                _uiState.update { it.copy(isSwitchingWallet = false, transactions = emptyList()) }
                 refresh()
             } catch (e: Exception) {
                 logger.e(TAG, "Failed to switch wallet", e)
@@ -1598,7 +1622,6 @@ data class HomeUiState(
     val currentSyncMode: SyncMode = SyncMode.RECENT,
     val showSyncOptionsDialog: Boolean = false,
     val showPostImportSyncDialog: Boolean = false,
-    val showBackupReminder: Boolean = false,
     val walletType: String = KeyManager.WALLET_TYPE_RAW_KEY,
     val currentNetwork: NetworkType = NetworkType.MAINNET,
     val isSwitchingNetwork: Boolean = false,
@@ -1644,8 +1667,15 @@ data class HomeUiState(
     val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner
 
     /**
+     * The one-time sync tip promises "about 2 minutes" only when that can hold: a new wallet or
+     * recent activity. Full history or a chosen start block can take far longer, so no time is named.
+     */
+    val syncCoachmarkLongScan: Boolean
+        get() = currentSyncMode == SyncMode.FULL_HISTORY || currentSyncMode == SyncMode.CUSTOM
+
+    /**
      * The card yields to every other card Home can show: the PIN and backup security banner,
-     * backup reminder, stalled sync, gap-limit and found-funds notices, the stale background sync
+     * stalled sync, gap-limit and found-funds notices, the stale background sync
      * notice and the sync coachmark. Never during onboarding: Home is not reached until
      * onboarding is done.
      */
@@ -1653,7 +1683,6 @@ data class HomeUiState(
         get() = eventNotificationsCardEligible &&
             hasPinOrBiometrics && hasMnemonicBackup &&
             !showSyncCoachmark &&
-            !showBackupReminder &&
             !showSyncStallBanner &&
             !showGapLimitBanner &&
             foundFundsAddressCount == 0 &&

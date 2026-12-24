@@ -38,6 +38,7 @@
     <string name="edu_open_faq">Abrir preguntas frecuentes</string>
     <string name="edu_got_it">Entendido</string>
     <string name="coachmark_sync_body">Configurando: unos 2 minutos. Tu teléfono verifica la blockchain por sí mismo, sin un servidor intermediario.</string>
+    <string name="coachmark_sync_body_long">Configurando. Tu teléfono verifica la blockchain por sí mismo, sin un servidor intermediario. Un historial largo lleva más tiempo.</string>
     <string name="tx_status_broadcasting">Transmitiendo</string>
     <string name="tx_status_pending">Pendiente</string>
     <string name="tx_status_confirmed">Confirmada</string>
@@ -205,7 +206,6 @@
     <string name="home_retry">Reintentar</string>
     <string name="home_switch_cd">Cambiar</string>
     <string name="home_dismiss_cd">Descartar</string>
-    <string name="home_backup_now">Respaldar ahora</string>
     <string name="home_copy_tx_cd">Copiar hash de la TX</string>
     <string name="home_explorer_cd">Ver en el explorador</string>
     <string name="home_retry_transaction">Reintentar transacción</string>
@@ -438,8 +438,8 @@
     <string name="save_contact_dialog_save">Guardar</string>
     <string name="save_contact_dialog_dismiss">Ahora no</string>
     <string name="mnemonic_import_screen_lock_notice">A continuación, Android te pedirá el bloqueo de pantalla (huella, rostro o PIN del dispositivo) para cifrar tus claves en este dispositivo.</string>
-    <string name="bg_sync_pill_title_off">Es posible que el saldo no esté actualizado</string>
-    <string name="bg_sync_pill_body_off">La sincronización en segundo plano está desactivada, así que esta billetera solo se actualiza con la app abierta. Actívala para estar al día.</string>
+    <string name="bg_sync_pill_title_off">¿Actualizar esta billetera en segundo plano?</string>
+    <string name="bg_sync_pill_body_off">La sincronización en segundo plano está desactivada, así que esta billetera solo se actualiza con la app abierta. Actívala para mantenerla al día con la app cerrada.</string>
     <string name="bg_sync_pill_title_dead">Se interrumpió la sincronización en segundo plano</string>
     <string name="bg_sync_pill_body_dead">Android o el gestor de batería de tu dispositivo detuvo la sincronización en segundo plano mientras la app estaba cerrada. Se ha reiniciado. Si esto sigue pasando, permite que Pocket Node se ejecute sin restricciones en los ajustes de batería.</string>
     <string name="bg_sync_pill_action_enable">Activar</string>
@@ -595,8 +595,6 @@
     <string name="home_address_copied_to_clipboard">Dirección copiada al portapapeles</string>
     <string name="home_finish_syncing_before_making_transactions">Termina la sincronización antes de hacer transacciones</string>
     <string name="home_see_all">Ver todo</string>
-    <string name="home_back_up_your_wallet">Respalda tu billetera</string>
-    <string name="home_your_recovery_phrase_hasnt_been">Tu frase de recuperación aún no se ha respaldado. Respáldala ahora para proteger tus fondos.</string>
     <string name="home_synced">✓ Sincronizado</string>
     <string name="home_no_transactions_yet">Aún no hay transacciones</string>
     <string name="home_your_transaction_history_will_appear">Tu historial de transacciones aparecerá aquí</string>

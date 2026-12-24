@@ -97,6 +97,8 @@ class HomeViewModelWalletChangeTest {
     private val rowsReturned = AtomicInteger()
     /** Holds a refresh open at its peer read, so a second refresh can arrive meanwhile. */
     private var peersGate: CompletableDeferred<Unit>? = null
+    /** What the light client answers to a peer read; null (the default) leaves Home's count as it is. */
+    private var peersJson: String? = null
 
     private fun historyPage(owner: String): String {
         val lock = script(owner)
@@ -237,8 +239,10 @@ class HomeViewModelWalletChangeTest {
         val homeLight = mockk<LightClientReadOnly>(relaxed = true)
         coEvery { homeLight.getPeers() } coAnswers {
             refreshes.incrementAndGet()
+            // The answer is what the node knew when the read started, however long it takes.
+            val answer = peersJson
             peersGate?.await()
-            null
+            answer
         }
         val context = ApplicationProvider.getApplicationContext<Context>()
         return HomeViewModel(
@@ -1242,5 +1246,101 @@ class HomeViewModelWalletChangeTest {
 
         assertTrue(vm.uiState.value.transactions.isEmpty())
         assertEquals(null, vm.uiState.value.error)
+    }
+
+    /**
+     * Settings changes the sync mode on its own screen and never tells Home. The one-time
+     * sync tip picks its text from the mode, so it follows the saved mode: when it turns
+     * on, and when the mode changes while it is still on screen.
+     */
+    @Test
+    fun `the sync tip follows the mode Settings saved, not the one Home loaded`() {
+        val vm = newViewModel()
+        vm.started()
+        assertFalse(vm.uiState.value.syncCoachmarkLongScan)
+
+        prefs.setSyncMode(SyncMode.FULL_HISTORY, walletId = "A")
+        syncProgressFlow.value = SyncProgress(
+            isSyncing = true, syncedToBlock = 10L, tipBlockNumber = 1_000_000L, percentage = 1.0,
+            firstCatchingUpAtMs = 1L,
+        )
+        settle { vm.uiState.value.showSyncCoachmark }
+        assertTrue(vm.uiState.value.syncCoachmarkLongScan)
+
+        // The tip is still up when Settings saves another mode; the next sync poll carries it.
+        prefs.setSyncMode(SyncMode.RECENT, walletId = "A")
+        syncProgressFlow.value = SyncProgress(
+            isSyncing = true, syncedToBlock = 900_000L, tipBlockNumber = 1_000_000L, percentage = 90.0,
+            firstCatchingUpAtMs = 1L,
+        )
+        settle { !vm.uiState.value.syncCoachmarkLongScan }
+        assertTrue(vm.uiState.value.showSyncCoachmark)
+    }
+
+    /**
+     * A wallet imported from a private key has no recovery phrase, and its saved backup flag
+     * stays false for good. Home must not ask it to back one up: the banner could never leave.
+     */
+    @Test
+    fun `a private key wallet is not asked to back up a recovery phrase`() {
+        val vm = newViewModel()
+        vm.started()
+        // The control: a phrase wallet whose flag is false is asked.
+        assertFalse(vm.uiState.value.hasMnemonicBackup)
+
+        runBlocking {
+            db.walletDao().update(entity("A", "aa", true).copy(type = KeyManager.WALLET_TYPE_RAW_KEY, derivationPath = null))
+        }
+        vm.refreshSecurityState()
+        settle { vm.uiState.value.hasMnemonicBackup }
+
+        assertTrue(vm.uiState.value.hasMnemonicBackup)
+    }
+
+    /**
+     * A scan runs no full refresh, and the peer count was read only there: a count of 0 read
+     * at start, before any peer connected, stayed on Home for the whole scan.
+     */
+    @Test
+    fun `the peer count is read while a scan is running`() {
+        val vm = newViewModel()
+        vm.started()
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        peersJson = "[{},{},{}]"
+        // In the background nothing is read.
+        syncPoll(block = 10L)
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        recoveryLifetime.onStarted()
+        syncPoll(block = 20L)
+        settle { vm.uiState.value.peerCount == 3 }
+
+        assertEquals(3, vm.uiState.value.peerCount)
+    }
+
+    /**
+     * A refresh and a poll can both read the count. A poll read that started first and
+     * answers late must not put its older count over the newer one from the refresh.
+     */
+    @Test
+    fun `a slow poll read of the peer count does not overwrite a newer one`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+
+        peersJson = "[{}]"
+        val slow = CompletableDeferred<Unit>()
+        peersGate = slow
+        syncPoll(block = 10L) // the poll's read starts and waits in the light client
+
+        peersGate = null
+        peersJson = "[{},{},{}]"
+        vm.refresh()
+        settle()
+        slow.complete(Unit)
+        settle { vm.uiState.value.peerCount == 3 }
+
+        assertEquals(3, vm.uiState.value.peerCount)
     }
 }

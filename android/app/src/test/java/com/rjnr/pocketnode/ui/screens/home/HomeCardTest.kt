@@ -3,6 +3,7 @@ package com.rjnr.pocketnode.ui.screens.home
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.core.log.NoopLogger
+import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.wallet.WalletPreferences
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -60,12 +61,19 @@ class HomeCardTest {
     }
 
     @Test
+    fun syncTipNamesATimeOnlyForShortScans() {
+        assertFalse(settled.copy(currentSyncMode = SyncMode.NEW_WALLET).syncCoachmarkLongScan)
+        assertFalse(settled.copy(currentSyncMode = SyncMode.RECENT).syncCoachmarkLongScan)
+        assertTrue(settled.copy(currentSyncMode = SyncMode.FULL_HISTORY).syncCoachmarkLongScan)
+        assertTrue(settled.copy(currentSyncMode = SyncMode.CUSTOM).syncCoachmarkLongScan)
+    }
+
+    @Test
     fun yieldsToOtherCards() {
         val base = settled
         assertFalse(base.copy(hasPinOrBiometrics = false).showEventNotificationsCard)
         assertFalse(base.copy(hasMnemonicBackup = false).showEventNotificationsCard)
         assertFalse(base.copy(showSyncCoachmark = true).showEventNotificationsCard)
-        assertFalse(base.copy(showBackupReminder = true).showEventNotificationsCard)
         assertFalse(base.copy(showSyncStallBanner = true).showEventNotificationsCard)
         assertFalse(base.copy(showGapLimitBanner = true).showEventNotificationsCard)
         assertFalse(base.copy(foundFundsAddressCount = 2).showEventNotificationsCard)

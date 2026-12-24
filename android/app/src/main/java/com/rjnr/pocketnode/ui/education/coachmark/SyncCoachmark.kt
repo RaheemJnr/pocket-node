@@ -56,6 +56,7 @@ import com.rjnr.pocketnode.R
 fun SyncCoachmark(
     show: Boolean,
     anchorKey: String,
+    longScan: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     if (!show) return
@@ -132,7 +133,8 @@ fun SyncCoachmark(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.coachmark_sync_body),
+                    // "About 2 minutes" only holds for a new wallet or recent activity.
+                    text = stringResource(if (longScan) R.string.coachmark_sync_body_long else R.string.coachmark_sync_body),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )

@@ -42,7 +42,6 @@ fun MainScreen(
     onNavigateToSend: (recipient: String?, amountShannons: Long?) -> Unit,
     onNavigateToReceive: () -> Unit,
     onNavigateToNodeStatus: () -> Unit,
-    onNavigateToBackup: () -> Unit,
     onNavigateToSecuritySettings: () -> Unit,
     onNavigateToPinVerify: () -> Unit = {},
     onNavigateToSecurityChecklist: () -> Unit = {},
@@ -126,7 +125,6 @@ fun MainScreen(
                 HomeScreen(
                     onNavigateToSend = onNavigateToSend,
                     onNavigateToReceive = onNavigateToReceive,
-                    onNavigateToBackup = onNavigateToBackup,
                     onNavigateToSecurityChecklist = onNavigateToSecurityChecklist,
                     onNavigateToWalletManager = onNavigateToWalletManager,
                     onNavigateToNodeStatus = onNavigateToNodeStatus,
@@ -208,7 +206,6 @@ fun MainScreenPreview() {
             onNavigateToSend = { _, _ -> },
             onNavigateToReceive = {},
             onNavigateToNodeStatus = {},
-            onNavigateToBackup = {},
             onNavigateToSecuritySettings = {}
         )
     }

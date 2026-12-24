@@ -61,6 +61,7 @@
     <string name="edu_open_faq">Open FAQ</string>
     <string name="edu_got_it">Got it</string>
     <string name="coachmark_sync_body">Setting up: about 2 minutes. Your phone is checking the blockchain itself, no middleman server.</string>
+    <string name="coachmark_sync_body_long">Setting up. Your phone is checking the blockchain itself, no middleman server. A long history takes more time.</string>
     <!-- endregion -->
 
     <!-- region: Transaction status (#432) -->
@@ -296,7 +297,6 @@
     <string name="home_retry">Retry</string>
     <string name="home_switch_cd">Switch</string>
     <string name="home_dismiss_cd">Dismiss</string>
-    <string name="home_backup_now">Backup Now</string>
     <string name="home_copy_tx_cd">Copy TX hash</string>
     <string name="home_explorer_cd">View on explorer</string>
     <string name="home_retry_transaction">Retry Transaction</string>
@@ -582,8 +582,8 @@
     <string name="screen_lock_warning_either">If you remove this phone\'s screen lock or add a new fingerprint or face, unlocking with them stops working for this wallet. Your wallet passphrase still opens it. Keep your recovery phrase or private key safe in case you forget the passphrase.</string>
     <string name="screen_lock_warning_settings">Removing this phone\'s screen lock or adding a new fingerprint or face turns off device unlock. Wallets secured with a wallet passphrase still open with it. Older wallets not yet secured with a passphrase lose their key on this phone and need their recovery phrase or private key to restore.</string>
     <string name="mnemonic_import_screen_lock_notice">Next, Android will ask for your screen lock (fingerprint, face, or device PIN) to encrypt your keys on this device.</string>
-    <string name="bg_sync_pill_title_off">Balance may be out of date</string>
-    <string name="bg_sync_pill_body_off">Background sync is off, so this wallet only updates while the app is open. Turn it on to stay current.</string>
+    <string name="bg_sync_pill_title_off">Update this wallet in the background?</string>
+    <string name="bg_sync_pill_body_off">Background sync is off, so this wallet only updates while the app is open. Turn it on to keep it current while the app is closed.</string>
     <string name="bg_sync_pill_title_dead">Background sync was interrupted</string>
     <string name="bg_sync_pill_body_dead">Android or your device\'s battery manager stopped background sync while the app was closed. It has been restarted. If this keeps happening, allow Pocket Node to run unrestricted in battery settings.</string>
     <string name="bg_sync_pill_action_enable">Enable</string>
@@ -756,8 +756,6 @@
     <string name="home_address_copied_to_clipboard">Address copied to clipboard</string>
     <string name="home_finish_syncing_before_making_transactions">Finish syncing before making transactions</string>
     <string name="home_see_all">See All</string>
-    <string name="home_back_up_your_wallet">Back Up Your Wallet</string>
-    <string name="home_your_recovery_phrase_hasnt_been">Your recovery phrase hasn\'t been backed up yet. Back it up now to protect your funds.</string>
     <string name="home_synced">✓ Synced</string>
     <string name="home_no_transactions_yet">No transactions yet</string>
     <string name="home_your_transaction_history_will_appear">Your transaction history will appear here</string>
