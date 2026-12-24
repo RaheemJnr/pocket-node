@@ -46,7 +46,7 @@ async fn live_wallet_is_serviced_while_history_lags() {
             ScriptStatus {
                 script: live,
                 script_type: ScriptType::Lock,
-                block_number: 100,
+                block_number: 1100,
             },
         ],
         SetScriptsCommand::All,
@@ -71,7 +71,7 @@ async fn live_wallet_is_serviced_while_history_lags() {
             VerifiableHeader::new(
                 HeaderBuilder::default()
                     .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
-                    .number(101u64)
+                    .number(1101u64)
                     .build(),
                 Default::default(),
                 None,
@@ -90,13 +90,13 @@ async fn live_wallet_is_serviced_while_history_lags() {
     .unwrap();
     let filter_data = Bytes::from(filter_data).pack();
     let mut parent = storage.get_last_check_point().1;
-    let hashes: Vec<packed::Byte32> = (0..103)
+    let hashes: Vec<packed::Byte32> = (0..1103)
         .map(|_| {
             parent = ckb_types::utilities::calc_filter_hash(&parent, &filter_data).pack();
             parent.clone()
         })
         .collect();
-    peers.mock_latest_block_filter_hashes(peer, 0, hashes[..101].to_vec());
+    peers.mock_latest_block_filter_hashes(peer, 0, hashes[..1101].to_vec());
     let nc = MockNetworkContext::new(SupportProtocols::Filter);
     let mut protocol = chain.create_filter_protocol(peers.clone());
     protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
@@ -117,7 +117,7 @@ async fn live_wallet_is_serviced_while_history_lags() {
         })
         .collect();
     assert!(
-        requests.contains(&101),
+        requests.contains(&1101),
         "live wallet must be serviced before historical catch-up; requested {requests:?}"
     );
     protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
@@ -139,7 +139,7 @@ async fn live_wallet_is_serviced_while_history_lags() {
         .collect();
     assert_eq!(
         requests,
-        vec![101, 11],
+        vec![1101, 11],
         "pending live response must not block historical service"
     );
     assert_eq!(
@@ -152,8 +152,8 @@ async fn live_wallet_is_serviced_while_history_lags() {
         Some(10),
         "requesting the live range must not promote historical coverage"
     );
-    for height in 101u64..=103 {
-        if height > 101 {
+    for height in 1101u64..=1103 {
+        if height > 1101 {
             peers
                 .mock_prove_state(
                     peer,
@@ -219,7 +219,7 @@ async fn live_wallet_is_serviced_while_history_lags() {
             .iter()
             .map(|s| s.block_number)
             .max(),
-        Some(103)
+        Some(1103)
     );
 }
 
@@ -1580,24 +1580,26 @@ async fn scoped_wire_reply_is_rejected_after_registration_or_epoch_changes() {
     for reorg in [false, true] {
         let chain = MockChain::new_with_dummy_pow("stale-scoped-wire");
         let storage = chain.client_storage();
-        let script = Script::default();
-        let status = ScriptStatus {
-            script: script.clone(),
-            script_type: ScriptType::Lock,
-            block_number: 10,
+        // A three-script cohort shares the one request.
+        let statuses = || -> Vec<ScriptStatus> {
+            (0..3u8)
+                .map(|n| ScriptStatus {
+                    script: Script::new_builder().args(vec![n].pack()).build(),
+                    script_type: ScriptType::Lock,
+                    block_number: 10,
+                })
+                .collect()
         };
-        storage.update_filter_scripts(
-            vec![ScriptStatus {
-                script: script.clone(),
-                script_type: ScriptType::Lock,
-                block_number: 10,
-            }],
-            SetScriptsCommand::All,
-        );
-        let id = ScanIdentity::registered(storage, &script, ScriptType::Lock).unwrap();
-        storage
-            .install_scan_states([7; 16], vec![ScanState::settled(id, [7; 16], 10, 10)])
-            .unwrap();
+        storage.update_filter_scripts(statuses(), SetScriptsCommand::All);
+        let states = statuses()
+            .iter()
+            .map(|status| {
+                let id =
+                    ScanIdentity::registered(storage, &status.script, ScriptType::Lock).unwrap();
+                ScanState::settled(id, [7; 16], 10, 10)
+            })
+            .collect();
+        storage.install_scan_states([7; 16], states).unwrap();
         let peer = PeerIndex::new(3);
         let peers = chain.create_peers();
         peers.add_peer(peer);
@@ -1636,10 +1638,15 @@ async fn scoped_wire_reply_is_rejected_after_registration_or_epoch_changes() {
         let nc = MockNetworkContext::new(SupportProtocols::Filter);
         let mut protocol = chain.create_filter_protocol(peers);
         protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
+        assert_eq!(
+            nc.sent_messages().borrow().len(),
+            1,
+            "one request per cohort"
+        );
         if reorg {
             storage.rollback_to_block(11);
         } else {
-            storage.update_filter_scripts(vec![status], SetScriptsCommand::All);
+            storage.update_filter_scripts(statuses(), SetScriptsCommand::All);
         }
         let response = packed::BlockFilters::new_builder()
             .start_number(11u64)
@@ -1657,11 +1664,14 @@ async fn scoped_wire_reply_is_rejected_after_registration_or_epoch_changes() {
             )
             .await;
         let states = storage.scan_states().unwrap().unwrap();
-        assert_eq!(
-            states[0].settled, 10,
-            "stale wire response cannot settle replacement or reorg epoch"
-        );
-        assert!(states[0].pending.is_none());
+        assert_eq!(states.len(), 3);
+        for state in states {
+            assert_eq!(
+                state.settled, 10,
+                "stale wire response cannot settle replacement or reorg epoch"
+            );
+            assert!(state.pending.is_none());
+        }
     }
 }
 

@@ -11,13 +11,16 @@ use std::collections::{HashMap, HashSet};
 /// Called under the same work guard as settlement and registration. Missing
 /// responses must lead to a new filter range, never cursor promotion or a global
 /// reset. Collect all affected scopes before resetting shared fetch flags.
-pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) -> Result<()> {
-    let Some(states) = storage.scan_states()? else {
-        return Ok(());
-    };
+/// Takes the caller's snapshot and returns it, re-read only if a range was
+/// invalidated.
+pub(crate) fn retry_missing(
+    storage: &Storage,
+    peers: &crate::protocols::Peers,
+    states: Vec<ScanState>,
+) -> Result<Vec<ScanState>> {
     let mut missing = Vec::new();
-    for state in states {
-        let Some(range) = state.pending else {
+    for state in &states {
+        let Some(range) = &state.pending else {
             continue;
         };
         let hashes: Vec<_> = range
@@ -36,18 +39,27 @@ pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) 
         }
     }
     peers.retry_missing_headers(&missing);
-    Ok(())
+    if missing.is_empty() {
+        return Ok(states);
+    }
+    reread(storage)
 }
 
+fn reread(storage: &Storage) -> Result<Vec<ScanState>> {
+    Ok(storage
+        .scan_states()?
+        .expect("scan epoch cannot disappear under work guard"))
+}
+
+/// Takes the caller's snapshot; re-reads only if a range was indexed.
 pub(crate) fn settle_ready(
     storage: &Storage,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
-) -> Result<Option<Vec<ScanState>>> {
-    let Some(states) = storage.scan_states()? else {
-        return Ok(None);
-    };
-    for state in states {
-        let Some(range) = state.pending else {
+    states: Vec<ScanState>,
+) -> Result<Vec<ScanState>> {
+    let mut indexed = false;
+    for state in &states {
+        let Some(range) = &state.pending else {
             continue;
         };
         let bodies: Option<Vec<_>> = range
@@ -61,11 +73,10 @@ pub(crate) fn settle_ready(
             .collect();
         if let Some(bodies) = bodies {
             storage.index_scan_range(&state.identity, state.epoch, range.id, bodies)?;
+            indexed = true;
         }
     }
-    let states = storage
-        .scan_states()?
-        .expect("scan epoch cannot disappear under work guard");
+    let states = if indexed { reread(storage)? } else { states };
     let required: HashSet<_> = states
         .iter()
         .filter_map(|s| s.pending.as_ref())
@@ -78,7 +89,7 @@ pub(crate) fn settle_ready(
     for hash in required {
         matched.entry(hash).or_insert((false, None));
     }
-    Ok(Some(states))
+    Ok(states)
 }
 
 /// Rotate only after actually issuing work; busy peers do not consume another
