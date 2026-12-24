@@ -37,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import javax.inject.Inject
@@ -532,6 +533,8 @@ class HomeViewModel @Inject constructor(
     // multiplying the refreshes per poll (#189).
     private val syncProgressJob = ReplaceableJob()
     @Volatile private var balanceRetryInFlight = false
+    @Volatile private var peerReadInFlight = false
+    private val peerReadLock = Mutex()
     private val refreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     // A refresh asked for while one was running (a wallet switch, a sweep, the
     // sync reaching the tip): run one more when the current one ends, so the
@@ -619,8 +622,39 @@ class HomeViewModel @Inject constructor(
                     retryLiveBalanceIfNeeded()
                     // The history refresh follows the same rule after a failed load.
                     if (historyBackoff.canAttempt()) syncingTxRefresh.trigger()
+                    // No full refresh runs during a scan, so the count read at start
+                    // (often 0, before any peer connected) stayed on screen for hours.
+                    refreshPeerCountWhileSyncing()
                 }
             }
+        }
+    }
+
+    /**
+     * Best-effort: the size of the peers JSON array. A failed read keeps the last count.
+     * The lock covers the read and the write: a refresh and a poll can both be here, and
+     * without it an older answer could land after a newer one.
+     */
+    private suspend fun readPeerCount() = peerReadLock.withLock {
+        try {
+            val peersJson = lightClient.getPeers()
+            if (peersJson != null) {
+                val count = Json.parseToJsonElement(peersJson).jsonArray.size
+                _uiState.update { it.copy(peerCount = count) }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.w(TAG, "Failed to refresh peer count", e)
+        }
+    }
+
+    /** No second poll read while one runs, foreground only, and not while a refresh (which reads it too) runs. */
+    private fun refreshPeerCountWhileSyncing() {
+        if (peerReadInFlight || refreshRunning.get() || !repository.appForeground.value) return
+        peerReadInFlight = true
+        viewModelScope.launch {
+            try { readPeerCount() } finally { peerReadInFlight = false }
         }
     }
 
@@ -654,16 +688,7 @@ class HomeViewModel @Inject constructor(
                     balanceFailed = true
                 }
 
-            // Refresh peer count (best-effort: parse JSON array size)
-            try {
-                val peersJson = lightClient.getPeers()
-                if (peersJson != null) {
-                    val count = Json.parseToJsonElement(peersJson).jsonArray.size
-                    _uiState.update { it.copy(peerCount = count) }
-                }
-            } catch (e: Exception) {
-                logger.w(TAG, "Failed to refresh peer count", e)
-            }
+            readPeerCount()
 
             refreshTransactionsOnly()
 

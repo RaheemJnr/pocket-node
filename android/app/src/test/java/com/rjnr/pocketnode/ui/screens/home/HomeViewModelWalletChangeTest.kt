@@ -97,6 +97,8 @@ class HomeViewModelWalletChangeTest {
     private val rowsReturned = AtomicInteger()
     /** Holds a refresh open at its peer read, so a second refresh can arrive meanwhile. */
     private var peersGate: CompletableDeferred<Unit>? = null
+    /** What the light client answers to a peer read; null (the default) leaves Home's count as it is. */
+    private var peersJson: String? = null
 
     private fun historyPage(owner: String): String {
         val lock = script(owner)
@@ -237,8 +239,10 @@ class HomeViewModelWalletChangeTest {
         val homeLight = mockk<LightClientReadOnly>(relaxed = true)
         coEvery { homeLight.getPeers() } coAnswers {
             refreshes.incrementAndGet()
+            // The answer is what the node knew when the read started, however long it takes.
+            val answer = peersJson
             peersGate?.await()
-            null
+            answer
         }
         val context = ApplicationProvider.getApplicationContext<Context>()
         return HomeViewModel(
@@ -1291,5 +1295,52 @@ class HomeViewModelWalletChangeTest {
         settle { vm.uiState.value.hasMnemonicBackup }
 
         assertTrue(vm.uiState.value.hasMnemonicBackup)
+    }
+
+    /**
+     * A scan runs no full refresh, and the peer count was read only there: a count of 0 read
+     * at start, before any peer connected, stayed on Home for the whole scan.
+     */
+    @Test
+    fun `the peer count is read while a scan is running`() {
+        val vm = newViewModel()
+        vm.started()
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        peersJson = "[{},{},{}]"
+        // In the background nothing is read.
+        syncPoll(block = 10L)
+        assertEquals(0, vm.uiState.value.peerCount)
+
+        recoveryLifetime.onStarted()
+        syncPoll(block = 20L)
+        settle { vm.uiState.value.peerCount == 3 }
+
+        assertEquals(3, vm.uiState.value.peerCount)
+    }
+
+    /**
+     * A refresh and a poll can both read the count. A poll read that started first and
+     * answers late must not put its older count over the newer one from the refresh.
+     */
+    @Test
+    fun `a slow poll read of the peer count does not overwrite a newer one`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+
+        peersJson = "[{}]"
+        val slow = CompletableDeferred<Unit>()
+        peersGate = slow
+        syncPoll(block = 10L) // the poll's read starts and waits in the light client
+
+        peersGate = null
+        peersJson = "[{},{},{}]"
+        vm.refresh()
+        settle()
+        slow.complete(Unit)
+        settle { vm.uiState.value.peerCount == 3 }
+
+        assertEquals(3, vm.uiState.value.peerCount)
     }
 }
