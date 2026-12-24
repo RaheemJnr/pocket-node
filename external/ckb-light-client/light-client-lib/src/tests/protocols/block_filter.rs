@@ -1584,7 +1584,7 @@ async fn scoped_wire_reply_is_rejected_after_registration_or_epoch_changes() {
         let statuses = || -> Vec<ScriptStatus> {
             (0..3u8)
                 .map(|n| ScriptStatus {
-                    script: Script::new_builder().args(vec![n].pack()).build(),
+                    script: Script::new_builder().args([n].pack()).build(),
                     script_type: ScriptType::Lock,
                     block_number: 10,
                 })

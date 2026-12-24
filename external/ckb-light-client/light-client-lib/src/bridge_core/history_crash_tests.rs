@@ -1181,7 +1181,7 @@ fn begin_scan_ranges_all_or_nothing() {
         let (storage, dir) = crate::tests::utils::new_storage("scan-cohort-crash");
         storage.init_genesis_block(BlockBuilder::default().build().data());
         let scripts: Vec<_> = (1..=3u8)
-            .map(|n| packed::Script::new_builder().args(vec![n].pack()).build())
+            .map(|n| packed::Script::new_builder().args([n].pack()).build())
             .collect();
         storage.update_filter_scripts(
             scripts

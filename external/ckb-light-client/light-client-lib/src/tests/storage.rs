@@ -124,7 +124,7 @@ fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
     use ckb_types::prelude::*;
     let (store, _dir) = new_storage("begin_scan_ranges_rejects");
     let scripts: Vec<_> = (1..=3u8)
-        .map(|n| Script::new_builder().args(vec![n].pack()).build())
+        .map(|n| Script::new_builder().args([n].pack()).build())
         .collect();
     let heights = [10u64, 300, 900];
     store.update_filter_scripts(

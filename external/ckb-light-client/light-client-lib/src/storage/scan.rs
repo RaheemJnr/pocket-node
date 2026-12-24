@@ -639,6 +639,8 @@ pub(crate) trait ScanStorage: LightClientStorage {
 
     /// Record already verified contiguous filters. Empty ranges settle in the
     /// same commit; matched ranges remain durable debt without moving the cursor.
+    /// One-item form of `begin_scan_ranges`; the reply handler sends cohorts.
+    #[cfg(test)]
     fn begin_scan_range(
         &self,
         identity: &ScanIdentity,

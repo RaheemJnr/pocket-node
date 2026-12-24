@@ -415,7 +415,7 @@ async fn per_script_match_equals_single_hash_match() {
             .unwrap();
         for ((first, hash), got) in members.iter().zip(&per_script) {
             let expected: Vec<_> = protocol
-                .check_filters_for_hashes(block_filters.clone(), limit, &[hash.clone()])
+                .check_filters_for_hashes(block_filters.clone(), limit, std::slice::from_ref(hash))
                 .unwrap()
                 .into_iter()
                 .filter(|h| {
