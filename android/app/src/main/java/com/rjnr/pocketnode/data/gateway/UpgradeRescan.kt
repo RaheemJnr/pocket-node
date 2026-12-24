@@ -377,6 +377,10 @@ class UpgradeRescanFlags(context: Context) {
         prefs.edit().putLong(snoozeKey(walletId, network), untilMs).apply()
     }
 
+    fun clearSnooze(walletId: String, network: String) {
+        prefs.edit().remove(snoozeKey(walletId, network)).apply()
+    }
+
     private fun doneKey(walletId: String, network: String) = "done_${network}_$walletId"
     private fun plannedKey(walletId: String, network: String) = "planned_${network}_$walletId"
     private fun proofKey(walletId: String, network: String) = "proof_seed_${network}_$walletId"
@@ -439,6 +443,7 @@ class UpgradeRescanAdvisor @Inject constructor(
     private val syncPositions: SyncPositions,
 ) {
     private val flags = UpgradeRescanFlags(context)
+    private val snoozeLock = Any()
     // Background checks already run this launch, per wallet and network.
     private val checkedThisLaunch = mutableSetOf<Pair<String, String>>()
 
@@ -597,20 +602,27 @@ class UpgradeRescanAdvisor @Inject constructor(
 
     /**
      * "Not now": hidden for [UPGRADE_SNOOZE_MS], across launches, then offered again. Never for
-     * good: the offer is how a user learns that older transactions are not shown.
+     * good: the offer is how a user learns that older transactions are not shown. Wall-clock
+     * time, so it holds across launches and reboots.
      */
-    fun snooze(walletId: String, network: NetworkType) {
+    fun snooze(walletId: String, network: NetworkType) = synchronized(snoozeLock) {
         flags.snoozeUntil(walletId, network.name, nowMs() + UPGRADE_SNOOZE_MS)
     }
 
     /**
      * Inside the window "Not now" opened. A saved end further away than one whole window means
-     * the clock was set back since: the snooze is over, so it can never hide the offer for longer.
+     * the clock was set back since: the pause is over. So from any reading of the clock the offer
+     * stays hidden for at most [UPGRADE_SNOOZE_MS] more; a smaller set-back only delays its return
+     * by that much. A pause that is over is removed, so a later clock change cannot bring it back
+     * without a new tap. The lock keeps that removal from taking a "Not now" tapped meanwhile.
      */
-    private fun isSnoozed(walletId: String, net: String): Boolean {
+    private fun isSnoozed(walletId: String, net: String): Boolean = synchronized(snoozeLock) {
         val until = flags.snoozedUntil(walletId, net)
+        if (until == 0L) return false
         val now = nowMs()
-        return now < until && until - now <= UPGRADE_SNOOZE_MS
+        if (now < until && until - now <= UPGRADE_SNOOZE_MS) return true
+        flags.clearSnooze(walletId, net)
+        false
     }
 
     /**

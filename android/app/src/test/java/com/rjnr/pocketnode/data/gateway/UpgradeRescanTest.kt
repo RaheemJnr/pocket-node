@@ -480,7 +480,7 @@ class UpgradeRescanTest {
         assertTrue(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
     }
 
-    @Test fun `a clock set back cannot stretch not now past a week`() = runTest {
+    @Test fun `a clock set back never leaves the offer hidden for more than a week from then`() = runTest {
         seed187()
         var now = 1_900_000_000_000L
         fun launch() = advisor().apply { nowMs = { now } }
@@ -488,6 +488,33 @@ class UpgradeRescanTest {
         // The clock jumps back a year: the saved end is now far more than a week away.
         now -= 365 * day
         assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+    }
+
+    @Test fun `a pause ended by the clock check does not come back when the clock is fixed`() = runTest {
+        seed187()
+        var now = 1_900_000_000_000L
+        fun launch() = advisor().apply { nowMs = { now } }
+        launch().snooze("w", NetworkType.TESTNET)
+        // Set back a day: the saved end is eight days away, so the pause is over.
+        now -= day
+        assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        // The clock is put right again: the old end would be seven days away. No new tap, still offered.
+        now += day
+        assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        assertEquals(0L, UpgradeRescanFlags(context).snoozedUntil("w", "TESTNET"))
+    }
+
+    @Test fun `a pause that ran out is removed and a new not now starts a new week`() = runTest {
+        seed187()
+        var now = 1_900_000_000_000L
+        fun launch() = advisor().apply { nowMs = { now } }
+        launch().snooze("w", NetworkType.TESTNET)
+        now += 7 * day
+        assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        assertEquals(0L, UpgradeRescanFlags(context).snoozedUntil("w", "TESTNET"))
+        launch().snooze("w", NetworkType.TESTNET)
+        now += 7 * day - 1
+        assertFalse(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
     }
 
     @Test fun `a new verification handoff forgets not now`() = runTest {
