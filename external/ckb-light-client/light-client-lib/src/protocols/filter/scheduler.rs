@@ -29,6 +29,7 @@ pub(crate) struct ScanScheduler {
 impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
     /// replacements and reorgs invalidate local outstanding request bindings.
+    #[cfg(test)]
     pub fn select(&mut self, states: &[ScanState], tip: u64, now_ms: u64) -> Option<ScanRequest> {
         self.select_with_fallback(states, tip, now_ms)
             .map(|(request, _)| request)

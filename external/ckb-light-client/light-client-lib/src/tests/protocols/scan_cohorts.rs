@@ -476,7 +476,7 @@ async fn live_script_is_requested_when_lagging_lead_has_no_window() {
         .collect();
     storage.install_scan_states([7; 16], states).unwrap();
     let checkpoint = packed::Byte32::new([5; 32]);
-    storage.update_check_points(1, &[checkpoint.clone()]);
+    storage.update_check_points(1, std::slice::from_ref(&checkpoint));
     storage.update_max_check_point_index(1);
     let empty = filter_with(&[]);
     let mut parent = checkpoint;

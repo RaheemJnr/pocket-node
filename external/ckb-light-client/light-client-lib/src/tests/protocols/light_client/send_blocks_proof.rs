@@ -1072,7 +1072,7 @@ async fn test_send_blocks_proof(param: TestParameter) {
                     .as_bytes(),
             )
             .await;
-        let healthy = packed::Script::new_builder().args(vec![1u8].pack()).build();
+        let healthy = packed::Script::new_builder().args([1u8].pack()).build();
         assert_eq!(
             storage
                 .get_filter_scripts()
