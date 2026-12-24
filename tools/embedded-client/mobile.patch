@@ -9754,10 +9754,10 @@ index 0000000000000000000000000000000000000000..ef2d50d43472c93d4fa919ac089b2ab9
 +mod spent_cells_tests;
 diff --git a/light-client-lib/src/bridge_core/history_crash_tests.rs b/light-client-lib/src/bridge_core/history_crash_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..151fddf317560d6bf9b4be7201c2856458cce7bc
+index 0000000000000000000000000000000000000000..cc7848ef77ec79e1a7394c2c66aa4d1c35ddcd60
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history_crash_tests.rs
-@@ -0,0 +1,1171 @@
+@@ -0,0 +1,1257 @@
 +//! Real SQLite commit-boundary interruption fixtures for matched indexing debt.
 +use super::*;
 +use crate::storage::{
@@ -10927,6 +10927,92 @@ index 0000000000000000000000000000000000000000..151fddf317560d6bf9b4be7201c28564
 +            assert!(cell(&storage, &f.script, 12).is_some());
 +            assert_eq!(record(&storage), Some((0, 12)));
 +        }
++    }
++}
++
++/// A cohort's positions share one commit: a crash on either side of it
++/// leaves every member at its old position or every member at the end.
++#[test]
++fn begin_scan_ranges_all_or_nothing() {
++    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
++    use crate::storage::sync_record::SyncRecordStorage;
++    let heights = [10u64, 10, 300];
++    for after in [false, true] {
++        let (storage, dir) = crate::tests::utils::new_storage("scan-cohort-crash");
++        storage.init_genesis_block(BlockBuilder::default().build().data());
++        let scripts: Vec<_> = (1..=3u8)
++            .map(|n| packed::Script::new_builder().args([n].pack()).build())
++            .collect();
++        storage.update_filter_scripts(
++            scripts
++                .iter()
++                .zip(heights)
++                .map(|(script, block_number)| ScriptStatus {
++                    script: script.clone(),
++                    script_type: ScriptType::Lock,
++                    block_number,
++                })
++                .collect(),
++            SetScriptsCommand::All,
++        );
++        let ids: Vec<_> = scripts
++            .iter()
++            .map(|s| ScanIdentity::registered(&storage, s, ScriptType::Lock).unwrap())
++            .collect();
++        storage
++            .install_scan_states(
++                [7; 16],
++                ids.iter()
++                    .zip(heights)
++                    .map(|(id, n)| ScanState::settled(id.clone(), [7; 16], n, n))
++                    .collect(),
++            )
++            .unwrap();
++        let crashing = CrashStorage {
++            inner: storage,
++            commits: Arc::new(AtomicUsize::new(0)),
++            stop: 1,
++            after,
++        };
++        crashing.assert_interrupted(|| {
++            crashing
++                .begin_scan_ranges(
++                    [7; 16],
++                    1010,
++                    [9; 32],
++                    vec![
++                        (ids[0].clone(), 11, vec![]),
++                        (ids[1].clone(), 11, vec![[1; 32]]),
++                        (ids[2].clone(), 301, vec![]),
++                    ],
++                )
++                .unwrap();
++        });
++        drop(crashing);
++        let storage = Storage::new(dir.path().join("store.db"));
++        let states = storage.scan_states().unwrap().unwrap();
++        assert_eq!(states.len(), 3);
++        let state = |i: usize| storage.scan_state(&ids[i]).unwrap().unwrap();
++        let synced = |i: usize| {
++            storage
++                .sync_record(&scripts[i], &ScriptType::Lock)
++                .map(|r| r.synced_to)
++        };
++        if after {
++            assert_eq!(state(0).settled, 1010);
++            assert_eq!(state(2).settled, 1010);
++            assert_eq!(state(1).settled, 10);
++            assert_eq!(state(1).pending.unwrap().end, 1010);
++            assert_eq!(synced(0), Some(1010));
++            assert_eq!(synced(2), Some(1010));
++        } else {
++            for (i, n) in heights.iter().enumerate() {
++                assert_eq!((state(i).settled, state(i).pending), (*n, None));
++            }
++            assert_ne!(synced(0), Some(1010));
++            assert_ne!(synced(2), Some(1010));
++        }
++        assert_eq!(synced(1).filter(|n| *n > 10), None, "debt is not progress");
 +    }
 +}
 diff --git a/light-client-lib/src/bridge_core/lifecycle.rs b/light-client-lib/src/bridge_core/lifecycle.rs
@@ -18814,7 +18900,7 @@ index 3e2e940680078ea42523f20e9896be8c766bbfb8..f5c0ac401d960ecb425cd65f9d26591d
 +#[cfg(all(feature = "uniffi-bridge", not(target_arch = "wasm32")))]
 +uniffi::setup_scaffolding!("CkbLightClient");
 diff --git a/light-client-lib/src/protocols/filter/block_filter.rs b/light-client-lib/src/protocols/filter/block_filter.rs
-index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc343540f6cb882 100644
+index 2475f966ad55fab6a5c42f2d27523a824d5af70c..be999b87492261f5703384c42fcb5cd732cbbac5 100644
 --- a/light-client-lib/src/protocols/filter/block_filter.rs
 +++ b/light-client-lib/src/protocols/filter/block_filter.rs
 @@ -1,5 +1,6 @@
@@ -18865,14 +18951,87 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
          let mut matched = Vec::new();
          for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
              let mut input = Cursor::new(block_filter.raw_data());
-@@ -109,6 +125,82 @@ impl FilterProtocol {
+@@ -90,6 +106,66 @@ impl FilterProtocol {
+         Ok(matched)
+     }
+ 
++    /// Match one verified filter range for several scripts, each from its own
++    /// first block. Pass 1 tests each block once against every script already
++    /// in range; pass 2 runs per script only on blocks that matched. Each
++    /// result equals `check_filters_for_hashes` for that script alone over its
++    /// own blocks.
++    pub(crate) fn check_filters_per_script(
++        &self,
++        block_filters: packed::BlockFilters,
++        limit: usize,
++        members: &[(u64, packed::Byte32)],
++    ) -> Result<Vec<Vec<packed::Byte32>>, Status> {
++        let reader = GCSFilterReader::new(SipHasher24Builder::new(0, 0), M, P);
++        let start_number: BlockNumber = block_filters.start_number().unpack();
++        let block_hashes = block_filters.block_hashes();
++        let mut matched = vec![Vec::new(); members.len()];
++        let malformed = |e: std::io::Error| {
++            StatusCode::MalformedProtocolMessage
++                .with_context(format!("GCSFilterReader#match_any failed: {}", e))
++        };
++        for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
++            let number = start_number + index as BlockNumber;
++            let Some(block_hash) = block_hashes.get(index) else {
++                let errmsg = format!(
++                    "block_hashes index {} out of bounds (len: {})",
++                    index,
++                    block_hashes.len()
++                );
++                return Err(StatusCode::MalformedProtocolMessage.with_context(errmsg));
++            };
++            let active: Vec<usize> = (0..members.len())
++                .filter(|&i| members[i].0 <= number)
++                .collect();
++            if active.is_empty() {
++                continue;
++            }
++            let data = block_filter.raw_data();
++            let any = reader
++                .match_any(
++                    &mut Cursor::new(&data),
++                    &mut active.iter().map(|&i| members[i].1.as_slice()),
++                )
++                .map_err(malformed)?;
++            if !any {
++                continue;
++            }
++            for i in active {
++                if reader
++                    .match_any(
++                        &mut Cursor::new(&data),
++                        &mut std::iter::once(members[i].1.as_slice()),
++                    )
++                    .map_err(malformed)?
++                {
++                    matched[i].push(block_hash.clone());
++                }
++            }
++        }
++        Ok(matched)
++    }
++
+     async fn should_ask(&self, immediately: bool) -> bool {
+         let last_ask = read_lock!(self.last_ask_time);
+         !self.storage.is_filter_scripts_empty()
+@@ -109,6 +185,99 @@ impl FilterProtocol {
          nc: BoxedCKBProtocolContext,
          immediately: bool,
      ) {
 +        let scan_states = {
 +            let mut matched = self.peers.matched_blocks().write().await;
-+            let result = crate::utils::scans::retry_missing(&self.storage, &self.peers)
-+                .and_then(|()| crate::utils::scans::settle_ready(&self.storage, &mut matched));
++            let result = self.storage.scan_states().and_then(|states| {
++                let Some(states) = states else {
++                    return Ok(None);
++                };
++                let states =
++                    crate::utils::scans::retry_missing(&self.storage, &self.peers, states)?;
++                crate::utils::scans::settle_ready(&self.storage, &mut matched, states).map(Some)
++            });
 +            if let Ok(Some(states)) = &result {
 +                crate::utils::scans::service_proofs(
 +                    states,
@@ -18901,23 +19060,33 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
 +                let now = ckb_systemtime::unix_time_as_millis();
 +                let (checkpoint, _) = self.storage.get_last_check_point();
 +                for _ in 0..states.len() {
-+                    let selected = write_lock!(self.scheduler).select(&states, tip, now);
-+                    let Some(mut request) = selected else {
++                    let selected =
++                        write_lock!(self.scheduler).select_with_fallback(&states, tip, now);
++                    let Some((group, fallback)) = selected else {
 +                        break;
 +                    };
-+                    let ready = if request.start <= self.peers.calc_check_point_number(checkpoint) {
-+                        {
-+                            request.window = self.scoped_window(request.start, request.epoch).await;
-+                            request.window.is_some()
++                    // The group's lead may wait on a checkpoint window; then
++                    // the script whose turn it is leads its own request.
++                    let mut ready_request = None;
++                    for mut request in std::iter::once(group).chain(fallback) {
++                        let ready =
++                            if request.start <= self.peers.calc_check_point_number(checkpoint) {
++                                request.window =
++                                    self.scoped_window(request.start, request.epoch).await;
++                                request.window.is_some()
++                            } else {
++                                self.peers
++                                    .could_request_more_block_filters(checkpoint, request.start - 1)
++                                    .await
++                            };
++                        if ready {
++                            ready_request = Some(request);
++                            break;
 +                        }
-+                    } else {
-+                        self.peers
-+                            .could_request_more_block_filters(checkpoint, request.start - 1)
-+                            .await
-+                    };
-+                    if !ready {
-+                        continue;
 +                    }
++                    let Some(request) = ready_request else {
++                        continue;
++                    };
 +                    let eligible: Vec<_> = proved
 +                        .iter()
 +                        .filter(|(_, state)| {
@@ -18929,9 +19098,10 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
 +                    else {
 +                        continue;
 +                    };
++                    // One request per ready group: the next select skips every
++                    // script this request covers.
 +                    write_lock!(self.scheduler).sent(&request, peer, now);
 +                    self.send_get_block_filters(Arc::clone(&nc), peer, request.start);
-+                    break;
 +                }
 +                self.request_scoped_hashes(&states, nc).await;
 +                return;
@@ -18948,7 +19118,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
          let min_filtered_block_number = self.storage.get_min_filtered_block_number();
          let start_number = min_filtered_block_number + 1;
          let (finalized_check_point_index, _) = self.storage.get_last_check_point();
-@@ -163,65 +255,26 @@ impl FilterProtocol {
+@@ -163,65 +332,26 @@ impl FilterProtocol {
                      db_matched_blocks.blocks_count,
                      matched_blocks.len(),
                  );
@@ -19030,7 +19200,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
                      // recover matched blocks from storage (only non-missing ones)
                      self.peers
                          .add_matched_blocks(&mut matched_blocks, filtered_blocks);
-@@ -260,7 +313,122 @@ impl FilterProtocol {
+@@ -260,7 +390,132 @@ impl FilterProtocol {
          }
      }
  
@@ -19081,15 +19251,25 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..ec265b6440b9134907480972bfc34354
 +        }
 +        let mut missing = Vec::new();
 +        let mut needed = Vec::new();
++        // Many scripts share a checkpoint window: look each index up once.
++        let mut seen = std::collections::HashMap::<u32, bool>::new();
 +        for state in states.iter().filter(|s| s.settled < finalized_number) {
 +            let Ok(index) = u32::try_from(state.settled / interval) else {
 +                continue;
 +            };
-+            let anchors = self.storage.get_check_points(index, 2);
-+            if anchors.len() == 2 {
-+                needed.push((index, anchors[0].clone(), anchors[1].clone()));
++            let idle = state.pending.is_none();
++            match seen.get(&index) {
++                Some(&checked) if checked || !idle => continue,
++                Some(_) => {}
++                None => {
++                    let anchors = self.storage.get_check_points(index, 2);
++                    if anchors.len() == 2 {
++                        needed.push((index, anchors[0].clone(), anchors[1].clone()));
++                    }
++                }
 +            }
-+            if state.pending.is_none()
++            seen.insert(index, idle);
++            if idle
 +                && self
 +                    .scoped_window(state.settled + 1, first.epoch)
 +                    .await
@@ -19211,7 +19391,7 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..85270e412b93d620cd883f77af38f7c3
                  // if couldn't request more block filter hashes,
                  // check if could request more block filters.
 diff --git a/light-client-lib/src/protocols/filter/components/block_filters_process.rs b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
-index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf215777eb 100644
+index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..b211817a620ced8662aa38a71e232e3e3bb9490c 100644
 --- a/light-client-lib/src/protocols/filter/components/block_filters_process.rs
 +++ b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
 @@ -1,7 +1,9 @@
@@ -19224,7 +19404,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
  use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
  use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
  use ckb_types::core::BlockNumber;
-@@ -68,28 +70,43 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -68,28 +70,45 @@ impl<'a> BlockFiltersProcess<'a> {
              filters count: {filters_count}, blocks count: {blocks_count}."
          );
  
@@ -19236,6 +19416,8 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
 -                min_filtered_block_number
 -            );
 -            return Status::ok();
++        // Read under the matched-work guard that registration also takes, so
++        // this snapshot stays current until the commit below.
 +        let scoped_request = match self.filter.storage.scan_states() {
 +            Ok(Some(states)) => {
 +                let Some(request) =
@@ -19244,7 +19426,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
 +                    return StatusCode::Ignore
 +                        .with_context("unsolicited or stale scoped filter response");
 +                };
-+                Some(request)
++                Some((request, states))
 +            }
 +            Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
 +            Ok(None) => None,
@@ -19284,7 +19466,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
          }
  
          if filters_count != blocks_count {
-@@ -112,97 +129,120 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -112,97 +131,121 @@ impl<'a> BlockFiltersProcess<'a> {
              .peers
              .calc_check_point_number(finalized_check_point_index);
  
@@ -19297,25 +19479,26 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
 +            <= finalized_check_point_number
 +        {
 +            // Use cached block filter hashes to check the block filters.
-+            let (cached_check_point_index, mut cached_block_filter_hashes) = if let Some(request) =
-+                &scoped_request
-+            {
-+                let Some(window) = &request.window else {
-+                    return StatusCode::Ignore.with_context("scoped checkpoint window unavailable");
++            let (cached_check_point_index, mut cached_block_filter_hashes) =
++                if let Some((request, _)) = &scoped_request {
++                    let Some(window) = &request.window else {
++                        return StatusCode::Ignore
++                            .with_context("scoped checkpoint window unavailable");
++                    };
++                    let index =
++                        ((start_number - 1) / self.filter.peers.calc_check_point_number(1)) as u32;
++                    let anchors = self.filter.storage.get_check_points(index, 2);
++                    if window.epoch != request.epoch
++                        || window.index != index
++                        || anchors.as_slice() != [window.parent.clone(), window.end.clone()]
++                    {
++                        return StatusCode::Ignore
++                            .with_context("scoped checkpoint anchors changed");
++                    }
++                    (index, window.hashes.clone())
++                } else {
++                    self.filter.peers.get_cached_block_filter_hashes().await
 +                };
-+                let index =
-+                    ((start_number - 1) / self.filter.peers.calc_check_point_number(1)) as u32;
-+                let anchors = self.filter.storage.get_check_points(index, 2);
-+                if window.epoch != request.epoch
-+                    || window.index != index
-+                    || anchors.as_slice() != [window.parent.clone(), window.end.clone()]
-+                {
-+                    return StatusCode::Ignore.with_context("scoped checkpoint anchors changed");
-+                }
-+                (index, window.hashes.clone())
-+            } else {
-+                self.filter.peers.get_cached_block_filter_hashes().await
-+            };
  
 -                let cached_check_point_number = self
 -                    .filter
@@ -19474,67 +19657,100 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
  
          let limit = cmp::min(filters_count, expected_block_filter_hashes.len());
 +        let limit = if scoped_request.is_some() {
-+            limit.min(1000)
++            limit.min(crate::protocols::filter::scheduler::BATCH as usize)
 +        } else {
 +            limit
 +        };
  
          for (index, (filter, expected_hash)) in block_filters
              .filters()
-@@ -225,8 +265,26 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -225,14 +268,9 @@ impl<'a> BlockFiltersProcess<'a> {
              parent_block_filter_hash = current_hash;
          }
  
 -        let possible_match_blocks =
 -            return_if_failed!(self.filter.check_filters_data(block_filters, limit));
+-        let possible_match_blocks_len = possible_match_blocks.len();
+-        trace!(
+-            "peer {}, matched blocks: {}",
+-            self.peer,
+-            possible_match_blocks_len
+-        );
 +        if limit == 0 {
 +            return StatusCode::Ignore.with_context("no authenticated filter coverage");
 +        }
-+        let possible_match_blocks = if let Some(request) = &scoped_request {
-+            let script = match packed::Script::from_slice(
-+                &request.identity.suffix[..request.identity.suffix.len() - 1],
-+            ) {
-+                Ok(script) => script,
-+                Err(_) => {
-+                    return StatusCode::InternalError.with_context("invalid registered scan script")
-+                }
-+            };
-+            return_if_failed!(self.filter.check_filters_for_hashes(
-+                block_filters,
-+                limit,
-+                &[script.calc_script_hash()]
-+            ))
-+        } else {
-+            return_if_failed!(self.filter.check_filters_data(block_filters, limit))
-+        };
-         let possible_match_blocks_len = possible_match_blocks.len();
-         trace!(
-             "peer {}, matched blocks: {}",
-@@ -246,6 +304,38 @@ impl<'a> BlockFiltersProcess<'a> {
+         let actual_blocks_count = blocks_count.min(limit);
+         let tip_header = self.filter.storage.get_tip_header();
+         let Some(filtered_block_number) = start_number
+@@ -246,6 +284,91 @@ impl<'a> BlockFiltersProcess<'a> {
              return StatusCode::Ignore.with_context(errmsg);
          };
  
-+        if let Some(request) = scoped_request {
-+            let hashes = possible_match_blocks
-+                .iter()
-+                .map(|h| h.as_slice().try_into().expect("hash length"))
++        if let Some((request, states)) = scoped_request {
++            // Every idle script of this epoch whose next block lies inside the
++            // verified range shares it; the lead's next block is `start_number`.
++            let mut identities = Vec::new();
++            let mut starts = Vec::new();
++            let mut members = Vec::new();
++            for state in &states {
++                let Some(next) = state.settled.checked_add(1) else {
++                    continue;
++                };
++                if state.pending.is_some()
++                    || state.epoch != request.epoch
++                    || next < start_number
++                    || next > filtered_block_number
++                {
++                    continue;
++                }
++                let Ok(script) = packed::Script::from_slice(
++                    &state.identity.suffix[..state.identity.suffix.len() - 1],
++                ) else {
++                    return StatusCode::InternalError
++                        .with_context("invalid registered scan script");
++                };
++                identities.push(state.identity.clone());
++                starts.push(next);
++                members.push((next, script.calc_script_hash()));
++            }
++            let per_script = return_if_failed!(self.filter.check_filters_per_script(
++                block_filters,
++                limit,
++                &members
++            ));
++            trace!(
++                "peer {}, scoped range {start_number}..={filtered_block_number}, \
++                 scripts: {}, matched: {}",
++                self.peer,
++                members.len(),
++                per_script.iter().map(Vec::len).sum::<usize>()
++            );
++            let items = identities
++                .into_iter()
++                .zip(starts)
++                .zip(per_script.iter())
++                .map(|((identity, start), matched)| {
++                    let hashes = matched
++                        .iter()
++                        .map(|h| h.as_slice().try_into().expect("hash length"))
++                        .collect();
++                    (identity, start, hashes)
++                })
 +                .collect();
-+            if let Err(error) = self.filter.storage.begin_scan_range(
-+                &request.identity,
++            if let Err(error) = self.filter.storage.begin_scan_ranges(
 +                request.epoch,
-+                start_number,
 +                filtered_block_number,
 +                tip_header
 +                    .calc_header_hash()
 +                    .as_slice()
 +                    .try_into()
 +                    .expect("hash length"),
-+                hashes,
++                items,
 +            ) {
 +                return StatusCode::Ignore.with_context(error.to_string());
 +            }
 +            // Keep already validated bodies when different scan ranges share a hash.
-+            for hash in possible_match_blocks {
++            for hash in per_script.into_iter().flatten() {
 +                matched_blocks
 +                    .entry(hash.unpack())
 +                    .or_insert((hash == prove_state_block_hash, None));
@@ -19545,6 +19761,15 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..de7c7cc59bba7655618f38cd83e586bf
 +            self.filter.try_send_get_block_filters(self.nc, true).await;
 +            return Status::ok();
 +        }
++
++        let possible_match_blocks =
++            return_if_failed!(self.filter.check_filters_data(block_filters, limit));
++        let possible_match_blocks_len = possible_match_blocks.len();
++        trace!(
++            "peer {}, matched blocks: {}",
++            self.peer,
++            possible_match_blocks_len
++        );
 +
          if possible_match_blocks_len != 0 {
              let blocks = possible_match_blocks
@@ -19568,10 +19793,10 @@ index 4aab1ba6775f116081b2cb577b3493468ec837c5..cb0772323407ba8770857c2dfa34d2f7
 +mod windows;
 diff --git a/light-client-lib/src/protocols/filter/scheduler.rs b/light-client-lib/src/protocols/filter/scheduler.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a286df9775b
+index 0000000000000000000000000000000000000000..40ef2abe9c0c5d6130bf327068dc92b6daa09e25
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/scheduler.rs
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,328 @@
 +//! Bounded fair selection of independently settled script scans.
 +use crate::storage::scan::{ScanIdentity, ScanState};
 +use ckb_network::PeerIndex;
@@ -19579,6 +19804,9 @@ index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a28
 +
 +const REQUEST_TIMEOUT_MS: u64 = 15_000;
 +const MAX_OUTSTANDING: usize = 32;
++/// Blocks one GetBlockFilters reply is cut to; every script whose next block
++/// falls in [start, start + BATCH) shares the request.
++pub(crate) const BATCH: u64 = 1000;
 +
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub(crate) struct ScanRequest {
@@ -19600,7 +19828,21 @@ index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a28
 +impl ScanScheduler {
 +    /// No storage/network waits occur here. Reconcile membership each selection;
 +    /// replacements and reorgs invalidate local outstanding request bindings.
++    #[cfg(test)]
 +    pub fn select(&mut self, states: &[ScanState], tip: u64, now_ms: u64) -> Option<ScanRequest> {
++        self.select_with_fallback(states, tip, now_ms)
++            .map(|(request, _)| request)
++    }
++    /// The group request, plus the script whose turn it is as its own lead
++    /// when that differs. The caller sends the fallback if the group's lead
++    /// cannot be requested yet (no checkpoint window), so a lagging script
++    /// below never holds back the one whose turn it is.
++    pub fn select_with_fallback(
++        &mut self,
++        states: &[ScanState],
++        tip: u64,
++        now_ms: u64,
++    ) -> Option<(ScanRequest, Option<ScanRequest>)> {
 +        self.queue
 +            .retain(|id| states.iter().any(|s| s.identity == *id));
 +        self.in_flight
@@ -19632,32 +19874,53 @@ index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a28
 +        {
 +            return None;
 +        }
++        let live = |f: &&InFlight| now_ms.saturating_sub(f.sent_ms) < REQUEST_TIMEOUT_MS;
++        // Eligible: idle, behind the tip and not already inside a live
++        // request's range (that reply will carry it).
++        let eligible: Vec<&ScanState> = states
++            .iter()
++            .filter(|s| {
++                s.pending.is_none()
++                    && s.settled < tip
++                    && s.settled.checked_add(1).is_some()
++                    && !self.in_flight.iter().filter(live).any(|f| {
++                        f.request.identity == s.identity || Self::covers(&f.request, s.settled + 1)
++                    })
++            })
++            .collect();
 +        for _ in 0..self.queue.len() {
 +            let id = self.queue.pop_front()?;
 +            self.queue.push_back(id.clone());
-+            let Some(state) = states.iter().find(|s| s.identity == id) else {
++            let Some(state) = eligible.iter().find(|s| s.identity == id) else {
 +                continue;
 +            };
-+            if state.pending.is_some()
-+                || state.settled >= tip
-+                || self.in_flight.iter().any(|f| {
-+                    f.request.identity == id
-+                        && now_ms.saturating_sub(f.sent_ms) < REQUEST_TIMEOUT_MS
++            // The queue picks whose turn it is; the request starts at the
++            // lowest eligible script whose batch still reaches that script,
++            // so one download serves every script inside it.
++            let lead = eligible
++                .iter()
++                .filter(|s| s.settled <= state.settled && state.settled - s.settled < BATCH)
++                .min_by(|a, b| {
++                    a.settled
++                        .cmp(&b.settled)
++                        .then_with(|| a.identity.suffix.cmp(&b.identity.suffix))
 +                })
-+            {
-+                continue;
-+            }
-+            let Some(start) = state.settled.checked_add(1) else {
-+                continue;
-+            };
-+            return Some(ScanRequest {
-+                identity: id,
-+                epoch: state.epoch,
-+                start,
++                .copied()
++                .unwrap_or(state);
++            let request = |s: &ScanState| ScanRequest {
++                identity: s.identity.clone(),
++                epoch: s.epoch,
++                start: s.settled + 1,
 +                window: None,
-+            });
++            };
++            let fallback = (lead.identity != state.identity).then(|| request(state));
++            return Some((request(lead), fallback));
 +        }
 +        None
++    }
++    /// The filter range one request can settle: a reply is cut at BATCH blocks.
++    fn covers(request: &ScanRequest, next: u64) -> bool {
++        request.start <= next && next - request.start < BATCH
 +    }
 +    fn current(request: &ScanRequest, state: &ScanState) -> bool {
 +        request.identity == state.identity
@@ -19665,17 +19928,21 @@ index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a28
 +            && state.pending.is_none()
 +            && state.settled.checked_add(1) == Some(request.start)
 +    }
++    /// Prefer a peer other than the one this lead last used, then the peer
++    /// carrying the fewest requests, so groups spread across peers.
 +    pub fn choose_peer(&self, request: &ScanRequest, eligible: &[PeerIndex]) -> Option<PeerIndex> {
 +        let previous = self
 +            .in_flight
 +            .iter()
 +            .find(|f| f.request.identity == request.identity)
 +            .map(|f| f.peer);
++        let load = |peer: &PeerIndex| self.in_flight.iter().filter(|f| f.peer == *peer).count();
 +        eligible
 +            .iter()
++            .filter(|peer| Some(**peer) != previous)
++            .min_by_key(|peer| load(peer))
++            .or_else(|| eligible.first())
 +            .copied()
-+            .find(|peer| Some(*peer) != previous)
-+            .or_else(|| eligible.first().copied())
 +    }
 +    pub fn sent(&mut self, request: &ScanRequest, peer: PeerIndex, now_ms: u64) {
 +        self.completed(request);
@@ -19751,19 +20018,86 @@ index 0000000000000000000000000000000000000000..e2e71f474e7b86ea6743ac8d33672a28
 +    }
 +    #[test]
 +    fn newest_first_then_round_robin_despite_timeout() {
++        // More than one batch apart, so each script is its own group.
 +        let mut scheduler = ScanScheduler::default();
-+        let states = vec![state(1, 10), state(2, 100)];
-+        let live = scheduler.select(&states, 101, 0).unwrap();
++        let states = vec![state(1, 10), state(2, 2000)];
++        let live = scheduler.select(&states, 2001, 0).unwrap();
 +        assert_eq!(live.identity, states[1].identity);
 +        scheduler.sent(&live, PeerIndex::new(3), 0);
-+        let history = scheduler.select(&states, 101, 1).unwrap();
++        let history = scheduler.select(&states, 2001, 1).unwrap();
 +        assert_eq!(history.identity, states[0].identity);
 +        scheduler.sent(&history, PeerIndex::new(3), 1);
-+        assert!(scheduler.select(&states, 101, 2).is_none());
++        assert!(scheduler.select(&states, 2001, 2).is_none());
 +        assert_eq!(
-+            scheduler.select(&states, 101, 15000).unwrap().identity,
++            scheduler.select(&states, 2001, 15000).unwrap().identity,
 +            live.identity
 +        );
++    }
++    /// Send every request one round would send; return their starts.
++    fn round(scheduler: &mut ScanScheduler, states: &[ScanState], tip: u64) -> Vec<u64> {
++        let mut starts = Vec::new();
++        for n in 0..states.len() {
++            let Some(request) = scheduler.select(states, tip, 0) else {
++                break;
++            };
++            scheduler.sent(&request, PeerIndex::new(n), 0);
++            starts.push(request.start);
++        }
++        starts
++    }
++    #[test]
++    fn groups_scripts_within_batch() {
++        let mut scheduler = ScanScheduler::default();
++        let states = vec![state(1, 10), state(2, 300), state(3, 900), state(4, 5000)];
++        let mut starts = round(&mut scheduler, &states, 10_000);
++        assert_eq!(starts, vec![5001, 11], "newest group first");
++        starts.sort();
++        assert_eq!(starts, vec![11, 5001]);
++        let lead = scheduler.in_flight.iter().find(|f| f.request.start == 11);
++        assert_eq!(lead.unwrap().request.identity, states[0].identity);
++    }
++    #[test]
++    fn covered_script_not_reselected() {
++        let mut scheduler = ScanScheduler::default();
++        let states = vec![state(1, 10), state(2, 500)];
++        let request = scheduler.select(&states, 10_000, 0).unwrap();
++        assert_eq!(request.start, 11);
++        scheduler.sent(&request, PeerIndex::new(3), 0);
++        assert!(
++            scheduler.select(&states, 10_000, 1).is_none(),
++            "script 2 rides on the request at 11"
++        );
++        // The covering request timed out: the group is offered again.
++        let retry = scheduler
++            .select(&states, 10_000, REQUEST_TIMEOUT_MS)
++            .unwrap();
++        assert_eq!(retry.start, 11);
++    }
++    #[test]
++    fn pending_member_excluded_lead_moves() {
++        let mut scheduler = ScanScheduler::default();
++        let mut states = vec![state(1, 10), state(2, 300), state(3, 900)];
++        states[0].pending = Some(crate::storage::scan::ScanRange {
++            id: [1; 16],
++            start: 11,
++            end: 20,
++            anchor: [9; 32],
++            matches: vec![[1; 32]],
++        });
++        let starts = round(&mut scheduler, &states, 10_000);
++        assert_eq!(starts, vec![301], "pending script leads nothing");
++        assert!(scheduler
++            .in_flight
++            .iter()
++            .all(|f| f.request.identity == states[1].identity));
++    }
++    #[test]
++    fn max_outstanding_still_caps_groups() {
++        let mut scheduler = ScanScheduler::default();
++        let states: Vec<_> = (0..40u8).map(|n| state(n, n as u64 * 2 * BATCH)).collect();
++        let starts = round(&mut scheduler, &states, 100 * BATCH);
++        assert_eq!(starts.len(), MAX_OUTSTANDING);
++        assert!(scheduler.select(&states, 100 * BATCH, 1).is_none());
 +    }
 +    #[test]
 +    fn pending_history_cannot_block_new_live_tip_and_stale_reply_is_rejected() {
@@ -21781,7 +22115,7 @@ index 87b083702fc9198f4573d361ac16cbd2b54b8a5b..800e9f04900a5c97081f6c8edfd3ada4
 +    }
 +}
 diff --git a/light-client-lib/src/protocols/synchronizer.rs b/light-client-lib/src/protocols/synchronizer.rs
-index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..9c8f6ebed2726fd959f54917e7a34355f2f79f30 100644
+index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..799ec45942b51a1b1660d0edb2518d1531127b1d 100644
 --- a/light-client-lib/src/protocols/synchronizer.rs
 +++ b/light-client-lib/src/protocols/synchronizer.rs
 @@ -1,4 +1,3 @@
@@ -21789,11 +22123,23 @@ index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..9c8f6ebed2726fd959f54917e7a34355
  use std::sync::Arc;
  
  use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
-@@ -113,37 +112,29 @@ impl CKBProtocolHandler for SyncProtocol {
+@@ -113,37 +112,41 @@ impl CKBProtocolHandler for SyncProtocol {
                      break matched_blocks;
                  };
                  self.peers.add_block(&mut matched_blocks, new_block);
-+                match crate::utils::scans::settle_ready(&self.storage, &mut matched_blocks) {
++                let settled = crate::storage::scan::ScanStorage::scan_states(&self.storage)
++                    .and_then(|states| {
++                        states
++                            .map(|states| {
++                                crate::utils::scans::settle_ready(
++                                    &self.storage,
++                                    &mut matched_blocks,
++                                    states,
++                                )
++                            })
++                            .transpose()
++                    });
++                match settled {
 +                    Ok(Some(_)) => return,
 +                    Err(error) => {
 +                        warn!("scoped body settlement unavailable: {}", error);
@@ -24019,10 +24365,10 @@ index 5ef7fb0d8277467881bd491790401c530b8789b1..3a6851fcd533874c937647458ce25e58
      }
 diff --git a/light-client-lib/src/storage/scan.rs b/light-client-lib/src/storage/scan.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8b8e0f34f4acfc62199c1ea391a6b223246350bb
+index 0000000000000000000000000000000000000000..7d1e5c47acab15fe7302acf141e62d9008baf1a3
 --- /dev/null
 +++ b/light-client-lib/src/storage/scan.rs
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,878 @@
 +//! Durable, script-scoped scan work. Callers hold the registration/chain write
 +//! guard across reads and commits. A received range is not settled progress.
 +//! Cryptographic filter/proof verification precedes these storage operations;
@@ -24664,6 +25010,8 @@ index 0000000000000000000000000000000000000000..8b8e0f34f4acfc62199c1ea391a6b223
 +
 +    /// Record already verified contiguous filters. Empty ranges settle in the
 +    /// same commit; matched ranges remain durable debt without moving the cursor.
++    /// One-item form of `begin_scan_ranges`; the reply handler sends cohorts.
++    #[cfg(test)]
 +    fn begin_scan_range(
 +        &self,
 +        identity: &ScanIdentity,
@@ -24673,55 +25021,84 @@ index 0000000000000000000000000000000000000000..8b8e0f34f4acfc62199c1ea391a6b223
 +        anchor: [u8; 32],
 +        matches: Vec<[u8; 32]>,
 +    ) -> Result<ScanRange> {
-+        let mut state = self.scan_state(identity)?.ok_or_else(invalid)?;
-+        if state.epoch != epoch
-+            || state.settled.checked_add(1) != Some(start)
-+            || end < start
-+            || matches.iter().collect::<HashSet<_>>().len() != matches.len()
-+        {
-+            return Err(invalid());
-+        }
-+        if let Some(pending) = &state.pending {
-+            return if (pending.start, pending.end, pending.anchor, &pending.matches)
-+                == (start, end, anchor, &matches)
-+            {
-+                Ok(pending.clone())
-+            } else {
-+                Err(invalid())
-+            };
-+        }
-+        let range = ScanRange {
-+            id: rand::random(),
-+            start,
++        let mut ranges = self.begin_scan_ranges(
++            epoch,
 +            end,
 +            anchor,
-+            matches,
-+        };
-+        let previous = state.settled;
-+        if range.matches.is_empty() {
-+            state.settled = end;
-+        } else {
-+            state.pending = Some(range.clone());
++            vec![(identity.clone(), start, matches)],
++        )?;
++        Ok(ranges.remove(0))
++    }
++
++    /// One verified filter range shared by several scripts. Each script's
++    /// range runs from its own next block to `end`; all of them commit in one
++    /// write or none do. Every item gets the same checks as a single range,
++    /// including that its stated start is still its next block.
++    fn begin_scan_ranges(
++        &self,
++        epoch: [u8; 16],
++        end: u64,
++        anchor: [u8; 32],
++        items: Vec<(ScanIdentity, u64, Vec<[u8; 32]>)>,
++    ) -> Result<Vec<ScanRange>> {
++        if self.get(Key::Meta(SCAN_EPOCH).into_vec())?.as_deref() != Some(epoch.as_slice()) {
++            return Err(invalid());
 +        }
++        let mut seen = HashSet::new();
++        let mut ranges = Vec::with_capacity(items.len());
 +        let mut batch = self.batch();
 +        let mut stage = SyncStage::default();
-+        self.stage_sync_progress(
-+            &mut stage,
-+            &identity.suffix,
-+            Some(previous),
-+            state.settled,
-+            "filter progress",
-+        );
-+        batch.put(
-+            &key(SCAN_STATE, &identity.suffix),
-+            &serde_json::to_vec(&state).map_err(Error::runtime)?,
-+        );
-+        batch.put(
-+            &key("FILTER_SCRIPTS", &identity.suffix),
-+            &state.settled.to_be_bytes(),
-+        );
++        for (identity, start, matches) in items {
++            let mut state = self.scan_state(&identity)?.ok_or_else(invalid)?;
++            if state.epoch != epoch
++                || state.settled.checked_add(1) != Some(start)
++                || end < start
++                || !seen.insert(identity.suffix.clone())
++                || matches.iter().collect::<HashSet<_>>().len() != matches.len()
++            {
++                return Err(invalid());
++            }
++            if let Some(pending) = &state.pending {
++                if (pending.start, pending.end, pending.anchor, &pending.matches)
++                    == (start, end, anchor, &matches)
++                {
++                    ranges.push(pending.clone());
++                    continue;
++                }
++                return Err(invalid());
++            }
++            let range = ScanRange {
++                id: rand::random(),
++                start,
++                end,
++                anchor,
++                matches,
++            };
++            let previous = state.settled;
++            if range.matches.is_empty() {
++                state.settled = end;
++            } else {
++                state.pending = Some(range.clone());
++            }
++            self.stage_sync_progress(
++                &mut stage,
++                &identity.suffix,
++                Some(previous),
++                state.settled,
++                "filter progress",
++            );
++            batch.put(
++                &key(SCAN_STATE, &identity.suffix),
++                &serde_json::to_vec(&state).map_err(Error::runtime)?,
++            );
++            batch.put(
++                &key("FILTER_SCRIPTS", &identity.suffix),
++                &state.settled.to_be_bytes(),
++            );
++            ranges.push(range);
++        }
 +        stage.commit(batch)?;
-+        Ok(range)
++        Ok(ranges)
 +    }
 +
 +    /// A missing/uncle match invalidates only this unsettled range. Undo any
@@ -27449,7 +27826,7 @@ index 0000000000000000000000000000000000000000..0adb72a6bd36453053221a7561fd3c2f
 +
 +impl<S: LightClientStorage + ?Sized> SyncRecordStorage for S {}
 diff --git a/light-client-lib/src/tests/protocols/block_filter.rs b/light-client-lib/src/tests/protocols/block_filter.rs
-index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cfc3f92418 100644
+index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..83e35ea3d5ab0be2b2a4e2748e8bc3310c2d91e7 100644
 --- a/light-client-lib/src/tests/protocols/block_filter.rs
 +++ b/light-client-lib/src/tests/protocols/block_filter.rs
 @@ -25,6 +25,298 @@ use crate::{
@@ -27477,7 +27854,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +            ScriptStatus {
 +                script: live,
 +                script_type: ScriptType::Lock,
-+                block_number: 100,
++                block_number: 1100,
 +            },
 +        ],
 +        SetScriptsCommand::All,
@@ -27502,7 +27879,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +            VerifiableHeader::new(
 +                HeaderBuilder::default()
 +                    .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
-+                    .number(101u64)
++                    .number(1101u64)
 +                    .build(),
 +                Default::default(),
 +                None,
@@ -27521,13 +27898,13 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +    .unwrap();
 +    let filter_data = Bytes::from(filter_data).pack();
 +    let mut parent = storage.get_last_check_point().1;
-+    let hashes: Vec<packed::Byte32> = (0..103)
++    let hashes: Vec<packed::Byte32> = (0..1103)
 +        .map(|_| {
 +            parent = ckb_types::utilities::calc_filter_hash(&parent, &filter_data).pack();
 +            parent.clone()
 +        })
 +        .collect();
-+    peers.mock_latest_block_filter_hashes(peer, 0, hashes[..101].to_vec());
++    peers.mock_latest_block_filter_hashes(peer, 0, hashes[..1101].to_vec());
 +    let nc = MockNetworkContext::new(SupportProtocols::Filter);
 +    let mut protocol = chain.create_filter_protocol(peers.clone());
 +    protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
@@ -27548,7 +27925,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +        })
 +        .collect();
 +    assert!(
-+        requests.contains(&101),
++        requests.contains(&1101),
 +        "live wallet must be serviced before historical catch-up; requested {requests:?}"
 +    );
 +    protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
@@ -27570,7 +27947,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +        .collect();
 +    assert_eq!(
 +        requests,
-+        vec![101, 11],
++        vec![1101, 11],
 +        "pending live response must not block historical service"
 +    );
 +    assert_eq!(
@@ -27583,8 +27960,8 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +        Some(10),
 +        "requesting the live range must not promote historical coverage"
 +    );
-+    for height in 101u64..=103 {
-+        if height > 101 {
++    for height in 1101u64..=1103 {
++        if height > 1101 {
 +            peers
 +                .mock_prove_state(
 +                    peer,
@@ -27650,7 +28027,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +            .iter()
 +            .map(|s| s.block_number)
 +            .max(),
-+        Some(103)
++        Some(1103)
 +    );
 +}
 +
@@ -27751,7 +28128,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
  #[tokio::test]
  async fn test_block_filter_malformed_message() {
      let chain = MockChain::new_with_dummy_pow("test-block-filter");
-@@ -894,3 +1186,674 @@ async fn test_block_filter_without_enough_hashes() {
+@@ -894,3 +1186,684 @@ async fn test_block_filter_without_enough_hashes() {
  
      assert!(nc.sent_messages().borrow().is_empty());
  }
@@ -28149,24 +28526,26 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +    for reorg in [false, true] {
 +        let chain = MockChain::new_with_dummy_pow("stale-scoped-wire");
 +        let storage = chain.client_storage();
-+        let script = Script::default();
-+        let status = ScriptStatus {
-+            script: script.clone(),
-+            script_type: ScriptType::Lock,
-+            block_number: 10,
++        // A three-script cohort shares the one request.
++        let statuses = || -> Vec<ScriptStatus> {
++            (0..3u8)
++                .map(|n| ScriptStatus {
++                    script: Script::new_builder().args([n].pack()).build(),
++                    script_type: ScriptType::Lock,
++                    block_number: 10,
++                })
++                .collect()
 +        };
-+        storage.update_filter_scripts(
-+            vec![ScriptStatus {
-+                script: script.clone(),
-+                script_type: ScriptType::Lock,
-+                block_number: 10,
-+            }],
-+            SetScriptsCommand::All,
-+        );
-+        let id = ScanIdentity::registered(storage, &script, ScriptType::Lock).unwrap();
-+        storage
-+            .install_scan_states([7; 16], vec![ScanState::settled(id, [7; 16], 10, 10)])
-+            .unwrap();
++        storage.update_filter_scripts(statuses(), SetScriptsCommand::All);
++        let states = statuses()
++            .iter()
++            .map(|status| {
++                let id =
++                    ScanIdentity::registered(storage, &status.script, ScriptType::Lock).unwrap();
++                ScanState::settled(id, [7; 16], 10, 10)
++            })
++            .collect();
++        storage.install_scan_states([7; 16], states).unwrap();
 +        let peer = PeerIndex::new(3);
 +        let peers = chain.create_peers();
 +        peers.add_peer(peer);
@@ -28205,10 +28584,15 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +        let nc = MockNetworkContext::new(SupportProtocols::Filter);
 +        let mut protocol = chain.create_filter_protocol(peers);
 +        protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
++        assert_eq!(
++            nc.sent_messages().borrow().len(),
++            1,
++            "one request per cohort"
++        );
 +        if reorg {
 +            storage.rollback_to_block(11);
 +        } else {
-+            storage.update_filter_scripts(vec![status], SetScriptsCommand::All);
++            storage.update_filter_scripts(statuses(), SetScriptsCommand::All);
 +        }
 +        let response = packed::BlockFilters::new_builder()
 +            .start_number(11u64)
@@ -28226,11 +28610,14 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +            )
 +            .await;
 +        let states = storage.scan_states().unwrap().unwrap();
-+        assert_eq!(
-+            states[0].settled, 10,
-+            "stale wire response cannot settle replacement or reorg epoch"
-+        );
-+        assert!(states[0].pending.is_none());
++        assert_eq!(states.len(), 3);
++        for state in states {
++            assert_eq!(
++                state.settled, 10,
++                "stale wire response cannot settle replacement or reorg epoch"
++            );
++            assert!(state.pending.is_none());
++        }
 +    }
 +}
 +
@@ -28427,7 +28814,7 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..11c5aeeabedbc3b612b04900da7d66cf
 +    assert_eq!(peers.get_cached_block_filter_hashes().await, (0, partial));
 +}
 diff --git a/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs b/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs
-index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b118819241 100644
+index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..e30031018cb273e5edca13d14ef86f9940d9964e 100644
 --- a/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs
 +++ b/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs
 @@ -699,6 +699,7 @@ async fn invalid_proof_with_duplicate_returned_headers() {
@@ -28501,7 +28888,7 @@ index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b1
      // Run the test.
      {
          let last_header = snapshot
-@@ -915,4 +963,69 @@ async fn test_send_blocks_proof(param: TestParameter) {
+@@ -915,4 +963,136 @@ async fn test_send_blocks_proof(param: TestParameter) {
              assert!(nc.sent_messages().borrow().is_empty());
          }
      }
@@ -28544,7 +28931,12 @@ index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b1
 +                _ => None,
 +            })
 +            .collect();
-+        assert!(starts.contains(&20), "healthy lane remains serviced");
++        // Both lanes sit inside one filter batch, so one request from the
++        // missing range's start also carries the healthy lane's next block.
++        assert!(
++            starts.iter().any(|s| *s <= 20 && 20 - s < 1000),
++            "healthy lane remains serviced"
++        );
 +        assert!(
 +            starts.contains(&11),
 +            "missing range is refiltered without genesis reset"
@@ -28556,6 +28948,68 @@ index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b1
 +                .map(|s| s.block_number)
 +                .max(),
 +            Some(19)
++        );
++        // Answer the shared request: the healthy lane settles past 20 too.
++        let peer = filter_nc
++            .sent_messages()
++            .borrow()
++            .iter()
++            .find_map(|(_, peer, data)| {
++                match packed::BlockFilterMessageReader::from_slice(data)
++                    .ok()?
++                    .to_enum()
++                {
++                    packed::BlockFilterMessageUnionReader::GetBlockFilters(r)
++                        if Unpack::<u64>::unpack(&r.start_number()) == 11 =>
++                    {
++                        Some(*peer)
++                    }
++                    _ => None,
++                }
++            })
++            .expect("request at 11");
++        let mut empty = Vec::new();
++        golomb_coded_set::GCSFilterWriter::new(
++            &mut empty,
++            golomb_coded_set::SipHasher24Builder::new(0, 0),
++            golomb_coded_set::M,
++            golomb_coded_set::P,
++        )
++        .finish()
++        .unwrap();
++        let empty = ckb_network::bytes::Bytes::from(empty).pack();
++        let mut parent = storage.get_last_check_point().1;
++        let hashes: Vec<packed::Byte32> = (1..=20)
++            .map(|_| {
++                parent = ckb_types::utilities::calc_filter_hash(&parent, &empty).pack();
++                parent.clone()
++            })
++            .collect();
++        peers.mock_latest_block_filter_hashes(peer, 0, hashes);
++        let response = packed::BlockFilters::new_builder()
++            .start_number(11u64)
++            .block_hashes(vec![packed::Byte32::default(); 10])
++            .filters(vec![empty; 10])
++            .build();
++        filter
++            .received(
++                filter_nc.context(),
++                peer,
++                packed::BlockFilterMessage::new_builder()
++                    .set(response)
++                    .build()
++                    .as_bytes(),
++            )
++            .await;
++        let healthy = packed::Script::new_builder().args([1u8].pack()).build();
++        assert_eq!(
++            storage
++                .get_filter_scripts()
++                .iter()
++                .find(|s| s.script == healthy)
++                .map(|s| s.block_number),
++            Some(20),
++            "healthy lane settles from the shared reply"
 +        );
 +    }
 +}
@@ -29657,6 +30111,577 @@ index 03be056b0463e8985a596f3e1e75bc3eac491c80..c6ff5026a53ebc7cae44bf5441c0856b
 +#[tokio::test(flavor = "multi_thread")]
 +async fn recovery_generic_enqueue_during_send_keeps_retry_eligibility() {
 +    recovery_dispatch_case("generic_during_send").await;
++}
+diff --git a/light-client-lib/src/tests/protocols/mod.rs b/light-client-lib/src/tests/protocols/mod.rs
+index f3cb892a597faaa00308c6fe19b77afa4a0a9abc..730e4438d4823d0e8be82d3ffc13e9fdc340cbc8 100644
+--- a/light-client-lib/src/tests/protocols/mod.rs
++++ b/light-client-lib/src/tests/protocols/mod.rs
+@@ -1,3 +1,4 @@
+ mod block_filter;
+ mod light_client;
++mod scan_cohorts;
+ mod synchronizer;
+diff --git a/light-client-lib/src/tests/protocols/scan_cohorts.rs b/light-client-lib/src/tests/protocols/scan_cohorts.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9266cd8f963d9e31372f6bf19d1cdc62982380a0
+--- /dev/null
++++ b/light-client-lib/src/tests/protocols/scan_cohorts.rs
+@@ -0,0 +1,556 @@
++//! Scan cohorts: scripts whose next blocks fall inside one filter batch share
++//! one GetBlockFilters request and one verified reply.
++use std::sync::Arc;
++
++use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
++use ckb_types::{
++    core::{EpochNumberWithFraction, HeaderBuilder},
++    packed::{self, Script},
++    prelude::*,
++    utilities::merkle_mountain_range::VerifiableHeader,
++};
++use rand::{rngs::StdRng, Rng, SeedableRng};
++
++use crate::protocols::{FilterProtocol, Peers, GET_BLOCK_FILTERS_TOKEN};
++use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
++use crate::storage::{LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand};
++use crate::tests::{
++    prelude::*,
++    utils::{MockChain, MockNetworkContext},
++};
++
++fn script(n: usize) -> Script {
++    Script::new_builder()
++        .args(Bytes::from((n as u32).to_be_bytes().to_vec()).pack())
++        .build()
++}
++
++fn block_hash(number: u64) -> packed::Byte32 {
++    let mut hash = [0u8; 32];
++    hash[..8].copy_from_slice(&number.to_be_bytes());
++    hash[31] = 0xcc;
++    packed::Byte32::new(hash)
++}
++
++fn filter_with(hashes: &[packed::Byte32]) -> packed::Bytes {
++    let mut data = Vec::new();
++    let mut writer = golomb_coded_set::GCSFilterWriter::new(
++        &mut data,
++        golomb_coded_set::SipHasher24Builder::new(0, 0),
++        golomb_coded_set::M,
++        golomb_coded_set::P,
++    );
++    for hash in hashes {
++        writer.add_element(hash.as_slice());
++    }
++    writer.finish().unwrap();
++    Bytes::from(data).pack()
++}
++
++struct Cohort {
++    chain: MockChain,
++    protocol: FilterProtocol,
++    nc: MockNetworkContext,
++    filters: Vec<packed::Bytes>,
++    scripts: Vec<Script>,
++    /// Start of every GetBlockFilters request sent so far.
++    requests: Vec<u64>,
++}
++
++impl Cohort {
++    /// Scripts settled at `positions`, two proved peers at `tip` and filters
++    /// for blocks 1..=tip; `hits(number)` lists the scripts block `number`
++    /// matches.
++    fn new(name: &str, positions: &[u64], tip: u64, hits: impl Fn(u64) -> Vec<usize>) -> Self {
++        let chain = MockChain::new_with_dummy_pow(name);
++        let storage = chain.client_storage();
++        let scripts: Vec<_> = (0..positions.len()).map(script).collect();
++        storage.update_filter_scripts(
++            scripts
++                .iter()
++                .zip(positions)
++                .map(|(script, n)| ScriptStatus {
++                    script: script.clone(),
++                    script_type: ScriptType::Lock,
++                    block_number: *n,
++                })
++                .collect(),
++            SetScriptsCommand::All,
++        );
++        let states = storage
++            .get_filter_scripts()
++            .into_iter()
++            .map(|s| {
++                ScanState::settled(
++                    ScanIdentity::registered(storage, &s.script, s.script_type).unwrap(),
++                    [7; 16],
++                    s.block_number,
++                    s.block_number,
++                )
++            })
++            .collect();
++        storage.install_scan_states([7; 16], states).unwrap();
++        let empty = filter_with(&[]);
++        let filters: Vec<_> = (1..=tip)
++            .map(|number| {
++                let hit = hits(number);
++                if hit.is_empty() {
++                    empty.clone()
++                } else {
++                    filter_with(
++                        &hit.iter()
++                            .map(|i| scripts[*i].calc_script_hash())
++                            .collect::<Vec<_>>(),
++                    )
++                }
++            })
++            .collect();
++        let mut parent = storage.get_last_check_point().1;
++        let hashes: Vec<packed::Byte32> = filters
++            .iter()
++            .map(|data| {
++                parent = ckb_types::utilities::calc_filter_hash(&parent, data).pack();
++                parent.clone()
++            })
++            .collect();
++        let peers: Arc<Peers> = chain.create_peers();
++        for id in [3, 4] {
++            let peer = PeerIndex::new(id);
++            peers.add_peer(peer);
++            peers
++                .mock_prove_state(
++                    peer,
++                    VerifiableHeader::new(
++                        HeaderBuilder::default()
++                            .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
++                            .number(tip)
++                            .build(),
++                        Default::default(),
++                        None,
++                        Default::default(),
++                    ),
++                )
++                .unwrap();
++            peers.mock_latest_block_filter_hashes(peer, 0, hashes.clone());
++        }
++        let protocol = chain.create_filter_protocol(peers);
++        Self {
++            chain,
++            protocol,
++            nc: MockNetworkContext::new(SupportProtocols::Filter),
++            filters,
++            scripts,
++            requests: Vec::new(),
++        }
++    }
++
++    fn storage(&self) -> &crate::storage::Storage {
++        self.chain.client_storage()
++    }
++
++    async fn notify(&mut self) {
++        self.protocol
++            .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++            .await;
++    }
++
++    /// Take the GetBlockFilters requests sent since the last call.
++    fn take_requests(&mut self) -> Vec<(PeerIndex, u64)> {
++        let sent: Vec<_> = self.nc.sent_messages().borrow_mut().drain(..).collect();
++        let requests: Vec<_> = sent
++            .into_iter()
++            .filter_map(|(_, peer, data)| {
++                match packed::BlockFilterMessageReader::from_slice(&data)
++                    .ok()?
++                    .to_enum()
++                {
++                    packed::BlockFilterMessageUnionReader::GetBlockFilters(req) => {
++                        Some((peer, req.start_number().unpack()))
++                    }
++                    _ => None,
++                }
++            })
++            .collect();
++        self.requests.extend(requests.iter().map(|(_, s)| *s));
++        requests
++    }
++
++    async fn reply(&mut self, peer: PeerIndex, start: u64, count: u64) {
++        let end = (start - 1 + count).min(self.filters.len() as u64);
++        let response = packed::BlockFilters::new_builder()
++            .start_number(start)
++            .block_hashes((start..=end).map(block_hash).collect::<Vec<_>>())
++            .filters(self.filters[start as usize - 1..end as usize].to_vec())
++            .build();
++        self.protocol
++            .received(
++                self.nc.context(),
++                peer,
++                packed::BlockFilterMessage::new_builder()
++                    .set(response)
++                    .build()
++                    .as_bytes(),
++            )
++            .await;
++    }
++
++    /// Answer every request with up to 1000 filters until none is sent.
++    async fn run(&mut self) {
++        self.notify().await;
++        loop {
++            let requests = self.take_requests();
++            if requests.is_empty() {
++                break;
++            }
++            for (peer, start) in requests {
++                self.reply(peer, start, 1000).await;
++            }
++        }
++    }
++
++    /// Scan states in script order.
++    fn states(&self) -> Vec<ScanState> {
++        let order: Vec<_> = self
++            .scripts
++            .iter()
++            .map(|s| {
++                ScanIdentity::registered(self.storage(), s, ScriptType::Lock)
++                    .unwrap()
++                    .suffix
++            })
++            .collect();
++        let mut states = self.storage().scan_states().unwrap().unwrap();
++        states.sort_by_key(|s| order.iter().position(|o| *o == s.identity.suffix));
++        states
++    }
++}
++
++fn hash32(number: u64) -> [u8; 32] {
++    block_hash(number).as_slice().try_into().unwrap()
++}
++
++async fn count_requests(name: &str, positions: &[u64], tip: u64) -> usize {
++    let mut cohort = Cohort::new(name, positions, tip, |_| vec![]);
++    cohort.run().await;
++    assert!(
++        cohort
++            .states()
++            .iter()
++            .all(|s| s.settled == tip && s.pending.is_none()),
++        "{name}: every script settles at the tip"
++    );
++    cohort.requests.len()
++}
++
++#[tokio::test]
++async fn scoped_scan_request_count_is_per_cohort() {
++    let m = 10_000u64;
++    let bound = m.div_ceil(1000) as usize + 1;
++    let same = count_requests("cohort-same", &[10; 49], 10 + m).await;
++    println!("cohort requests: 49 scripts at block 10, {m} blocks: {same}");
++    assert!(same <= bound, "same start: {same} requests > {bound}");
++    // Staggered inside one batch: one cohort from the first reply on.
++    let staggered: Vec<u64> = (0..49).map(|i| 10 + i * 20).collect();
++    let stagger = count_requests("cohort-staggered", &staggered, 10 + m).await;
++    println!("cohort requests: staggered within one batch: {stagger}");
++    assert!(stagger <= bound, "staggered: {stagger} requests > {bound}");
++    // One script far behind: it catches up alone, then joins the rest.
++    let mut behind = vec![10 + m - 5; 48];
++    behind.push(10);
++    let far = count_requests("cohort-far-behind", &behind, 10 + m).await;
++    println!("cohort requests: one script far behind: {far}");
++    assert!(
++        far <= bound + 1,
++        "far behind: {far} requests > {}",
++        bound + 1
++    );
++}
++
++#[tokio::test]
++async fn cohort_matches_each_script_only_in_its_own_range() {
++    let s = 10;
++    // Block s+100 matches B below B's start; block s+500 matches both.
++    let mut cohort = Cohort::new("cohort-own-range", &[s, s + 300], s + 1000, |n| {
++        if n == s + 100 {
++            vec![1]
++        } else if n == s + 500 {
++            vec![0, 1]
++        } else {
++            vec![]
++        }
++    });
++    cohort.notify().await;
++    let requests = cohort.take_requests();
++    assert_eq!(
++        requests.iter().map(|r| r.1).collect::<Vec<_>>(),
++        vec![s + 1]
++    );
++    cohort.reply(requests[0].0, s + 1, 1000).await;
++    let states = cohort.states();
++    let a = states[0].pending.as_ref().expect("A matched");
++    let b = states[1].pending.as_ref().expect("B matched");
++    assert_eq!((a.start, a.end), (s + 1, s + 1000));
++    assert_eq!((b.start, b.end), (s + 301, s + 1000));
++    assert_eq!(a.matches, vec![hash32(s + 500)]);
++    assert_eq!(
++        b.matches,
++        vec![hash32(s + 500)],
++        "a hit below B's start is not B's"
++    );
++    assert_eq!((states[0].settled, states[1].settled), (s, s + 300));
++}
++
++#[tokio::test]
++async fn matched_member_stalls_others_advance() {
++    let mut cohort = Cohort::new("cohort-stall", &[10, 10, 400], 1010, |n| {
++        if n == 600 {
++            vec![1]
++        } else {
++            vec![]
++        }
++    });
++    cohort.notify().await;
++    let requests = cohort.take_requests();
++    assert_eq!(requests.len(), 1);
++    cohort.reply(requests[0].0, 11, 1000).await;
++    let states = cohort.states();
++    assert_eq!(states[0].settled, 1010);
++    assert!(states[0].pending.is_none());
++    assert_eq!(states[1].settled, 10, "matched script keeps its debt");
++    assert_eq!(
++        states[1].pending.as_ref().unwrap().matches,
++        vec![hash32(600)]
++    );
++    assert_eq!(states[2].settled, 1010);
++    assert!(states[2].pending.is_none());
++    let cursors: Vec<u64> = cohort
++        .storage()
++        .get_filter_scripts()
++        .iter()
++        .map(|s| s.block_number)
++        .collect();
++    assert_eq!(cursors.iter().filter(|n| **n == 1010).count(), 2);
++}
++
++#[tokio::test]
++async fn partial_reply_leaves_uncovered_members() {
++    let mut cohort = Cohort::new("cohort-partial", &[10, 500], 2000, |_| vec![]);
++    cohort.notify().await;
++    let requests = cohort.take_requests();
++    assert_eq!(requests.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
++    cohort.reply(requests[0].0, 11, 100).await;
++    let states = cohort.states();
++    assert_eq!(states[0].settled, 110);
++    assert_eq!(states[1].settled, 500, "B lies past the shortened reply");
++    assert!(states[1].pending.is_none());
++    // The next request starts where the shorter reply stopped and still
++    // carries B.
++    let next = cohort.take_requests();
++    assert_eq!(next.iter().map(|r| r.1).collect::<Vec<_>>(), vec![111]);
++    cohort.reply(next[0].0, 111, 1000).await;
++    let states = cohort.states();
++    assert_eq!((states[0].settled, states[1].settled), (1110, 1110));
++}
++
++#[tokio::test]
++async fn late_registration_joins_covered_reply() {
++    let mut cohort = Cohort::new("cohort-late", &[10], 1010, |_| vec![]);
++    cohort.notify().await;
++    let requests = cohort.take_requests();
++    assert_eq!(requests.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
++    // B registers while the request is on the wire, inside its range.
++    let late = script(7);
++    cohort.storage().update_filter_scripts(
++        vec![ScriptStatus {
++            script: late.clone(),
++            script_type: ScriptType::Lock,
++            block_number: 300,
++        }],
++        SetScriptsCommand::Partial,
++    );
++    cohort.scripts.push(late);
++    let states = cohort.states();
++    assert_eq!(states[1].settled, 300);
++    cohort.reply(requests[0].0, 11, 1000).await;
++    let states = cohort.states();
++    assert_eq!(states[0].settled, 1010);
++    assert_eq!(states[1].settled, 1010, "late script rides the reply");
++    assert!(states.iter().all(|s| s.pending.is_none()));
++}
++
++#[tokio::test]
++async fn per_script_match_equals_single_hash_match() {
++    let mut rng = StdRng::seed_from_u64(0x5ca7);
++    let chain = MockChain::new_with_dummy_pow("cohort-match-equivalence");
++    let protocol = chain.create_filter_protocol(chain.create_peers());
++    for round in 0..20 {
++        let start = rng.gen_range(1..1_000_000u64);
++        let count = rng.gen_range(1..200u64);
++        let pool: Vec<_> = (0..rng.gen_range(1..12))
++            .map(|n| script(round * 100 + n))
++            .collect();
++        // Some scripts never appear in any filter.
++        let filters: Vec<_> = (0..count)
++            .map(|_| {
++                let hit: Vec<_> = pool
++                    .iter()
++                    .filter(|_| rng.gen_bool(0.15))
++                    .map(|s| s.calc_script_hash())
++                    .collect();
++                filter_with(&hit)
++            })
++            .collect();
++        let block_filters = packed::BlockFilters::new_builder()
++            .start_number(start)
++            .block_hashes((start..start + count).map(block_hash).collect::<Vec<_>>())
++            .filters(filters)
++            .build();
++        let limit = rng.gen_range(1..=count as usize);
++        let members: Vec<_> = pool
++            .iter()
++            .map(|s| (start + rng.gen_range(0..count + 5), s.calc_script_hash()))
++            .collect();
++        let per_script = protocol
++            .check_filters_per_script(block_filters.clone(), limit, &members)
++            .unwrap();
++        for ((first, hash), got) in members.iter().zip(&per_script) {
++            let expected: Vec<_> = protocol
++                .check_filters_for_hashes(block_filters.clone(), limit, std::slice::from_ref(hash))
++                .unwrap()
++                .into_iter()
++                .filter(|h| {
++                    let n = u64::from_be_bytes(h.as_slice()[..8].try_into().unwrap());
++                    n >= *first
++                })
++                .collect();
++            assert_eq!(got, &expected, "round {round}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn live_script_settles_from_shared_reply_when_history_lags_within_batch() {
++    // History lags the live script by less than one batch: one request from
++    // the lagging script also settles the live one.
++    let mut cohort = Cohort::new("cohort-live-shared", &[10, 900], 901, |_| vec![]);
++    cohort.run().await;
++    assert_eq!(cohort.requests, vec![11], "one shared request");
++    let states = cohort.states();
++    assert_eq!((states[0].settled, states[1].settled), (901, 901));
++}
++
++#[tokio::test]
++async fn live_script_is_requested_when_lagging_lead_has_no_window() {
++    use crate::protocols::CHECK_POINT_INTERVAL;
++    let chain = MockChain::new_with_dummy_pow("cohort-lead-without-window");
++    let storage = chain.client_storage();
++    let finalized = CHECK_POINT_INTERVAL;
++    // Lagging script below the last finalized checkpoint (needs a window that
++    // is not cached); live script 900 blocks above it, past the checkpoint.
++    let (lagging, live) = (finalized - 500, finalized + 400);
++    let tip = live + 10;
++    let scripts: Vec<_> = (0..2).map(script).collect();
++    storage.update_filter_scripts(
++        scripts
++            .iter()
++            .zip([lagging, live])
++            .map(|(script, block_number)| ScriptStatus {
++                script: script.clone(),
++                script_type: ScriptType::Lock,
++                block_number,
++            })
++            .collect(),
++        SetScriptsCommand::All,
++    );
++    let states = storage
++        .get_filter_scripts()
++        .into_iter()
++        .map(|s| {
++            ScanState::settled(
++                ScanIdentity::registered(storage, &s.script, s.script_type).unwrap(),
++                [7; 16],
++                s.block_number,
++                s.block_number,
++            )
++        })
++        .collect();
++    storage.install_scan_states([7; 16], states).unwrap();
++    let checkpoint = packed::Byte32::new([5; 32]);
++    storage.update_check_points(1, std::slice::from_ref(&checkpoint));
++    storage.update_max_check_point_index(1);
++    let empty = filter_with(&[]);
++    let mut parent = checkpoint;
++    let hashes: Vec<packed::Byte32> = (finalized + 1..=tip)
++        .map(|_| {
++            parent = ckb_types::utilities::calc_filter_hash(&parent, &empty).pack();
++            parent.clone()
++        })
++        .collect();
++    let peers: Arc<Peers> = chain.create_peers();
++    let peer = PeerIndex::new(3);
++    peers.add_peer(peer);
++    peers
++        .mock_prove_state(
++            peer,
++            VerifiableHeader::new(
++                HeaderBuilder::default()
++                    .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
++                    .number(tip)
++                    .build(),
++                Default::default(),
++                None,
++                Default::default(),
++            ),
++        )
++        .unwrap();
++    peers.mock_latest_block_filter_hashes(peer, finalized, hashes);
++    let mut protocol = chain.create_filter_protocol(peers);
++    let nc = MockNetworkContext::new(SupportProtocols::Filter);
++    protocol.notify(nc.context(), GET_BLOCK_FILTERS_TOKEN).await;
++    let starts: Vec<u64> = nc
++        .sent_messages()
++        .borrow()
++        .iter()
++        .filter_map(|(_, _, data)| {
++            match packed::BlockFilterMessageReader::from_slice(data)
++                .ok()?
++                .to_enum()
++            {
++                packed::BlockFilterMessageUnionReader::GetBlockFilters(req) => {
++                    Some(req.start_number().unpack())
++                }
++                _ => None,
++            }
++        })
++        .collect();
++    assert_eq!(
++        starts,
++        vec![live + 1],
++        "the live script leads its own request while the lagging window is missing"
++    );
++    let response = packed::BlockFilters::new_builder()
++        .start_number(live + 1)
++        .block_hashes((live + 1..=tip).map(block_hash).collect::<Vec<_>>())
++        .filters(vec![empty; (tip - live) as usize])
++        .build();
++    protocol
++        .received(
++            nc.context(),
++            peer,
++            packed::BlockFilterMessage::new_builder()
++                .set(response)
++                .build()
++                .as_bytes(),
++        )
++        .await;
++    let cursors: Vec<u64> = storage
++        .get_filter_scripts()
++        .iter()
++        .map(|s| s.block_number)
++        .collect();
++    assert!(cursors.contains(&tip), "live script settles: {cursors:?}");
++    assert!(
++        cursors.contains(&lagging),
++        "lagging script waits: {cursors:?}"
++    );
 +}
 diff --git a/light-client-lib/src/tests/protocols/synchronizer.rs b/light-client-lib/src/tests/protocols/synchronizer.rs
 index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dcd1808529 100644
@@ -31804,10 +32829,10 @@ index 0000000000000000000000000000000000000000..bf171dcaab2a5de38ea6a1be776754b7
 +    assert_eq!(record(&faulty.inner, &b), Some((40, 40)));
 +}
 diff --git a/light-client-lib/src/tests/storage.rs b/light-client-lib/src/tests/storage.rs
-index db9e610e8efe9f2330c4ce4a475e002b24399f2d..c7dd968ce2bd5712a736b431cd316411798fd3f2 100644
+index db9e610e8efe9f2330c4ce4a475e002b24399f2d..dd5db51f0846c92c5ad1e772528b85584acfc10c 100644
 --- a/light-client-lib/src/tests/storage.rs
 +++ b/light-client-lib/src/tests/storage.rs
-@@ -3,6 +3,348 @@ use ckb_types::packed::Script;
+@@ -3,6 +3,514 @@ use ckb_types::packed::Script;
  use crate::storage::{self, LightClientStorage};
  use crate::tests::utils::new_storage;
  
@@ -31923,6 +32948,172 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..c7dd968ce2bd5712a736b431cd316411
 +        .finish_scan_range(&id, [7; 16], pending.id, &[[1; 32]])
 +        .is_err());
 +    assert_eq!(store.get_filter_scripts()[0].block_number, 10);
++}
++
++#[test]
++fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
++    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
++    use crate::storage::{ScriptStatus, ScriptType};
++    use ckb_types::prelude::*;
++    let (store, _dir) = new_storage("begin_scan_ranges_rejects");
++    let scripts: Vec<_> = (1..=3u8)
++        .map(|n| Script::new_builder().args([n].pack()).build())
++        .collect();
++    let heights = [10u64, 300, 900];
++    store.update_filter_scripts(
++        scripts
++            .iter()
++            .zip(heights)
++            .map(|(script, block_number)| ScriptStatus {
++                script: script.clone(),
++                script_type: ScriptType::Lock,
++                block_number,
++            })
++            .collect(),
++        Default::default(),
++    );
++    let ids: Vec<_> = scripts
++        .iter()
++        .map(|s| ScanIdentity::registered(&store, s, ScriptType::Lock).unwrap())
++        .collect();
++    store
++        .install_scan_states(
++            [7; 16],
++            ids.iter()
++                .zip(heights)
++                .map(|(id, n)| ScanState::settled(id.clone(), [7; 16], n, n))
++                .collect(),
++        )
++        .unwrap();
++    let items = |matched: Option<usize>| -> Vec<(ScanIdentity, u64, Vec<[u8; 32]>)> {
++        ids.iter()
++            .zip(heights)
++            .enumerate()
++            .map(|(i, (id, n))| {
++                let hashes = if matched == Some(i) {
++                    vec![[1; 32]]
++                } else {
++                    vec![]
++                };
++                (id.clone(), n + 1, hashes)
++            })
++            .collect()
++    };
++    let unchanged = |store: &crate::storage::Storage| {
++        for (id, n) in ids.iter().zip(heights) {
++            let state = store.scan_state(id).unwrap().unwrap();
++            assert_eq!((state.settled, state.pending), (n, None));
++        }
++    };
++    // Stale epoch: nothing written.
++    assert!(store
++        .begin_scan_ranges([8; 16], 1000, [9; 32], items(None))
++        .is_err());
++    unchanged(&store);
++    // The range ends before the last member's next block: all or nothing.
++    assert!(store
++        .begin_scan_ranges([7; 16], 899, [9; 32], items(None))
++        .is_err());
++    unchanged(&store);
++    // A script listed twice.
++    let mut twice = items(None);
++    twice.push(twice[0].clone());
++    assert!(store
++        .begin_scan_ranges([7; 16], 1000, [9; 32], twice)
++        .is_err());
++    unchanged(&store);
++    // Duplicate matches in one member.
++    let mut duplicate = items(None);
++    duplicate[1].2 = vec![[1; 32], [1; 32]];
++    assert!(store
++        .begin_scan_ranges([7; 16], 1000, [9; 32], duplicate)
++        .is_err());
++    unchanged(&store);
++    // A member that already holds a different pending range.
++    store
++        .begin_scan_range(&ids[2], [7; 16], 901, 950, [9; 32], vec![[2; 32]])
++        .unwrap();
++    assert!(store
++        .begin_scan_ranges([7; 16], 1000, [9; 32], items(None))
++        .is_err());
++    for (id, n) in ids.iter().zip(heights).take(2) {
++        assert_eq!(store.scan_state(id).unwrap().unwrap().settled, n);
++    }
++    // Valid: each member's range starts at its own next block.
++    let ranges = store
++        .begin_scan_ranges([7; 16], 1000, [9; 32], items(Some(1))[..2].to_vec())
++        .unwrap();
++    assert_eq!(
++        ranges.iter().map(|r| r.start).collect::<Vec<_>>(),
++        vec![11, 301]
++    );
++    assert_eq!(store.scan_state(&ids[0]).unwrap().unwrap().settled, 1000);
++    let b = store.scan_state(&ids[1]).unwrap().unwrap();
++    assert_eq!(b.settled, 300);
++    assert_eq!(b.pending.unwrap().matches, vec![[1; 32]]);
++    let cursors: Vec<_> = store
++        .get_filter_scripts()
++        .iter()
++        .map(|s| s.block_number)
++        .collect();
++    assert!(cursors.contains(&1000) && cursors.contains(&300));
++}
++
++#[test]
++fn begin_scan_ranges_rejects_member_that_moved_since_selection() {
++    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
++    use crate::storage::{ScriptStatus, ScriptType};
++    use ckb_types::prelude::*;
++    let (store, _dir) = new_storage("begin_scan_ranges_moved");
++    let scripts: Vec<_> = (1..=2u8)
++        .map(|n| Script::new_builder().args([n].pack()).build())
++        .collect();
++    store.update_filter_scripts(
++        scripts
++            .iter()
++            .map(|script| ScriptStatus {
++                script: script.clone(),
++                script_type: ScriptType::Lock,
++                block_number: 10,
++            })
++            .collect(),
++        Default::default(),
++    );
++    let ids: Vec<_> = scripts
++        .iter()
++        .map(|s| ScanIdentity::registered(&store, s, ScriptType::Lock).unwrap())
++        .collect();
++    store
++        .install_scan_states(
++            [7; 16],
++            ids.iter()
++                .map(|id| ScanState::settled(id.clone(), [7; 16], 10, 10))
++                .collect(),
++        )
++        .unwrap();
++    // Both were selected at block 11; then B settled 11..=50 elsewhere.
++    store
++        .begin_scan_range(&ids[1], [7; 16], 11, 50, [9; 32], vec![])
++        .unwrap();
++    // B's next block (51) is still inside the range, but the reply was for 11.
++    assert!(store
++        .begin_scan_ranges(
++            [7; 16],
++            1000,
++            [9; 32],
++            vec![(ids[0].clone(), 11, vec![]), (ids[1].clone(), 11, vec![])],
++        )
++        .is_err());
++    let a = store.scan_state(&ids[0]).unwrap().unwrap();
++    let b = store.scan_state(&ids[1]).unwrap().unwrap();
++    assert_eq!((a.settled, a.pending), (10, None), "nothing is written");
++    assert_eq!((b.settled, b.pending), (50, None));
++    let cursors: Vec<_> = store
++        .get_filter_scripts()
++        .iter()
++        .map(|s| s.block_number)
++        .collect();
++    assert!(cursors.contains(&10) && cursors.contains(&50));
 +}
 +
 +#[test]
@@ -32156,7 +33347,7 @@ index db9e610e8efe9f2330c4ce4a475e002b24399f2d..c7dd968ce2bd5712a736b431cd316411
  #[test]
  fn test_forget_update_min_filtred_number() {
      let (storage, _tmp_dir) = new_storage("forget_update_min_filtred_block");
-@@ -24,3 +366,1687 @@ fn test_forget_update_min_filtred_number() {
+@@ -24,3 +532,1687 @@ fn test_forget_update_min_filtred_number() {
      );
      assert_eq!(storage.get_min_filtered_block_number(), 33);
  }
@@ -34010,10 +35201,10 @@ index 63fbe18ca3eed697db54a9082fbe7ae9cdabbe53..7e3201937898bc3b1baa9316cbabed56
  }
 diff --git a/light-client-lib/src/utils/scans.rs b/light-client-lib/src/utils/scans.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd7f49737e
+index 0000000000000000000000000000000000000000..8345f23d1ccfab8a616c0e3ff4b2548444832057
 --- /dev/null
 +++ b/light-client-lib/src/utils/scans.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,155 @@
 +//! Shared body cache consumption. The caller holds the matched-work write
 +//! guard, also used by registration and canonical-chain transitions.
 +use crate::error::Result;
@@ -34027,13 +35218,16 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +/// Called under the same work guard as settlement and registration. Missing
 +/// responses must lead to a new filter range, never cursor promotion or a global
 +/// reset. Collect all affected scopes before resetting shared fetch flags.
-+pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) -> Result<()> {
-+    let Some(states) = storage.scan_states()? else {
-+        return Ok(());
-+    };
++/// Takes the caller's snapshot and returns it, re-read only if a range was
++/// invalidated.
++pub(crate) fn retry_missing(
++    storage: &Storage,
++    peers: &crate::protocols::Peers,
++    states: Vec<ScanState>,
++) -> Result<Vec<ScanState>> {
 +    let mut missing = Vec::new();
-+    for state in states {
-+        let Some(range) = state.pending else {
++    for state in &states {
++        let Some(range) = &state.pending else {
 +            continue;
 +        };
 +        let hashes: Vec<_> = range
@@ -34052,18 +35246,27 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +        }
 +    }
 +    peers.retry_missing_headers(&missing);
-+    Ok(())
++    if missing.is_empty() {
++        return Ok(states);
++    }
++    reread(storage)
 +}
 +
++fn reread(storage: &Storage) -> Result<Vec<ScanState>> {
++    Ok(storage
++        .scan_states()?
++        .expect("scan epoch cannot disappear under work guard"))
++}
++
++/// Takes the caller's snapshot; re-reads only if a range was indexed.
 +pub(crate) fn settle_ready(
 +    storage: &Storage,
 +    matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
-+) -> Result<Option<Vec<ScanState>>> {
-+    let Some(states) = storage.scan_states()? else {
-+        return Ok(None);
-+    };
-+    for state in states {
-+        let Some(range) = state.pending else {
++    states: Vec<ScanState>,
++) -> Result<Vec<ScanState>> {
++    let mut indexed = false;
++    for state in &states {
++        let Some(range) = &state.pending else {
 +            continue;
 +        };
 +        let bodies: Option<Vec<_>> = range
@@ -34077,11 +35280,10 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +            .collect();
 +        if let Some(bodies) = bodies {
 +            storage.index_scan_range(&state.identity, state.epoch, range.id, bodies)?;
++            indexed = true;
 +        }
 +    }
-+    let states = storage
-+        .scan_states()?
-+        .expect("scan epoch cannot disappear under work guard");
++    let states = if indexed { reread(storage)? } else { states };
 +    let required: HashSet<_> = states
 +        .iter()
 +        .filter_map(|s| s.pending.as_ref())
@@ -34094,7 +35296,7 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +    for hash in required {
 +        matched.entry(hash).or_insert((false, None));
 +    }
-+    Ok(Some(states))
++    Ok(states)
 +}
 +
 +/// Rotate only after actually issuing work; busy peers do not consume another
