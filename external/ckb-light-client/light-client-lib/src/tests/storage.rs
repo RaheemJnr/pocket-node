@@ -152,16 +152,17 @@ fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
                 .collect(),
         )
         .unwrap();
-    let items = |matched: Option<usize>| -> Vec<(ScanIdentity, Vec<[u8; 32]>)> {
+    let items = |matched: Option<usize>| -> Vec<(ScanIdentity, u64, Vec<[u8; 32]>)> {
         ids.iter()
+            .zip(heights)
             .enumerate()
-            .map(|(i, id)| {
+            .map(|(i, (id, n))| {
                 let hashes = if matched == Some(i) {
                     vec![[1; 32]]
                 } else {
                     vec![]
                 };
-                (id.clone(), hashes)
+                (id.clone(), n + 1, hashes)
             })
             .collect()
     };
@@ -190,7 +191,7 @@ fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
     unchanged(&store);
     // Duplicate matches in one member.
     let mut duplicate = items(None);
-    duplicate[1].1 = vec![[1; 32], [1; 32]];
+    duplicate[1].2 = vec![[1; 32], [1; 32]];
     assert!(store
         .begin_scan_ranges([7; 16], 1000, [9; 32], duplicate)
         .is_err());
@@ -223,6 +224,63 @@ fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
         .map(|s| s.block_number)
         .collect();
     assert!(cursors.contains(&1000) && cursors.contains(&300));
+}
+
+#[test]
+fn begin_scan_ranges_rejects_member_that_moved_since_selection() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType};
+    use ckb_types::prelude::*;
+    let (store, _dir) = new_storage("begin_scan_ranges_moved");
+    let scripts: Vec<_> = (1..=2u8)
+        .map(|n| Script::new_builder().args([n].pack()).build())
+        .collect();
+    store.update_filter_scripts(
+        scripts
+            .iter()
+            .map(|script| ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 10,
+            })
+            .collect(),
+        Default::default(),
+    );
+    let ids: Vec<_> = scripts
+        .iter()
+        .map(|s| ScanIdentity::registered(&store, s, ScriptType::Lock).unwrap())
+        .collect();
+    store
+        .install_scan_states(
+            [7; 16],
+            ids.iter()
+                .map(|id| ScanState::settled(id.clone(), [7; 16], 10, 10))
+                .collect(),
+        )
+        .unwrap();
+    // Both were selected at block 11; then B settled 11..=50 elsewhere.
+    store
+        .begin_scan_range(&ids[1], [7; 16], 11, 50, [9; 32], vec![])
+        .unwrap();
+    // B's next block (51) is still inside the range, but the reply was for 11.
+    assert!(store
+        .begin_scan_ranges(
+            [7; 16],
+            1000,
+            [9; 32],
+            vec![(ids[0].clone(), 11, vec![]), (ids[1].clone(), 11, vec![])],
+        )
+        .is_err());
+    let a = store.scan_state(&ids[0]).unwrap().unwrap();
+    let b = store.scan_state(&ids[1]).unwrap().unwrap();
+    assert_eq!((a.settled, a.pending), (10, None), "nothing is written");
+    assert_eq!((b.settled, b.pending), (50, None));
+    let cursors: Vec<_> = store
+        .get_filter_scripts()
+        .iter()
+        .map(|s| s.block_number)
+        .collect();
+    assert!(cursors.contains(&10) && cursors.contains(&50));
 }
 
 #[test]

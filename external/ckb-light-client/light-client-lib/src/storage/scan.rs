@@ -650,24 +650,25 @@ pub(crate) trait ScanStorage: LightClientStorage {
         anchor: [u8; 32],
         matches: Vec<[u8; 32]>,
     ) -> Result<ScanRange> {
-        let state = self.scan_state(identity)?.ok_or_else(invalid)?;
-        if state.settled.checked_add(1) != Some(start) {
-            return Err(invalid());
-        }
-        let mut ranges =
-            self.begin_scan_ranges(epoch, end, anchor, vec![(identity.clone(), matches)])?;
+        let mut ranges = self.begin_scan_ranges(
+            epoch,
+            end,
+            anchor,
+            vec![(identity.clone(), start, matches)],
+        )?;
         Ok(ranges.remove(0))
     }
 
     /// One verified filter range shared by several scripts. Each script's
     /// range runs from its own next block to `end`; all of them commit in one
-    /// write or none do. Every item gets the same checks as a single range.
+    /// write or none do. Every item gets the same checks as a single range,
+    /// including that its stated start is still its next block.
     fn begin_scan_ranges(
         &self,
         epoch: [u8; 16],
         end: u64,
         anchor: [u8; 32],
-        items: Vec<(ScanIdentity, Vec<[u8; 32]>)>,
+        items: Vec<(ScanIdentity, u64, Vec<[u8; 32]>)>,
     ) -> Result<Vec<ScanRange>> {
         if self.get(Key::Meta(SCAN_EPOCH).into_vec())?.as_deref() != Some(epoch.as_slice()) {
             return Err(invalid());
@@ -676,10 +677,10 @@ pub(crate) trait ScanStorage: LightClientStorage {
         let mut ranges = Vec::with_capacity(items.len());
         let mut batch = self.batch();
         let mut stage = SyncStage::default();
-        for (identity, matches) in items {
+        for (identity, start, matches) in items {
             let mut state = self.scan_state(&identity)?.ok_or_else(invalid)?;
-            let start = state.settled.checked_add(1).ok_or_else(invalid)?;
             if state.epoch != epoch
+                || state.settled.checked_add(1) != Some(start)
                 || end < start
                 || !seen.insert(identity.suffix.clone())
                 || matches.iter().collect::<HashSet<_>>().len() != matches.len()

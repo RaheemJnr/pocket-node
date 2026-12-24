@@ -288,6 +288,7 @@ impl<'a> BlockFiltersProcess<'a> {
             // Every idle script of this epoch whose next block lies inside the
             // verified range shares it; the lead's next block is `start_number`.
             let mut identities = Vec::new();
+            let mut starts = Vec::new();
             let mut members = Vec::new();
             for state in &states {
                 let Some(next) = state.settled.checked_add(1) else {
@@ -307,6 +308,7 @@ impl<'a> BlockFiltersProcess<'a> {
                         .with_context("invalid registered scan script");
                 };
                 identities.push(state.identity.clone());
+                starts.push(next);
                 members.push((next, script.calc_script_hash()));
             }
             let per_script = return_if_failed!(self.filter.check_filters_per_script(
@@ -323,13 +325,14 @@ impl<'a> BlockFiltersProcess<'a> {
             );
             let items = identities
                 .into_iter()
+                .zip(starts)
                 .zip(per_script.iter())
-                .map(|(identity, matched)| {
+                .map(|((identity, start), matched)| {
                     let hashes = matched
                         .iter()
                         .map(|h| h.as_slice().try_into().expect("hash length"))
                         .collect();
-                    (identity, hashes)
+                    (identity, start, hashes)
                 })
                 .collect();
             if let Err(error) = self.filter.storage.begin_scan_ranges(

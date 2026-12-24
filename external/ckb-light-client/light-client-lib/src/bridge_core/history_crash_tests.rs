@@ -1221,9 +1221,9 @@ fn begin_scan_ranges_all_or_nothing() {
                     1010,
                     [9; 32],
                     vec![
-                        (ids[0].clone(), vec![]),
-                        (ids[1].clone(), vec![[1; 32]]),
-                        (ids[2].clone(), vec![]),
+                        (ids[0].clone(), 11, vec![]),
+                        (ids[1].clone(), 11, vec![[1; 32]]),
+                        (ids[2].clone(), 301, vec![]),
                     ],
                 )
                 .unwrap();
