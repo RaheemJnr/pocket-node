@@ -28,7 +28,7 @@ import com.rjnr.pocketnode.R
  * their older history. Offers a one-time scan:
  *  - "Scan": looks up the hidden transactions' blocks ([lookingUp] while it
  *    runs), then resyncs from just below the oldest, or from full history.
- *  - "Not now": hidden until the next launch.
+ *  - "Not now": hidden for a week, then offered again.
  */
 @Composable
 fun UpgradeRescanBanner(

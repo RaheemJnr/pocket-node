@@ -448,15 +448,55 @@ class UpgradeRescanTest {
         assertTrue("the saved block near the tip still counts", offered())
     }
 
-    @Test fun `done flag and not now both hide the offer`() = runTest {
+    @Test fun `the done flag hides the offer`() = runTest {
         seed187()
-        val advisor = advisor()
-        advisor.dismissForLaunch("w", NetworkType.TESTNET)
-        assertFalse(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
-        // A new launch (new advisor) offers again until the flag is set.
         assertTrue(offered())
         UpgradeRescanFlags(context).markDone("w", "TESTNET")
         assertFalse(offered())
+    }
+
+    @Test fun `not now hides the offer across launches for a week, then it comes back`() = runTest {
+        seed187()
+        var now = 1_900_000_000_000L
+        fun launch() = advisor().apply { nowMs = { now } }
+        val first = launch()
+        first.snooze("w", NetworkType.TESTNET)
+        assertFalse(first.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        // A new launch (a new advisor) the next day: still hidden.
+        now += day
+        assertFalse(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        // Just before the week is up, and just after.
+        now += 6 * day - 1
+        assertFalse(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        now += 1
+        assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+    }
+
+    @Test fun `not now on one wallet or network does not hide the offer on another`() = runTest {
+        seed187()
+        val advisor = advisor()
+        advisor.snooze("other", NetworkType.TESTNET)
+        advisor.snooze("w", NetworkType.MAINNET)
+        assertTrue(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+    }
+
+    @Test fun `a clock set back cannot stretch not now past a week`() = runTest {
+        seed187()
+        var now = 1_900_000_000_000L
+        fun launch() = advisor().apply { nowMs = { now } }
+        launch().snooze("w", NetworkType.TESTNET)
+        // The clock jumps back a year: the saved end is now far more than a week away.
+        now -= 365 * day
+        assertTrue(launch().shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+    }
+
+    @Test fun `a new verification handoff forgets not now`() = runTest {
+        seed187()
+        val advisor = advisor()
+        advisor.snooze("w", NetworkType.TESTNET)
+        assertFalse(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
+        UpgradeRescanFlags(context).resetForHandoff("w", "TESTNET")
+        assertTrue(advisor.shouldOffer("w", NetworkType.TESTNET, tip, tipTs))
     }
 
     // ---- Part A: Scan looks up the hidden rows' real blocks ----

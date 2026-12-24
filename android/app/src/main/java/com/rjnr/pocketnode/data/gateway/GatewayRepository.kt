@@ -1040,9 +1040,9 @@ class GatewayRepository @Inject constructor(
     suspend fun planUpgradeRescan(): UpgradeScanPlan =
         upgradeRescan?.planScan(activeWalletId, currentNetwork) ?: UpgradeScanPlan.FullHistory
 
-    /** "Not now" on the upgrade-scan banner: hidden for this launch only. */
+    /** "Not now" on the upgrade-scan banner: hidden for a week, then offered again. */
     fun dismissUpgradeRescan() {
-        upgradeRescan?.dismissForLaunch(activeWalletId, currentNetwork)
+        upgradeRescan?.snooze(activeWalletId, currentNetwork)
     }
 
     /**
