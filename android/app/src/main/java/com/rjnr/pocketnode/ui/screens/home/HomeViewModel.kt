@@ -37,6 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import javax.inject.Inject
@@ -533,6 +534,7 @@ class HomeViewModel @Inject constructor(
     private val syncProgressJob = ReplaceableJob()
     @Volatile private var balanceRetryInFlight = false
     @Volatile private var peerReadInFlight = false
+    private val peerReadLock = Mutex()
     private val refreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     // A refresh asked for while one was running (a wallet switch, a sweep, the
     // sync reaching the tip): run one more when the current one ends, so the
@@ -628,8 +630,12 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** Best-effort: the size of the peers JSON array. A failed read keeps the last count. */
-    private suspend fun readPeerCount() {
+    /**
+     * Best-effort: the size of the peers JSON array. A failed read keeps the last count.
+     * The lock covers the read and the write: a refresh and a poll can both be here, and
+     * without it an older answer could land after a newer one.
+     */
+    private suspend fun readPeerCount() = peerReadLock.withLock {
         try {
             val peersJson = lightClient.getPeers()
             if (peersJson != null) {
@@ -643,7 +649,7 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** One read at a time, foreground only, and not while a refresh (which reads it too) runs. */
+    /** No second poll read while one runs, foreground only, and not while a refresh (which reads it too) runs. */
     private fun refreshPeerCountWhileSyncing() {
         if (peerReadInFlight || refreshRunning.get() || !repository.appForeground.value) return
         peerReadInFlight = true
