@@ -1543,7 +1543,23 @@
     <!-- endregion -->
     <string name="home_balance_updating_label">Updating...</string>
     <string name="home_no_verified_activity">No verified activity to show yet</string>
-    <string name="home_retained_history_listed">Retained history is listed separately until verified</string>
-    <string name="history_recovery_hide">Hide retained records</string>
-    <string name="history_recovery_show">Show retained records</string>
+    <string name="home_retained_history_listed">Older records are listed separately until verified</string>
+    <string name="history_recovery_hide">Hide records</string>
+    <string name="history_recovery_show">Show records</string>
+    <string name="older_records_title">Older records not yet verified</string>
+    <string name="older_records_body">Pocket Node saved these before an update and has not verified them on the chain yet. They are for reference only and are not part of your balance. Each transaction moves to Activity when a scan reaches it.</string>
+    <string name="older_records_dont_show_here">Don\'t show here</string>
+    <string name="older_records_transactions_heading">Transactions (up to 100)</string>
+    <string name="older_records_dao_heading">DAO deposits (up to 20)</string>
+    <string name="older_records_dao_note">For reference only. You cannot withdraw from these entries.</string>
+    <string name="older_records_received">Received</string>
+    <string name="older_records_sent">Sent</string>
+    <string name="older_records_dao_deposit">DAO deposit</string>
+    <string name="older_records_dao_withdraw">DAO withdrawal</string>
+    <string name="older_records_dao_unlock">DAO unlock</string>
+    <string name="older_records_amount_ckb">%1$s CKB</string>
+    <string name="older_records_block">Block %1$s</string>
+    <string name="older_records_fee_ckb">Fee %1$s CKB</string>
+    <string name="older_records_deposit_block">Deposit block %1$s</string>
+    <string name="older_records_withdraw_block">Withdrawal block %1$s</string>
 </resources>

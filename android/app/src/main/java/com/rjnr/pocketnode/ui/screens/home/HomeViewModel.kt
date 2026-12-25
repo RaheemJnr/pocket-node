@@ -192,11 +192,36 @@ class HomeViewModel @Inject constructor(
             ) { network, walletId -> network to walletId }
                 .distinctUntilChanged()
                 .flatMapLatest { (network, walletId) ->
-                    repository.historyRecovery.observePresentation(walletId, network.name)
-                        .onStart { emit(com.rjnr.pocketnode.data.history.RecoveryPresentation()) }
+                    repository.historyRecovery.observeRecords(walletId, network.name)
+                        .onStart { emit(com.rjnr.pocketnode.data.history.RecoveryRecords()) }
+                        .map { records -> Triple(network, walletId, records) }
                 }
                 .catch { e -> logger.w(TAG, "History display unavailable", e) }
-                .collect { recovery -> _uiState.update { it.copy(recovery = recovery) } }
+                .collect { (network, walletId, records) ->
+                    val hidden = walletId.isNotEmpty() && walletPreferences.isOlderRecordsHiddenOnHome(walletId, network)
+                    _uiState.update {
+                        it.copy(
+                            recovery = records, recoveryNetwork = network, recoveryWalletId = walletId,
+                            olderRecordsHiddenOnHome = hidden,
+                        )
+                    }
+                }
+        }
+    }
+
+    /**
+     * "Don't show here" on the older records card: hides the card on Home for the wallet and
+     * network that card was drawn for, across launches. Nothing is deleted and Activity keeps the
+     * list.
+     *
+     * The card passes its own wallet and network: a tap that lands in the frame after a wallet
+     * switch still belongs to the card the user saw, never to the wallet that just became active.
+     */
+    fun onOlderRecordsRemovedFromHome(network: NetworkType, walletId: String) {
+        if (walletId.isEmpty()) return
+        walletPreferences.hideOlderRecordsOnHome(walletId, network)
+        _uiState.update {
+            if (it.recoveryNetwork == network && it.recoveryWalletId == walletId) it.copy(olderRecordsHiddenOnHome = true) else it
         }
     }
 
@@ -1589,7 +1614,12 @@ class HomeViewModel @Inject constructor(
 data class HomeUiState(
     // The light client set its unreadable store aside and started fresh; shown once.
     val lightClientReset: Boolean = false,
-    val recovery: com.rjnr.pocketnode.data.history.RecoveryPresentation = com.rjnr.pocketnode.data.history.RecoveryPresentation(),
+    val recovery: com.rjnr.pocketnode.data.history.RecoveryRecords = com.rjnr.pocketnode.data.history.RecoveryRecords(),
+    // The wallet and network [recovery] was read for; the Home card hands them back when closed.
+    val recoveryNetwork: NetworkType? = null,
+    val recoveryWalletId: String = "",
+    // The user chose "Don't show here" on the older records card for that wallet and network.
+    val olderRecordsHiddenOnHome: Boolean = false,
     val hasBalance: Boolean = false,
     // False while Home shows the saved balance before a live read lands.
     val isBalanceLive: Boolean = false,
@@ -1663,8 +1693,8 @@ data class HomeUiState(
     // One-time wallet notifications offer (see HomeViewModel.refreshEventNotificationsCard)
     val eventNotificationsCardEligible: Boolean = false,
 ) {
-    // One clear action: while the Scan banner is up, the retained-records panel waits.
-    val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner
+    // One clear action: while the Scan banner is up, the older records card waits.
+    val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner && !olderRecordsHiddenOnHome
 
     /**
      * The one-time sync tip promises "about 2 minutes" only when that can hold: a new wallet or

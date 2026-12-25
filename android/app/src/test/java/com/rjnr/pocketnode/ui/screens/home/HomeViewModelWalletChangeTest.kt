@@ -556,20 +556,20 @@ class HomeViewModelWalletChangeTest {
             prefs, prefs, NoopLogger, walletRepository, com.rjnr.pocketnode.data.gateway.readyVerificationGate())
         val observation = kotlinx.coroutines.CoroutineScope(testDispatcher).launch { activity.recovery.collect { } }
         val vm = newViewModel(); vm.started()
-        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "a-history" &&
-            activity.recovery.value.transactions.singleOrNull()?.identity == "a-history" }
+        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.txHash == "a-history" &&
+            activity.recovery.value.transactions.singleOrNull()?.txHash == "a-history" }
         assertTrue(!vm.uiState.value.hasBalance)
         vm.switchWallet("B")
-        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "b-history" &&
-            activity.recovery.value.transactions.singleOrNull()?.identity == "b-history" }
-        assertEquals("b-history", vm.uiState.value.recovery.transactions.single().identity)
+        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.txHash == "b-history" &&
+            activity.recovery.value.transactions.singleOrNull()?.txHash == "b-history" }
+        assertEquals("b-history", vm.uiState.value.recovery.transactions.single().txHash)
         (gateway.network as MutableStateFlow).value = NetworkType.MAINNET
-        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "main-history" &&
-            activity.recovery.value.transactions.singleOrNull()?.identity == "main-history" }
+        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.txHash == "main-history" &&
+            activity.recovery.value.transactions.singleOrNull()?.txHash == "main-history" }
         db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('A','TESTNET','late-old-wallet',NULL,NULL,NULL,NULL,NULL)")
         settle()
-        assertEquals(listOf("main-history"), vm.uiState.value.recovery.transactions.map { it.identity })
-        assertEquals(listOf("main-history"), activity.recovery.value.transactions.map { it.identity })
+        assertEquals(listOf("main-history"), vm.uiState.value.recovery.transactions.map { it.txHash })
+        assertEquals(listOf("main-history"), activity.recovery.value.transactions.map { it.txHash })
         observation.cancel()
         androidx.lifecycle.ViewModelStore().apply { put("test", vm); put("activity", activity); clear() }
         scheduler.runCurrent()
@@ -645,10 +645,10 @@ class HomeViewModelWalletChangeTest {
     fun `failed wallet switch retains current wallet history`() {
         db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('A','TESTNET','a-history',NULL,NULL,NULL,'out',NULL)")
         val vm = newViewModel(); vm.started()
-        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.identity == "a-history" }
+        settle { vm.uiState.value.recovery.transactions.singleOrNull()?.txHash == "a-history" }
         vm.switchWallet("missing-wallet")
         settle { vm.uiState.value.error != null }
-        assertEquals("a-history", vm.uiState.value.recovery.transactions.single().identity)
+        assertEquals("a-history", vm.uiState.value.recovery.transactions.single().txHash)
         androidx.lifecycle.ViewModelStore().apply { put("test", vm); clear() }
         scheduler.runCurrent()
     }
@@ -1295,6 +1295,90 @@ class HomeViewModelWalletChangeTest {
         settle { vm.uiState.value.hasMnemonicBackup }
 
         assertTrue(vm.uiState.value.hasMnemonicBackup)
+    }
+
+    private fun olderRecord(walletId: String, network: String = "TESTNET") {
+        db.openHelper.writableDatabase.execSQL(
+            "INSERT INTO history_archive VALUES (?,?,?,NULL,NULL,NULL,'in',NULL)", arrayOf(walletId, network, "old-$walletId"),
+        )
+    }
+
+    /**
+     * The older records card had no way to close it. "Don't show here" hides it on Home for that
+     * wallet and network, across launches, and deletes nothing.
+     */
+    @Test
+    fun `removing the older records card hides it on Home for good and keeps the records`() {
+        olderRecord("A")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showRecoveryPanel }
+
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
+
+        assertFalse(vm.uiState.value.showRecoveryPanel)
+        assertTrue(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.TESTNET))
+        // Nothing is deleted: the row is still saved and Activity still lists it.
+        assertEquals("old-A", runBlocking { db.historyRecovery().archive("A", "TESTNET") }.single().txHash)
+        assertTrue(vm.uiState.value.recovery.isVisible)
+
+        // The next launch reads the saved choice.
+        val relaunched = newViewModel()
+        relaunched.started()
+        settle { relaunched.uiState.value.recovery.isVisible }
+        assertFalse(relaunched.uiState.value.showRecoveryPanel)
+    }
+
+    @Test
+    fun `removing the older records card for one wallet leaves it on another wallet and network`() {
+        olderRecord("A")
+        olderRecord("B")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showRecoveryPanel }
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
+        assertFalse(vm.uiState.value.showRecoveryPanel)
+        assertFalse(prefs.isOlderRecordsHiddenOnHome("B", NetworkType.TESTNET))
+        assertFalse(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.MAINNET))
+
+        runBlocking {
+            walletRepository.switchActiveWallet("B")
+            gateway.onActiveWalletChanged(db.walletDao().getById("B")!!)
+        }
+        settle { vm.uiState.value.showRecoveryPanel }
+        assertTrue(vm.uiState.value.showRecoveryPanel)
+
+        // And back: A's choice is still in force.
+        runBlocking {
+            walletRepository.switchActiveWallet("A")
+            gateway.onActiveWalletChanged(db.walletDao().getById("A")!!)
+        }
+        settle { !vm.uiState.value.showRecoveryPanel && vm.uiState.value.recovery.isVisible }
+    }
+
+    /**
+     * A tap can land in the frame after a wallet switch, while the old wallet's card is still
+     * drawn. It closes the card the user saw, not the card of the wallet that just became active.
+     */
+    @Test
+    fun `a tap on the old wallet's card after a switch does not hide the new wallet's card`() {
+        olderRecord("A")
+        olderRecord("B")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showRecoveryPanel }
+        runBlocking {
+            walletRepository.switchActiveWallet("B")
+            gateway.onActiveWalletChanged(db.walletDao().getById("B")!!)
+        }
+        settle { vm.uiState.value.recoveryWalletId == "B" && vm.uiState.value.showRecoveryPanel }
+
+        // The card drawn for A hands back A.
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
+
+        assertTrue(vm.uiState.value.showRecoveryPanel)
+        assertFalse(prefs.isOlderRecordsHiddenOnHome("B", NetworkType.TESTNET))
+        assertTrue(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.TESTNET))
     }
 
     /**
