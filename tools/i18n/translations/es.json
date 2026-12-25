@@ -2289,6 +2289,25 @@
   "security_vault_operations_passphrase_change_wrong_passphrase": "Esa no es la frase de contraseña actual de tu billetera. No se cambió nada.",
   "security_vault_operations_passphrase_change_unrecovered_wallets": "Algunas billeteras siguen esperando su recuperación tras un restablecimiento anterior. Recupéralas primero y después cambia tu frase de contraseña.",
   "security_vault_operations_passphrase_change_did_not_complete": "El cambio de la frase de contraseña no se completó. Inténtalo de nuevo. Si sigue fallando, comprueba qué frase de contraseña abre ahora tu billetera.",
-  "wallet_backup_operations_finish_backup_cleanup_first": "Esta billetera funciona, pero todavía se conservan sus copias de respaldo antiguas, así que el respaldo aún no se puede marcar como verificado. Primero introduce el PIN del respaldo antiguo en Recuperación y luego verifica de nuevo."
+  "wallet_backup_operations_finish_backup_cleanup_first": "Esta billetera funciona, pero todavía se conservan sus copias de respaldo antiguas, así que el respaldo aún no se puede marcar como verificado. Primero introduce el PIN del respaldo antiguo en Recuperación y luego verifica de nuevo.",
+  "home_retained_history_listed": "Los registros antiguos se muestran por separado hasta que se verifiquen",
+  "history_recovery_hide": "Ocultar registros",
+  "history_recovery_show": "Mostrar registros",
+  "older_records_title": "Registros antiguos aún sin verificar",
+  "older_records_body": "Pocket Node guardó estos registros antes de una actualización y aún no los ha verificado en la cadena. Son solo de referencia y no forman parte de tu saldo. Cada uno pasa a Actividad cuando un escaneo llega a él.",
+  "older_records_dont_show_here": "No mostrar aquí",
+  "older_records_transactions_heading": "Transacciones (hasta 100)",
+  "older_records_dao_heading": "Depósitos DAO (hasta 20)",
+  "older_records_dao_note": "Solo de referencia. No puedes retirar desde estas entradas.",
+  "older_records_received": "Recibido",
+  "older_records_sent": "Enviado",
+  "older_records_dao_deposit": "Depósito DAO",
+  "older_records_dao_withdraw": "Retiro DAO",
+  "older_records_dao_unlock": "Desbloqueo DAO",
+  "older_records_amount_ckb": "%1$s CKB",
+  "older_records_block": "Bloque %1$s",
+  "older_records_fee_ckb": "Comisión %1$s CKB",
+  "older_records_deposit_block": "Bloque de depósito %1$s",
+  "older_records_withdraw_block": "Bloque de retiro %1$s"
  }
 }

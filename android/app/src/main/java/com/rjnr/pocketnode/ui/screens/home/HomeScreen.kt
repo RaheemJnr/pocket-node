@@ -539,6 +539,7 @@ fun HomeScreen(
                     },
                     onEventNotificationsDismiss = { viewModel.dismissEventNotificationsCard() },
                     onSyncTipDismiss = { viewModel.onCoachmarkDismissed() },
+                    onOlderRecordsDontShowHere = { viewModel.onOlderRecordsRemovedFromHome() },
                     onGapLimitLearnMore = { onNavigateToFaq("imported_funds") },
                     onGapLimitDismiss = { viewModel.dismissGapLimitBanner() },
                     onGapLimitScanNow = { (context as? FragmentActivity)?.let { viewModel.runGapLimitScan(it) } },
@@ -622,6 +623,7 @@ fun HomeScreenUI(
     onEventNotificationsTurnOn: () -> Unit = {},
     onEventNotificationsDismiss: () -> Unit = {},
     onSyncTipDismiss: () -> Unit = {},
+    onOlderRecordsDontShowHere: () -> Unit = {},
     onGapLimitLearnMore: () -> Unit = {},
     onGapLimitDismiss: () -> Unit = {},
     onGapLimitScanNow: () -> Unit = {},
@@ -707,7 +709,10 @@ fun HomeScreenUI(
 
             if (uiState.showRecoveryPanel) {
                 item {
-                    com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(uiState.recovery)
+                    com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(
+                        uiState.recovery,
+                        onDontShowHere = onOlderRecordsDontShowHere,
+                    )
                 }
             }
 

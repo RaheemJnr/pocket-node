@@ -452,6 +452,17 @@ class WalletPreferences @Inject constructor(
         prefs.edit().putBoolean(key, true).apply()
     }
 
+    // --- Older records card on Home ---
+
+    /** True once the user chose "Don't show here" on the older records card on Home, for this wallet and network. */
+    fun isOlderRecordsHiddenOnHome(walletId: String, network: NetworkType): Boolean =
+        prefs.getBoolean(walletNetworkKey(walletId, network.name, KEY_OLDER_RECORDS_HIDDEN_ON_HOME), false)
+
+    /** Hides the card on Home only. The records stay saved and stay listed in Activity. */
+    fun hideOlderRecordsOnHome(walletId: String, network: NetworkType) {
+        prefs.edit().putBoolean(walletNetworkKey(walletId, network.name, KEY_OLDER_RECORDS_HIDDEN_ON_HOME), true).apply()
+    }
+
     // --- Database maintenance ---
 
     override fun getLastVacuumAt(): Long = prefs.getLong(KEY_LAST_VACUUM_AT, 0L)
@@ -612,6 +623,7 @@ class WalletPreferences @Inject constructor(
         private const val KEY_EVENT_NOTIFICATIONS_CARD_DISMISSED = "event_notifications_card_dismissed"
         private const val KEY_GAP_LIMIT_SIGNAL = "gap_limit_signal"
         private const val KEY_GAP_LIMIT_BANNER_DISMISSED = "gap_limit_banner_dismissed"
+        private const val KEY_OLDER_RECORDS_HIDDEN_ON_HOME = "older_records_hidden_on_home"
         private const val KEY_LAST_VACUUM_AT = "last_vacuum_at"
         private const val KEY_SYNC_PROGRESS_MIGRATED = "sync_progress_migrated_to_room_v7"
         private const val KEY_SYNC_COACHMARK_SEEN = "sync_coachmark_seen"

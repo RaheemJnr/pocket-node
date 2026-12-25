@@ -2338,6 +2338,25 @@
   "security_vault_operations_passphrase_change_wrong_passphrase": "Это не текущая парольная фраза кошелька. Ничего не изменено.",
   "security_vault_operations_passphrase_change_unrecovered_wallets": "Некоторые кошельки всё ещё ждут восстановления после прежнего сброса. Сначала восстановите их, затем смените парольную фразу.",
   "security_vault_operations_passphrase_change_did_not_complete": "Смена парольной фразы не завершена. Попробуйте ещё раз. Если ошибка повторяется, проверьте, какая парольная фраза сейчас открывает ваш кошелёк.",
-  "wallet_backup_operations_finish_backup_cleanup_first": "Этот кошелёк работает, но старые резервные копии пока сохранены, поэтому резервную копию нельзя отметить проверенной. Сначала введите PIN старой резервной копии в разделе восстановления, затем проверьте снова."
+  "wallet_backup_operations_finish_backup_cleanup_first": "Этот кошелёк работает, но старые резервные копии пока сохранены, поэтому резервную копию нельзя отметить проверенной. Сначала введите PIN старой резервной копии в разделе восстановления, затем проверьте снова.",
+  "home_retained_history_listed": "Старые записи показаны отдельно до проверки",
+  "history_recovery_hide": "Скрыть записи",
+  "history_recovery_show": "Показать записи",
+  "older_records_title": "Старые записи, ещё не проверенные",
+  "older_records_body": "Pocket Node сохранил эти записи до обновления и ещё не проверил их в блокчейне. Они показаны только для справки и не входят в ваш баланс. Каждая запись перейдёт в «Активность», когда сканирование дойдёт до неё.",
+  "older_records_dont_show_here": "Не показывать здесь",
+  "older_records_transactions_heading": "Транзакции (до 100)",
+  "older_records_dao_heading": "Депозиты DAO (до 20)",
+  "older_records_dao_note": "Только для справки. Вывести средства из этих записей нельзя.",
+  "older_records_received": "Получено",
+  "older_records_sent": "Отправлено",
+  "older_records_dao_deposit": "Депозит DAO",
+  "older_records_dao_withdraw": "Вывод из DAO",
+  "older_records_dao_unlock": "Разблокировка DAO",
+  "older_records_amount_ckb": "%1$s CKB",
+  "older_records_block": "Блок %1$s",
+  "older_records_fee_ckb": "Комиссия %1$s CKB",
+  "older_records_deposit_block": "Блок депозита %1$s",
+  "older_records_withdraw_block": "Блок вывода %1$s"
  }
 }
