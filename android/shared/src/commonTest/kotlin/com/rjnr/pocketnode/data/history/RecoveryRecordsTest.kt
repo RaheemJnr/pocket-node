@@ -19,7 +19,7 @@ class RecoveryRecordsTest {
         )
     }
 
-    @Test fun `a value the old row did not hold is null, never zero`() {
+    @Test fun `a value the old row did not hold is null and never zero`() {
         val row = HistoryArchiveRow("w", "MAINNET", "hash", null, null, null, null, null)
         val record = RecoveryRecords.from(listOf(row), emptyList()).transactions.single()
         assertEquals(RecoveryTransactionRecord("hash", null, null, null, null, null), record)

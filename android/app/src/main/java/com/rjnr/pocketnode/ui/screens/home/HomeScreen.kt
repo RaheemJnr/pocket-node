@@ -539,7 +539,7 @@ fun HomeScreen(
                     },
                     onEventNotificationsDismiss = { viewModel.dismissEventNotificationsCard() },
                     onSyncTipDismiss = { viewModel.onCoachmarkDismissed() },
-                    onOlderRecordsDontShowHere = { viewModel.onOlderRecordsRemovedFromHome() },
+                    onOlderRecordsDontShowHere = { network, walletId -> viewModel.onOlderRecordsRemovedFromHome(network, walletId) },
                     onGapLimitLearnMore = { onNavigateToFaq("imported_funds") },
                     onGapLimitDismiss = { viewModel.dismissGapLimitBanner() },
                     onGapLimitScanNow = { (context as? FragmentActivity)?.let { viewModel.runGapLimitScan(it) } },
@@ -623,7 +623,7 @@ fun HomeScreenUI(
     onEventNotificationsTurnOn: () -> Unit = {},
     onEventNotificationsDismiss: () -> Unit = {},
     onSyncTipDismiss: () -> Unit = {},
-    onOlderRecordsDontShowHere: () -> Unit = {},
+    onOlderRecordsDontShowHere: (com.rjnr.pocketnode.data.gateway.models.NetworkType, String) -> Unit = { _, _ -> },
     onGapLimitLearnMore: () -> Unit = {},
     onGapLimitDismiss: () -> Unit = {},
     onGapLimitScanNow: () -> Unit = {},
@@ -709,9 +709,12 @@ fun HomeScreenUI(
 
             if (uiState.showRecoveryPanel) {
                 item {
+                    // Read here, not at tap time: the tap closes the card that was drawn.
+                    val shownNetwork = uiState.recoveryNetwork
+                    val shownWalletId = uiState.recoveryWalletId
                     com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(
                         uiState.recovery,
-                        onDontShowHere = onOlderRecordsDontShowHere,
+                        onDontShowHere = { if (shownNetwork != null) onOlderRecordsDontShowHere(shownNetwork, shownWalletId) },
                     )
                 }
             }

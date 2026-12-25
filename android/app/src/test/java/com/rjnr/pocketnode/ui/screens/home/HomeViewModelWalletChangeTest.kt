@@ -1314,7 +1314,7 @@ class HomeViewModelWalletChangeTest {
         vm.started()
         settle { vm.uiState.value.showRecoveryPanel }
 
-        vm.onOlderRecordsRemovedFromHome()
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
 
         assertFalse(vm.uiState.value.showRecoveryPanel)
         assertTrue(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.TESTNET))
@@ -1336,7 +1336,7 @@ class HomeViewModelWalletChangeTest {
         val vm = newViewModel()
         vm.started()
         settle { vm.uiState.value.showRecoveryPanel }
-        vm.onOlderRecordsRemovedFromHome()
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
         assertFalse(vm.uiState.value.showRecoveryPanel)
         assertFalse(prefs.isOlderRecordsHiddenOnHome("B", NetworkType.TESTNET))
         assertFalse(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.MAINNET))
@@ -1354,6 +1354,31 @@ class HomeViewModelWalletChangeTest {
             gateway.onActiveWalletChanged(db.walletDao().getById("A")!!)
         }
         settle { !vm.uiState.value.showRecoveryPanel && vm.uiState.value.recovery.isVisible }
+    }
+
+    /**
+     * A tap can land in the frame after a wallet switch, while the old wallet's card is still
+     * drawn. It closes the card the user saw, not the card of the wallet that just became active.
+     */
+    @Test
+    fun `a tap on the old wallet's card after a switch does not hide the new wallet's card`() {
+        olderRecord("A")
+        olderRecord("B")
+        val vm = newViewModel()
+        vm.started()
+        settle { vm.uiState.value.showRecoveryPanel }
+        runBlocking {
+            walletRepository.switchActiveWallet("B")
+            gateway.onActiveWalletChanged(db.walletDao().getById("B")!!)
+        }
+        settle { vm.uiState.value.recoveryWalletId == "B" && vm.uiState.value.showRecoveryPanel }
+
+        // The card drawn for A hands back A.
+        vm.onOlderRecordsRemovedFromHome(NetworkType.TESTNET, "A")
+
+        assertTrue(vm.uiState.value.showRecoveryPanel)
+        assertFalse(prefs.isOlderRecordsHiddenOnHome("B", NetworkType.TESTNET))
+        assertTrue(prefs.isOlderRecordsHiddenOnHome("A", NetworkType.TESTNET))
     }
 
     /**

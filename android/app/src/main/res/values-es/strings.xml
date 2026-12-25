@@ -1399,7 +1399,7 @@
     <string name="history_recovery_hide">Ocultar registros</string>
     <string name="history_recovery_show">Mostrar registros</string>
     <string name="older_records_title">Registros antiguos aún sin verificar</string>
-    <string name="older_records_body">Pocket Node guardó estos registros antes de una actualización y aún no los ha verificado en la cadena. Son solo de referencia y no forman parte de tu saldo. Cada uno pasa a Actividad cuando un escaneo llega a él.</string>
+    <string name="older_records_body">Pocket Node guardó estos registros antes de una actualización y aún no los ha verificado en la cadena. Son solo de referencia y no forman parte de tu saldo. Cada transacción pasa a Actividad cuando un escaneo llega a ella.</string>
     <string name="older_records_dont_show_here">No mostrar aquí</string>
     <string name="older_records_transactions_heading">Transacciones (hasta 100)</string>
     <string name="older_records_dao_heading">Depósitos DAO (hasta 20)</string>

@@ -2209,7 +2209,7 @@
   "history_recovery_hide": "隐藏记录",
   "history_recovery_show": "显示记录",
   "older_records_title": "尚未验证的较早记录",
-  "older_records_body": "Pocket Node 在一次更新前保存了这些记录，尚未在链上验证。它们仅供参考，不计入您的余额。扫描到相应区块后，每条记录会移至“活动”。",
+  "older_records_body": "Pocket Node 在一次更新前保存了这些记录，尚未在链上验证。它们仅供参考，不计入您的余额。扫描到相应区块后，每笔交易会移至“动态”。",
   "older_records_dont_show_here": "不在此处显示",
   "older_records_transactions_heading": "交易（最多 100 条）",
   "older_records_dao_heading": "DAO 存款（最多 20 条）",
