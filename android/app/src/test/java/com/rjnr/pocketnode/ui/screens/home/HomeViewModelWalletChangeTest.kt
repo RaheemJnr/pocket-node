@@ -439,7 +439,7 @@ class HomeViewModelWalletChangeTest {
     }
 
     @Test
-    fun `upgrade scan banner not now hides it for this launch`() {
+    fun `upgrade scan banner not now hides it and puts the offer off`() {
         coEvery { gatewayLight.getTipHeader() } returns TIP_HEADER
         setsLand()
         coEvery { upgradeRescan.shouldOffer("A", NetworkType.TESTNET, any(), any()) } returns true
@@ -448,7 +448,7 @@ class HomeViewModelWalletChangeTest {
         settle { vm.uiState.value.showUpgradeRescanBanner }
         vm.dismissUpgradeRescan()
         assertEquals(false, vm.uiState.value.showUpgradeRescanBanner)
-        io.mockk.verify { upgradeRescan.dismissForLaunch("A", NetworkType.TESTNET) }
+        io.mockk.verify { upgradeRescan.snooze("A", NetworkType.TESTNET) }
     }
 
     @Test
