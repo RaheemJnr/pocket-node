@@ -106,6 +106,66 @@ impl FilterProtocol {
         Ok(matched)
     }
 
+    /// Match one verified filter range for several scripts, each from its own
+    /// first block. Pass 1 tests each block once against every script already
+    /// in range; pass 2 runs per script only on blocks that matched. Each
+    /// result equals `check_filters_for_hashes` for that script alone over its
+    /// own blocks.
+    pub(crate) fn check_filters_per_script(
+        &self,
+        block_filters: packed::BlockFilters,
+        limit: usize,
+        members: &[(u64, packed::Byte32)],
+    ) -> Result<Vec<Vec<packed::Byte32>>, Status> {
+        let reader = GCSFilterReader::new(SipHasher24Builder::new(0, 0), M, P);
+        let start_number: BlockNumber = block_filters.start_number().unpack();
+        let block_hashes = block_filters.block_hashes();
+        let mut matched = vec![Vec::new(); members.len()];
+        let malformed = |e: std::io::Error| {
+            StatusCode::MalformedProtocolMessage
+                .with_context(format!("GCSFilterReader#match_any failed: {}", e))
+        };
+        for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
+            let number = start_number + index as BlockNumber;
+            let Some(block_hash) = block_hashes.get(index) else {
+                let errmsg = format!(
+                    "block_hashes index {} out of bounds (len: {})",
+                    index,
+                    block_hashes.len()
+                );
+                return Err(StatusCode::MalformedProtocolMessage.with_context(errmsg));
+            };
+            let active: Vec<usize> = (0..members.len())
+                .filter(|&i| members[i].0 <= number)
+                .collect();
+            if active.is_empty() {
+                continue;
+            }
+            let data = block_filter.raw_data();
+            let any = reader
+                .match_any(
+                    &mut Cursor::new(&data),
+                    &mut active.iter().map(|&i| members[i].1.as_slice()),
+                )
+                .map_err(malformed)?;
+            if !any {
+                continue;
+            }
+            for i in active {
+                if reader
+                    .match_any(
+                        &mut Cursor::new(&data),
+                        &mut std::iter::once(members[i].1.as_slice()),
+                    )
+                    .map_err(malformed)?
+                {
+                    matched[i].push(block_hash.clone());
+                }
+            }
+        }
+        Ok(matched)
+    }
+
     async fn should_ask(&self, immediately: bool) -> bool {
         let last_ask = read_lock!(self.last_ask_time);
         !self.storage.is_filter_scripts_empty()
@@ -127,8 +187,14 @@ impl FilterProtocol {
     ) {
         let scan_states = {
             let mut matched = self.peers.matched_blocks().write().await;
-            let result = crate::utils::scans::retry_missing(&self.storage, &self.peers)
-                .and_then(|()| crate::utils::scans::settle_ready(&self.storage, &mut matched));
+            let result = self.storage.scan_states().and_then(|states| {
+                let Some(states) = states else {
+                    return Ok(None);
+                };
+                let states =
+                    crate::utils::scans::retry_missing(&self.storage, &self.peers, states)?;
+                crate::utils::scans::settle_ready(&self.storage, &mut matched, states).map(Some)
+            });
             if let Ok(Some(states)) = &result {
                 crate::utils::scans::service_proofs(
                     states,
@@ -157,23 +223,33 @@ impl FilterProtocol {
                 let now = ckb_systemtime::unix_time_as_millis();
                 let (checkpoint, _) = self.storage.get_last_check_point();
                 for _ in 0..states.len() {
-                    let selected = write_lock!(self.scheduler).select(&states, tip, now);
-                    let Some(mut request) = selected else {
+                    let selected =
+                        write_lock!(self.scheduler).select_with_fallback(&states, tip, now);
+                    let Some((group, fallback)) = selected else {
                         break;
                     };
-                    let ready = if request.start <= self.peers.calc_check_point_number(checkpoint) {
-                        {
-                            request.window = self.scoped_window(request.start, request.epoch).await;
-                            request.window.is_some()
+                    // The group's lead may wait on a checkpoint window; then
+                    // the script whose turn it is leads its own request.
+                    let mut ready_request = None;
+                    for mut request in std::iter::once(group).chain(fallback) {
+                        let ready =
+                            if request.start <= self.peers.calc_check_point_number(checkpoint) {
+                                request.window =
+                                    self.scoped_window(request.start, request.epoch).await;
+                                request.window.is_some()
+                            } else {
+                                self.peers
+                                    .could_request_more_block_filters(checkpoint, request.start - 1)
+                                    .await
+                            };
+                        if ready {
+                            ready_request = Some(request);
+                            break;
                         }
-                    } else {
-                        self.peers
-                            .could_request_more_block_filters(checkpoint, request.start - 1)
-                            .await
-                    };
-                    if !ready {
-                        continue;
                     }
+                    let Some(request) = ready_request else {
+                        continue;
+                    };
                     let eligible: Vec<_> = proved
                         .iter()
                         .filter(|(_, state)| {
@@ -185,9 +261,10 @@ impl FilterProtocol {
                     else {
                         continue;
                     };
+                    // One request per ready group: the next select skips every
+                    // script this request covers.
                     write_lock!(self.scheduler).sent(&request, peer, now);
                     self.send_get_block_filters(Arc::clone(&nc), peer, request.start);
-                    break;
                 }
                 self.request_scoped_hashes(&states, nc).await;
                 return;
@@ -360,15 +437,25 @@ impl FilterProtocol {
         }
         let mut missing = Vec::new();
         let mut needed = Vec::new();
+        // Many scripts share a checkpoint window: look each index up once.
+        let mut seen = std::collections::HashMap::<u32, bool>::new();
         for state in states.iter().filter(|s| s.settled < finalized_number) {
             let Ok(index) = u32::try_from(state.settled / interval) else {
                 continue;
             };
-            let anchors = self.storage.get_check_points(index, 2);
-            if anchors.len() == 2 {
-                needed.push((index, anchors[0].clone(), anchors[1].clone()));
+            let idle = state.pending.is_none();
+            match seen.get(&index) {
+                Some(&checked) if checked || !idle => continue,
+                Some(_) => {}
+                None => {
+                    let anchors = self.storage.get_check_points(index, 2);
+                    if anchors.len() == 2 {
+                        needed.push((index, anchors[0].clone(), anchors[1].clone()));
+                    }
+                }
             }
-            if state.pending.is_none()
+            seen.insert(index, idle);
+            if idle
                 && self
                     .scoped_window(state.settled + 1, first.epoch)
                     .await

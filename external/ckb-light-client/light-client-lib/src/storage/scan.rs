@@ -639,6 +639,8 @@ pub(crate) trait ScanStorage: LightClientStorage {
 
     /// Record already verified contiguous filters. Empty ranges settle in the
     /// same commit; matched ranges remain durable debt without moving the cursor.
+    /// One-item form of `begin_scan_ranges`; the reply handler sends cohorts.
+    #[cfg(test)]
     fn begin_scan_range(
         &self,
         identity: &ScanIdentity,
@@ -648,55 +650,84 @@ pub(crate) trait ScanStorage: LightClientStorage {
         anchor: [u8; 32],
         matches: Vec<[u8; 32]>,
     ) -> Result<ScanRange> {
-        let mut state = self.scan_state(identity)?.ok_or_else(invalid)?;
-        if state.epoch != epoch
-            || state.settled.checked_add(1) != Some(start)
-            || end < start
-            || matches.iter().collect::<HashSet<_>>().len() != matches.len()
-        {
-            return Err(invalid());
-        }
-        if let Some(pending) = &state.pending {
-            return if (pending.start, pending.end, pending.anchor, &pending.matches)
-                == (start, end, anchor, &matches)
-            {
-                Ok(pending.clone())
-            } else {
-                Err(invalid())
-            };
-        }
-        let range = ScanRange {
-            id: rand::random(),
-            start,
+        let mut ranges = self.begin_scan_ranges(
+            epoch,
             end,
             anchor,
-            matches,
-        };
-        let previous = state.settled;
-        if range.matches.is_empty() {
-            state.settled = end;
-        } else {
-            state.pending = Some(range.clone());
+            vec![(identity.clone(), start, matches)],
+        )?;
+        Ok(ranges.remove(0))
+    }
+
+    /// One verified filter range shared by several scripts. Each script's
+    /// range runs from its own next block to `end`; all of them commit in one
+    /// write or none do. Every item gets the same checks as a single range,
+    /// including that its stated start is still its next block.
+    fn begin_scan_ranges(
+        &self,
+        epoch: [u8; 16],
+        end: u64,
+        anchor: [u8; 32],
+        items: Vec<(ScanIdentity, u64, Vec<[u8; 32]>)>,
+    ) -> Result<Vec<ScanRange>> {
+        if self.get(Key::Meta(SCAN_EPOCH).into_vec())?.as_deref() != Some(epoch.as_slice()) {
+            return Err(invalid());
         }
+        let mut seen = HashSet::new();
+        let mut ranges = Vec::with_capacity(items.len());
         let mut batch = self.batch();
         let mut stage = SyncStage::default();
-        self.stage_sync_progress(
-            &mut stage,
-            &identity.suffix,
-            Some(previous),
-            state.settled,
-            "filter progress",
-        );
-        batch.put(
-            &key(SCAN_STATE, &identity.suffix),
-            &serde_json::to_vec(&state).map_err(Error::runtime)?,
-        );
-        batch.put(
-            &key("FILTER_SCRIPTS", &identity.suffix),
-            &state.settled.to_be_bytes(),
-        );
+        for (identity, start, matches) in items {
+            let mut state = self.scan_state(&identity)?.ok_or_else(invalid)?;
+            if state.epoch != epoch
+                || state.settled.checked_add(1) != Some(start)
+                || end < start
+                || !seen.insert(identity.suffix.clone())
+                || matches.iter().collect::<HashSet<_>>().len() != matches.len()
+            {
+                return Err(invalid());
+            }
+            if let Some(pending) = &state.pending {
+                if (pending.start, pending.end, pending.anchor, &pending.matches)
+                    == (start, end, anchor, &matches)
+                {
+                    ranges.push(pending.clone());
+                    continue;
+                }
+                return Err(invalid());
+            }
+            let range = ScanRange {
+                id: rand::random(),
+                start,
+                end,
+                anchor,
+                matches,
+            };
+            let previous = state.settled;
+            if range.matches.is_empty() {
+                state.settled = end;
+            } else {
+                state.pending = Some(range.clone());
+            }
+            self.stage_sync_progress(
+                &mut stage,
+                &identity.suffix,
+                Some(previous),
+                state.settled,
+                "filter progress",
+            );
+            batch.put(
+                &key(SCAN_STATE, &identity.suffix),
+                &serde_json::to_vec(&state).map_err(Error::runtime)?,
+            );
+            batch.put(
+                &key("FILTER_SCRIPTS", &identity.suffix),
+                &state.settled.to_be_bytes(),
+            );
+            ranges.push(range);
+        }
         stage.commit(batch)?;
-        Ok(range)
+        Ok(ranges)
     }
 
     /// A missing/uncle match invalidates only this unsettled range. Undo any

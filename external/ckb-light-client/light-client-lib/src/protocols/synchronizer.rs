@@ -112,7 +112,19 @@ impl CKBProtocolHandler for SyncProtocol {
                     break matched_blocks;
                 };
                 self.peers.add_block(&mut matched_blocks, new_block);
-                match crate::utils::scans::settle_ready(&self.storage, &mut matched_blocks) {
+                let settled = crate::storage::scan::ScanStorage::scan_states(&self.storage)
+                    .and_then(|states| {
+                        states
+                            .map(|states| {
+                                crate::utils::scans::settle_ready(
+                                    &self.storage,
+                                    &mut matched_blocks,
+                                    states,
+                                )
+                            })
+                            .transpose()
+                    });
+                match settled {
                     Ok(Some(_)) => return,
                     Err(error) => {
                         warn!("scoped body settlement unavailable: {}", error);

@@ -118,6 +118,172 @@ fn scoped_scan_rejects_gaps_and_stale_registration() {
 }
 
 #[test]
+fn begin_scan_ranges_rejects_stale_epoch_or_gap() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType};
+    use ckb_types::prelude::*;
+    let (store, _dir) = new_storage("begin_scan_ranges_rejects");
+    let scripts: Vec<_> = (1..=3u8)
+        .map(|n| Script::new_builder().args([n].pack()).build())
+        .collect();
+    let heights = [10u64, 300, 900];
+    store.update_filter_scripts(
+        scripts
+            .iter()
+            .zip(heights)
+            .map(|(script, block_number)| ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number,
+            })
+            .collect(),
+        Default::default(),
+    );
+    let ids: Vec<_> = scripts
+        .iter()
+        .map(|s| ScanIdentity::registered(&store, s, ScriptType::Lock).unwrap())
+        .collect();
+    store
+        .install_scan_states(
+            [7; 16],
+            ids.iter()
+                .zip(heights)
+                .map(|(id, n)| ScanState::settled(id.clone(), [7; 16], n, n))
+                .collect(),
+        )
+        .unwrap();
+    let items = |matched: Option<usize>| -> Vec<(ScanIdentity, u64, Vec<[u8; 32]>)> {
+        ids.iter()
+            .zip(heights)
+            .enumerate()
+            .map(|(i, (id, n))| {
+                let hashes = if matched == Some(i) {
+                    vec![[1; 32]]
+                } else {
+                    vec![]
+                };
+                (id.clone(), n + 1, hashes)
+            })
+            .collect()
+    };
+    let unchanged = |store: &crate::storage::Storage| {
+        for (id, n) in ids.iter().zip(heights) {
+            let state = store.scan_state(id).unwrap().unwrap();
+            assert_eq!((state.settled, state.pending), (n, None));
+        }
+    };
+    // Stale epoch: nothing written.
+    assert!(store
+        .begin_scan_ranges([8; 16], 1000, [9; 32], items(None))
+        .is_err());
+    unchanged(&store);
+    // The range ends before the last member's next block: all or nothing.
+    assert!(store
+        .begin_scan_ranges([7; 16], 899, [9; 32], items(None))
+        .is_err());
+    unchanged(&store);
+    // A script listed twice.
+    let mut twice = items(None);
+    twice.push(twice[0].clone());
+    assert!(store
+        .begin_scan_ranges([7; 16], 1000, [9; 32], twice)
+        .is_err());
+    unchanged(&store);
+    // Duplicate matches in one member.
+    let mut duplicate = items(None);
+    duplicate[1].2 = vec![[1; 32], [1; 32]];
+    assert!(store
+        .begin_scan_ranges([7; 16], 1000, [9; 32], duplicate)
+        .is_err());
+    unchanged(&store);
+    // A member that already holds a different pending range.
+    store
+        .begin_scan_range(&ids[2], [7; 16], 901, 950, [9; 32], vec![[2; 32]])
+        .unwrap();
+    assert!(store
+        .begin_scan_ranges([7; 16], 1000, [9; 32], items(None))
+        .is_err());
+    for (id, n) in ids.iter().zip(heights).take(2) {
+        assert_eq!(store.scan_state(id).unwrap().unwrap().settled, n);
+    }
+    // Valid: each member's range starts at its own next block.
+    let ranges = store
+        .begin_scan_ranges([7; 16], 1000, [9; 32], items(Some(1))[..2].to_vec())
+        .unwrap();
+    assert_eq!(
+        ranges.iter().map(|r| r.start).collect::<Vec<_>>(),
+        vec![11, 301]
+    );
+    assert_eq!(store.scan_state(&ids[0]).unwrap().unwrap().settled, 1000);
+    let b = store.scan_state(&ids[1]).unwrap().unwrap();
+    assert_eq!(b.settled, 300);
+    assert_eq!(b.pending.unwrap().matches, vec![[1; 32]]);
+    let cursors: Vec<_> = store
+        .get_filter_scripts()
+        .iter()
+        .map(|s| s.block_number)
+        .collect();
+    assert!(cursors.contains(&1000) && cursors.contains(&300));
+}
+
+#[test]
+fn begin_scan_ranges_rejects_member_that_moved_since_selection() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::{ScriptStatus, ScriptType};
+    use ckb_types::prelude::*;
+    let (store, _dir) = new_storage("begin_scan_ranges_moved");
+    let scripts: Vec<_> = (1..=2u8)
+        .map(|n| Script::new_builder().args([n].pack()).build())
+        .collect();
+    store.update_filter_scripts(
+        scripts
+            .iter()
+            .map(|script| ScriptStatus {
+                script: script.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 10,
+            })
+            .collect(),
+        Default::default(),
+    );
+    let ids: Vec<_> = scripts
+        .iter()
+        .map(|s| ScanIdentity::registered(&store, s, ScriptType::Lock).unwrap())
+        .collect();
+    store
+        .install_scan_states(
+            [7; 16],
+            ids.iter()
+                .map(|id| ScanState::settled(id.clone(), [7; 16], 10, 10))
+                .collect(),
+        )
+        .unwrap();
+    // Both were selected at block 11; then B settled 11..=50 elsewhere.
+    store
+        .begin_scan_range(&ids[1], [7; 16], 11, 50, [9; 32], vec![])
+        .unwrap();
+    // B's next block (51) is still inside the range, but the reply was for 11.
+    assert!(store
+        .begin_scan_ranges(
+            [7; 16],
+            1000,
+            [9; 32],
+            vec![(ids[0].clone(), 11, vec![]), (ids[1].clone(), 11, vec![])],
+        )
+        .is_err());
+    let a = store.scan_state(&ids[0]).unwrap().unwrap();
+    let b = store.scan_state(&ids[1]).unwrap().unwrap();
+    assert_eq!((a.settled, a.pending), (10, None), "nothing is written");
+    assert_eq!((b.settled, b.pending), (50, None));
+    let cursors: Vec<_> = store
+        .get_filter_scripts()
+        .iter()
+        .map(|s| s.block_number)
+        .collect();
+    assert!(cursors.contains(&10) && cursors.contains(&50));
+}
+
+#[test]
 fn scoped_scan_debt_survives_reopen_without_publishing_progress() {
     use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
     use crate::storage::{ScriptStatus, ScriptType, Storage};

@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 
 const REQUEST_TIMEOUT_MS: u64 = 15_000;
 const MAX_OUTSTANDING: usize = 32;
+/// Blocks one GetBlockFilters reply is cut to; every script whose next block
+/// falls in [start, start + BATCH) shares the request.
+pub(crate) const BATCH: u64 = 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScanRequest {
@@ -26,7 +29,21 @@ pub(crate) struct ScanScheduler {
 impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
     /// replacements and reorgs invalidate local outstanding request bindings.
+    #[cfg(test)]
     pub fn select(&mut self, states: &[ScanState], tip: u64, now_ms: u64) -> Option<ScanRequest> {
+        self.select_with_fallback(states, tip, now_ms)
+            .map(|(request, _)| request)
+    }
+    /// The group request, plus the script whose turn it is as its own lead
+    /// when that differs. The caller sends the fallback if the group's lead
+    /// cannot be requested yet (no checkpoint window), so a lagging script
+    /// below never holds back the one whose turn it is.
+    pub fn select_with_fallback(
+        &mut self,
+        states: &[ScanState],
+        tip: u64,
+        now_ms: u64,
+    ) -> Option<(ScanRequest, Option<ScanRequest>)> {
         self.queue
             .retain(|id| states.iter().any(|s| s.identity == *id));
         self.in_flight
@@ -58,32 +75,53 @@ impl ScanScheduler {
         {
             return None;
         }
+        let live = |f: &&InFlight| now_ms.saturating_sub(f.sent_ms) < REQUEST_TIMEOUT_MS;
+        // Eligible: idle, behind the tip and not already inside a live
+        // request's range (that reply will carry it).
+        let eligible: Vec<&ScanState> = states
+            .iter()
+            .filter(|s| {
+                s.pending.is_none()
+                    && s.settled < tip
+                    && s.settled.checked_add(1).is_some()
+                    && !self.in_flight.iter().filter(live).any(|f| {
+                        f.request.identity == s.identity || Self::covers(&f.request, s.settled + 1)
+                    })
+            })
+            .collect();
         for _ in 0..self.queue.len() {
             let id = self.queue.pop_front()?;
             self.queue.push_back(id.clone());
-            let Some(state) = states.iter().find(|s| s.identity == id) else {
+            let Some(state) = eligible.iter().find(|s| s.identity == id) else {
                 continue;
             };
-            if state.pending.is_some()
-                || state.settled >= tip
-                || self.in_flight.iter().any(|f| {
-                    f.request.identity == id
-                        && now_ms.saturating_sub(f.sent_ms) < REQUEST_TIMEOUT_MS
+            // The queue picks whose turn it is; the request starts at the
+            // lowest eligible script whose batch still reaches that script,
+            // so one download serves every script inside it.
+            let lead = eligible
+                .iter()
+                .filter(|s| s.settled <= state.settled && state.settled - s.settled < BATCH)
+                .min_by(|a, b| {
+                    a.settled
+                        .cmp(&b.settled)
+                        .then_with(|| a.identity.suffix.cmp(&b.identity.suffix))
                 })
-            {
-                continue;
-            }
-            let Some(start) = state.settled.checked_add(1) else {
-                continue;
-            };
-            return Some(ScanRequest {
-                identity: id,
-                epoch: state.epoch,
-                start,
+                .copied()
+                .unwrap_or(state);
+            let request = |s: &ScanState| ScanRequest {
+                identity: s.identity.clone(),
+                epoch: s.epoch,
+                start: s.settled + 1,
                 window: None,
-            });
+            };
+            let fallback = (lead.identity != state.identity).then(|| request(state));
+            return Some((request(lead), fallback));
         }
         None
+    }
+    /// The filter range one request can settle: a reply is cut at BATCH blocks.
+    fn covers(request: &ScanRequest, next: u64) -> bool {
+        request.start <= next && next - request.start < BATCH
     }
     fn current(request: &ScanRequest, state: &ScanState) -> bool {
         request.identity == state.identity
@@ -91,17 +129,21 @@ impl ScanScheduler {
             && state.pending.is_none()
             && state.settled.checked_add(1) == Some(request.start)
     }
+    /// Prefer a peer other than the one this lead last used, then the peer
+    /// carrying the fewest requests, so groups spread across peers.
     pub fn choose_peer(&self, request: &ScanRequest, eligible: &[PeerIndex]) -> Option<PeerIndex> {
         let previous = self
             .in_flight
             .iter()
             .find(|f| f.request.identity == request.identity)
             .map(|f| f.peer);
+        let load = |peer: &PeerIndex| self.in_flight.iter().filter(|f| f.peer == *peer).count();
         eligible
             .iter()
+            .filter(|peer| Some(**peer) != previous)
+            .min_by_key(|peer| load(peer))
+            .or_else(|| eligible.first())
             .copied()
-            .find(|peer| Some(*peer) != previous)
-            .or_else(|| eligible.first().copied())
     }
     pub fn sent(&mut self, request: &ScanRequest, peer: PeerIndex, now_ms: u64) {
         self.completed(request);
@@ -177,19 +219,86 @@ mod tests {
     }
     #[test]
     fn newest_first_then_round_robin_despite_timeout() {
+        // More than one batch apart, so each script is its own group.
         let mut scheduler = ScanScheduler::default();
-        let states = vec![state(1, 10), state(2, 100)];
-        let live = scheduler.select(&states, 101, 0).unwrap();
+        let states = vec![state(1, 10), state(2, 2000)];
+        let live = scheduler.select(&states, 2001, 0).unwrap();
         assert_eq!(live.identity, states[1].identity);
         scheduler.sent(&live, PeerIndex::new(3), 0);
-        let history = scheduler.select(&states, 101, 1).unwrap();
+        let history = scheduler.select(&states, 2001, 1).unwrap();
         assert_eq!(history.identity, states[0].identity);
         scheduler.sent(&history, PeerIndex::new(3), 1);
-        assert!(scheduler.select(&states, 101, 2).is_none());
+        assert!(scheduler.select(&states, 2001, 2).is_none());
         assert_eq!(
-            scheduler.select(&states, 101, 15000).unwrap().identity,
+            scheduler.select(&states, 2001, 15000).unwrap().identity,
             live.identity
         );
+    }
+    /// Send every request one round would send; return their starts.
+    fn round(scheduler: &mut ScanScheduler, states: &[ScanState], tip: u64) -> Vec<u64> {
+        let mut starts = Vec::new();
+        for n in 0..states.len() {
+            let Some(request) = scheduler.select(states, tip, 0) else {
+                break;
+            };
+            scheduler.sent(&request, PeerIndex::new(n), 0);
+            starts.push(request.start);
+        }
+        starts
+    }
+    #[test]
+    fn groups_scripts_within_batch() {
+        let mut scheduler = ScanScheduler::default();
+        let states = vec![state(1, 10), state(2, 300), state(3, 900), state(4, 5000)];
+        let mut starts = round(&mut scheduler, &states, 10_000);
+        assert_eq!(starts, vec![5001, 11], "newest group first");
+        starts.sort();
+        assert_eq!(starts, vec![11, 5001]);
+        let lead = scheduler.in_flight.iter().find(|f| f.request.start == 11);
+        assert_eq!(lead.unwrap().request.identity, states[0].identity);
+    }
+    #[test]
+    fn covered_script_not_reselected() {
+        let mut scheduler = ScanScheduler::default();
+        let states = vec![state(1, 10), state(2, 500)];
+        let request = scheduler.select(&states, 10_000, 0).unwrap();
+        assert_eq!(request.start, 11);
+        scheduler.sent(&request, PeerIndex::new(3), 0);
+        assert!(
+            scheduler.select(&states, 10_000, 1).is_none(),
+            "script 2 rides on the request at 11"
+        );
+        // The covering request timed out: the group is offered again.
+        let retry = scheduler
+            .select(&states, 10_000, REQUEST_TIMEOUT_MS)
+            .unwrap();
+        assert_eq!(retry.start, 11);
+    }
+    #[test]
+    fn pending_member_excluded_lead_moves() {
+        let mut scheduler = ScanScheduler::default();
+        let mut states = vec![state(1, 10), state(2, 300), state(3, 900)];
+        states[0].pending = Some(crate::storage::scan::ScanRange {
+            id: [1; 16],
+            start: 11,
+            end: 20,
+            anchor: [9; 32],
+            matches: vec![[1; 32]],
+        });
+        let starts = round(&mut scheduler, &states, 10_000);
+        assert_eq!(starts, vec![301], "pending script leads nothing");
+        assert!(scheduler
+            .in_flight
+            .iter()
+            .all(|f| f.request.identity == states[1].identity));
+    }
+    #[test]
+    fn max_outstanding_still_caps_groups() {
+        let mut scheduler = ScanScheduler::default();
+        let states: Vec<_> = (0..40u8).map(|n| state(n, n as u64 * 2 * BATCH)).collect();
+        let starts = round(&mut scheduler, &states, 100 * BATCH);
+        assert_eq!(starts.len(), MAX_OUTSTANDING);
+        assert!(scheduler.select(&states, 100 * BATCH, 1).is_none());
     }
     #[test]
     fn pending_history_cannot_block_new_live_tip_and_stale_reply_is_rejected() {

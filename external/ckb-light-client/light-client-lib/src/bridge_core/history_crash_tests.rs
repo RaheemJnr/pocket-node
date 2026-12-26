@@ -1169,3 +1169,89 @@ fn lowered_sync_record_and_row_deletion_commit_together() {
         }
     }
 }
+
+/// A cohort's positions share one commit: a crash on either side of it
+/// leaves every member at its old position or every member at the end.
+#[test]
+fn begin_scan_ranges_all_or_nothing() {
+    use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
+    use crate::storage::sync_record::SyncRecordStorage;
+    let heights = [10u64, 10, 300];
+    for after in [false, true] {
+        let (storage, dir) = crate::tests::utils::new_storage("scan-cohort-crash");
+        storage.init_genesis_block(BlockBuilder::default().build().data());
+        let scripts: Vec<_> = (1..=3u8)
+            .map(|n| packed::Script::new_builder().args([n].pack()).build())
+            .collect();
+        storage.update_filter_scripts(
+            scripts
+                .iter()
+                .zip(heights)
+                .map(|(script, block_number)| ScriptStatus {
+                    script: script.clone(),
+                    script_type: ScriptType::Lock,
+                    block_number,
+                })
+                .collect(),
+            SetScriptsCommand::All,
+        );
+        let ids: Vec<_> = scripts
+            .iter()
+            .map(|s| ScanIdentity::registered(&storage, s, ScriptType::Lock).unwrap())
+            .collect();
+        storage
+            .install_scan_states(
+                [7; 16],
+                ids.iter()
+                    .zip(heights)
+                    .map(|(id, n)| ScanState::settled(id.clone(), [7; 16], n, n))
+                    .collect(),
+            )
+            .unwrap();
+        let crashing = CrashStorage {
+            inner: storage,
+            commits: Arc::new(AtomicUsize::new(0)),
+            stop: 1,
+            after,
+        };
+        crashing.assert_interrupted(|| {
+            crashing
+                .begin_scan_ranges(
+                    [7; 16],
+                    1010,
+                    [9; 32],
+                    vec![
+                        (ids[0].clone(), 11, vec![]),
+                        (ids[1].clone(), 11, vec![[1; 32]]),
+                        (ids[2].clone(), 301, vec![]),
+                    ],
+                )
+                .unwrap();
+        });
+        drop(crashing);
+        let storage = Storage::new(dir.path().join("store.db"));
+        let states = storage.scan_states().unwrap().unwrap();
+        assert_eq!(states.len(), 3);
+        let state = |i: usize| storage.scan_state(&ids[i]).unwrap().unwrap();
+        let synced = |i: usize| {
+            storage
+                .sync_record(&scripts[i], &ScriptType::Lock)
+                .map(|r| r.synced_to)
+        };
+        if after {
+            assert_eq!(state(0).settled, 1010);
+            assert_eq!(state(2).settled, 1010);
+            assert_eq!(state(1).settled, 10);
+            assert_eq!(state(1).pending.unwrap().end, 1010);
+            assert_eq!(synced(0), Some(1010));
+            assert_eq!(synced(2), Some(1010));
+        } else {
+            for (i, n) in heights.iter().enumerate() {
+                assert_eq!((state(i).settled, state(i).pending), (*n, None));
+            }
+            assert_ne!(synced(0), Some(1010));
+            assert_ne!(synced(2), Some(1010));
+        }
+        assert_eq!(synced(1).filter(|n| *n > 10), None, "debt is not progress");
+    }
+}
