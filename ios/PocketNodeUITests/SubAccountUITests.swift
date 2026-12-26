@@ -9,6 +9,10 @@ final class SubAccountUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
+        // A wallet import, an added account, its export and its removal take
+        // more than the default two minutes on the CI runner while making
+        // normal progress.
+        executionTimeAllowance = 240
     }
 
     override func tearDownWithError() throws {
