@@ -14,6 +14,9 @@ final class ForgotPinUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
+        // Seven app launches and two wallet imports take more than the default
+        // two minutes on the CI runner while making normal progress.
+        executionTimeAllowance = 240
     }
 
     /// Leaves the simulator as the suite found it (see `OnboardingUITests`).
