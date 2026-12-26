@@ -1,12 +1,13 @@
 package com.rjnr.pocketnode.data.gateway
 
+import com.rjnr.pocketnode.data.storage.SyncStartRow
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.WalletRecord
@@ -40,7 +41,7 @@ class SyncCoordinatorCustomBlockTest {
     private lateinit var syncPreferences: FakeSyncPreferences
     private lateinit var coordinator: SyncCoordinator
     private lateinit var lightClient: FakeLightClientApi
-    private val progress = FakeSyncProgressStore()
+    private val progress = FakeSyncStartStore()
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -67,7 +68,7 @@ class SyncCoordinatorCustomBlockTest {
         lightClient = FakeLightClientApi().apply { enqueueFlag("setScripts", true) }
         coordinator = SyncCoordinator(
             walletRegistry = wallets,
-            syncProgressStore = progress,
+            syncStartStore = progress,
             subAccountCandidateStore = FakeSubAccountCandidateStore(),
             transactionStore = FakeTransactionStore(),
             lightClient = lightClient,
@@ -98,7 +99,6 @@ class SyncCoordinatorCustomBlockTest {
         network = NetworkType.TESTNET,
         activeWalletId = walletId,
         awaitNodeReady = { true },
-        getWalletSyncBlock = { 0L }, // no prior sync — forces the syncMode-driven calculation
         onScriptsRegistered = { /* no-op */ },
     )
 
@@ -167,21 +167,24 @@ class SyncCoordinatorCustomBlockTest {
     }
 
     @Test
-    fun `prior savedBlock from sync_progress overrides the syncMode computed start`() = runTest {
+    fun `a known sync position overrides the syncMode computed start`() = runTest {
         // Once a wallet has progress recorded, registration must resume from
         // it — NOT restart from the CUSTOM block (which would re-scan from
         // 2021 on every wallet switch, the user-reported pathology).
         val walletId = "wallet-resumed"
         seedWallet(walletId, SyncMode.CUSTOM, customHeight = 5_000_000L)
 
-        // The stored saved point is 9_000_000: the wallet was mid-sync at
-        // this block when last shut down (no record, no cursor: the legacy
-        // saved point is the resume rule's source).
+        // The light client's cursor is 9_000_000: the wallet was mid-sync at
+        // this block when last shut down (no record: the cursor is the resume
+        // rule's source). Its start choice stays at the CUSTOM block.
         progress.rows[walletId to NetworkType.TESTNET.name] =
-            com.rjnr.pocketnode.data.storage.SyncProgressRecord(walletId, NetworkType.TESTNET.name, 5_000_000L, 9_000_000L, 0L)
-        coordinator.registerAllWalletScripts(
-            ctxFor(walletId).copy(getWalletSyncBlock = { 9_000_000L })
+            SyncStartRow(walletId, NetworkType.TESTNET.name, 5_000_000L, 0L)
+        lightClient.enqueue(
+            "getScripts",
+            """[{"script":{"code_hash":"${sampleScript.codeHash}","hash_type":"type","args":"${sampleScript.args}"},""" +
+                """"script_type":"lock","block_number":"0x895440"}]""",
         )
+        coordinator.registerAllWalletScripts(ctxFor(walletId))
 
         val sent = setScriptsPayloads().single()
         assertTrue(

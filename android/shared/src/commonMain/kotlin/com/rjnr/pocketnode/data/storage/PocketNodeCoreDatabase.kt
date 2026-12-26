@@ -10,7 +10,7 @@ import androidx.room.RoomDatabaseConstructor
  * The shared-core database.
  *
  * Deliberately separate from the Android app's `AppDatabase` (`pocket_node.db`), which versions
- * independently (v22 today): only iOS opens this one, so the Android schema is untouched and
+ * independently (v23 today): only iOS opens this one, so the Android schema is untouched and
  * needs no migration.
  *
  * ## Versions
@@ -44,11 +44,15 @@ import androidx.room.RoomDatabaseConstructor
  * not auto-migrations, because two different files are both "v3": this branch's (wallet, DAO and
  * contact tables) and public main's (archive tables, shipped to iOS devices since 2026-12-06).
  * Both reach the same v5 with every row intact; see CoreDatabaseMigrations.kt.
+ *
+ * v6: `sync_start` replaces `sync_progress` (sync diet step 4, K4). Each wallet's start moves
+ * across, lowered to its old saved point when that is known, and `sync_progress` is dropped.
+ * Manual ([CORE_MIGRATION_5_6]), the same statements as the Android app's 22 -> 23.
  */
 @Database(
     entities = [
         HistoryArchiveRow::class, DaoHistoryArchiveRow::class, HistoryRecoveryJob::class, HistoryRecoveryEpoch::class, HistoryScriptRecoveryJob::class,
-        SyncProgressRow::class,
+        SyncStartRow::class,
         TransactionRow::class,
         PendingBroadcastRow::class,
         BalanceCacheRow::class,
@@ -62,7 +66,7 @@ import androidx.room.RoomDatabaseConstructor
         EventWatchRow::class,
         EventClaimRow::class,
     ],
-    version = 5,
+    version = 6,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -72,7 +76,7 @@ import androidx.room.RoomDatabaseConstructor
 abstract class PocketNodeCoreDatabase : RoomDatabase() {
     abstract fun historyRecovery(): HistoryRecoveryRoomDao
     abstract fun verificationCache(): VerificationCacheRoomDao
-    abstract fun syncProgress(): SyncProgressRoomDao
+    abstract fun syncStart(): SyncStartRoomDao
     abstract fun transactions(): TransactionRoomDao
     abstract fun pendingBroadcasts(): PendingBroadcastRoomDao
     abstract fun balanceCache(): BalanceCacheRoomDao

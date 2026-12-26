@@ -11,7 +11,7 @@ import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.EmptySubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -59,7 +59,7 @@ class SingleWalletSyncServiceEngineOrderTest {
 
     private val fake = FakeLightClientApi()
     private val preferences = FakeSyncPreferences()
-    private val progressStore = FakeSyncProgressStore()
+    private val progressStore = FakeSyncStartStore()
     private val registry = SyncWalletDirectory()
     private val clock = FakeClock()
 
@@ -70,7 +70,7 @@ class SingleWalletSyncServiceEngineOrderTest {
             val service = SingleWalletSyncService(
                 coordinator = SyncCoordinator(
                     walletRegistry = registry,
-                    syncProgressStore = progressStore,
+                    syncStartStore = progressStore,
                     subAccountCandidateStore = EmptySubAccountCandidateStore,
                     transactionStore = EmptyTransactionStore,
                     lightClient = fake,
@@ -80,7 +80,7 @@ class SingleWalletSyncServiceEngineOrderTest {
                     clock = clock,
                 ),
                 engine = engine,
-                syncProgressStore = progressStore,
+                startStore = progressStore,
                 directory = registry,
                 syncPreferences = preferences,
                 logger = NoopLogger,
@@ -139,7 +139,7 @@ class SingleWalletSyncServiceEngineOrderTest {
         service = SingleWalletSyncService(
             coordinator = SyncCoordinator(
                 walletRegistry = registry,
-                syncProgressStore = progressStore,
+                syncStartStore = progressStore,
                 subAccountCandidateStore = EmptySubAccountCandidateStore,
                 transactionStore = EmptyTransactionStore,
                 lightClient = api,
@@ -150,7 +150,7 @@ class SingleWalletSyncServiceEngineOrderTest {
                 queryContext = Dispatchers.Unconfined,
             ),
             engine = engine,
-            syncProgressStore = progressStore,
+            startStore = progressStore,
             directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,

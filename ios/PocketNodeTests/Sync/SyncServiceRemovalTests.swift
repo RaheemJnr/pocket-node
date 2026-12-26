@@ -75,7 +75,7 @@ final class SyncServiceRemovalTests: XCTestCase {
 
     /// Rows for `w` in the wallet-scoped tables that take plain inserts.
     private func seed(wallet w: String, at path: String, network: String) {
-        execute("INSERT INTO sync_progress VALUES ('\(w)', '\(network)', 1, 2, 3)", at: path)
+        execute("INSERT INTO sync_start VALUES ('\(w)', '\(network)', 1, 3)", at: path)
         execute("INSERT INTO balance_cache VALUES ('\(w)', '\(network)', 'a', '0x1', '1', '0x1', 1)", at: path)
         execute("INSERT INTO pending_dao_unlocks VALUES ('0xw\(w)', '0x1', '0xu', '\(w)', '\(network)', 4)", at: path)
         execute("INSERT INTO pending_dao_withdraws VALUES ('0xd\(w)', '0x2', '0xwt', '\(w)', '\(network)', 5)", at: path)
@@ -85,7 +85,7 @@ final class SyncServiceRemovalTests: XCTestCase {
         execute("INSERT INTO header_cache VALUES ('0xh\(w)', '0x10', '0xep', '0x5', '0xdao', '\(network)', 3)", at: path)
     }
 
-    private let wallet = ["sync_progress", "balance_cache", "pending_dao_unlocks", "pending_dao_withdraws", "wallets"]
+    private let wallet = ["sync_start", "balance_cache", "pending_dao_unlocks", "pending_dao_withdraws", "wallets"]
 
     // MARK: - purgeWallet
 
@@ -152,7 +152,7 @@ final class SyncServiceRemovalTests: XCTestCase {
 
         _ = await sync.purgeWallet("")
 
-        XCTAssertEqual(count("sync_progress", at: testnet), 1)
+        XCTAssertEqual(count("sync_start", at: testnet), 1)
     }
 
     // MARK: - applyMembershipChange

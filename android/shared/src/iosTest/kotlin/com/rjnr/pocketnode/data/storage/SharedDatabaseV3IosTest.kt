@@ -40,7 +40,7 @@ class SharedDatabaseV3IosTest {
 
         val db = createIosPocketNodeCoreDatabase(path)
         try {
-            assertNotNull(db.syncProgress().get("w1", "TESTNET"))
+            assertNotNull(db.syncStart().get("w1", "TESTNET"))
             assertNotNull(db.transactions().getByHash("0xaa", "TESTNET"))
             assertEquals(1, db.pendingBroadcasts().getActive("w1", "TESTNET").size)
             assertNotNull(db.balanceCache().getByWalletAndNetwork("w1", "TESTNET"))
@@ -56,7 +56,7 @@ class SharedDatabaseV3IosTest {
 
         val db = createIosPocketNodeCoreDatabase(path)
         try {
-            assertNotNull(db.syncProgress().get("w1", "TESTNET"))
+            assertNotNull(db.syncStart().get("w1", "TESTNET"))
             assertSevenNewTablesEmpty(db)
         } finally {
             db.close()

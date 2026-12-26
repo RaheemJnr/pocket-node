@@ -19,9 +19,8 @@ package com.rjnr.pocketnode.data.storage
  * second, independent signal and stays with the erasers.
  *
  * Everything that reads or writes the start as a start goes through this
- * interface and nothing else, so the table behind it can change (sync diet
- * step 4) without touching the callers. It deliberately has no notion of the
- * saved sync point.
+ * interface and nothing else. Backed by the `sync_start` table in both
+ * databases ([RoomKmpSyncStartStore]).
  */
 interface SyncStartStore {
 
@@ -32,6 +31,14 @@ interface SyncStartStore {
     /** Every recorded start on [network], walletId to block. */
     @Throws(Throwable::class)
     suspend fun getAll(network: String): Map<String, Long>
+
+    /**
+     * Records [block] as the start when the wallet has none on [network]; an
+     * existing start is never overwritten (pair it with [lower] to keep the
+     * lower of the two).
+     */
+    @Throws(Throwable::class)
+    suspend fun seed(walletId: String, network: String, block: Long, ts: Long)
 
     /**
      * Lowers the start to [block] when [block] is lower; never raises it.
@@ -46,27 +53,32 @@ interface SyncStartStore {
 }
 
 /**
- * [SyncStartStore] over `sync_progress.lightStartBlockNumber`, through the
- * existing [SyncProgressStore] seam. The saved sync point in the same row is
- * never touched.
+ * [SyncStartStore] over `sync_start`, through [SyncStartRoomDao]: the shared
+ * database's DAO on iOS, the app's `SyncStartDao` (which extends it) on
+ * Android. Each call is one statement, so no read-modify-write race opens
+ * between two registrations.
  */
-class SyncProgressStartStore(
-    private val store: SyncProgressStore,
+class RoomKmpSyncStartStore(
+    private val dao: SyncStartRoomDao,
 ) : SyncStartStore {
 
     @Throws(Throwable::class)
     override suspend fun get(walletId: String, network: String): Long? =
-        store.getAllForNetwork(network).firstOrNull { it.walletId == walletId }?.lightStartBlockNumber
+        dao.get(walletId, network)?.startBlock
 
     @Throws(Throwable::class)
     override suspend fun getAll(network: String): Map<String, Long> =
-        store.getAllForNetwork(network).associate { it.walletId to it.lightStartBlockNumber }
+        dao.getAllForNetwork(network).associate { it.walletId to it.startBlock }
+
+    @Throws(Throwable::class)
+    override suspend fun seed(walletId: String, network: String, block: Long, ts: Long) =
+        dao.seed(walletId, network, block, ts)
 
     @Throws(Throwable::class)
     override suspend fun lower(walletId: String, network: String, block: Long, ts: Long): Int =
-        store.lowerLightStart(walletId, network, block, ts)
+        dao.lower(walletId, network, block, ts)
 
     @Throws(Throwable::class)
     override suspend fun setExact(walletId: String, network: String, block: Long, ts: Long): Int =
-        store.updateLightStart(walletId, network, block, ts)
+        dao.setExact(walletId, network, block, ts)
 }

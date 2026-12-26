@@ -145,7 +145,7 @@ class SyncProgressTrackerTest {
 
     @Test
     fun `seedStartHeight ignored when called with zero`() {
-        // Defensive: a missing sync_progress row resolves to lightStartBlock=0;
+        // Defensive: a missing start choice resolves to lightStartBlock=0;
         // seeding with 0 would re-introduce the pre-#150 bug shape.
         tracker.seedStartHeight(startBlock = 0L)
         // No seed applied → first sample provides baseline.

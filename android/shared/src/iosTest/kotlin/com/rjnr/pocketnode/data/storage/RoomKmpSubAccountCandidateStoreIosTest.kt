@@ -175,12 +175,12 @@ class RoomKmpSubAccountCandidateStoreIosTest {
             .enqueueFlag("setScripts", true)
         val preferences = FakeSyncPreferences()
         val clock = FakeClock()
-        val progress = RoomKmpSyncProgressStore(db.syncProgress())
+        val progress = RoomKmpSyncStartStore(db.syncStart())
         val directory = SyncWalletDirectory()
         val service = SingleWalletSyncService(
             coordinator = SyncCoordinator(
                 walletRegistry = directory,
-                syncProgressStore = progress,
+                syncStartStore = progress,
                 subAccountCandidateStore = store,
                 transactionStore = EmptyTransactionStore,
                 lightClient = fake,
@@ -191,7 +191,7 @@ class RoomKmpSubAccountCandidateStoreIosTest {
                 queryContext = Dispatchers.Unconfined,
             ),
             engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined),
-            syncProgressStore = progress,
+            startStore = progress,
             directory = directory,
             syncPreferences = preferences,
             logger = NoopLogger,
@@ -209,7 +209,7 @@ class RoomKmpSubAccountCandidateStoreIosTest {
         service.reregisterFromSavedProgress { true }
         service.ensureActiveRegistered { true }
 
-        assertTrue(progress.getAllForNetwork("TESTNET").isNotEmpty(), "the registration did write")
+        assertTrue(progress.getAll("TESTNET").isNotEmpty(), "the registration did write")
         assertTrue(db.wallets().getAll().isEmpty(), "iOS keeps its wallet list in wallet.json")
         service.close()
     }

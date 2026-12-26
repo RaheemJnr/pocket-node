@@ -5,7 +5,6 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.core.log.NoopLogger
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.PendingBroadcastEntity
 import com.rjnr.pocketnode.data.database.entity.TransactionEntity
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
@@ -36,8 +35,8 @@ class VerificationCacheGateTest {
     }
     @After fun close() = db.close()
     private suspend fun seed() {
-        for (wallet in listOf("active", "inactive")) db.syncProgressDao().upsert(SyncProgressEntity(wallet, "MAINNET", 100, 900, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("other", "TESTNET", 200, 800, 1))
+        for (wallet in listOf("active", "inactive")) db.syncStartDao().seed(wallet, "MAINNET", 100, 1)
+        db.syncStartDao().seed("other", "TESTNET", 200, 1)
         for ((hash, local, status) in listOf(Triple("confirmed", false, "CONFIRMED"), Triple("outgoing", true, "PENDING"), Triple("failed-local", true, "FAILED"), Triple("remote-pending", false, "PENDING"))) {
             db.transactionDao().insert(TransactionEntity(hash, "0x384", "old-block", 1, "100", "out", "2", 10, "0x1", "MAINNET", status, local, 1, "active", 2))
         }
@@ -80,9 +79,9 @@ class VerificationCacheGateTest {
         sql.query("SELECT blockNumberHint, balanceChangeHint FROM history_archive WHERE txHash='historic'").use {
             assertTrue(it.moveToFirst()); assertEquals("0x1036640", it.getString(0)); assertEquals("42", it.getString(1))
         }
-        // The wallet keeps its position (its previous
-        // registration start, below its archived history).
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        // The wallet keeps its start (its previous registration start,
+        // below its archived history).
+        assertEquals(100L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("historic")!!.status)
     }
     /**
@@ -100,8 +99,8 @@ class VerificationCacheGateTest {
         gate.reconcile(client(), NetworkType.MAINNET)
         assertTrue(gate.isReady("MAINNET"))
         assertEquals(generation, db.historyRecovery().generation("MAINNET"))
-        assertEquals(900L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(900L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(100L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
+        assertEquals(100L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
         assertNotNull(db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
         assertEquals("CONFIRMED", db.transactionDao().getByTxHash("confirmed")!!.status)
     }
@@ -113,13 +112,13 @@ class VerificationCacheGateTest {
         assertFalse(gate.isReady("MAINNET"))
         gate.reconcile(client(), NetworkType.MAINNET)
         assertTrue(gate.isReady("MAINNET"))
-        // Progress is rebased to each wallet's own start, not deleted: the
+        // Each start is rebased to the wallet's own start, not deleted: the
         // inactive wallet keeps its previous registration start (100); the
         // active wallet's archived history (block 900, minus the margin)
-        // reaches below 0, which is seeded as block 1, never the tip.
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(1L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(800L, db.syncProgressDao().get("other", "TESTNET")!!.localSavedBlockNumber)
+        // reaches below 0, which is stored as block 1, never the tip.
+        assertEquals(100L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
+        assertEquals(1L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
+        assertEquals("the other network is untouched", 200L, db.syncStartDao().get("other", "TESTNET")!!.startBlock)
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("confirmed")!!.status)
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("remote-pending")!!.status)
         assertEquals(setOf("outgoing", "failed-local"), db.transactionDao().getAllByWalletAndNetwork("active", "MAINNET").map { it.txHash }.toSet())
@@ -155,10 +154,10 @@ class VerificationCacheGateTest {
             while (c.moveToNext()) left += c.getString(0)
             assertEquals("headers of the handed-off network go, the other network keeps its own", listOf("TESTNET"), left)
         }
-        // Each wallet is reseeded at its own start (see the handoff test above).
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(1L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
-        assertEquals(800L, db.syncProgressDao().get("other", "TESTNET")!!.localSavedBlockNumber)
+        // Each wallet is lowered to its own start (see the handoff test above).
+        assertEquals(100L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
+        assertEquals(1L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
+        assertEquals(200L, db.syncStartDao().get("other", "TESTNET")!!.startBlock)
     }
     /** The reset signal clears a saved balance, so only a failed handshake sends it; a handoff keeps the figure. */
     @Test fun `a new store generation does not signal a cache reset`() = runTest {
@@ -185,13 +184,15 @@ class VerificationCacheGateTest {
     @Test fun `same generation is idempotent but new generation invalidates again`() = runTest {
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         gate.reconcile(client(), NetworkType.MAINNET)
-        db.syncProgressDao().upsert(SyncProgressEntity("inactive", "MAINNET", 100, 400, 1))
+        db.syncStartDao().seed("inactive", "MAINNET", 400, 1)
         gate.reconcile(client(), NetworkType.MAINNET)
-        assertEquals(400L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals("a".repeat(32), db.historyRecovery().generation("MAINNET"))
+        assertEquals(400L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
         gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
+        assertEquals("b".repeat(32), db.historyRecovery().generation("MAINNET"))
         // A new generation re-verifies from the wallet's own start (its
-        // registration start), not from saved progress, tip or genesis.
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        // registration start), never raised, never the tip or genesis.
+        assertEquals(400L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
     }
     /**
      * The light client sets aside a store it cannot use and starts a fresh one,
@@ -209,17 +210,15 @@ class VerificationCacheGateTest {
         val sql = db.openHelper.writableDatabase
         db.balanceCacheDao().upsert(com.rjnr.pocketnode.data.database.entity.BalanceCacheEntity(
             "active", "MAINNET", "ckb1a", "100000000", "1", "0x10", 1L))
-        db.syncProgressDao().upsert(SyncProgressEntity("active", "MAINNET", 100, 900, 1))
+        db.syncStartDao().seed("active", "MAINNET", 100, 1)
 
         gate.reconcile(client("f".repeat(32)), NetworkType.MAINNET)
 
         assertTrue(gate.isReady("MAINNET"))
         assertNotNull("the saved balance is kept as a last known figure", db.balanceCacheDao().getByWalletAndNetwork("active", "MAINNET"))
-        // P5: progress is the wallet's own start (its registration start),
+        // P5: the start is the wallet's own start (its registration start),
         // not 0, not the tip, and no recovery job resets it to genesis.
-        val progress = db.syncProgressDao().get("active", "MAINNET")!!
-        assertEquals(100L, progress.localSavedBlockNumber)
-        assertEquals(100L, progress.lightStartBlockNumber)
+        assertEquals(100L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
         assertEquals("f".repeat(32), db.historyRecovery().generation("MAINNET"))
     }
     /**
@@ -248,41 +247,37 @@ class VerificationCacheGateTest {
         assertEquals(listOf("PENDING", "FOUND", "RESTORED"), after.map { it.state })
         assertEquals(listOf(0L, 100L, 100L), after.map { it.registeredFromBlock })
     }
-    /** F3: the own start takes the lower of the registration start and the saved progress (as #631). */
-    @Test fun `handoff own start uses the lower of registration start and saved progress`() = runTest {
-        db.syncProgressDao().upsert(SyncProgressEntity("rewound", "MAINNET", 5_000, 3_000, 1))
+    /** F3: the own start takes the lower of the start choice and the archived history. */
+    @Test fun `handoff own start uses the lower of the start choice and archived history`() = runTest {
+        db.syncStartDao().seed("rewound", "MAINNET", 5_000, 1)
+        db.transactionDao().insert(TransactionEntity("early", "0xfa0", "b", 1, "1", "in", "0", 1, "0x1", "MAINNET", "CONFIRMED", false, 1, "rewound"))
         VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
             .reconcile(client(), NetworkType.MAINNET)
-        val progress = db.syncProgressDao().get("rewound", "MAINNET")!!
-        assertEquals(3_000L, progress.localSavedBlockNumber)
-        assertEquals(3_000L, progress.lightStartBlockNumber)
+        // Block 4,000 minus the margin.
+        assertEquals(3_000L, db.syncStartDao().get("rewound", "MAINNET")!!.startBlock)
     }
     /**
-     * Sync diet step 4 (K3): the handoff lowers each row and never raises or
-     * deletes one. A genesis row outside Full history was rewritten as (1, 1)
-     * before; it now keeps (0, 0). Running it twice changes nothing more.
+     * Sync diet step 4 (K3): the handoff lowers each start and never raises
+     * or deletes one. A genesis start outside Full history keeps its 0.
+     * Running it twice changes nothing more.
      */
     @Test fun `handoff lowers rows and never raises or deletes them`() = runTest {
-        db.syncProgressDao().upsert(SyncProgressEntity("genesis", "MAINNET", 0, 0, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("ahead", "MAINNET", 300, 23_000_000, 1))
+        db.syncStartDao().seed("genesis", "MAINNET", 0, 1)
+        db.syncStartDao().seed("ahead", "MAINNET", 300, 1)
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         gate.reconcile(client(), NetworkType.MAINNET)
         gate.reconcile(client("b".repeat(32)), NetworkType.MAINNET)
 
-        val genesis = db.syncProgressDao().get("genesis", "MAINNET")!!
-        assertEquals(0L, genesis.lightStartBlockNumber)
-        assertEquals(0L, genesis.localSavedBlockNumber)
-        val ahead = db.syncProgressDao().get("ahead", "MAINNET")!!
-        assertEquals(300L, ahead.lightStartBlockNumber)
-        assertEquals(300L, ahead.localSavedBlockNumber)
-        assertEquals(2, db.syncProgressDao().getAllForNetwork("MAINNET").size)
+        assertEquals(0L, db.syncStartDao().get("genesis", "MAINNET")!!.startBlock)
+        assertEquals(300L, db.syncStartDao().get("ahead", "MAINNET")!!.startBlock)
+        assertEquals(2, db.syncStartDao().getAllForNetwork("MAINNET").size)
     }
     @Test fun `malformed epoch leaves gate closed and data untouched`() = runTest {
         seed()
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
         try { gate.reconcile(client("bad"), NetworkType.MAINNET); fail("accepted bad epoch") } catch (_: IllegalArgumentException) { }
         assertFalse(gate.isReady("MAINNET"))
-        assertEquals(2, db.syncProgressDao().getAllForNetwork("MAINNET").size)
+        assertEquals(2, db.syncStartDao().getAllForNetwork("MAINNET").size)
         assertEquals("CONFIRMED", db.transactionDao().getByTxHash("confirmed")!!.status)
     }
     @Test fun `failed marker commit keeps gate closed and cleanup repeats before retry opens it`() = runTest {
@@ -292,14 +287,14 @@ class VerificationCacheGateTest {
         gate.writeGeneration = { _, _ -> false }
         try { gate.reconcile(client(), NetworkType.MAINNET); fail("accepted failed commit") } catch (_: IllegalStateException) { }
         assertFalse(gate.isReady("MAINNET"))
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
-        db.syncProgressDao().upsert(SyncProgressEntity("inactive", "MAINNET", 100, 400, 1))
+        assertEquals(1L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
+        // A start set before the marker landed.
+        db.syncStartDao().setExact("active", "MAINNET", 400, 1)
         gate.writeGeneration = commit
         gate.reconcile(client(), NetworkType.MAINNET)
         assertTrue(gate.isReady("MAINNET"))
-        // The cleanup repeated: progress made before the marker landed is
-        // rebased to the own start again.
-        assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+        // The cleanup repeated: the start is lowered to the own start again.
+        assertEquals(1L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
     }
     @Test fun `network switch during reconciliation cannot reopen stale gate`() = runTest {
         val gate = VerificationCacheGate(context, db, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
@@ -345,12 +340,12 @@ class VerificationCacheGateTest {
             ++attempts >= 3
         }
         repeat(2) {
-            db.syncProgressDao().upsert(SyncProgressEntity("inactive", "MAINNET", 100, 400, 1))
+            db.syncStartDao().seed("inactive", "MAINNET", 100, 1)
             try { gate.reconcile(client(), NetworkType.MAINNET); fail("accepted failed commit") }
             catch (_: IllegalStateException) { }
             assertFalse(gate.isReady("MAINNET"))
             assertEquals("a".repeat(32), preferences.getString("MAINNET", null))
-            assertEquals(100L, db.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+            assertEquals("never raised", 100L, db.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
         }
         gate.reconcile(client(), NetworkType.MAINNET)
         assertEquals(3, attempts)
@@ -365,7 +360,7 @@ class VerificationCacheGateTest {
         val finish = CompletableDeferred<Unit>()
         val mutation = async {
             gate.commitIfCurrent("MAINNET", ticket) {
-                db.syncProgressDao().upsert(SyncProgressEntity("active", "MAINNET", 100, 400, 1))
+                db.syncStartDao().seed("active", "MAINNET", 100, 1)
                 entered.complete(Unit)
                 finish.await()
             }
@@ -373,7 +368,7 @@ class VerificationCacheGateTest {
         entered.await()
         val cancelled = async(start = CoroutineStart.UNDISPATCHED) {
             gate.commitIfCurrent("MAINNET", ticket) {
-                db.syncProgressDao().upsert(SyncProgressEntity("cancelled", "MAINNET", 100, 400, 1))
+                db.syncStartDao().seed("cancelled", "MAINNET", 100, 1)
             }
         }
         cancelled.cancel()
@@ -383,14 +378,14 @@ class VerificationCacheGateTest {
         mutation.await()
         closing.await()
         cancelled.join()
-        assertNull(db.syncProgressDao().get("cancelled", "MAINNET"))
+        assertNull(db.syncStartDao().get("cancelled", "MAINNET"))
         assertFalse(gate.isReady("MAINNET"))
-        assertEquals(400L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(100L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
         try {
-            gate.commitIfCurrent("MAINNET", ticket) { db.syncProgressDao().upsert(SyncProgressEntity("active", "MAINNET", 100, 900, 1)) }
+            gate.commitIfCurrent("MAINNET", ticket) { db.syncStartDao().setExact("active", "MAINNET", 900, 1) }
             fail("superseded mutation ran")
         } catch (_: IllegalStateException) { }
-        assertEquals(400L, db.syncProgressDao().get("active", "MAINNET")!!.localSavedBlockNumber)
+        assertEquals(100L, db.syncStartDao().get("active", "MAINNET")!!.startBlock)
     }
 
     @Test fun `mutation failure rolls back the whole staged transaction`() = runTest {
@@ -399,12 +394,12 @@ class VerificationCacheGateTest {
         val ticket = gate.requireReadyRevision("MAINNET")
         try {
             gate.commitIfCurrent("MAINNET", ticket) {
-                db.syncProgressDao().upsert(SyncProgressEntity("active", "MAINNET", 100, 400, 1))
+                db.syncStartDao().seed("active", "MAINNET", 100, 1)
                 error("injected write failure")
             }
             fail("accepted write failure")
         } catch (_: IllegalStateException) { }
-        assertNull(db.syncProgressDao().get("active", "MAINNET"))
+        assertNull(db.syncStartDao().get("active", "MAINNET"))
     }
 
     // --- #638 S5: a failed handshake fails closed ---

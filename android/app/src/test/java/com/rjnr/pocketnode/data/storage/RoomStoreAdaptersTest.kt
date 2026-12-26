@@ -54,45 +54,35 @@ class RoomStoreAdaptersTest {
     fun tearDown() = db.close()
 
     @Test
-    fun `sync progress round trips through the store`() = runTest {
-        val store = RoomSyncProgressStore(db.syncProgressDao())
-        val record = SyncProgressRecord(
-            walletId = "w1",
-            network = "TESTNET",
-            lightStartBlockNumber = 1_000L,
-            localSavedBlockNumber = 2_000L,
-            updatedAt = 42L,
-        )
+    fun `sync start seeds once and never overwrites a row`() = runTest {
+        val store = RoomKmpSyncStartStore(db.syncStartDao())
 
-        store.upsert(record)
+        store.seed("w1", "TESTNET", 1_000L, 42L)
+        store.seed("w1", "TESTNET", 5_000L, 43L)
+        store.seed("w1", "TESTNET", 10L, 44L)
 
-        assertEquals(listOf(record), store.getAllForNetwork("TESTNET"))
-        assertEquals(emptyList<SyncProgressRecord>(), store.getAllForNetwork("MAINNET"))
+        assertEquals(SyncStartRow("w1", "TESTNET", 1_000L, 42L), db.syncStartDao().get("w1", "TESTNET"))
+        assertEquals(mapOf("w1" to 1_000L), store.getAll("TESTNET"))
+        assertEquals(emptyMap<String, Long>(), store.getAll("MAINNET"))
     }
 
     @Test
-    fun `updateLightStart reports the row count and preserves local progress`() = runTest {
-        val store = RoomSyncProgressStore(db.syncProgressDao())
+    fun `sync start lower never raises and setExact sets and neither inserts`() = runTest {
+        val store = RoomKmpSyncStartStore(db.syncStartDao())
 
-        // No row yet: 0 rows affected is the signal the coordinator falls back
-        // to upsert on.
-        assertEquals(0, store.updateLightStart("w1", "TESTNET", 500L, 7L))
+        // No row yet: 0 rows affected, nothing inserted.
+        assertEquals(0, store.lower("w1", "TESTNET", 500L, 7L))
+        assertEquals(0, store.setExact("w1", "TESTNET", 500L, 7L))
+        assertNull(store.get("w1", "TESTNET"))
 
-        store.upsert(
-            SyncProgressRecord(
-                walletId = "w1",
-                network = "TESTNET",
-                lightStartBlockNumber = 1_000L,
-                localSavedBlockNumber = 2_000L,
-                updatedAt = 42L,
-            )
-        )
-        assertEquals(1, store.updateLightStart("w1", "TESTNET", 500L, 99L))
+        store.seed("w1", "TESTNET", 1_000L, 42L)
+        assertEquals(1, store.lower("w1", "TESTNET", 2_000L, 50L))
+        assertEquals(1_000L, store.get("w1", "TESTNET"))
+        assertEquals(1, store.lower("w1", "TESTNET", 500L, 99L))
+        assertEquals(SyncStartRow("w1", "TESTNET", 500L, 99L), db.syncStartDao().get("w1", "TESTNET"))
 
-        val updated = store.getAllForNetwork("TESTNET").single()
-        assertEquals(500L, updated.lightStartBlockNumber)
-        assertEquals(2_000L, updated.localSavedBlockNumber)
-        assertEquals(99L, updated.updatedAt)
+        assertEquals(1, store.setExact("w1", "TESTNET", 3_000L, 100L))
+        assertEquals(SyncStartRow("w1", "TESTNET", 3_000L, 100L), db.syncStartDao().get("w1", "TESTNET"))
     }
 
     @Test

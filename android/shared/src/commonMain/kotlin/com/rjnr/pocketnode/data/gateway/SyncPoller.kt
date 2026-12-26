@@ -56,7 +56,7 @@ interface SyncPollSource {
     suspend fun getAccountStatus(): Result<AccountStatusResponse>
 
     /**
-     * The wallet matching and saved progress the sync state shadow check
+     * The wallet matching and start choices the sync state shadow check
      * compares against (logs only). Null, the default, runs no check.
      */
     suspend fun syncStateCheckInputs(): SyncStateCheckInputs? = null

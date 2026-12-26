@@ -123,8 +123,8 @@ class RestoreHintExporter @Inject constructor(
      * The payload for [root] on [network], read from Room and the per-wallet
      * sync prefs.
      *
-     * Coverage is NOT just `sync_progress.lightStartBlockNumber`: registrations
-     * before sync diet step 3a rewrote that column to the block they resumed
+     * Coverage is NOT just the start choice (`sync_start`): registrations
+     * before sync diet step 3a rewrote it to the block they resumed
      * from, so on an upgraded install it can sit near the tip. Each account's
      * coverage is the lower of the start choice (replaced by the light
      * client's sync record when the record is known, [SyncRecordStarts]) and

@@ -8,67 +8,47 @@ import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
  * In-memory bindings for the storage seams.
  *
  * They hold the same semantics the Room queries behind them do: the
- * `updateLightStart` row count, the candidate keep-min on
+ * start store's row counts and insert-or-ignore seed, the candidate keep-min on
  * `registeredFromBlock`, and the account-index ordering `getForParent`
  * promises. A test that depends on any of those gets the production answer
  * without a database.
  */
-class FakeSyncProgressStore(
-    initial: List<SyncProgressRecord> = emptyList(),
-) : SyncProgressStore {
+class FakeSyncStartStore(
+    initial: List<SyncStartRow> = emptyList(),
+) : SyncStartStore {
 
     /** Every row, keyed the way the composite primary key keys them. */
-    val rows: MutableMap<Pair<String, String>, SyncProgressRecord> =
+    val rows: MutableMap<Pair<String, String>, SyncStartRow> =
         initial.associateBy { it.walletId to it.network }.toMutableMap()
 
-    /** When set, [updateLightStart] and [lowerLightStart] throw it: a bookkeeping write that fails after a set landed. */
+    /** When set, [lower] and [setExact] throw it: a bookkeeping write that fails after a set landed. */
     var failUpdateLightStart: Throwable? = null
 
-    override suspend fun getAllForNetwork(network: String): List<SyncProgressRecord> =
-        rows.values.filter { it.network == network }
+    /** The start of [walletId] on [network], or null: a test shorthand for `rows[...]?.startBlock`. */
+    fun startOf(walletId: String, network: String): Long? = rows[walletId to network]?.startBlock
 
-    override suspend fun upsert(record: SyncProgressRecord) {
-        rows[record.walletId to record.network] = record
+    override suspend fun get(walletId: String, network: String): Long? = startOf(walletId, network)
+
+    override suspend fun getAll(network: String): Map<String, Long> =
+        rows.values.filter { it.network == network }.associate { it.walletId to it.startBlock }
+
+    override suspend fun seed(walletId: String, network: String, block: Long, ts: Long) {
+        rows.getOrPut(walletId to network) { SyncStartRow(walletId, network, block, ts) }
     }
 
-    override suspend fun updateLightStart(
-        walletId: String,
-        network: String,
-        lightStart: Long,
-        ts: Long,
-    ): Int {
+    override suspend fun lower(walletId: String, network: String, block: Long, ts: Long): Int {
         failUpdateLightStart?.let { throw it }
         val key = walletId to network
         val existing = rows[key] ?: return 0
-        rows[key] = existing.copy(lightStartBlockNumber = lightStart, updatedAt = ts)
+        rows[key] = existing.copy(startBlock = minOf(existing.startBlock, block), updatedAt = ts)
         return 1
     }
 
-    override suspend fun lowerLightStart(
-        walletId: String,
-        network: String,
-        lightStart: Long,
-        ts: Long,
-    ): Int {
+    override suspend fun setExact(walletId: String, network: String, block: Long, ts: Long): Int {
         failUpdateLightStart?.let { throw it }
         val key = walletId to network
         val existing = rows[key] ?: return 0
-        rows[key] = existing.copy(
-            lightStartBlockNumber = minOf(existing.lightStartBlockNumber, lightStart),
-            updatedAt = ts,
-        )
-        return 1
-    }
-
-    override suspend fun lowerLocalSaved(
-        walletId: String,
-        network: String,
-        block: Long,
-        ts: Long,
-    ): Int {
-        val key = walletId to network
-        val existing = rows[key] ?: return 0
-        rows[key] = existing.copy(localSavedBlockNumber = minOf(existing.localSavedBlockNumber, block), updatedAt = ts)
+        rows[key] = existing.copy(startBlock = block, updatedAt = ts)
         return 1
     }
 }

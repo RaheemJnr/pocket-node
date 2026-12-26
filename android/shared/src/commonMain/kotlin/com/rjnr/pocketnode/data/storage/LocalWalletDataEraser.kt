@@ -19,8 +19,8 @@ interface WalletDataMaintenanceDao {
     @Query("DELETE FROM balance_cache")
     suspend fun deleteBalanceCache(): Int
 
-    @Query("DELETE FROM sync_progress")
-    suspend fun deleteSyncProgress(): Int
+    @Query("DELETE FROM sync_start")
+    suspend fun deleteSyncStart(): Int
 
     @Query("DELETE FROM pending_broadcasts")
     suspend fun deletePendingBroadcasts(): Int
@@ -82,8 +82,8 @@ interface WalletDataMaintenanceDao {
     @Query("DELETE FROM balance_cache WHERE walletId = :walletId")
     suspend fun deleteBalanceCacheFor(walletId: String): Int
 
-    @Query("DELETE FROM sync_progress WHERE walletId = :walletId")
-    suspend fun deleteSyncProgressFor(walletId: String): Int
+    @Query("DELETE FROM sync_start WHERE walletId = :walletId")
+    suspend fun deleteSyncStartFor(walletId: String): Int
 
     @Query("DELETE FROM pending_broadcasts WHERE walletId = :walletId")
     suspend fun deletePendingBroadcastsFor(walletId: String): Int
@@ -117,7 +117,7 @@ interface WalletDataMaintenanceDao {
     suspend fun deleteWalletData(walletId: String) {
         deleteTransactionsFor(walletId)
         deleteBalanceCacheFor(walletId)
-        deleteSyncProgressFor(walletId)
+        deleteSyncStartFor(walletId)
         deletePendingBroadcastsFor(walletId)
         deleteDaoCellsFor(walletId)
         deletePendingDaoUnlocksFor(walletId)
@@ -139,7 +139,7 @@ interface WalletDataMaintenanceDao {
     suspend fun deleteAllWalletData() {
         deleteTransactions()
         deleteBalanceCache()
-        deleteSyncProgress()
+        deleteSyncStart()
         deletePendingBroadcasts()
         deleteDaoCells()
         deletePendingDaoUnlocks()
@@ -194,7 +194,7 @@ class LocalWalletDataEraser(private val database: PocketNodeCoreDatabase) {
         val ERASED_TABLES: List<String> = listOf(
             "transactions",
             "balance_cache",
-            "sync_progress",
+            "sync_start",
             "pending_broadcasts",
             "dao_cells",
             "pending_dao_unlocks",

@@ -21,7 +21,7 @@ import com.rjnr.pocketnode.data.storage.FakeBalanceCache
 import com.rjnr.pocketnode.data.storage.FakeHeaderCache
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
@@ -105,7 +105,7 @@ class SendPipelineTest {
             syncEngine = SyncEngine(api, syncPreferences, json, NoopLogger),
             syncCoordinator = SyncCoordinator(
                 walletRegistry = FakeWalletRegistry(),
-                syncProgressStore = FakeSyncProgressStore(),
+                syncStartStore = FakeSyncStartStore(),
                 subAccountCandidateStore = FakeSubAccountCandidateStore(),
                 transactionStore = transactions,
                 lightClient = api,

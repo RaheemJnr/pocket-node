@@ -387,7 +387,7 @@ class DaoFeedTest {
         // Not clamped to the current head: the rewind was allowed.
         val sent = json.decodeFromString<List<JniScriptStatus>>(call.args[0] as String)
         assertEquals(listOf("0x0"), sent.map { it.blockNumber })
-        assertEquals(0L, h.progressStore.rows[WALLET to NETWORK]?.lightStartBlockNumber)
+        assertEquals(0L, h.progressStore.startOf(WALLET, NETWORK))
     }
 
     // -- helpers -----------------------------------------------------------------------
