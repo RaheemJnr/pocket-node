@@ -422,8 +422,13 @@ jobs:
           path: android/shared/build/xcode-frameworks
           key: ${{ steps.core.outputs.cache-primary-key }}
 
-      # Cold builds can leave less than ten minutes of the job budget. Bound
-      # each test to two minutes and retain its structured diagnostics on failure.
+      # Bound each test to four minutes by default, so a stalled test becomes a
+      # named failure instead of a job timeout, and retain its structured
+      # diagnostics on failure. Two minutes was too tight: the runner's speed
+      # varies, and screen tests that normally take one minute have run past
+      # two while making progress (one swipe took 63 seconds). A test that
+      # needs longer asks for it with `executionTimeAllowance`, up to the five
+      # minute maximum.
       - name: Test PocketNode (iOS Simulator)
         working-directory: ios
         env:
@@ -460,16 +465,16 @@ jobs:
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
               -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
-              -maximum-test-execution-time-allowance 120 \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
+              -maximum-test-execution-time-allowance 300 \
               $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building 2>&1 | tee "$log" | xcbeautify
             status=${PIPESTATUS[0]}
           else
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
               -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
-              -maximum-test-execution-time-allowance 120 \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
+              -maximum-test-execution-time-allowance 300 \
               $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building > "$log" 2>&1
             status=$?
           fi

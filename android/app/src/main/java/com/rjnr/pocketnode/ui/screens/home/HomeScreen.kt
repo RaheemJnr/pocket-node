@@ -52,7 +52,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -105,6 +104,7 @@ import com.rjnr.pocketnode.ui.components.EventNotificationsCard
 import com.rjnr.pocketnode.ui.components.FoundFundsCard
 import com.rjnr.pocketnode.ui.components.GapLimitBanner
 import com.rjnr.pocketnode.ui.components.SyncStallBanner
+import com.rjnr.pocketnode.ui.components.SyncTipCard
 import com.rjnr.pocketnode.ui.components.UpgradeRescanBanner
 import com.rjnr.pocketnode.ui.components.SyncOptionsSheet
 import com.rjnr.pocketnode.ui.components.UpdateDialog
@@ -120,11 +120,6 @@ import com.rjnr.pocketnode.ui.transaction.TransactionStatusUi
 import com.rjnr.pocketnode.ui.transaction.TxDisplayState
 import com.rjnr.pocketnode.ui.transaction.elapsedText
 import com.rjnr.pocketnode.ui.transaction.rememberTickingNow
-import com.rjnr.pocketnode.ui.education.coachmark.CoachmarkRegistry
-import com.rjnr.pocketnode.ui.education.coachmark.LocalCoachmarkRegistry
-import com.rjnr.pocketnode.ui.education.coachmark.SyncCoachmark
-import com.rjnr.pocketnode.ui.education.coachmark.coachmarkAnchor
-import com.rjnr.pocketnode.ui.education.coachmark.rememberCoachmarkRegistry
 import com.rjnr.pocketnode.ui.theme.CkbWalletTheme
 import com.rjnr.pocketnode.ui.theme.ErrorRed
 import com.rjnr.pocketnode.ui.theme.SuccessGreen
@@ -178,10 +173,9 @@ fun HomeScreen(
     ) { granted -> answerEventNotificationsCard(granted) }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
-    // Education sheet + coachmark scaffolding (#90).
+    // Education sheet scaffolding (#90).
     // Hoisted at root so both SyncOptionsSheet call sites and section
     // header `?` icons share the same state.
-    val coachmarkRegistry: CoachmarkRegistry = rememberCoachmarkRegistry()
     var educationTopic by rememberSaveable { mutableStateOf<EducationTopic?>(null) }
     var resumeSyncSheet by rememberSaveable { mutableStateOf(false) }
     var resumePostImportSheet by rememberSaveable { mutableStateOf(false) }
@@ -417,7 +411,6 @@ fun HomeScreen(
         )
     }
 
-    CompositionLocalProvider(LocalCoachmarkRegistry provides coachmarkRegistry) {
     Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -545,6 +538,8 @@ fun HomeScreen(
                         }
                     },
                     onEventNotificationsDismiss = { viewModel.dismissEventNotificationsCard() },
+                    onSyncTipDismiss = { viewModel.onCoachmarkDismissed() },
+                    onOlderRecordsDontShowHere = { network, walletId -> viewModel.onOlderRecordsRemovedFromHome(network, walletId) },
                     onGapLimitLearnMore = { onNavigateToFaq("imported_funds") },
                     onGapLimitDismiss = { viewModel.dismissGapLimitBanner() },
                     onGapLimitScanNow = { (context as? FragmentActivity)?.let { viewModel.runGapLimitScan(it) } },
@@ -575,14 +570,6 @@ fun HomeScreen(
             )
         }
 
-        // Coachmark overlay (above all content)
-        SyncCoachmark(
-            show = uiState.showSyncCoachmark,
-            anchorKey = "sync_card",
-            longScan = uiState.syncCoachmarkLongScan,
-            onDismiss = { viewModel.onCoachmarkDismissed() },
-        )
-
         // Education sheet (overlay)
         educationTopic?.let { topic ->
             EducationSheet(
@@ -606,7 +593,6 @@ fun HomeScreen(
                 },
             )
         }
-    }
     }
 }
 
@@ -636,6 +622,8 @@ fun HomeScreenUI(
     onBgSyncStaleDismiss: () -> Unit = {},
     onEventNotificationsTurnOn: () -> Unit = {},
     onEventNotificationsDismiss: () -> Unit = {},
+    onSyncTipDismiss: () -> Unit = {},
+    onOlderRecordsDontShowHere: (com.rjnr.pocketnode.data.gateway.models.NetworkType, String) -> Unit = { _, _ -> },
     onGapLimitLearnMore: () -> Unit = {},
     onGapLimitDismiss: () -> Unit = {},
     onGapLimitScanNow: () -> Unit = {},
@@ -721,7 +709,13 @@ fun HomeScreenUI(
 
             if (uiState.showRecoveryPanel) {
                 item {
-                    com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(uiState.recovery)
+                    // Read here, not at tap time: the tap closes the card that was drawn.
+                    val shownNetwork = uiState.recoveryNetwork
+                    val shownWalletId = uiState.recoveryWalletId
+                    com.rjnr.pocketnode.ui.components.HistoryRecoveryPanel(
+                        uiState.recovery,
+                        onDontShowHere = { if (shownNetwork != null) onOlderRecordsDontShowHere(shownNetwork, shownWalletId) },
+                    )
                 }
             }
 
@@ -814,8 +808,16 @@ fun HomeScreenUI(
                         syncedToBlock = uiState.syncedToBlock,
                         tipBlockNumber = uiState.tipBlockNumber,
                         onHelp = { onTopicHelp(EducationTopic.Sync) },
-                        modifier = Modifier.coachmarkAnchor("sync_card"),
                     )
+                }
+                // One-time first-scan tip: a card in the list, so it never covers Send, Receive or Stake.
+                if (uiState.showSyncCoachmark) {
+                    item {
+                        SyncTipCard(
+                            longScan = uiState.syncCoachmarkLongScan,
+                            onDismiss = onSyncTipDismiss,
+                        )
+                    }
                 }
             }
 
