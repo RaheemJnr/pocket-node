@@ -441,8 +441,9 @@
     <string name="bg_sync_pill_action_enable">开启</string>
     <string name="bg_sync_pill_action_dismiss">关闭</string>
     <string name="sync_stall_banner_title">同步已 %1$d 分钟没有进展</string>
-    <string name="sync_stall_banner_body">如果此钱包有多年的历史记录，从那么早开始扫描会很慢。切换到“近期记录”可以更快追上。</string>
-    <string name="sync_stall_banner_action_switch_recent">使用近期记录</string>
+    <string name="sync_stall_banner_body">您的余额和资金是安全的。扫描较长的历史记录可能会比较慢。请保持应用打开，或在“同步选项”中选择扫描的起点。</string>
+    <string name="sync_stall_banner_body_no_peers">Pocket Node 目前未连接任何节点。请检查您的网络连接。您的余额和资金是安全的，连接到节点后同步会继续。</string>
+    <string name="sync_stall_banner_action_sync_options">同步选项</string>
     <string name="sync_stall_banner_action_dismiss">关闭</string>
     <string name="gap_limit_banner_title">资金可能在其他地址上</string>
     <string name="gap_limit_banner_body">过去的一笔交易将找零发送到了由您的助记词派生、但本应用尚未扫描的地址。当同一助记词曾在其他钱包应用（如 Neuron）中使用时会出现这种情况。您的资金是安全的。运行更深入的扫描即可找到它们。</string>

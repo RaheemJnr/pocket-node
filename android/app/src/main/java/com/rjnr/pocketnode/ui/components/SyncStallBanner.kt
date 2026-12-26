@@ -23,15 +23,18 @@ import com.rjnr.pocketnode.R
 
 /**
  * Surfaces a stall warning when `syncedToBlock` has not advanced for several
- * minutes (#150). Two CTAs:
- *  - "Use Recent" — switch sync mode to RECENT (fastest recovery for the
- *    2021-era-wallet pathology reported on Telegram).
- *  - "Dismiss" — hide for the current sync session.
+ * minutes (#150).
+ *
+ * Nothing here changes where the wallet's scan starts. With peers, "Sync options" opens the sync
+ * mode sheet, where each mode explains itself and the user picks one. With no peers the cause is
+ * the connection, a different sync mode cannot help, and only "Dismiss" is offered. "Dismiss"
+ * hides the banner for the current sync session.
  */
 @Composable
 fun SyncStallBanner(
     minutesStalled: Long,
-    onSwitchToRecent: () -> Unit,
+    hasPeers: Boolean,
+    onOpenSyncOptions: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -63,7 +66,9 @@ fun SyncStallBanner(
                 )
             }
             Text(
-                text = stringResource(R.string.sync_stall_banner_body),
+                text = stringResource(
+                    if (hasPeers) R.string.sync_stall_banner_body else R.string.sync_stall_banner_body_no_peers
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onErrorContainer,
             )
@@ -74,8 +79,10 @@ fun SyncStallBanner(
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.sync_stall_banner_action_dismiss))
                 }
-                FilledTonalButton(onClick = onSwitchToRecent) {
-                    Text(stringResource(R.string.sync_stall_banner_action_switch_recent))
+                if (hasPeers) {
+                    FilledTonalButton(onClick = onOpenSyncOptions) {
+                        Text(stringResource(R.string.sync_stall_banner_action_sync_options))
+                    }
                 }
             }
         }

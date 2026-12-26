@@ -522,7 +522,7 @@ fun HomeScreen(
                     selectedTransaction = { selectedTxHash = it.txHash },
                     onRetryFailed = { retryDialogTx = it },
                     onTopicHelp = { topic -> educationTopic = topic },
-                    onSyncStallSwitchToRecent = { viewModel.switchToRecentSyncFromStall() },
+                    onSyncStallOpenSyncOptions = { viewModel.showSyncOptions() },
                     onSyncStallDismiss = { viewModel.dismissSyncStallBanner() },
                     onBgSyncStaleEnable = { viewModel.enableBackgroundSyncFromPill() },
                     onBgSyncStaleDismiss = { viewModel.dismissBgSyncStalePill() },
@@ -616,7 +616,7 @@ fun HomeScreenUI(
     selectedTransaction: (tx: TransactionRecord) -> Unit,
     onRetryFailed: (tx: TransactionRecord) -> Unit = {},
     onTopicHelp: (EducationTopic) -> Unit = {},
-    onSyncStallSwitchToRecent: () -> Unit = {},
+    onSyncStallOpenSyncOptions: () -> Unit = {},
     onSyncStallDismiss: () -> Unit = {},
     onBgSyncStaleEnable: () -> Unit = {},
     onBgSyncStaleDismiss: () -> Unit = {},
@@ -720,12 +720,13 @@ fun HomeScreenUI(
             }
 
             // Sync-stall warning banner (#150): syncedToBlock has not advanced
-            // for >= 5 min. Offers one-tap switch to RECENT or dismiss.
+            // for >= 5 min. Opens the sync mode sheet or dismisses; it never changes the scan start itself.
             if (uiState.showSyncStallBanner) {
                 item {
                     SyncStallBanner(
                         minutesStalled = uiState.syncStallMinutes,
-                        onSwitchToRecent = onSyncStallSwitchToRecent,
+                        hasPeers = uiState.peerCount > 0,
+                        onOpenSyncOptions = onSyncStallOpenSyncOptions,
                         onDismiss = onSyncStallDismiss,
                     )
                 }
