@@ -7,8 +7,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.hasAnyAncestor
-import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -79,7 +79,10 @@ class AppLanguageTest {
     @Test fun `the list marks the language in use and reports a pick`() {
         val picks = mutableListOf<String?>()
         compose.setContent { AppLanguageChoices(supported, "ru") { picks += it } }
-        compose.onNode(isSelectable() and hasAnyAncestor(hasTestTag("settings.language.ru")), useUnmergedTree = true).assertIsSelected()
+        compose.onNodeWithTag("settings.language.ru").assertIsSelected()
+        compose.onNodeWithTag("settings.language.es").assertIsNotSelected()
+        // One selectable target per row: the radio inside is not a second one.
+        compose.onAllNodes(isSelectable(), useUnmergedTree = true).assertCountEquals(supported.size + 1)
         compose.onNodeWithText("Español").performClick()
         compose.onNodeWithTag("settings.language.system").performClick()
         assertEquals(listOf("es", null), picks)

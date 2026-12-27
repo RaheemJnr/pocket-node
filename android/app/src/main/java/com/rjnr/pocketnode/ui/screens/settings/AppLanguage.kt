@@ -6,7 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.os.LocaleList
 import androidx.annotation.RequiresApi
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
 import java.util.Locale
@@ -121,11 +122,12 @@ internal fun AppLanguageChoices(supportedTags: List<String>, currentTag: String?
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("settings.language.${tag ?: "system"}")
-                    .clickable { onPick(tag) }
+                    // One target per language: the row carries the label and the selected state.
+                    .selectable(selected = currentTag == tag, role = Role.RadioButton) { onPick(tag) }
                     .padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                RadioButton(selected = currentTag == tag, onClick = { onPick(tag) })
+                RadioButton(selected = currentTag == tag, onClick = null)
                 Spacer(Modifier.width(8.dp))
                 Text(tag?.let(::languageOwnName) ?: stringResource(R.string.settings_system_default))
             }

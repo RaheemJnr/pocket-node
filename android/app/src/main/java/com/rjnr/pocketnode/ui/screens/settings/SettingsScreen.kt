@@ -315,11 +315,12 @@ fun SettingsScreen(
         )
     }
 
-    // Language sheet (#704). The system recreates the activity after a pick
-    // (here or on the system's own page), so the tag is read once per
-    // composition and needs no state of its own.
+    // Language sheet (#704). The tag is held in state and set on a pick: the
+    // system recreates the activity only when the pick changes the language in
+    // use, so pinning the language the phone already uses must still update
+    // the row and the sheet.
     val languageStore = remember(context) { appLanguageStoreOrNull(context) }
-    val languageTag = remember(languageStore) { languageStore?.currentTag() }
+    var languageTag by remember(languageStore) { mutableStateOf(languageStore?.currentTag()) }
     val languageTags = remember(languageStore) { languageStore?.supportedTags.orEmpty() }
     var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
     if (showLanguageSheet && languageStore != null) {
@@ -329,6 +330,7 @@ fun SettingsScreen(
             content = {
                 AppLanguageChoices(languageTags, languageTag) { tag ->
                     showLanguageSheet = false
+                    languageTag = tag
                     languageStore.setTag(tag)
                 }
             }
