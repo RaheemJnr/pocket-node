@@ -30,7 +30,7 @@ import java.util.Locale
 
 /** The Settings language option (#704): names, tag matching, the system store, the row and the list. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33], manifest = Config.NONE, qualifiers = "w411dp-h1000dp")
+@Config(sdk = [34], manifest = Config.NONE, qualifiers = "w411dp-h1000dp")
 class AppLanguageTest {
     private val compose = createAndroidComposeRule<NamedStringsActivity>()
     private val context = ApplicationProvider.getApplicationContext<Application>()
