@@ -957,6 +957,7 @@
     <string name="nav_graph_dao">DAO</string>
     <string name="settings_sync_network">Sincronización y red</string>
     <string name="settings_appearance">Apariencia</string>
+    <string name="settings_language">Idioma</string>
     <string name="mnemonic_import_sync_mode_change_failed">Error al cambiar el modo de sincronización: %1$s</string>
     <string name="wallet_secret_dialog_selected_count">%1$d de 3 seleccionadas</string>
     <string name="wallet_secret_dialog_word_position">Palabra %1$d</string>
