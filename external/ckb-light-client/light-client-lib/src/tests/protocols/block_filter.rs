@@ -229,8 +229,8 @@ async fn shorter_finalized_filter_reply_preserves_cache_and_next_request() {
 }
 
 #[tokio::test]
-async fn conflicting_shorter_finalized_filter_reply_preserves_cache() {
-    check_finalized_filter_reply(10, 3, true, 10, None).await;
+async fn conflicting_shorter_finalized_filter_reply_restarts_the_window() {
+    check_finalized_filter_reply(10, 3, true, 0, None).await;
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ pub(crate) async fn penalise_wrong_number(
     peers: &Peers,
     sender: PeerIndex,
 ) {
+    crate::write_lock!(peers.trust).distrust(sender);
     StatusCode::BlockFilterDataIsUnexpected
         .with_context("matched block has another number")
         .process(Arc::clone(nc), peers, sender, "BlockFilter", "BlockFilters")
@@ -167,6 +168,7 @@ impl CKBProtocolHandler for SyncProtocol {
                             warn!("discarded stale or out-of-order matched bodies; reload durable debt");
                         }
                     }
+                    crate::utils::scans::prune_unscoped(&self.storage, &self.peers);
                     // Stale in-memory bodies are cleared even if their durable
                     // range was invalidated. Reload only the current earliest debt.
 

@@ -2,6 +2,7 @@ use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
 use ckb_types::{core::BlockNumber, packed, prelude::*};
 use log::{debug, trace};
 
+use crate::protocols::filter::block_filter::SuppliedRange;
 use crate::protocols::{FilterProtocol, Status, StatusCode};
 use crate::storage::LightClientStorage;
 use crate::write_lock;
@@ -148,6 +149,26 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         cached_hash,
                         parent_block_filter_hash
                     );
+                    // A partial list that others cannot extend would stall the window.
+                    if (cached_hashes.len() as BlockNumber)
+                        < next_cached_check_point_number - cached_check_point_number
+                    {
+                        let mut said = vec![parent_block_filter_hash];
+                        said.extend(block_filter_hashes);
+                        said.truncate(
+                            (next_cached_check_point_number - start_number + 2) as usize,
+                        );
+                        self.protocol
+                            .restart_window_hashes(
+                                cached_check_point_index,
+                                &cached_hashes,
+                                self.peer_index,
+                                start_number - 1,
+                                &said,
+                            )
+                            .await;
+                        self.protocol.try_send_get_block_filter_hashes(self.nc).await;
+                    }
                     return StatusCode::Ignore.with_context(errmsg);
                 }
             };
@@ -204,6 +225,24 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         "cached hash for block {} is {:#x} but new is {:#}",
                         number, old_hash, new_hash
                     );
+                    if (cached_hashes.len() as BlockNumber)
+                        < next_cached_check_point_number - cached_check_point_number
+                    {
+                        let mut said = block_filter_hashes;
+                        said.truncate(
+                            (next_cached_check_point_number - start_number + 1) as usize,
+                        );
+                        self.protocol
+                            .restart_window_hashes(
+                                cached_check_point_index,
+                                &cached_hashes,
+                                self.peer_index,
+                                start_number,
+                                &said,
+                            )
+                            .await;
+                        self.protocol.try_send_get_block_filter_hashes(self.nc).await;
+                    }
                     return StatusCode::Ignore.with_context(errmsg);
                 }
             }
@@ -226,7 +265,11 @@ impl<'a> BlockFilterHashesProcess<'a> {
                 if was_empty {
                     window.clear();
                 }
-                window.insert(self.peer_index);
+                window.push(SuppliedRange {
+                    peer: self.peer_index,
+                    from: new_cached_hashes.len() - (end_index - start_index),
+                    to: new_cached_hashes.len(),
+                });
             }
             let covered_number = (cached_check_point_number
                 + new_cached_hashes.len() as BlockNumber)

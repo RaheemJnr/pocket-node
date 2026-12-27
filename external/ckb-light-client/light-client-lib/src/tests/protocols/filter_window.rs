@@ -677,6 +677,7 @@ async fn block_named_with_another_number_is_rescanned() {
     deliver(&mut session, &[elsewhere]).await;
     assert_eq!(labelled.settled(), vec![1000]);
     assert!(session.nc.has_banned(SENDER()).is_some());
+    assert!(session.distrust(SENDER()) > 0);
 
     session.named.insert(SECOND, hash_of(&labelled.mine[0]));
     session.peers.remove_peer(SENDER()).await;
@@ -778,5 +779,202 @@ async fn unscoped_bodies_must_have_the_named_numbers() {
         assert_eq!(storage.get_min_filtered_block_number(), 1000);
         assert_eq!(labelled.settled(), vec![1000]);
         assert_eq!(nc.has_banned(SENDER()).is_some(), !restart);
+        assert!(session.peers.unscoped_matches.read().unwrap().is_empty() || restart);
     }
+}
+
+impl Session {
+    /// The latest hash request for a block inside the first window.
+    fn window_hash_request(&self) -> (PeerIndex, u64) {
+        self.nc
+            .sent_messages()
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|(_, peer, data)| {
+                match packed::BlockFilterMessageReader::from_slice(data)
+                    .ok()?
+                    .to_enum()
+                {
+                    packed::BlockFilterMessageUnionReader::GetBlockFilterHashes(r) => {
+                        let start: u64 = r.start_number().unpack();
+                        (start <= CHECK_POINT_INTERVAL).then_some((*peer, start))
+                    }
+                    _ => None,
+                }
+            })
+            .expect("request sent")
+    }
+
+    async fn hash_reply(
+        &mut self,
+        peer: PeerIndex,
+        start: u64,
+        parent: packed::Byte32,
+        hashes: Vec<packed::Byte32>,
+    ) {
+        let content = packed::BlockFilterHashes::new_builder()
+            .start_number(start)
+            .parent_block_filter_hash(parent)
+            .block_filter_hashes(hashes)
+            .build();
+        self.protocol
+            .received(self.nc.context(), peer, message(content))
+            .await;
+    }
+
+    async fn join(&mut self, fixture: &Fixture, peer: PeerIndex, tip: u64, address: &str) {
+        fixture.connect(&self.peers, peer, tip);
+        self.nc.set_address(peer, address);
+        self.protocol
+            .connected(self.nc.context(), peer, "3")
+            .await;
+    }
+
+    fn distrust(&self, peer: PeerIndex) -> u32 {
+        self.peers.trust.read().unwrap().count(peer)
+    }
+}
+
+/// After a rejection, hashes and filters from others, to the window end.
+async fn verify_with(fixture: &Fixture, session: &mut Session, honest: PeerIndex) {
+    fixture.connect(&session.peers, honest, 0);
+    session
+        .supply_hashes(fixture, fixture.genuine_hashes())
+        .await;
+    session.peers.remove_peer(honest).await;
+    fixture.connect(&session.peers, PeerIndex::new(9), 4000);
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(session.nc.not_banned(PeerIndex::new(9)));
+}
+
+#[tokio::test]
+async fn supplier_shown_wrong_is_penalised_once_the_window_verifies() {
+    let fixture = Fixture::new("proof-supplier", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    assert!(session.nc.not_banned(SUPPLIER()));
+    session.peers.remove_peer(SENDER()).await;
+    let honest = PeerIndex::new(5);
+    verify_with(&fixture, &mut session, honest).await;
+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
+    assert!(session.nc.not_banned(SENDER()));
+    assert!(session.nc.not_banned(honest));
+}
+
+#[tokio::test]
+async fn sender_shown_wrong_is_penalised_once_the_window_verifies() {
+    let fixture = Fixture::new("proof-sender", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    // `other` differs from `genuine` at SECOND.
+    session.supply_filters(&fixture.other, 1001, 1000).await;
+    assert!(session.nc.not_banned(SENDER()));
+    session.peers.remove_peer(SENDER()).await;
+    let honest = PeerIndex::new(5);
+    verify_with(&fixture, &mut session, honest).await;
+    assert!(session.nc.has_banned(SENDER()).is_some());
+    assert!(session.nc.not_banned(SUPPLIER()));
+    assert!(session.nc.not_banned(honest));
+}
+
+#[tokio::test]
+async fn short_hash_list_that_cannot_be_extended_is_replaced() {
+    let fixture = Fixture::new("short-prefix", 0, true);
+    let mut session = Session::new(&fixture);
+    let genuine = fixture.genuine_hashes();
+    fixture.connect(&session.peers, SUPPLIER(), 0);
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
+        .await;
+    assert_eq!(session.window_hash_request(), (SUPPLIER(), 1));
+    let honest = PeerIndex::new(5);
+    fixture.connect(&session.peers, honest, 0);
+    session
+        .hash_reply(
+            SUPPLIER(),
+            1,
+            fixture.genesis.clone(),
+            chain_hashes(&fixture.genesis, &vec![filter(b"different"); 20]),
+        )
+        .await;
+    assert_eq!(session.window_hash_request(), (honest, 21));
+    session
+        .hash_reply(honest, 21, genuine[19].clone(), genuine[20..].to_vec())
+        .await;
+    assert_eq!(session.cached_len().await, 0);
+    assert_eq!(session.window_hash_request().1, 1, "asked from the start");
+    assert!(session.nc.not_banned(SUPPLIER()));
+    assert!(session.nc.not_banned(honest));
+    session.peers.remove_peer(SUPPLIER()).await;
+    session.peers.remove_peer(honest).await;
+    verify_with(&fixture, &mut session, PeerIndex::new(6)).await;
+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
+    assert!(session.nc.not_banned(honest));
+}
+
+#[tokio::test]
+async fn distrust_survives_a_reconnect() {
+    let fixture = Fixture::new("reconnect", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    session.peers.remove_peer(SENDER()).await;
+    session
+        .join(&fixture, SENDER(), 4000, "/ip4/10.0.0.2/tcp/1000")
+        .await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    session.supply_filters(&fixture.other, 1001, 1000).await;
+    assert!(session.distrust(SENDER()) > 0);
+    session
+        .protocol
+        .disconnected(session.nc.context(), SENDER())
+        .await;
+    session.peers.remove_peer(SENDER()).await;
+    let again = PeerIndex::new(7);
+    session
+        .join(&fixture, again, 4000, "/ip4/10.0.0.2/tcp/2000")
+        .await;
+    let stranger = PeerIndex::new(8);
+    session
+        .join(&fixture, stranger, 4000, "/ip4/10.0.0.8/tcp/1000")
+        .await;
+    assert!(session.distrust(again) > 0);
+    assert_eq!(session.distrust(stranger), 0);
+    assert_eq!(
+        session
+            .protocol
+            .preferred_hash_peer(vec![again, stranger]),
+        Some(stranger)
+    );
+}
+
+#[tokio::test]
+async fn one_silent_peer_does_not_stop_the_window() {
+    let fixture = Fixture::new("silent-peer", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    let honest = PeerIndex::new(3);
+    fixture.connect(&session.peers, honest, 4000);
+    for start in [1, 1001] {
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+            .await;
+        if session.last_request(false).0 != honest {
+            session.expire();
+            session
+                .protocol
+                .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+                .await;
+        }
+        assert_eq!(session.last_request(false), (honest, start));
+        session.reply(honest, &fixture.genuine, start, 1000).await;
+    }
+    assert!(fixture.state().pending.is_some());
+    assert!(session.nc.not_banned(SENDER()));
 }

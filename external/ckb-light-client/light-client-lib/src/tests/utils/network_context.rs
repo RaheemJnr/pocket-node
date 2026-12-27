@@ -19,6 +19,7 @@ struct MockProtocolContext {
     banned_peers: RefCell<Vec<(PeerIndex, Duration, String)>>,
     connected_peers: RefCell<HashSet<PeerIndex>>,
     disconnect_requests: RefCell<Vec<PeerIndex>>,
+    addresses: RefCell<std::collections::HashMap<PeerIndex, String>>,
 }
 
 pub(crate) struct MockNetworkContext {
@@ -38,6 +39,7 @@ impl MockProtocolContext {
             banned_peers: Default::default(),
             connected_peers: Default::default(),
             disconnect_requests: Default::default(),
+            addresses: Default::default(),
         }
     }
 }
@@ -47,6 +49,13 @@ impl MockNetworkContext {
         let context = MockProtocolContext::new(protocol);
         let inner = Arc::new(context);
         Self { inner }
+    }
+
+    pub(crate) fn set_address(&self, peer: PeerIndex, address: &str) {
+        self.inner
+            .addresses
+            .borrow_mut()
+            .insert(peer, address.to_owned());
     }
 
     pub(crate) fn disconnect_requested(&self, peer: PeerIndex) -> bool {
@@ -219,8 +228,15 @@ impl CKBProtocolContext for MockProtocolContext {
         self.connected_peers.borrow_mut().remove(&peer_index);
         Ok(())
     }
-    fn get_peer(&self, _peer_index: PeerIndex) -> Option<Peer> {
-        unimplemented!();
+    fn get_peer(&self, peer_index: PeerIndex) -> Option<Peer> {
+        self.addresses.borrow().get(&peer_index).map(|address| {
+            Peer::new(
+                peer_index,
+                ckb_network::SessionType::Outbound,
+                address.parse().expect("multiaddr"),
+                false,
+            )
+        })
     }
     fn with_peer_mut(&self, _peer_index: PeerIndex, _f: Box<dyn FnOnce(&mut Peer)>) {
         unimplemented!();

@@ -1,10 +1,11 @@
 use crate::protocols::filter::windows::WindowProgress;
+use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
 use crate::protocols::{Status, StatusCode};
 use crate::storage::scan::ScanStorage;
 use crate::storage::LightClientStorage;
 use crate::utils::network::prove_or_download_matched_blocks;
-use crate::utils::scans::{repeated, Match};
+use crate::utils::scans::{prune_unscoped, repeated, Match};
 use crate::{read_lock, write_lock};
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
 use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
@@ -38,12 +39,15 @@ impl<'a> BlockFiltersProcess<'a> {
     }
 
     fn other_best_peer(&self, tip_header: &packed::Header) -> PeerIndex {
-        self.filter
+        let others = self
+            .filter
             .peers
             .get_best_proved_peers(tip_header)
             .into_iter()
             .filter(|peer| *peer != self.peer)
-            .collect::<Vec<_>>()
+            .collect();
+        self.filter
+            .least_distrusted(others)
             .choose(&mut rand::thread_rng())
             .cloned()
             .unwrap_or(self.peer)
@@ -153,9 +157,7 @@ impl<'a> BlockFiltersProcess<'a> {
         if filters_count == 0 {
             if progress.is_some() {
                 // What was received stays good; the rest is asked for again.
-                *write_lock!(self.filter.distrust)
-                    .entry(self.peer)
-                    .or_default() += 1;
+                write_lock!(self.filter.peers.trust).distrust(self.peer);
             }
             info!("no new filters, ignore peer: {}", self.peer);
             return Status::ok();
@@ -168,8 +170,9 @@ impl<'a> BlockFiltersProcess<'a> {
             .peers
             .calc_check_point_number(finalized_check_point_index);
 
-        // Set for a reply at or below the last checkpoint.
+        // Set for a reply at or below the last checkpoint, with its hash list.
         let mut window_index = None;
+        let mut list = Vec::new();
         let (mut parent_block_filter_hash, expected_block_filter_hashes) = if start_number
             <= finalized_check_point_number
         {
@@ -177,9 +180,15 @@ impl<'a> BlockFiltersProcess<'a> {
             let (cached_check_point_index, mut cached_block_filter_hashes) = if let Some(request) =
                 &scoped_request
             {
-                let Some(window) = &request.window else {
+                // A request past the retry time no longer holds its window.
+                let held = match &request.window {
+                    Some(window) => Some(Arc::clone(window)),
+                    None => self.filter.scoped_window(start_number, request.epoch).await,
+                };
+                let Some(window) = held else {
                     return StatusCode::Ignore.with_context("scoped checkpoint window unavailable");
                 };
+                list = window.hashes.clone();
                 let index =
                     ((start_number - 1) / self.filter.peers.calc_check_point_number(1)) as u32;
                 let anchors = self.filter.storage.get_check_points(index, 2);
@@ -191,7 +200,9 @@ impl<'a> BlockFiltersProcess<'a> {
                 }
                 (index, window.hashes.clone())
             } else {
-                self.filter.peers.get_cached_block_filter_hashes().await
+                let cached = self.filter.peers.get_cached_block_filter_hashes().await;
+                list = cached.1.clone();
+                cached
             };
 
             let cached_check_point_number = self
@@ -312,7 +323,14 @@ impl<'a> BlockFiltersProcess<'a> {
                         write_lock!(self.filter.scheduler).completed(request);
                     }
                     drop(matched_blocks);
-                    self.filter.discard_window(window, self.peer).await;
+                    write_lock!(self.filter.peers.trust).failed(Failure {
+                        window,
+                        peer: self.peer,
+                        block: start_number + index as BlockNumber,
+                        parent: parent_block_filter_hash,
+                        expected: expected_hash,
+                    });
+                    self.filter.discard_window(window, self.peer, &list).await;
                     self.filter.try_send_get_block_filter_hashes(self.nc).await;
                     return StatusCode::Ignore.with_context(errmsg);
                 }
@@ -423,10 +441,39 @@ impl<'a> BlockFiltersProcess<'a> {
                     write_lock!(self.filter.scheduler).completed(request);
                 }
                 drop(matched_blocks);
-                self.filter.discard_window(window, self.peer).await;
+                self.filter.discard_window(window, self.peer, &list).await;
                 self.filter.try_send_get_block_filter_hashes(self.nc).await;
                 return StatusCode::Ignore
                     .with_context("filters do not reach the stored checkpoint");
+            }
+            // The window verified, which shows who was wrong about it before.
+            let checkpoint = self.filter.peers.calc_check_point_number(window);
+            let parent = self.filter.storage.get_check_points(window, 1);
+            if let Some(parent) = parent.first() {
+                let (suppliers, senders) = write_lock!(self.filter.peers.trust).verified(
+                    window,
+                    checkpoint,
+                    parent,
+                    &list,
+                    start_number - 1,
+                );
+                write_lock!(self.filter.hash_suppliers).remove(&window);
+                for (peers, code) in [
+                    (suppliers, StatusCode::BlockFilterHashesIsUnexpected),
+                    (senders, StatusCode::BlockFilterDataIsUnexpected),
+                ] {
+                    for peer in peers {
+                        code.with_context(format!("checkpoint window {window} showed it wrong"))
+                            .process(
+                                Arc::clone(&self.nc),
+                                &self.filter.peers,
+                                peer,
+                                "BlockFilter",
+                                "BlockFilters",
+                            )
+                            .await;
+                    }
+                }
             }
             possible_match_blocks = matches;
             actual_blocks_count = (next - start_number) as usize;
@@ -439,15 +486,27 @@ impl<'a> BlockFiltersProcess<'a> {
 
         if let Some(sender) = repeated(&possible_match_blocks) {
             if let Some(window) = window_index {
-                self.filter.discard_window(window, self.peer).await;
+                self.filter.discard_window(window, self.peer, &list).await;
             }
             let errmsg = "one block named for two filters";
-            return match sender {
-                Some(sender) if sender == self.peer => {
-                    StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg)
-                }
-                _ => StatusCode::Ignore.with_context(errmsg),
+            let Some(sender) = sender else {
+                return StatusCode::Ignore.with_context(errmsg);
             };
+            write_lock!(self.filter.peers.trust).distrust(sender);
+            let status = StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
+            if sender == self.peer {
+                return status;
+            }
+            status
+                .process(
+                    self.nc,
+                    &self.filter.peers,
+                    sender,
+                    "BlockFilter",
+                    "BlockFilters",
+                )
+                .await;
+            return Status::ok();
         }
 
         if let Some(request) = scoped_request {
@@ -500,6 +559,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 actual_blocks_count as u64,
                 blocks,
             );
+            prune_unscoped(&self.filter.storage, &self.filter.peers);
             let option = matched_blocks.is_empty();
             if option {
                 if let Some(db_matched_blocks) = self.filter.storage.get_earliest_matched_blocks() {

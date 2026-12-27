@@ -22,6 +22,7 @@ use crate::{
     protocols::{Status, StatusCode, BAD_MESSAGE_ALLOWED_EACH_HOUR, MESSAGE_TIMEOUT},
     read_lock,
     types::{Mutex, RwLock},
+    protocols::trust::Trust,
     utils::scans::Match,
     write_lock,
 };
@@ -44,6 +45,7 @@ pub struct Peers {
     /// of a range without per-script state.
     pub(crate) scoped_matches: RwLock<HashMap<[u8; 16], Vec<Match>>>,
     pub(crate) unscoped_matches: RwLock<HashMap<BlockNumber, Vec<Match>>>,
+    pub(crate) trust: RwLock<Trust>,
     matched_blocks: tokio::sync::RwLock<HashMap<H256, (bool, Option<packed::Block>)>>,
 
     // Data:
@@ -1167,6 +1169,7 @@ impl Peers {
             scoped_proof_turn: Default::default(),
             scoped_matches: Default::default(),
             unscoped_matches: Default::default(),
+            trust: Default::default(),
             matched_blocks: Default::default(),
             cached_block_filter_hashes: Default::default(),
             max_outbound_peers,

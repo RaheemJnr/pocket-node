@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::storage::{
     scan::{ScanState, ScanStorage},
-    Storage,
+    LightClientStorage, Storage,
 };
 use ckb_network::PeerIndex;
 use ckb_types::{packed, prelude::*, H256};
@@ -30,6 +30,14 @@ pub(crate) fn repeated(matches: &[Match]) -> Option<Option<PeerIndex>> {
 
 fn number_of(block: &packed::Block) -> u64 {
     block.header().raw().number().unpack()
+}
+
+/// Forget block numbers of ranges without per-script state that are no longer
+/// queued, because they were indexed or removed.
+pub(crate) fn prune_unscoped(storage: &Storage, peers: &crate::protocols::Peers) {
+    let earliest = storage.get_earliest_matched_blocks().map(|d| d.start_number);
+    crate::write_lock!(peers.unscoped_matches)
+        .retain(|start, _| earliest.is_some_and(|earliest| *start >= earliest));
 }
 
 /// Judge the bodies of a range without per-script state before it is indexed.

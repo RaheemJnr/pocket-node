@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 
 const REQUEST_TIMEOUT_MS: u64 = 15_000;
 const MAX_OUTSTANDING: usize = 32;
+/// Peers whose reply to one script's request is still accepted.
+const MAX_ASKED: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScanRequest {
@@ -36,6 +38,13 @@ impl ScanScheduler {
             .retain(|id| states.iter().any(|s| s.identity == *id));
         self.in_flight
             .retain(|f| states.iter().any(|s| Self::current(&f.request, s)));
+        // A request past the retry time stays answerable, but stops holding its
+        // window: a late reply takes it from the cache again.
+        for flight in &mut self.in_flight {
+            if now_ms.saturating_sub(flight.sent_ms) >= REQUEST_TIMEOUT_MS {
+                flight.request.window = None;
+            }
+        }
         self.partial.retain(|(id, epoch, progress)| {
             states.iter().any(|s| {
                 s.identity == *id
@@ -120,6 +129,12 @@ impl ScanScheduler {
         // Peers asked earlier stay answerable: a slow reply is still a reply.
         self.in_flight
             .retain(|f| f.request.identity != request.identity || f.peer != peer);
+        let asked = |f: &InFlight| f.request.identity == request.identity;
+        if self.in_flight.iter().filter(|f| asked(f)).count() >= MAX_ASKED {
+            if let Some(oldest) = self.in_flight.iter().position(asked) {
+                self.in_flight.remove(oldest);
+            }
+        }
         self.in_flight.push(InFlight {
             request: request.clone(),
             peer,
@@ -217,6 +232,31 @@ mod tests {
             .select(&states, 100, REQUEST_TIMEOUT_MS * 2)
             .unwrap();
         assert_eq!(scheduler.choose_peer(&again, &[best, other]), Some(best));
+    }
+    #[test]
+    fn stale_requests_do_not_hold_windows() {
+        let mut scheduler = ScanScheduler::default();
+        let states = vec![state(1, 10)];
+        let window = std::sync::Arc::new(crate::protocols::filter::windows::Window {
+            epoch: [7; 16],
+            index: 0,
+            parent: Default::default(),
+            end: Default::default(),
+            hashes: Vec::new(),
+        });
+        let mut request = scheduler.select(&states, 100, 0).unwrap();
+        request.window = Some(window.clone());
+        scheduler.sent(&request, PeerIndex::new(3), 0);
+        drop(request);
+        assert_eq!(std::sync::Arc::strong_count(&window), 2);
+        scheduler.select(&states, 100, REQUEST_TIMEOUT_MS);
+        assert_eq!(std::sync::Arc::strong_count(&window), 1);
+        assert!(
+            scheduler
+                .binding(PeerIndex::new(3), 11, &states)
+                .is_some(),
+            "a late reply still binds"
+        );
     }
     #[test]
     fn newest_first_then_round_robin_despite_timeout() {
