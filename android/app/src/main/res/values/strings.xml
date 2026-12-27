@@ -1125,6 +1125,7 @@
     <string name="nav_graph_dao">DAO</string>
     <string name="settings_sync_network">Sync &amp; network</string>
     <string name="settings_appearance">Appearance</string>
+    <string name="settings_language">Language</string>
     <string name="mnemonic_import_sync_mode_change_failed">Sync mode change failed: %1$s</string>
     <string name="wallet_secret_dialog_selected_count">%1$d of 3 selected</string>
     <string name="wallet_secret_dialog_word_position">Word %1$d</string>

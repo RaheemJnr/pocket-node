@@ -1824,6 +1824,7 @@
   "nav_graph_dao": "DAO",
   "settings_sync_network": "同步与网络",
   "settings_appearance": "外观",
+  "settings_language": "语言",
   "mnemonic_import_sync_mode_change_failed": "更改同步方式失败：%1$s",
   "wallet_secret_dialog_selected_count": "已选择 %1$d/3",
   "wallet_secret_dialog_word_position": "第 %1$d 个单词",

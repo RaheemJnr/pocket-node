@@ -961,6 +961,7 @@
     <string name="nav_graph_dao">DAO</string>
     <string name="settings_sync_network">Синхронизация и сеть</string>
     <string name="settings_appearance">Оформление</string>
+    <string name="settings_language">Язык</string>
     <string name="mnemonic_import_sync_mode_change_failed">Не удалось изменить режим синхронизации: %1$s</string>
     <string name="wallet_secret_dialog_selected_count">Выбрано %1$d из 3</string>
     <string name="wallet_secret_dialog_word_position">Слово %1$d</string>

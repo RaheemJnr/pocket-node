@@ -949,6 +949,7 @@
     <string name="nav_graph_dao">DAO</string>
     <string name="settings_sync_network">同步与网络</string>
     <string name="settings_appearance">外观</string>
+    <string name="settings_language">语言</string>
     <string name="mnemonic_import_sync_mode_change_failed">更改同步方式失败：%1$s</string>
     <string name="wallet_secret_dialog_selected_count">已选择 %1$d/3</string>
     <string name="wallet_secret_dialog_word_position">第 %1$d 个单词</string>

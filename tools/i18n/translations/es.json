@@ -1853,6 +1853,7 @@
   "nav_graph_dao": "DAO",
   "settings_sync_network": "Sincronización y red",
   "settings_appearance": "Apariencia",
+  "settings_language": "Idioma",
   "mnemonic_import_sync_mode_change_failed": "Error al cambiar el modo de sincronización: %1$s",
   "wallet_secret_dialog_selected_count": "%1$d de 3 seleccionadas",
   "wallet_secret_dialog_word_position": "Palabra %1$d",
