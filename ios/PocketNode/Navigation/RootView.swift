@@ -74,6 +74,8 @@ struct RootView: View {
     @State private var walletsModel: WalletManagerModel?
     /// The Home chip's switcher sheet is up.
     @State private var isShowingSwitcher = false
+    /// The wallet shell's width, which bounds the Home toolbar chip.
+    @State private var shellWidth: CGFloat = 390
     /// The restore for one wallet, run in a sheet without switching to it.
     @State private var restoreSession: RestoreSession?
     /// An imported wallet became active: Home opens the sync choice.
@@ -784,6 +786,14 @@ struct RootView: View {
                 }
                 .onAppear(perform: pushStartRouteForTestingIfRequested)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { shellWidth = $0 }
+    }
+
+    /// The widest the chip's name may be so that the chip and both toolbar
+    /// buttons fit. A chip that takes more makes iOS 26 fold the buttons into
+    /// a "More" menu, which hides Settings and node status behind an extra tap.
+    static func chipNameMaxWidth(shellWidth: CGFloat, upTo limit: CGFloat) -> CGFloat {
+        min(limit, max(96, shellWidth - 250))
     }
 
     /// Pushes the screen named by `POCKETNODE_START_ROUTE` on the first
@@ -1057,12 +1067,12 @@ struct RootView: View {
                             .lineLimit(1)
                             .layoutPriority(1)
                     }
-                    .frame(maxWidth: 200, alignment: .leading)
+                    .frame(maxWidth: Self.chipNameMaxWidth(shellWidth: shellWidth, upTo: 200), alignment: .leading)
                 } else {
                     Text(title.isEmpty ? HomeCopy.walletFallbackName : title)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                        .frame(maxWidth: 160, alignment: .leading)
+                        .frame(maxWidth: Self.chipNameMaxWidth(shellWidth: shellWidth, upTo: 160), alignment: .leading)
                 }
                 Image(systemName: "chevron.down")
                     .font(.caption2)
