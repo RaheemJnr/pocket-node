@@ -9,6 +9,18 @@ pub(crate) struct Window {
     pub end: packed::Byte32,
     pub hashes: Vec<packed::Byte32>,
 }
+/// Filters of one checkpoint window received so far. Held in memory only:
+/// nothing is saved until the chain of filter hashes reaches the window end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowProgress {
+    /// First block not yet saved.
+    pub base: u64,
+    /// First block not yet received.
+    pub next: u64,
+    /// Filter hash computed for block `next - 1`.
+    pub hash: packed::Byte32,
+    pub matches: Vec<packed::Byte32>,
+}
 #[derive(Default)]
 pub(crate) struct FilterWindows {
     entries: VecDeque<Arc<Window>>,
@@ -39,6 +51,9 @@ impl FilterWindows {
             self.entries.pop_front();
         }
         true
+    }
+    pub fn remove(&mut self, index: u32) {
+        self.entries.retain(|entry| entry.index != index);
     }
     pub fn get(
         &self,
@@ -146,6 +161,10 @@ impl HashDownloads {
         self.entries
             .retain(|w| w.epoch == window.epoch && w.index != window.index);
         self.entries.push_back(window);
+    }
+
+    pub fn forget(&mut self, index: u32) {
+        self.entries.retain(|window| window.index != index);
     }
 
     pub fn retain(&mut self, epoch: [u8; 16], needed: &[(u32, packed::Byte32, packed::Byte32)]) {

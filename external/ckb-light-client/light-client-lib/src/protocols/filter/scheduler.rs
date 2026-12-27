@@ -1,4 +1,5 @@
 //! Bounded fair selection of independently settled script scans.
+use super::windows::WindowProgress;
 use crate::storage::scan::{ScanIdentity, ScanState};
 use ckb_network::PeerIndex;
 use std::collections::VecDeque;
@@ -10,6 +11,9 @@ const MAX_OUTSTANDING: usize = 32;
 pub(crate) struct ScanRequest {
     pub identity: ScanIdentity,
     pub epoch: [u8; 16],
+    /// First unsettled block of the script.
+    pub base: u64,
+    /// First block asked for; above `base` while a window is partly received.
     pub start: u64,
     pub window: Option<std::sync::Arc<super::windows::Window>>,
 }
@@ -22,6 +26,7 @@ struct InFlight {
 pub(crate) struct ScanScheduler {
     queue: VecDeque<ScanIdentity>,
     in_flight: Vec<InFlight>,
+    partial: Vec<(ScanIdentity, [u8; 16], WindowProgress)>,
 }
 impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
@@ -31,6 +36,14 @@ impl ScanScheduler {
             .retain(|id| states.iter().any(|s| s.identity == *id));
         self.in_flight
             .retain(|f| states.iter().any(|s| Self::current(&f.request, s)));
+        self.partial.retain(|(id, epoch, progress)| {
+            states.iter().any(|s| {
+                s.identity == *id
+                    && s.epoch == *epoch
+                    && s.pending.is_none()
+                    && s.settled.checked_add(1) == Some(progress.base)
+            })
+        });
         // Retain only the retry routing metadata after expiry, not a pinned
         // full checkpoint window for every stalled registration.
         for flight in &mut self.in_flight {
@@ -73,12 +86,18 @@ impl ScanScheduler {
             {
                 continue;
             }
-            let Some(start) = state.settled.checked_add(1) else {
+            let Some(base) = state.settled.checked_add(1) else {
                 continue;
             };
+            let start = self
+                .partial
+                .iter()
+                .find(|(partial, ..)| *partial == id)
+                .map_or(base, |(.., progress)| progress.next);
             return Some(ScanRequest {
                 identity: id,
                 epoch: state.epoch,
+                base,
                 start,
                 window: None,
             });
@@ -89,7 +108,7 @@ impl ScanScheduler {
         request.identity == state.identity
             && request.epoch == state.epoch
             && state.pending.is_none()
-            && state.settled.checked_add(1) == Some(request.start)
+            && state.settled.checked_add(1) == Some(request.base)
     }
     pub fn choose_peer(&self, request: &ScanRequest, eligible: &[PeerIndex]) -> Option<PeerIndex> {
         let previous = self
@@ -139,6 +158,41 @@ impl ScanScheduler {
     pub fn completed(&mut self, request: &ScanRequest) {
         self.in_flight
             .retain(|f| f.request.identity != request.identity);
+    }
+    pub fn progress(&self, request: &ScanRequest) -> Option<WindowProgress> {
+        self.partial
+            .iter()
+            .find(|(id, epoch, progress)| {
+                *id == request.identity && *epoch == request.epoch && progress.base == request.base
+            })
+            .map(|(.., progress)| progress.clone())
+    }
+    pub fn set_progress(&mut self, request: &ScanRequest, progress: Option<WindowProgress>) {
+        self.partial.retain(|(id, ..)| *id != request.identity);
+        if let Some(progress) = progress {
+            self.partial
+                .push((request.identity.clone(), request.epoch, progress));
+        }
+    }
+    /// Partly received windows whose remaining filters were asked for and not
+    /// answered in time, as `(first unsettled block, peer asked)`.
+    pub fn stalled(&self, states: &[ScanState], now_ms: u64) -> Vec<(u64, PeerIndex)> {
+        self.in_flight
+            .iter()
+            .filter(|f| {
+                now_ms.saturating_sub(f.sent_ms) >= REQUEST_TIMEOUT_MS
+                    && f.request.start != f.request.base
+                    && states.iter().any(|s| Self::current(&f.request, s))
+                    && self.progress(&f.request).is_some()
+            })
+            .map(|f| (f.request.base, f.peer))
+            .collect()
+    }
+    /// Drop everything received or asked for within one checkpoint window.
+    pub fn discard_window(&mut self, index: u32, interval: u64) {
+        let inside = |base: u64| base.saturating_sub(1) / interval == u64::from(index);
+        self.partial.retain(|(.., progress)| !inside(progress.base));
+        self.in_flight.retain(|f| !inside(f.request.base));
     }
 }
 

@@ -1,10 +1,10 @@
 use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
 use ckb_types::{core::BlockNumber, packed, prelude::*};
 use log::{debug, trace};
-use rand::seq::SliceRandom as _;
 
 use crate::protocols::{FilterProtocol, Status, StatusCode};
 use crate::storage::LightClientStorage;
+use crate::write_lock;
 
 pub struct BlockFilterHashesProcess<'a> {
     message: packed::BlockFilterHashesReader<'a>,
@@ -45,6 +45,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
         };
 
         let start_number: BlockNumber = self.message.start_number().unpack();
+        if !write_lock!(self.protocol.requested_hashes).remove(&(self.peer_index, start_number)) {
+            return StatusCode::Ignore.with_context("unsolicited block filter hashes");
+        }
         let parent_block_filter_hash = self.message.parent_block_filter_hash().to_entity();
         let block_filter_hashes = self
             .message
@@ -208,6 +211,7 @@ impl<'a> BlockFilterHashesProcess<'a> {
             // A shorter matching response confirms a prefix without replacing
             // the longer cache. Append only new hashes through the checkpoint.
             let start_index = cached_hashes[index_offset..].len();
+            let was_empty = cached_hashes.is_empty();
             let mut new_cached_hashes = cached_hashes;
             let end_index = if end_number > next_cached_check_point_number {
                 let excess_size = (end_number - next_cached_check_point_number) as usize;
@@ -217,6 +221,12 @@ impl<'a> BlockFilterHashesProcess<'a> {
             };
             if start_index < end_index {
                 new_cached_hashes.extend_from_slice(&block_filter_hashes[start_index..end_index]);
+                let mut suppliers = write_lock!(self.protocol.hash_suppliers);
+                let window = suppliers.entry(cached_check_point_index).or_default();
+                if was_empty {
+                    window.clear();
+                }
+                window.insert(self.peer_index);
             }
             let covered_number = (cached_check_point_number
                 + new_cached_hashes.len() as BlockNumber)
@@ -242,9 +252,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let best_peer = best_peers
-                    .choose(&mut rand::thread_rng())
-                    .cloned()
+                let best_peer = self
+                    .protocol
+                    .preferred_hash_peer(best_peers)
                     .unwrap_or(self.peer_index);
                 self.protocol
                     .send_get_block_filter_hashes(self.nc, best_peer, covered_number + 1);

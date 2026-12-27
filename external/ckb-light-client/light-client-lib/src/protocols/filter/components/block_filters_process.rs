@@ -1,3 +1,4 @@
+use crate::protocols::filter::windows::WindowProgress;
 use crate::protocols::FilterProtocol;
 use crate::protocols::{Status, StatusCode};
 use crate::storage::scan::ScanStorage;
@@ -35,6 +36,18 @@ impl<'a> BlockFiltersProcess<'a> {
         }
     }
 
+    fn other_best_peer(&self, tip_header: &packed::Header) -> PeerIndex {
+        self.filter
+            .peers
+            .get_best_proved_peers(tip_header)
+            .into_iter()
+            .filter(|peer| *peer != self.peer)
+            .collect::<Vec<_>>()
+            .choose(&mut rand::thread_rng())
+            .cloned()
+            .unwrap_or(self.peer)
+    }
+
     pub async fn execute(self) -> Status {
         debug!("block filters process execute");
 
@@ -70,6 +83,8 @@ impl<'a> BlockFiltersProcess<'a> {
             filters count: {filters_count}, blocks count: {blocks_count}."
         );
 
+        let requested =
+            write_lock!(self.filter.requested_filters).remove(&(self.peer, start_number));
         let scoped_request = match self.filter.storage.scan_states() {
             Ok(Some(states)) => {
                 let Some(request) =
@@ -83,7 +98,21 @@ impl<'a> BlockFiltersProcess<'a> {
             Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
             Ok(None) => None,
         };
+        // What the earlier replies for this checkpoint window held, if any.
+        let progress = match &scoped_request {
+            Some(request) => read_lock!(self.filter.scheduler).progress(request),
+            None => self.filter.unscoped_progress(),
+        };
+        if scoped_request
+            .as_ref()
+            .is_some_and(|request| request.start != request.base && progress.is_none())
+        {
+            return StatusCode::Ignore.with_context("partly received window was discarded");
+        }
         if scoped_request.is_none() {
+            if !requested {
+                return StatusCode::Ignore.with_context("unsolicited block filters");
+            }
             let min_filtered_block_number = self.filter.storage.get_min_filtered_block_number();
             debug!("current min filtered block number: {min_filtered_block_number}");
             let Some(expected_start_number) = min_filtered_block_number.checked_add(1) else {
@@ -93,6 +122,9 @@ impl<'a> BlockFiltersProcess<'a> {
                 );
                 return Status::ok();
             };
+            let expected_start_number = progress
+                .as_ref()
+                .map_or(expected_start_number, |progress| progress.next);
             if expected_start_number != start_number {
                 info!(
                 "ignoring, the start_number of block_filters message {} is not continuous with min_filtered_block_number: {}",
@@ -118,6 +150,17 @@ impl<'a> BlockFiltersProcess<'a> {
         }
 
         if filters_count == 0 {
+            if progress.is_some() {
+                let interval = self.filter.peers.calc_check_point_number(1);
+                let index = start_number.saturating_sub(1) / interval;
+                drop(matched_blocks);
+                self.filter
+                    .discard_window(&self.nc, index as u32, self.peer)
+                    .await;
+                self.filter.try_send_get_block_filter_hashes(self.nc).await;
+                return StatusCode::BlockFilterDataIsUnexpected
+                    .with_context("checkpoint window was not completed");
+            }
             info!("no new filters, ignore peer: {}", self.peer);
             return Status::ok();
         }
@@ -129,6 +172,8 @@ impl<'a> BlockFiltersProcess<'a> {
             .peers
             .calc_check_point_number(finalized_check_point_index);
 
+        // Set for a reply at or below the last checkpoint.
+        let mut window_index = None;
         let (mut parent_block_filter_hash, expected_block_filter_hashes) = if start_number
             <= finalized_check_point_number
         {
@@ -183,6 +228,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 let errmsg = "cached block filter hashes is empty";
                 return StatusCode::Ignore.with_context(errmsg);
             }
+            window_index = Some(cached_check_point_index);
             if start_number == cached_check_point_number + 1 {
                 let Some(cached_check_point) = self
                     .filter
@@ -244,6 +290,11 @@ impl<'a> BlockFiltersProcess<'a> {
             limit
         };
 
+        if let Some(progress) = &progress {
+            // Continue the chain of the filters actually received.
+            parent_block_filter_hash = progress.hash.clone();
+        }
+
         for (index, (filter, expected_hash)) in block_filters
             .filters()
             .into_iter()
@@ -260,6 +311,16 @@ impl<'a> BlockFiltersProcess<'a> {
                     expected_hash,
                     current_hash,
                 );
+                if let Some(window) = window_index {
+                    if let Some(request) = &scoped_request {
+                        write_lock!(self.filter.scheduler).completed(request);
+                    }
+                    drop(matched_blocks);
+                    self.filter
+                        .discard_window(&self.nc, window, self.peer)
+                        .await;
+                    self.filter.try_send_get_block_filter_hashes(self.nc).await;
+                }
                 return StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
             }
             parent_block_filter_hash = current_hash;
@@ -303,6 +364,74 @@ impl<'a> BlockFiltersProcess<'a> {
             );
             return StatusCode::Ignore.with_context(errmsg);
         };
+
+        // At or below the last checkpoint, hold results until the chain reaches
+        // the window end, where it has matched the stored checkpoint.
+        let mut start_number = start_number;
+        let mut actual_blocks_count = actual_blocks_count;
+        let mut possible_match_blocks = possible_match_blocks;
+        if let Some(window) = window_index {
+            let mut matches = Vec::new();
+            if let Some(progress) = progress {
+                start_number = progress.base;
+                matches = progress.matches;
+            }
+            matches.append(&mut possible_match_blocks);
+            let next = filtered_block_number + 1;
+            if filtered_block_number < self.filter.peers.calc_check_point_number(window + 1) {
+                let progress = WindowProgress {
+                    base: start_number,
+                    next,
+                    hash: parent_block_filter_hash,
+                    matches,
+                };
+                drop(matched_blocks);
+                if let Some(request) = &scoped_request {
+                    // The rest of the window is checked against the same hashes.
+                    if let Some(held) = &request.window {
+                        write_lock!(self.filter.windows).insert(
+                            held.epoch,
+                            held.index,
+                            held.parent.clone(),
+                            held.end.clone(),
+                            held.hashes.clone(),
+                            held.hashes.len(),
+                        );
+                    }
+                    {
+                        let mut scheduler = write_lock!(self.filter.scheduler);
+                        scheduler.set_progress(request, Some(progress));
+                        scheduler.completed(request);
+                    }
+                    self.filter.try_send_get_block_filters(self.nc, true).await;
+                } else {
+                    self.filter.set_unscoped_progress(Some(progress));
+                    let best_peer = self.other_best_peer(&tip_header);
+                    self.filter.send_get_block_filters(self.nc, best_peer, next);
+                }
+                return Status::ok();
+            }
+            let end = self.filter.storage.get_check_points(window + 1, 1);
+            if end.first() != Some(&parent_block_filter_hash) {
+                if let Some(request) = &scoped_request {
+                    write_lock!(self.filter.scheduler).completed(request);
+                }
+                drop(matched_blocks);
+                self.filter
+                    .discard_window(&self.nc, window, self.peer)
+                    .await;
+                self.filter.try_send_get_block_filter_hashes(self.nc).await;
+                return StatusCode::BlockFilterDataIsUnexpected
+                    .with_context("filters do not reach the stored checkpoint");
+            }
+            possible_match_blocks = matches;
+            actual_blocks_count = (next - start_number) as usize;
+            match &scoped_request {
+                Some(request) => write_lock!(self.filter.scheduler).set_progress(request, None),
+                None => self.filter.set_unscoped_progress(None),
+            }
+        }
+        let possible_match_blocks_len = possible_match_blocks.len();
 
         if let Some(request) = scoped_request {
             let hashes = possible_match_blocks
@@ -382,16 +511,7 @@ impl<'a> BlockFiltersProcess<'a> {
             .await;
         if could_request_more_block_filters {
             // send next batch GetBlockFilters message to a random best peer
-            let best_peer = self
-                .filter
-                .peers
-                .get_best_proved_peers(&tip_header)
-                .into_iter()
-                .filter(|peer| *peer != self.peer)
-                .collect::<Vec<_>>()
-                .choose(&mut rand::thread_rng())
-                .cloned()
-                .unwrap_or(self.peer);
+            let best_peer = self.other_best_peer(&tip_header);
             self.filter
                 .send_get_block_filters(self.nc, best_peer, filtered_block_number + 1);
         } else {

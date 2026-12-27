@@ -701,6 +701,11 @@ async fn nonzero_registration_reopen_cannot_advance_past_rolled_back_spend() {
                 )
                 .build();
             protocol
+                .requested_filters
+                .write()
+                .unwrap()
+                .insert((peer, 100));
+            protocol
                 .received(nc.context(), peer, message.as_bytes())
                 .await;
             let prefix = [
