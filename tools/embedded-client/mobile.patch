@@ -9754,10 +9754,10 @@ index 0000000000000000000000000000000000000000..ef2d50d43472c93d4fa919ac089b2ab9
 +mod spent_cells_tests;
 diff --git a/light-client-lib/src/bridge_core/history_crash_tests.rs b/light-client-lib/src/bridge_core/history_crash_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..df15027299993d6aadd5c3244e874aadcd6d6dbc
+index 0000000000000000000000000000000000000000..4ddefe256f5e06d8e006c6a10568707674ddaa51
 --- /dev/null
 +++ b/light-client-lib/src/bridge_core/history_crash_tests.rs
-@@ -0,0 +1,1176 @@
+@@ -0,0 +1,1187 @@
 +//! Real SQLite commit-boundary interruption fixtures for matched indexing debt.
 +use super::*;
 +use crate::storage::{
@@ -10349,6 +10349,17 @@ index 0000000000000000000000000000000000000000..df15027299993d6aadd5c3244e874aad
 +            .data();
 +        storage.add_matched_blocks(5000, 1, vec![(later.calc_header_hash(), true)]);
 +        let peers = Arc::new(Peers::new(1, 2000, storage.get_last_check_point(), 0));
++        peers.unscoped_matches.write().unwrap().insert(
++            10,
++            f.blocks
++                .iter()
++                .map(|block| crate::utils::scans::Match {
++                    hash: block.calc_header_hash(),
++                    number: block.header().raw().number().unpack(),
++                    peer: PeerIndex::new(1),
++                })
++                .collect(),
++        );
 +        {
 +            let mut map = peers.matched_blocks().write().await;
 +            peers.add_matched_blocks(&mut map, vec![(later.calc_header_hash(), true)]);
@@ -18819,7 +18830,7 @@ index 3e2e940680078ea42523f20e9896be8c766bbfb8..f5c0ac401d960ecb425cd65f9d26591d
 +#[cfg(all(feature = "uniffi-bridge", not(target_arch = "wasm32")))]
 +uniffi::setup_scaffolding!("CkbLightClient");
 diff --git a/light-client-lib/src/protocols/filter/block_filter.rs b/light-client-lib/src/protocols/filter/block_filter.rs
-index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e13560c12 100644
+index 2475f966ad55fab6a5c42f2d27523a824d5af70c..07d3cf9419d85d0ab286e06a1b20407cab735bb6 100644
 --- a/light-client-lib/src/protocols/filter/block_filter.rs
 +++ b/light-client-lib/src/protocols/filter/block_filter.rs
 @@ -1,5 +1,6 @@
@@ -18838,7 +18849,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
  use std::io::Cursor;
  use std::sync::Arc;
  
-@@ -28,6 +30,19 @@ const GET_BLOCK_FILTERS_TIMEOUT: Duration = Duration::from_secs(15);
+@@ -28,6 +30,20 @@ const GET_BLOCK_FILTERS_TIMEOUT: Duration = Duration::from_secs(15);
  pub struct FilterProtocol {
      pub(crate) storage: Storage,
      pub(crate) peers: Arc<Peers>,
@@ -18849,8 +18860,9 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +    pub(crate) requested_filters: RwLock<HashSet<(PeerIndex, BlockNumber)>>,
 +    /// Peers whose hashes make up each checkpoint window.
 +    pub(crate) hash_suppliers: RwLock<HashMap<u32, HashSet<PeerIndex>>>,
-+    /// Peers involved in a rejected window; others are asked first.
-+    pub(crate) distrusted: RwLock<HashSet<PeerIndex>>,
++    /// How often each peer was involved in a window that did not verify, or
++    /// left one unanswered. Those with fewer are asked first.
++    pub(crate) distrust: RwLock<HashMap<PeerIndex, u32>>,
 +    /// Partly received window of a store without per-script scan states, with
 +    /// the script set it was matched against.
 +    unscoped_window: RwLock<Option<(Vec<packed::Byte32>, WindowProgress)>>,
@@ -18858,7 +18870,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
      pub(crate) last_ask_time: Arc<RwLock<Option<Instant>>>,
  }
  
-@@ -36,20 +51,114 @@ impl FilterProtocol {
+@@ -36,20 +52,107 @@ impl FilterProtocol {
          Self {
              storage,
              peers,
@@ -18867,7 +18879,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +            requested_hashes: Default::default(),
 +            requested_filters: Default::default(),
 +            hash_suppliers: Default::default(),
-+            distrusted: Default::default(),
++            distrust: Default::default(),
 +            unscoped_window: Default::default(),
 +            scheduler: Default::default(),
              last_ask_time: Arc::new(Default::default()),
@@ -18891,15 +18903,10 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +        *write_lock!(self.unscoped_window) = progress.map(|progress| (scripts, progress));
 +    }
 +
-+    /// Throw away everything held for a checkpoint window that did not verify,
-+    /// and record a bad message against the peers that supplied its hashes.
-+    /// The caller answers for `sender`, which served the filters.
-+    pub(crate) async fn discard_window(
-+        &self,
-+        nc: &BoxedCKBProtocolContext,
-+        index: u32,
-+        sender: PeerIndex,
-+    ) {
++    /// Throw away everything held for a checkpoint window that did not verify.
++    /// Either the hashes or the filters were wrong and nothing tells which, so
++    /// nobody is penalised: those involved are only asked later than others.
++    pub(crate) async fn discard_window(&self, index: u32, sender: PeerIndex) {
 +        let interval = self.peers.calc_check_point_number(1);
 +        write_lock!(self.windows).remove(index);
 +        write_lock!(self.hash_downloads).forget(index);
@@ -18920,34 +18927,18 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +        let suppliers = write_lock!(self.hash_suppliers)
 +            .remove(&index)
 +            .unwrap_or_default();
-+        {
-+            let mut distrusted = write_lock!(self.distrusted);
-+            distrusted.insert(sender);
-+            distrusted.extend(suppliers.iter().copied());
-+        }
-+        for supplier in suppliers.into_iter().filter(|peer| *peer != sender) {
-+            StatusCode::BlockFilterHashesIsUnexpected
-+                .with_context(format!("checkpoint window {index} did not verify"))
-+                .process(
-+                    Arc::clone(nc),
-+                    &self.peers,
-+                    supplier,
-+                    "BlockFilter",
-+                    "BlockFilterHashes",
-+                )
-+                .await;
++        let mut distrust = write_lock!(self.distrust);
++        for peer in suppliers.into_iter().chain([sender]).collect::<HashSet<_>>() {
++            *distrust.entry(peer).or_default() += 1;
 +        }
 +    }
 +
-+    /// Choose among `peers`, leaving those involved in a rejected window last.
++    /// Choose at random among the least distrusted of `peers`.
 +    pub(crate) fn preferred_hash_peer(&self, peers: Vec<PeerIndex>) -> Option<PeerIndex> {
-+        let distrusted = read_lock!(self.distrusted);
-+        let trusted: Vec<_> = peers
-+            .iter()
-+            .copied()
-+            .filter(|peer| !distrusted.contains(peer))
-+            .collect();
-+        let candidates = if trusted.is_empty() { peers } else { trusted };
++        let distrust = read_lock!(self.distrust);
++        let count = |peer: &PeerIndex| distrust.get(peer).copied().unwrap_or(0);
++        let least = peers.iter().map(count).min()?;
++        let candidates: Vec<_> = peers.into_iter().filter(|p| count(p) == least).collect();
 +        candidates.choose(&mut rand::thread_rng()).copied()
 +    }
 +
@@ -18970,18 +18961,49 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +        limit: usize,
 +        script_hashes: &[packed::Byte32],
 +    ) -> Result<Vec<packed::Byte32>, Status> {
++        Ok(self
++            .matched_positions(block_filters, limit, script_hashes)?
++            .into_iter()
++            .map(|(_, hash)| hash)
++            .collect())
++    }
++
++    /// Matched block hashes with each one's position in the reply.
++    pub(crate) fn matched_positions(
++        &self,
++        block_filters: packed::BlockFilters,
++        limit: usize,
++        script_hashes: &[packed::Byte32],
++    ) -> Result<Vec<(usize, packed::Byte32)>, Status> {
 +        let reader = GCSFilterReader::new(SipHasher24Builder::new(0, 0), M, P);
          let mut matched = Vec::new();
          for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
              let mut input = Cursor::new(block_filter.raw_data());
-@@ -109,15 +218,108 @@ impl FilterProtocol {
+@@ -72,7 +175,7 @@ impl FilterProtocol {
+                     }
+                 };
+                 info!("check_filters_data matched, block_hash: {:#x}", block_hash);
+-                matched.push(block_hash);
++                matched.push((index, block_hash));
+             } else {
+                 match block_filters.block_hashes().get(index) {
+                     Some(h) => trace!("check_filters_data not matched, block_hash: {:#x}", h),
+@@ -109,15 +212,106 @@ impl FilterProtocol {
          nc: BoxedCKBProtocolContext,
          immediately: bool,
      ) {
++        let mut wrong = Vec::new();
 +        let scan_states = {
 +            let mut matched = self.peers.matched_blocks().write().await;
 +            let result = crate::utils::scans::retry_missing(&self.storage, &self.peers)
-+                .and_then(|()| crate::utils::scans::settle_ready(&self.storage, &mut matched));
++                .and_then(|()| {
++                    crate::utils::scans::settle_ready(
++                        &self.storage,
++                        &self.peers,
++                        &mut matched,
++                        &mut wrong,
++                    )
++                });
 +            if let Ok(Some(states)) = &result {
 +                crate::utils::scans::service_proofs(
 +                    states,
@@ -18995,27 +19017,11 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +            }
 +            result
 +        };
++        for sender in wrong {
++            crate::protocols::synchronizer::penalise_wrong_number(&nc, &self.peers, sender).await;
++        }
 +        match scan_states {
 +            Ok(Some(states)) => {
-+                let now = ckb_systemtime::unix_time_as_millis();
-+                let stalled = read_lock!(self.scheduler).stalled(&states, now);
-+                for (base, peer) in stalled {
-+                    let interval = self.peers.calc_check_point_number(1);
-+                    let Ok(index) = u32::try_from(base.saturating_sub(1) / interval) else {
-+                        continue;
-+                    };
-+                    self.discard_window(&nc, index, peer).await;
-+                    StatusCode::BlockFilterDataIsUnexpected
-+                        .with_context(format!("checkpoint window {index} was not completed"))
-+                        .process(
-+                            Arc::clone(&nc),
-+                            &self.peers,
-+                            peer,
-+                            "BlockFilter",
-+                            "BlockFilters",
-+                        )
-+                        .await;
-+                }
 +                // Each script has its own contiguous cursor and outstanding
 +                // request. Historical proof debt must not hold this selection.
 +                let mut proved = self.peers.get_all_prove_states();
@@ -19026,6 +19032,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +                    return;
 +                };
 +                let tip = proof.get_last_header().header().number();
++                let now = ckb_systemtime::unix_time_as_millis();
 +                let (checkpoint, _) = self.storage.get_last_check_point();
 +                for _ in 0..states.len() {
 +                    let selected = write_lock!(self.scheduler).select(&states, tip, now);
@@ -19045,13 +19052,18 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
 +                    if !ready {
 +                        continue;
 +                    }
-+                    let eligible: Vec<_> = proved
++                    let mut eligible: Vec<_> = proved
 +                        .iter()
 +                        .filter(|(_, state)| {
 +                            state.get_last_header().header().number() >= request.start
 +                        })
 +                        .map(|(peer, _)| *peer)
 +                        .collect();
++                    {
++                        // Stable, so equals keep the best-difficulty order.
++                        let distrust = read_lock!(self.distrust);
++                        eligible.sort_by_key(|peer| distrust.get(peer).copied().unwrap_or(0));
++                    }
 +                    let Some(peer) = read_lock!(self.scheduler).choose_peer(&request, &eligible)
 +                    else {
 +                        continue;
@@ -19088,7 +19100,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
              .await;
          if log_enabled!(Level::Trace) {
              let finalized_check_point_number = self
-@@ -163,65 +365,26 @@ impl FilterProtocol {
+@@ -163,65 +357,26 @@ impl FilterProtocol {
                      db_matched_blocks.blocks_count,
                      matched_blocks.len(),
                  );
@@ -19170,7 +19182,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
                      // recover matched blocks from storage (only non-missing ones)
                      self.peers
                          .add_matched_blocks(&mut matched_blocks, filtered_blocks);
-@@ -260,7 +423,124 @@ impl FilterProtocol {
+@@ -260,7 +415,124 @@ impl FilterProtocol {
          }
      }
  
@@ -19295,7 +19307,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
          let min_filtered_block_number = self.storage.get_min_filtered_block_number();
          self.peers
              .update_min_filtered_block_number(min_filtered_block_number)
-@@ -286,7 +566,7 @@ impl FilterProtocol {
+@@ -286,7 +558,7 @@ impl FilterProtocol {
                      }
                  })
                  .collect::<Vec<_>>();
@@ -19304,7 +19316,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
                  self.send_get_block_filter_hashes(Arc::clone(&nc), peer, start_number);
              }
          } else if cached_check_point_index >= finalized_check_point_index {
-@@ -343,6 +623,7 @@ impl FilterProtocol {
+@@ -343,6 +615,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19312,7 +19324,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilters, error: {:?}", err);
              info!("{}", error_message);
-@@ -366,6 +647,7 @@ impl FilterProtocol {
+@@ -366,6 +639,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19320,18 +19332,18 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f233e55e90b3eab2a128ebb2cbe3154e
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilterHashes, error: {:?}", err);
              info!("{}", error_message);
-@@ -425,6 +707,9 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -425,6 +699,9 @@ impl CKBProtocolHandler for FilterProtocol {
  
      async fn disconnected(&mut self, _nc: BoxedCKBProtocolContext, peer: PeerIndex) {
          debug!("FilterProtocol.disconnected peer={}", peer);
 +        write_lock!(self.requested_hashes).retain(|(asked, _)| *asked != peer);
 +        write_lock!(self.requested_filters).retain(|(asked, _)| *asked != peer);
-+        write_lock!(self.distrusted).remove(&peer);
++        write_lock!(self.distrust).remove(&peer);
      }
  
      async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {
 diff --git a/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs b/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
-index 579e9974414dc920e05366be2429103b2f7fa40d..55634d091f7c19f51e4b8f798fea77aee5a46375 100644
+index 579e9974414dc920e05366be2429103b2f7fa40d..5c63316ab9f564a3fcec6807f47923f557ce7200 100644
 --- a/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
 +++ b/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
 @@ -1,10 +1,10 @@
@@ -19346,13 +19358,22 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..55634d091f7c19f51e4b8f798fea77ae
  
  pub struct BlockFilterHashesProcess<'a> {
      message: packed::BlockFilterHashesReader<'a>,
-@@ -45,6 +45,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
-         };
+@@ -30,6 +30,10 @@ impl<'a> BlockFilterHashesProcess<'a> {
  
-         let start_number: BlockNumber = self.message.start_number().unpack();
+     pub async fn execute(self) -> Status {
+         debug!("process BlockFilterHashes message");
++        let start_number: BlockNumber = self.message.start_number().unpack();
 +        if !write_lock!(self.protocol.requested_hashes).remove(&(self.peer_index, start_number)) {
 +            return StatusCode::Ignore.with_context("unsolicited block filter hashes");
 +        }
+         let peer_state = if let Some(peer_state) = self.protocol.peers.get_state(&self.peer_index) {
+             peer_state
+         } else {
+@@ -44,7 +48,6 @@ impl<'a> BlockFilterHashesProcess<'a> {
+             return StatusCode::Ignore.with_context(errmsg);
+         };
+ 
+-        let start_number: BlockNumber = self.message.start_number().unpack();
          let parent_block_filter_hash = self.message.parent_block_filter_hash().to_entity();
          let block_filter_hashes = self
              .message
@@ -19425,21 +19446,22 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..55634d091f7c19f51e4b8f798fea77ae
                  // if couldn't request more block filter hashes,
                  // check if could request more block filters.
 diff --git a/light-client-lib/src/protocols/filter/components/block_filters_process.rs b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
-index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad12940512 100644
+index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..88bbe3a5cf4b8252510dfc0bbdefb67be1317e9d 100644
 --- a/light-client-lib/src/protocols/filter/components/block_filters_process.rs
 +++ b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
-@@ -1,7 +1,10 @@
+@@ -1,7 +1,11 @@
 +use crate::protocols::filter::windows::WindowProgress;
  use crate::protocols::FilterProtocol;
  use crate::protocols::{Status, StatusCode};
 +use crate::storage::scan::ScanStorage;
  use crate::storage::LightClientStorage;
  use crate::utils::network::prove_or_download_matched_blocks;
++use crate::utils::scans::{repeated, Match};
 +use crate::{read_lock, write_lock};
  use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
  use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
  use ckb_types::core::BlockNumber;
-@@ -33,6 +36,18 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -33,6 +37,18 @@ impl<'a> BlockFiltersProcess<'a> {
          }
      }
  
@@ -19458,7 +19480,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
      pub async fn execute(self) -> Status {
          debug!("block filters process execute");
  
-@@ -68,28 +83,62 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -68,28 +84,62 @@ impl<'a> BlockFiltersProcess<'a> {
              filters count: {filters_count}, blocks count: {blocks_count}."
          );
  
@@ -19484,14 +19506,14 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +            }
 +            Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
 +            Ok(None) => None,
-+        };
+         };
+-        if expected_start_number != start_number {
+-            info!(
 +        // What the earlier replies for this checkpoint window held, if any.
 +        let progress = match &scoped_request {
 +            Some(request) => read_lock!(self.filter.scheduler).progress(request),
 +            None => self.filter.unscoped_progress(),
-         };
--        if expected_start_number != start_number {
--            info!(
++        };
 +        if scoped_request
 +            .as_ref()
 +            .is_some_and(|request| request.start != request.base && progress.is_none())
@@ -19537,25 +19559,20 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
          }
  
          if filters_count != blocks_count {
-@@ -101,6 +150,17 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -101,6 +151,12 @@ impl<'a> BlockFiltersProcess<'a> {
          }
  
          if filters_count == 0 {
 +            if progress.is_some() {
-+                let interval = self.filter.peers.calc_check_point_number(1);
-+                let index = start_number.saturating_sub(1) / interval;
-+                drop(matched_blocks);
-+                self.filter
-+                    .discard_window(&self.nc, index as u32, self.peer)
-+                    .await;
-+                self.filter.try_send_get_block_filter_hashes(self.nc).await;
-+                return StatusCode::BlockFilterDataIsUnexpected
-+                    .with_context("checkpoint window was not completed");
++                // What was received stays good; the rest is asked for again.
++                *write_lock!(self.filter.distrust)
++                    .entry(self.peer)
++                    .or_default() += 1;
 +            }
              info!("no new filters, ignore peer: {}", self.peer);
              return Status::ok();
          }
-@@ -112,97 +172,128 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -112,97 +168,128 @@ impl<'a> BlockFiltersProcess<'a> {
              .peers
              .calc_check_point_number(finalized_check_point_index);
  
@@ -19760,7 +19777,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
  
          for (index, (filter, expected_hash)) in block_filters
              .filters()
-@@ -220,13 +311,41 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -220,13 +307,51 @@ impl<'a> BlockFiltersProcess<'a> {
                      expected_hash,
                      current_hash,
                  );
@@ -19769,10 +19786,9 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +                        write_lock!(self.filter.scheduler).completed(request);
 +                    }
 +                    drop(matched_blocks);
-+                    self.filter
-+                        .discard_window(&self.nc, window, self.peer)
-+                        .await;
++                    self.filter.discard_window(window, self.peer).await;
 +                    self.filter.try_send_get_block_filter_hashes(self.nc).await;
++                    return StatusCode::Ignore.with_context(errmsg);
 +                }
                  return StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
              }
@@ -19784,27 +19800,38 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +        if limit == 0 {
 +            return StatusCode::Ignore.with_context("no authenticated filter coverage");
 +        }
-+        let possible_match_blocks = if let Some(request) = &scoped_request {
-+            let script = match packed::Script::from_slice(
-+                &request.identity.suffix[..request.identity.suffix.len() - 1],
-+            ) {
-+                Ok(script) => script,
-+                Err(_) => {
-+                    return StatusCode::InternalError.with_context("invalid registered scan script")
-+                }
++        let script_hashes = if let Some(request) = &scoped_request {
++                let script = match packed::Script::from_slice(
++                    &request.identity.suffix[..request.identity.suffix.len() - 1],
++                ) {
++                    Ok(script) => script,
++                    Err(_) => {
++                        return StatusCode::InternalError
++                            .with_context("invalid registered scan script")
++                    }
++                };
++                vec![script.calc_script_hash()]
++            } else {
++                self.filter
++                    .storage
++                    .get_scripts_hash(start_number + limit as BlockNumber)
 +            };
-+            return_if_failed!(self.filter.check_filters_for_hashes(
-+                block_filters,
-+                limit,
-+                &[script.calc_script_hash()]
-+            ))
-+        } else {
-+            return_if_failed!(self.filter.check_filters_data(block_filters, limit))
-+        };
++        let possible_match_blocks: Vec<_> = return_if_failed!(self.filter.matched_positions(
++            block_filters,
++            limit,
++            &script_hashes
++        ))
++        .into_iter()
++        .map(|(index, hash)| Match {
++            hash,
++            number: start_number + index as BlockNumber,
++            peer: self.peer,
++        })
++        .collect();
          let possible_match_blocks_len = possible_match_blocks.len();
          trace!(
              "peer {}, matched blocks: {}",
-@@ -246,6 +365,106 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -246,11 +371,130 @@ impl<'a> BlockFiltersProcess<'a> {
              return StatusCode::Ignore.with_context(errmsg);
          };
  
@@ -19860,11 +19887,9 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +                    write_lock!(self.filter.scheduler).completed(request);
 +                }
 +                drop(matched_blocks);
-+                self.filter
-+                    .discard_window(&self.nc, window, self.peer)
-+                    .await;
++                self.filter.discard_window(window, self.peer).await;
 +                self.filter.try_send_get_block_filter_hashes(self.nc).await;
-+                return StatusCode::BlockFilterDataIsUnexpected
++                return StatusCode::Ignore
 +                    .with_context("filters do not reach the stored checkpoint");
 +            }
 +            possible_match_blocks = matches;
@@ -19876,12 +19901,25 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +        }
 +        let possible_match_blocks_len = possible_match_blocks.len();
 +
++        if let Some(sender) = repeated(&possible_match_blocks) {
++            if let Some(window) = window_index {
++                self.filter.discard_window(window, self.peer).await;
++            }
++            let errmsg = "one block named for two filters";
++            return match sender {
++                Some(sender) if sender == self.peer => {
++                    StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg)
++                }
++                _ => StatusCode::Ignore.with_context(errmsg),
++            };
++        }
++
 +        if let Some(request) = scoped_request {
 +            let hashes = possible_match_blocks
 +                .iter()
-+                .map(|h| h.as_slice().try_into().expect("hash length"))
++                .map(|m| m.hash.as_slice().try_into().expect("hash length"))
 +                .collect();
-+            if let Err(error) = self.filter.storage.begin_scan_range(
++            match self.filter.storage.begin_scan_range(
 +                &request.identity,
 +                request.epoch,
 +                start_number,
@@ -19893,10 +19931,16 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
 +                    .expect("hash length"),
 +                hashes,
 +            ) {
-+                return StatusCode::Ignore.with_context(error.to_string());
++                Ok(range) => {
++                    if !possible_match_blocks.is_empty() {
++                        write_lock!(self.filter.peers.scoped_matches)
++                            .insert(range.id, possible_match_blocks.clone());
++                    }
++                }
++                Err(error) => return StatusCode::Ignore.with_context(error.to_string()),
 +            }
 +            // Keep already validated bodies when different scan ranges share a hash.
-+            for hash in possible_match_blocks {
++            for Match { hash, .. } in possible_match_blocks {
 +                matched_blocks
 +                    .entry(hash.unpack())
 +                    .or_insert((hash == prove_state_block_hash, None));
@@ -19911,7 +19955,15 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..20895fc7d3653ac51a122799fc2ff1ad
          if possible_match_blocks_len != 0 {
              let blocks = possible_match_blocks
                  .iter()
-@@ -292,16 +511,7 @@ impl<'a> BlockFiltersProcess<'a> {
+-                .map(|block_hash| (block_hash.clone(), block_hash == &prove_state_block_hash))
++                .map(|m| (m.hash.clone(), m.hash == prove_state_block_hash))
+                 .collect::<Vec<_>>();
++            write_lock!(self.filter.peers.unscoped_matches)
++                .insert(start_number, possible_match_blocks);
+             self.filter.storage.add_matched_blocks(
+                 start_number,
+                 actual_blocks_count as u64,
+@@ -292,16 +536,7 @@ impl<'a> BlockFiltersProcess<'a> {
              .await;
          if could_request_more_block_filters {
              // send next batch GetBlockFilters message to a random best peer
@@ -19948,10 +20000,10 @@ index 4aab1ba6775f116081b2cb577b3493468ec837c5..cb0772323407ba8770857c2dfa34d2f7
 +mod windows;
 diff --git a/light-client-lib/src/protocols/filter/scheduler.rs b/light-client-lib/src/protocols/filter/scheduler.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecca6fc359a
+index 0000000000000000000000000000000000000000..50346cc856b62d6b22c95296be5215df0ff71fb6
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/scheduler.rs
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,262 @@
 +//! Bounded fair selection of independently settled script scans.
 +use super::windows::WindowProgress;
 +use crate::storage::scan::{ScanIdentity, ScanState};
@@ -19998,13 +20050,6 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +                    && s.settled.checked_add(1) == Some(progress.base)
 +            })
 +        });
-+        // Retain only the retry routing metadata after expiry, not a pinned
-+        // full checkpoint window for every stalled registration.
-+        for flight in &mut self.in_flight {
-+            if now_ms.saturating_sub(flight.sent_ms) >= REQUEST_TIMEOUT_MS {
-+                flight.request.window = None;
-+            }
-+        }
 +        let mut new: Vec<_> = states
 +            .iter()
 +            .filter(|s| !self.queue.contains(&s.identity))
@@ -20068,6 +20113,7 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +        let previous = self
 +            .in_flight
 +            .iter()
++            .rev()
 +            .find(|f| f.request.identity == request.identity)
 +            .map(|f| f.peer);
 +        eligible
@@ -20077,7 +20123,9 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +            .or_else(|| eligible.first().copied())
 +    }
 +    pub fn sent(&mut self, request: &ScanRequest, peer: PeerIndex, now_ms: u64) {
-+        self.completed(request);
++        // Peers asked earlier stay answerable: a slow reply is still a reply.
++        self.in_flight
++            .retain(|f| f.request.identity != request.identity || f.peer != peer);
 +        self.in_flight.push(InFlight {
 +            request: request.clone(),
 +            peer,
@@ -20109,6 +20157,13 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +            .find(|f| f.peer == peer && self.accepts(&f.request, peer, start, states))
 +            .map(|f| f.request.clone())
 +    }
++    /// Let every outstanding request reach the retry time, without a clock.
++    #[cfg(test)]
++    pub fn expire(&mut self) {
++        for flight in &mut self.in_flight {
++            flight.sent_ms = flight.sent_ms.saturating_sub(REQUEST_TIMEOUT_MS);
++        }
++    }
 +    pub fn completed(&mut self, request: &ScanRequest) {
 +        self.in_flight
 +            .retain(|f| f.request.identity != request.identity);
@@ -20127,20 +20182,6 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +            self.partial
 +                .push((request.identity.clone(), request.epoch, progress));
 +        }
-+    }
-+    /// Partly received windows whose remaining filters were asked for and not
-+    /// answered in time, as `(first unsettled block, peer asked)`.
-+    pub fn stalled(&self, states: &[ScanState], now_ms: u64) -> Vec<(u64, PeerIndex)> {
-+        self.in_flight
-+            .iter()
-+            .filter(|f| {
-+                now_ms.saturating_sub(f.sent_ms) >= REQUEST_TIMEOUT_MS
-+                    && f.request.start != f.request.base
-+                    && states.iter().any(|s| Self::current(&f.request, s))
-+                    && self.progress(&f.request).is_some()
-+            })
-+            .map(|f| (f.request.base, f.peer))
-+            .collect()
 +    }
 +    /// Drop everything received or asked for within one checkpoint window.
 +    pub fn discard_window(&mut self, index: u32, interval: u64) {
@@ -20227,11 +20268,12 @@ index 0000000000000000000000000000000000000000..60ad3bcd0fc7157d6bcb0638bdbaaecc
 +}
 diff --git a/light-client-lib/src/protocols/filter/windows.rs b/light-client-lib/src/protocols/filter/windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..67b0912a0a1ab3530de65f09e3f0f4210a79d230
+index 0000000000000000000000000000000000000000..c5e41952191d02f1c624fde5822509dcfb59ab41
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/windows.rs
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,217 @@
 +//! Bounded checkpoint windows, bound to both canonical epoch and checkpoint values.
++use crate::utils::scans::Match;
 +use ckb_types::packed;
 +use std::{collections::VecDeque, sync::Arc};
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -20252,7 +20294,7 @@ index 0000000000000000000000000000000000000000..67b0912a0a1ab3530de65f09e3f0f421
 +    pub next: u64,
 +    /// Filter hash computed for block `next - 1`.
 +    pub hash: packed::Byte32,
-+    pub matches: Vec<packed::Byte32>,
++    pub matches: Vec<Match>,
 +}
 +#[derive(Default)]
 +pub(crate) struct FilterWindows {
@@ -20857,10 +20899,17 @@ index 9b5f30a907e8e517cac6f5860751e86b5f1a4174..9cf1eb5d9b6d2940735504a25bad920b
                  debug!("all valid peers are busy for fetching transactions");
                  break;
 diff --git a/light-client-lib/src/protocols/light_client/peers.rs b/light-client-lib/src/protocols/light_client/peers.rs
-index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be036cc56ca 100644
+index 367ea21195ceee718b3a5954caa4ee5257b58bb3..41c1c6b634a95d2cf1efbaa10ffae967239dfa99 100644
 --- a/light-client-lib/src/protocols/light_client/peers.rs
 +++ b/light-client-lib/src/protocols/light_client/peers.rs
-@@ -28,6 +28,7 @@ use crate::{
+@@ -22,12 +22,14 @@ use crate::{
+     protocols::{Status, StatusCode, BAD_MESSAGE_ALLOWED_EACH_HOUR, MESSAGE_TIMEOUT},
+     read_lock,
+     types::{Mutex, RwLock},
++    utils::scans::Match,
+     write_lock,
+ };
+ 
  pub type BadMessageRateLimiter<T> = RateLimiter<T, DefaultKeyedStateStore<T>, DefaultClock>;
  
  pub struct Peers {
@@ -20868,15 +20917,19 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      inner: DashMap<PeerIndex, Peer>,
      // The headers are fetching, the value is:
      fetching_headers: DashMap<Byte32, FetchInfo>,
-@@ -37,6 +38,7 @@ pub struct Peers {
+@@ -37,6 +39,11 @@ pub struct Peers {
      // The matched block filters to download, the key is the block hash, the value is:
      //   * if the block is proved
      //   * the downloaded block
 +    pub(crate) scoped_proof_turn: RwLock<Option<Vec<u8>>>,
++    /// Block numbers expected for matched work, by scan range and by the start
++    /// of a range without per-script state.
++    pub(crate) scoped_matches: RwLock<HashMap<[u8; 16], Vec<Match>>>,
++    pub(crate) unscoped_matches: RwLock<HashMap<BlockNumber, Vec<Match>>>,
      matched_blocks: tokio::sync::RwLock<HashMap<H256, (bool, Option<packed::Block>)>>,
  
      // Data:
-@@ -63,6 +65,8 @@ pub struct Peers {
+@@ -63,6 +70,8 @@ pub struct Peers {
  
  #[derive(Clone)]
  pub struct Peer {
@@ -20885,7 +20938,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      // The peer is just discovered when it's `None`.
      state: PeerState,
      blocks_proof_request: Option<BlocksProofRequest>,
-@@ -73,6 +77,7 @@ pub struct Peer {
+@@ -73,6 +82,7 @@ pub struct Peer {
  }
  
  pub struct FetchInfo {
@@ -20893,7 +20946,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      // the added timestamp
      added_ts: u64,
      // the first fetch timestamp
-@@ -176,6 +181,8 @@ pub(crate) struct BlocksRequest {
+@@ -176,6 +186,8 @@ pub(crate) struct BlocksRequest {
  
  #[derive(Clone)]
  pub(crate) struct TransactionsProofRequest {
@@ -20902,7 +20955,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      content: packed::GetTransactionsProof,
      when_sent: u64,
  }
-@@ -200,6 +207,7 @@ pub(crate) struct LatestBlockFilterHashes {
+@@ -200,6 +212,7 @@ pub(crate) struct LatestBlockFilterHashes {
  impl FetchInfo {
      pub fn new(added_ts: u64, first_sent: u64, timeout: bool, missing: bool) -> FetchInfo {
          FetchInfo {
@@ -20910,7 +20963,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              added_ts,
              first_sent,
              timeout,
-@@ -216,6 +224,7 @@ impl FetchInfo {
+@@ -216,6 +229,7 @@ impl FetchInfo {
      }
      fn new_add(added_ts: u64) -> FetchInfo {
          FetchInfo {
@@ -20918,7 +20971,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              added_ts,
              first_sent: 0,
              timeout: false,
-@@ -457,7 +466,12 @@ impl BlocksRequest {
+@@ -457,7 +471,12 @@ impl BlocksRequest {
  
  impl TransactionsProofRequest {
      fn new(content: packed::GetTransactionsProof, when_sent: u64) -> Self {
@@ -20932,7 +20985,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      }
  
      pub(crate) fn last_hash(&self) -> Byte32 {
-@@ -663,21 +677,20 @@ impl LatestBlockFilterHashes {
+@@ -663,21 +682,20 @@ impl LatestBlockFilterHashes {
              );
              return Err(StatusCode::Ignore.with_context(errmsg));
          }
@@ -20968,7 +21021,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
          if finalized_check_point_number >= end_number {
              let errmsg = format!(
                  "finalized check point ({}) is not less than end number ({})",
-@@ -686,7 +699,7 @@ impl LatestBlockFilterHashes {
+@@ -686,7 +704,7 @@ impl LatestBlockFilterHashes {
              return Err(StatusCode::Ignore.with_context(errmsg));
          }
          let last_filter_number = self.get_last_number();
@@ -20977,7 +21030,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              let errmsg = format!(
                  "start number ({}) is continuous with last filter block number ({})",
                  start_number, last_filter_number
-@@ -697,7 +710,6 @@ impl LatestBlockFilterHashes {
+@@ -697,7 +715,6 @@ impl LatestBlockFilterHashes {
              let diff = end_number - last_proved_number;
              let new_length = block_filter_hashes.len() - diff as usize;
              block_filter_hashes = &block_filter_hashes[..new_length];
@@ -20985,7 +21038,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
          }
          // Check block filter hashes.
          let (start_index_for_old, start_index_for_new) = if start_number
-@@ -750,7 +762,7 @@ impl LatestBlockFilterHashes {
+@@ -750,7 +767,7 @@ impl LatestBlockFilterHashes {
              .enumerate()
          {
              if old_hash != new_hash {
@@ -20994,7 +21047,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
                  let errmsg = format!(
                      "old filter hash for block {} is {:#x} but new is {:#}",
                      number, old_hash, new_hash
-@@ -758,11 +770,16 @@ impl LatestBlockFilterHashes {
+@@ -758,11 +775,16 @@ impl LatestBlockFilterHashes {
                  return Err(StatusCode::Ignore.with_context(errmsg));
              }
          }
@@ -21016,7 +21069,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
          } else {
              Ok(None)
          }
-@@ -1077,6 +1094,8 @@ impl Peer {
+@@ -1077,6 +1099,8 @@ impl Peer {
          let check_point_number = check_point_interval * BlockNumber::from(start_check_point.0);
          let latest_block_filter_hashes = LatestBlockFilterHashes::new(check_point_number);
          Self {
@@ -21025,7 +21078,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              state: Default::default(),
              blocks_proof_request: None,
              blocks_request: None,
-@@ -1112,6 +1131,9 @@ impl Peer {
+@@ -1112,6 +1136,9 @@ impl Peer {
  }
  
  impl Peers {
@@ -21035,7 +21088,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      pub fn new(
          max_outbound_peers: u32,
          check_point_interval: BlockNumber,
-@@ -1133,9 +1155,11 @@ impl Peers {
+@@ -1133,9 +1160,13 @@ impl Peers {
          };
  
          Self {
@@ -21044,10 +21097,12 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              fetching_headers: DashMap::new(),
              fetching_txs: DashMap::new(),
 +            scoped_proof_turn: Default::default(),
++            scoped_matches: Default::default(),
++            unscoped_matches: Default::default(),
              matched_blocks: Default::default(),
              cached_block_filter_hashes: Default::default(),
              max_outbound_peers,
-@@ -1199,6 +1223,19 @@ impl Peers {
+@@ -1199,6 +1230,19 @@ impl Peers {
              (info.added_ts, info.first_sent, info.missing)
          })
      }
@@ -21067,7 +21122,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      pub(crate) fn mark_fetching_headers_missing(&self, block_hashes: &[Byte32]) {
          for block_hash in block_hashes {
              self.fetching_headers
-@@ -1212,6 +1249,7 @@ impl Peers {
+@@ -1212,6 +1256,7 @@ impl Peers {
                      // Insert with missing=true to prevent infinite retry loop
                      // This will be cleaned up when the DB range is removed
                      FetchInfo {
@@ -21075,7 +21130,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
                          added_ts: unix_time_as_millis(),
                          first_sent: 0,
                          timeout: false,
-@@ -1266,6 +1304,18 @@ impl Peers {
+@@ -1266,6 +1311,18 @@ impl Peers {
          }
      }
      pub(crate) fn mark_fetching_txs_timeout(&self, peer_index: PeerIndex) {
@@ -21094,7 +21149,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
          if let Some(peer) = self.get_peer(&peer_index) {
              if let Some(request) = peer.get_txs_proof_request() {
                  for tx_hash in request.tx_hashes() {
-@@ -1286,13 +1336,20 @@ impl Peers {
+@@ -1286,13 +1343,20 @@ impl Peers {
              }
          }
      }
@@ -21121,7 +21176,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
              }
          }
      }
-@@ -1609,6 +1666,79 @@ impl Peers {
+@@ -1609,6 +1673,79 @@ impl Peers {
                  hashes.map(|hashes| BlocksRequest::new(hashes, unix_time_as_millis()));
          }
      }
@@ -21201,7 +21256,7 @@ index 367ea21195ceee718b3a5954caa4ee5257b58bb3..788e0b4c5ccff076c6596e2943579be0
      pub(crate) fn update_txs_proof_request(
          &self,
          index: PeerIndex,
-@@ -2055,3 +2185,182 @@ fn if_verifiable_headers_are_same(lhs: &VerifiableHeader, rhs: &VerifiableHeader
+@@ -2055,3 +2192,182 @@ fn if_verifiable_headers_are_same(lhs: &VerifiableHeader, rhs: &VerifiableHeader
                      .as_slice()))
          && lhs.total_difficulty() == rhs.total_difficulty()
  }
@@ -22234,7 +22289,7 @@ index 87b083702fc9198f4573d361ac16cbd2b54b8a5b..800e9f04900a5c97081f6c8edfd3ada4
 +    }
 +}
 diff --git a/light-client-lib/src/protocols/synchronizer.rs b/light-client-lib/src/protocols/synchronizer.rs
-index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..9c8f6ebed2726fd959f54917e7a34355f2f79f30 100644
+index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..70bc981a648722ed12901de53e9a7c99cd89eeb5 100644
 --- a/light-client-lib/src/protocols/synchronizer.rs
 +++ b/light-client-lib/src/protocols/synchronizer.rs
 @@ -1,4 +1,3 @@
@@ -22242,11 +22297,44 @@ index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..9c8f6ebed2726fd959f54917e7a34355
  use std::sync::Arc;
  
  use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
-@@ -113,37 +112,29 @@ impl CKBProtocolHandler for SyncProtocol {
+@@ -9,10 +8,21 @@ use ckb_types::{core::BlockView, packed, prelude::*};
+ use log::{info, trace, warn};
+ 
+ use super::BAD_MESSAGE_BAN_TIME;
+-use crate::protocols::Peers;
++use crate::protocols::{Peers, StatusCode};
+ use crate::storage::{LightClientStorage, Storage};
+ use crate::utils::network::prove_or_download_matched_blocks;
+ 
++pub(crate) async fn penalise_wrong_number(
++    nc: &BoxedCKBProtocolContext,
++    peers: &Peers,
++    sender: PeerIndex,
++) {
++    StatusCode::BlockFilterDataIsUnexpected
++        .with_context("matched block has another number")
++        .process(Arc::clone(nc), peers, sender, "BlockFilter", "BlockFilters")
++        .await;
++}
++
+ pub struct SyncProtocol {
+     storage: Storage,
+     peers: Arc<Peers>,
+@@ -113,37 +123,52 @@ impl CKBProtocolHandler for SyncProtocol {
                      break matched_blocks;
                  };
                  self.peers.add_block(&mut matched_blocks, new_block);
-+                match crate::utils::scans::settle_ready(&self.storage, &mut matched_blocks) {
++                let mut wrong = Vec::new();
++                let settled = crate::utils::scans::settle_ready(
++                    &self.storage,
++                    &self.peers,
++                    &mut matched_blocks,
++                    &mut wrong,
++                );
++                for sender in wrong {
++                    penalise_wrong_number(&nc, &self.peers, sender).await;
++                }
++                match settled {
 +                    Ok(Some(_)) => return,
 +                    Err(error) => {
 +                        warn!("scoped body settlement unavailable: {}", error);
@@ -22283,7 +22371,20 @@ index 740bd1ed727db4b4b5e5eb79f2f2864cc9f27d9c..9c8f6ebed2726fd959f54917e7a34355
 -                        assert!(db_blocks.contains(&block.header().calc_header_hash()));
 -                        self.storage.filter_block(block);
 +                    if let Some(debt) = self.storage.get_earliest_matched_blocks() {
-+                        if !self.storage.index_matched_range(
++                        let expected: Vec<_> =
++                            debt.blocks.iter().map(|b| b.hash.clone()).collect();
++                        if let Err(sender) = crate::utils::scans::check_unscoped(
++                            &self.peers,
++                            debt.start_number,
++                            &expected,
++                            &blocks,
++                        ) {
++                            warn!("matched bodies cannot be trusted; scan the range again");
++                            self.storage.remove_matched_blocks(debt.start_number);
++                            if let Some(sender) = sender {
++                                penalise_wrong_number(&nc, &self.peers, sender).await;
++                            }
++                        } else if !self.storage.index_matched_range(
 +                            debt.start_number,
 +                            debt.blocks_count,
 +                            blocks,
@@ -28981,17 +29082,17 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..8547645d67d21d319ee8583411e108d1
 +}
 diff --git a/light-client-lib/src/tests/protocols/filter_window.rs b/light-client-lib/src/tests/protocols/filter_window.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5f1c11c8a
+index 0000000000000000000000000000000000000000..95167bdee0e2f8f91c144327b4b275d548767aca
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/filter_window.rs
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,782 @@
 +//! Filter progress below the last checkpoint is saved one whole window at a
 +//! time. Every message here answers a request the protocol actually sent.
-+use std::sync::Arc;
++use std::{collections::HashMap, sync::Arc};
 +
 +use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
 +use ckb_types::{
-+    core::{EpochNumberWithFraction, HeaderBuilder},
++    core::{BlockBuilder, EpochNumberWithFraction, HeaderBuilder, TransactionBuilder},
 +    packed::{self, Script},
 +    prelude::*,
 +    utilities::{calc_filter_hash, merkle_mountain_range::VerifiableHeader},
@@ -29146,6 +29247,8 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +    nc: MockNetworkContext,
 +    peers: Arc<Peers>,
 +    protocol: FilterProtocol,
++    /// Block hash sent for a position, where it is not the synthetic one.
++    named: HashMap<u64, packed::Byte32>,
 +}
 +
 +impl Session {
@@ -29156,6 +29259,7 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +            nc: MockNetworkContext::new(SupportProtocols::Filter),
 +            peers,
 +            protocol,
++            named: HashMap::new(),
 +        }
 +    }
 +
@@ -29210,10 +29314,24 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +            .await;
 +        let (peer, requested) = self.last_request(false);
 +        assert_eq!(requested, start);
++        self.reply(peer, filters, start, count).await;
++    }
++
++    async fn reply(&mut self, peer: PeerIndex, filters: &[packed::Bytes], start: u64, count: u64) {
 +        let range = start..start + count;
 +        let content = packed::BlockFilters::new_builder()
 +            .start_number(start)
-+            .block_hashes(range.clone().map(block_hash).collect::<Vec<_>>())
++            .block_hashes(
++                range
++                    .clone()
++                    .map(|n| {
++                        self.named
++                            .get(&n)
++                            .cloned()
++                            .unwrap_or_else(|| block_hash(n))
++                    })
++                    .collect::<Vec<_>>(),
++            )
 +            .filters(
 +                range
 +                    .map(|n| filters[n as usize - 1].clone())
@@ -29223,6 +29341,10 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +        self.protocol
 +            .received(self.nc.context(), peer, message(content))
 +            .await;
++    }
++
++    fn expire(&self) {
++        self.protocol.scheduler.write().unwrap().expire();
 +    }
 +
 +    async fn cached_len(&self) -> usize {
@@ -29254,22 +29376,18 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +async fn forged_window_is_rejected() {
 +    let fixture = Fixture::new("window-forged", 0, true);
 +    let mut session = Session::new(&fixture);
-+    let clock = ckb_systemtime::faketime();
-+    clock.set_faketime(100_000);
 +    split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
 +    assert_eq!(session.cached_len().await, INTERVAL);
 +    session.supply_filters(&fixture.other, 1, 1000).await;
 +    assert_nothing_saved(&fixture, 0);
 +    session.supply_filters(&fixture.other, 1001, 999).await;
 +    assert_nothing_saved(&fixture, 0);
-+    // The last block is never delivered.
-+    clock.set_faketime(116_000);
-+    session
-+        .protocol
-+        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-+        .await;
++    // The last block is never delivered, so another peer is asked for it.
++    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
++    session.expire();
++    session.supply_filters(&fixture.genuine, 2000, 1).await;
++    assert_eq!(session.last_request(false).1, 2000);
 +    assert_nothing_saved(&fixture, 0);
-+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
 +    assert_eq!(session.cached_len().await, 0);
 +}
 +
@@ -29281,21 +29399,81 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +    session.supply_filters(&fixture.other, 1, 1000).await;
 +    session.supply_filters(&fixture.other, 1001, 1000).await;
 +    assert_nothing_saved(&fixture, 0);
-+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-+    assert!(session.nc.has_banned(SENDER()).is_some());
++    // Which side was wrong is unknown, so neither is penalised.
++    assert!(session.nc.not_banned(SUPPLIER()));
++    assert!(session.nc.not_banned(SENDER()));
 +    assert_eq!(session.cached_len().await, 0);
 +}
 +
++/// A second filter peer, and the first half received from the first one.
++async fn half_received(fixture: &Fixture, session: &mut Session) -> PeerIndex {
++    split_peers(fixture, session, fixture.genuine_hashes()).await;
++    session.supply_filters(&fixture.genuine, 1, 1000).await;
++    let other = PeerIndex::new(3);
++    fixture.connect(&session.peers, other, 4000);
++    other
++}
++
++async fn complete_from(
++    fixture: &Fixture,
++    session: &mut Session,
++    other: PeerIndex,
++) {
++    assert!(session.nc.not_banned(SENDER()));
++    assert_eq!(session.cached_len().await, INTERVAL);
++    assert_nothing_saved(fixture, 0);
++    session.expire();
++    session
++        .protocol
++        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++        .await;
++    assert_eq!(session.last_request(false), (other, 1001));
++    session.reply(other, &fixture.genuine, 1001, 1000).await;
++    assert!(fixture.state().pending.is_some());
++    assert!(session.nc.not_banned(SENDER()));
++}
++
 +#[tokio::test]
-+async fn empty_continuation_discards_the_window() {
++async fn unanswered_continuation_keeps_the_first_half() {
++    let fixture = Fixture::new("window-timeout", 0, true);
++    let mut session = Session::new(&fixture);
++    let other = half_received(&fixture, &mut session).await;
++    complete_from(&fixture, &mut session, other).await;
++}
++
++#[tokio::test]
++async fn empty_continuation_keeps_the_first_half() {
 +    let fixture = Fixture::new("window-empty-continuation", 0, true);
 +    let mut session = Session::new(&fixture);
-+    split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
-+    session.supply_filters(&fixture.other, 1, 1000).await;
-+    session.supply_filters(&fixture.other, 1001, 0).await;
-+    assert_nothing_saved(&fixture, 0);
-+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-+    assert_eq!(session.cached_len().await, 0);
++    let other = half_received(&fixture, &mut session).await;
++    session.supply_filters(&fixture.genuine, 1001, 0).await;
++    complete_from(&fixture, &mut session, other).await;
++}
++
++#[tokio::test]
++async fn replies_slower_than_the_retry_time_still_complete_the_window() {
++    let fixture = Fixture::new("window-slow", 0, true);
++    let mut session = Session::new(&fixture);
++    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
++    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
++    for start in [1, 1001] {
++        session
++            .protocol
++            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++            .await;
++        let first = session.last_request(false);
++        assert_eq!(first.1, start);
++        session.expire();
++        session
++            .protocol
++            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++            .await;
++        assert_ne!(session.last_request(false).0, first.0, "asked elsewhere");
++        session
++            .reply(first.0, &fixture.genuine, start, 1000)
++            .await;
++    }
++    assert!(fixture.state().pending.is_some());
 +}
 +
 +#[tokio::test]
@@ -29340,8 +29518,8 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +    // `other` differs from `genuine` at SECOND.
 +    session.supply_filters(&fixture.other, 1001, 1000).await;
 +    assert_nothing_saved(&fixture, 0);
-+    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-+    assert!(session.nc.has_banned(SENDER()).is_some());
++    assert!(session.nc.not_banned(SUPPLIER()));
++    assert!(session.nc.not_banned(SENDER()));
 +    // Hashes again, from another peer, then filters from the window start.
 +    let replacement = PeerIndex::new(5);
 +    session.peers.remove_peer(SENDER()).await;
@@ -29452,6 +29630,243 @@ index 0000000000000000000000000000000000000000..2516b30dca7aafbfa1b58f1796dd44c5
 +    filters.extend(tail);
 +    session.supply_filters(&filters, 2001, 10).await;
 +    assert_eq!(fixture.state().settled, 2010);
++}
++
++const A: &[u8] = b"a";
++const B: &[u8] = b"b";
++
++fn wallet(args: &'static [u8]) -> Script {
++    Script::new_builder()
++        .args(Bytes::from_static(args).pack())
++        .build()
++}
++
++/// A block holding one output of `lock`.
++fn block(number: u64, lock: Script) -> packed::Block {
++    let tx = TransactionBuilder::default()
++        .output(packed::CellOutput::new_builder().lock(lock).build())
++        .output_data(packed::Bytes::default())
++        .build();
++    BlockBuilder::default()
++        .epoch(EpochNumberWithFraction::new(0, 0, 10000).full_value())
++        .number(number)
++        .transaction(tx)
++        .build()
++        .data()
++}
++
++fn hash_of(block: &packed::Block) -> packed::Byte32 {
++    block.header().calc_header_hash()
++}
++
++fn found(fixture: &Fixture, block: &packed::Block) -> bool {
++    let tx = block.transactions().get(0).unwrap().calc_tx_hash();
++    fixture
++        .chain
++        .client_storage()
++        .get_transaction(&tx)
++        .is_some()
++}
++
++/// Scripts scanned through 1000, so that one reply ends the window. Each has
++/// one block of its own in it.
++struct Labelled {
++    fixture: Fixture,
++    mine: Vec<packed::Block>,
++}
++
++impl Labelled {
++    fn new(name: &str, args: &[&'static [u8]], scoped: bool) -> Self {
++        let mut fixture = Fixture::new(name, 1000, scoped);
++        let storage = fixture.chain.client_storage();
++        let mine: Vec<_> = args
++            .iter()
++            .zip([SECOND, 1700])
++            .map(|(args, number)| block(number, wallet(args)))
++            .collect();
++        let mut genuine = fixture.other.clone();
++        for (args, number) in args.iter().zip([SECOND, 1700]) {
++            genuine[number as usize - 1] = filter(wallet(args).calc_script_hash().as_slice());
++        }
++        let end = chain_hashes(&fixture.genesis, &genuine).pop().unwrap();
++        storage.update_check_points(1, &[end]);
++        storage.update_filter_scripts(
++            args.iter()
++                .map(|args| ScriptStatus {
++                    script: wallet(args),
++                    script_type: ScriptType::Lock,
++                    block_number: 1000,
++                })
++                .collect(),
++            SetScriptsCommand::All,
++        );
++        if scoped {
++            let states = args
++                .iter()
++                .map(|args| {
++                    let id = ScanIdentity::registered(storage, &wallet(args), ScriptType::Lock)
++                        .unwrap();
++                    ScanState::settled(id, [7; 16], 1000, 1000)
++                })
++                .collect();
++            storage.install_scan_states([7; 16], states).unwrap();
++        }
++        fixture.genuine = genuine;
++        Self { fixture, mine }
++    }
++
++    async fn session(&self) -> Session {
++        let mut session = Session::new(&self.fixture);
++        split_peers(&self.fixture, &mut session, self.fixture.genuine_hashes()).await;
++        for block in &self.mine {
++            let number: u64 = block.header().raw().number().unpack();
++            session.named.insert(number, hash_of(block));
++        }
++        session
++    }
++
++    fn settled(&self) -> Vec<u64> {
++        self.fixture
++            .chain
++            .client_storage()
++            .get_filter_scripts()
++            .iter()
++            .map(|s| s.block_number)
++            .collect()
++    }
++}
++
++/// Every block asked for is proved and arrives.
++async fn deliver(session: &mut Session, blocks: &[packed::Block]) {
++    let mut matched = session.peers.matched_blocks().write().await;
++    let hashes: Vec<_> = blocks.iter().map(hash_of).collect();
++    session
++        .peers
++        .mark_matched_blocks_proved(&mut matched, &hashes);
++    for block in blocks {
++        session.peers.add_block(&mut matched, block.clone());
++    }
++    drop(matched);
++    session
++        .protocol
++        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++        .await;
++}
++
++#[tokio::test]
++async fn block_named_with_another_number_is_rescanned() {
++    let labelled = Labelled::new("label-inside", &[A], true);
++    let mut session = labelled.session().await;
++    let elsewhere = block(1200, wallet(B));
++    session.named.insert(SECOND, hash_of(&elsewhere));
++    session
++        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
++        .await;
++    deliver(&mut session, &[elsewhere]).await;
++    assert_eq!(labelled.settled(), vec![1000]);
++    assert!(session.nc.has_banned(SENDER()).is_some());
++
++    session.named.insert(SECOND, hash_of(&labelled.mine[0]));
++    session.peers.remove_peer(SENDER()).await;
++    labelled
++        .fixture
++        .connect(&session.peers, PeerIndex::new(3), 4000);
++    // The window's hashes were not in doubt and are still held.
++    session.expire();
++    session
++        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
++        .await;
++    deliver(&mut session, &labelled.mine).await;
++    assert_eq!(labelled.settled(), vec![2000]);
++    assert!(found(&labelled.fixture, &labelled.mine[0]));
++}
++
++#[tokio::test]
++async fn block_outside_the_range_does_not_hold_up_other_scripts() {
++    let labelled = Labelled::new("label-outside", &[A, B], true);
++    let mut session = labelled.session().await;
++    let outside = block(5000, wallet(B));
++    session.named.insert(SECOND, hash_of(&outside));
++    for _ in 0..2 {
++        session
++            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
++            .await;
++    }
++    deliver(&mut session, &[outside, labelled.mine[1].clone()]).await;
++    assert_eq!(labelled.settled(), vec![1000, 2000]);
++    assert!(found(&labelled.fixture, &labelled.mine[1]));
++    assert!(session.nc.has_banned(SENDER()).is_some());
++    assert!(labelled
++        .fixture
++        .chain
++        .client_storage()
++        .scan_states()
++        .unwrap()
++        .unwrap()
++        .iter()
++        .all(|state| state.pending.is_none()));
++}
++
++#[tokio::test]
++async fn pending_range_without_block_numbers_is_rescanned_after_restart() {
++    let labelled = Labelled::new("label-restart", &[A], true);
++    let mut session = labelled.session().await;
++    session
++        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
++        .await;
++    assert!(labelled.fixture.state().pending.is_some());
++    drop(session);
++    let mut session = labelled.session().await;
++    deliver(&mut session, &labelled.mine).await;
++    assert_nothing_saved(&labelled.fixture, 1000);
++    assert!(session.nc.not_banned(SENDER()));
++}
++
++#[tokio::test]
++async fn unscoped_bodies_must_have_the_named_numbers() {
++    for restart in [false, true] {
++        let labelled = Labelled::new("label-unscoped", &[A], false);
++        let storage = labelled.fixture.chain.client_storage();
++        let mut session = labelled.session().await;
++        let elsewhere = block(1200, wallet(B));
++        if !restart {
++            session.named.insert(SECOND, hash_of(&elsewhere));
++        }
++        session
++            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
++            .await;
++        assert!(storage.get_earliest_matched_blocks().is_some());
++        let body = if restart {
++            labelled.mine[0].clone()
++        } else {
++            elsewhere
++        };
++        let peers = if restart {
++            let peers = labelled.fixture.chain.create_peers();
++            let mut matched = peers.matched_blocks().write().await;
++            peers.add_matched_blocks(&mut matched, vec![(hash_of(&body), true)]);
++            drop(matched);
++            peers
++        } else {
++            let mut matched = session.peers.matched_blocks().write().await;
++            session
++                .peers
++                .mark_matched_blocks_proved(&mut matched, &[hash_of(&body)]);
++            drop(matched);
++            Arc::clone(&session.peers)
++        };
++        let mut sync = labelled.fixture.chain.create_sync_protocol(peers);
++        let nc = MockNetworkContext::new(SupportProtocols::Sync);
++        let message = packed::SyncMessage::new_builder()
++            .set(packed::SendBlock::new_builder().block(body).build())
++            .build();
++        sync.received(nc.context(), SENDER(), message.as_bytes())
++            .await;
++        assert!(storage.get_earliest_matched_blocks().is_none());
++        assert_eq!(storage.get_min_filtered_block_number(), 1000);
++        assert_eq!(labelled.settled(), vec![1000]);
++        assert_eq!(nc.has_banned(SENDER()).is_some(), !restart);
++    }
 +}
 diff --git a/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs b/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs
 index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b118819241 100644
@@ -30695,10 +31110,18 @@ index f3cb892a597faaa00308c6fe19b77afa4a0a9abc..7490711188cfcde73200bfe4a3501bf4
  mod light_client;
  mod synchronizer;
 diff --git a/light-client-lib/src/tests/protocols/synchronizer.rs b/light-client-lib/src/tests/protocols/synchronizer.rs
-index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dcd1808529 100644
+index 60e4a99a92a0658b1467ca300a5614df22f63266..47e41ec1a9025109fee337cc3b61600542dda782 100644
 --- a/light-client-lib/src/tests/protocols/synchronizer.rs
 +++ b/light-client-lib/src/tests/protocols/synchronizer.rs
-@@ -38,7 +38,15 @@ async fn test_sync_add_block() {
+@@ -13,6 +13,7 @@ use crate::{
+         prelude::*,
+         utils::{MockChain, MockNetworkContext},
+     },
++    utils::scans::Match,
+ };
+ 
+ #[tokio::test]
+@@ -38,7 +39,15 @@ async fn test_sync_add_block() {
          .unwrap_or_default();
      let start_number = min_filtered_block_number + 1;
      let blocks_count = 1;
@@ -30715,7 +31138,22 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
      let proved_block_hash = block_view.hash();
      chain.client_storage().add_matched_blocks(
          start_number,
-@@ -210,3 +218,107 @@ async fn rejects_block_with_uncle_proposals_not_committed_by_uncle_header() {
+@@ -49,6 +58,14 @@ async fn test_sync_add_block() {
+     let peers = {
+         let peers = chain.create_peers();
+         peers.add_peer(peer_index);
++        peers.unscoped_matches.write().unwrap().insert(
++            start_number,
++            vec![Match {
++                hash: proved_block_hash.clone(),
++                number: start_number,
++                peer: peer_index,
++            }],
++        );
+         {
+             let mut matched_blocks = peers.matched_blocks().write().await;
+             peers.add_matched_blocks(&mut matched_blocks, vec![(proved_block_hash, true)]);
+@@ -210,3 +227,117 @@ async fn rejects_block_with_uncle_proposals_not_committed_by_uncle_header() {
  
      assert_rejects_block_body(block_view, received_block).await;
  }
@@ -30769,10 +31207,10 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +        .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
 +        .transaction(tx.clone())
 +        .build();
-+    storage
++    let old_range = storage
 +        .begin_scan_range(&old_id, [7; 16], 11, 20, [9; 32], vec![[1; 32]])
 +        .unwrap();
-+    storage
++    let live_range = storage
 +        .begin_scan_range(
 +            &live_id,
 +            [7; 16],
@@ -30785,6 +31223,16 @@ index 60e4a99a92a0658b1467ca300a5614df22f63266..3cfbc0107db2748caced3e599d6093dc
 +    let peer = PeerIndex::new(3);
 +    let peers = chain.create_peers();
 +    peers.add_peer(peer);
++    for (range, hash, number) in [
++        (old_range, packed::Byte32::new([1; 32]), 15),
++        (live_range, block.hash(), 101),
++    ] {
++        peers
++            .scoped_matches
++            .write()
++            .unwrap()
++            .insert(range.id, vec![Match { hash, number, peer }]);
++    }
 +    {
 +        let mut pending = peers.matched_blocks().write().await;
 +        peers.add_matched_blocks(
@@ -35046,10 +35494,10 @@ index 63fbe18ca3eed697db54a9082fbe7ae9cdabbe53..7e3201937898bc3b1baa9316cbabed56
  }
 diff --git a/light-client-lib/src/utils/scans.rs b/light-client-lib/src/utils/scans.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd7f49737e
+index 0000000000000000000000000000000000000000..cb9aea8bd9ae2e5cdd5620e1cb13a7ed97c0cb43
 --- /dev/null
 +++ b/light-client-lib/src/utils/scans.rs
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,236 @@
 +//! Shared body cache consumption. The caller holds the matched-work write
 +//! guard, also used by registration and canonical-chain transitions.
 +use crate::error::Result;
@@ -35057,8 +35505,65 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +    scan::{ScanState, ScanStorage},
 +    Storage,
 +};
++use ckb_network::PeerIndex;
 +use ckb_types::{packed, prelude::*, H256};
++use log::warn;
 +use std::collections::{HashMap, HashSet};
++
++/// A matched filter: the block hash sent with it, the block number its
++/// position in the reply stands for, and the peer that sent it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Match {
++    pub hash: packed::Byte32,
++    pub number: u64,
++    pub peer: PeerIndex,
++}
++
++/// Two matches naming one block. The peer is given when it sent both.
++pub(crate) fn repeated(matches: &[Match]) -> Option<Option<PeerIndex>> {
++    let mut seen = HashMap::new();
++    matches.iter().find_map(|m| {
++        seen.insert(m.hash.clone(), m.peer)
++            .map(|first| (first == m.peer).then_some(m.peer))
++    })
++}
++
++fn number_of(block: &packed::Block) -> u64 {
++    block.header().raw().number().unpack()
++}
++
++/// Judge the bodies of a range without per-script state before it is indexed.
++/// `Ok` leaves the decision to indexing. `Err` means the range must be scanned
++/// again, naming the peer whose block number did not hold, if one did not.
++pub(crate) fn check_unscoped(
++    peers: &crate::protocols::Peers,
++    start_number: u64,
++    expected: &[packed::Byte32],
++    blocks: &[packed::Block],
++) -> std::result::Result<(), Option<PeerIndex>> {
++    let numbers: HashMap<_, _> = blocks
++        .iter()
++        .map(|block| (block.calc_header_hash(), number_of(block)))
++        .collect();
++    if numbers.len() != expected.len() || !expected.iter().all(|h| numbers.contains_key(h)) {
++        // Bodies of some other range.
++        return Ok(());
++    }
++    let recorded = crate::read_lock!(peers.unscoped_matches)
++        .get(&start_number)
++        .cloned()
++        .ok_or(None)?;
++    if !expected.iter().all(|h| recorded.iter().any(|m| m.hash == *h)) {
++        return Err(None);
++    }
++    match recorded
++        .iter()
++        .find(|m| numbers.get(&m.hash) != Some(&m.number))
++    {
++        Some(wrong) => Err(Some(wrong.peer)),
++        None => Ok(()),
++    }
++}
 +
 +/// Called under the same work guard as settlement and registration. Missing
 +/// responses must lead to a new filter range, never cursor promotion or a global
@@ -35083,17 +35588,24 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +            })
 +            .collect();
 +        if !hashes.is_empty() {
-+            storage.invalidate_scan_range(&state.identity, state.epoch, range.id)?;
-+            missing.extend(hashes);
++            match storage.invalidate_scan_range(&state.identity, state.epoch, range.id) {
++                Ok(()) => missing.extend(hashes),
++                Err(error) => warn!("could not invalidate scan range: {}", error),
++            }
 +        }
 +    }
 +    peers.retry_missing_headers(&missing);
 +    Ok(())
 +}
 +
++/// Index every pending range whose bodies are here. A range that cannot be
++/// trusted or indexed is dropped for rescanning; it never holds up another
++/// script. Peers whose block numbers did not hold are added to `wrong`.
 +pub(crate) fn settle_ready(
 +    storage: &Storage,
++    peers: &crate::protocols::Peers,
 +    matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
++    wrong: &mut Vec<PeerIndex>,
 +) -> Result<Option<Vec<ScanState>>> {
 +    let Some(states) = storage.scan_states()? else {
 +        return Ok(None);
@@ -35102,17 +35614,39 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +        let Some(range) = state.pending else {
 +            continue;
 +        };
-+        let bodies: Option<Vec<_>> = range
-+            .matches
-+            .iter()
-+            .map(|hash| {
-+                matched
-+                    .get(&H256::from(*hash))
-+                    .and_then(|(proved, body)| if *proved { body.clone() } else { None })
-+            })
-+            .collect();
-+        if let Some(bodies) = bodies {
-+            storage.index_scan_range(&state.identity, state.epoch, range.id, bodies)?;
++        let body = |hash: &H256| {
++            matched
++                .get(hash)
++                .and_then(|(proved, body)| if *proved { body.as_ref() } else { None })
++        };
++        // Block numbers are only held in memory: without them, as after a
++        // restart, the range is scanned again.
++        let recorded = crate::read_lock!(peers.scoped_matches)
++            .get(&range.id)
++            .cloned();
++        let trusted = recorded.is_some_and(|recorded| {
++            let mismatch = recorded.iter().find(|m| {
++                body(&m.hash.unpack()).is_some_and(|block| number_of(block) != m.number)
++            });
++            wrong.extend(mismatch.map(|m| m.peer));
++            mismatch.is_none()
++        });
++        if trusted {
++            let bodies: Option<Vec<_>> = range
++                .matches
++                .iter()
++                .map(|hash| body(&H256::from(*hash)).cloned())
++                .collect();
++            let Some(bodies) = bodies else {
++                continue;
++            };
++            match storage.index_scan_range(&state.identity, state.epoch, range.id, bodies) {
++                Ok(()) => continue,
++                Err(error) => warn!("could not index scan range: {}", error),
++            }
++        }
++        if let Err(error) = storage.invalidate_scan_range(&state.identity, state.epoch, range.id) {
++            warn!("could not invalidate scan range: {}", error);
 +        }
 +    }
 +    let states = storage
@@ -35124,6 +35658,12 @@ index 0000000000000000000000000000000000000000..06a14e911d3828173d2b20715780c0dd
 +        .flat_map(|r| r.matches.iter())
 +        .map(|h| H256::from(*h))
 +        .collect();
++    let ranges: HashSet<_> = states
++        .iter()
++        .filter_map(|s| s.pending.as_ref())
++        .map(|r| r.id)
++        .collect();
++    crate::write_lock!(peers.scoped_matches).retain(|id, _| ranges.contains(id));
 +    matched.retain(|hash, _| required.contains(hash));
 +    // Durable pending work is sufficient to refetch proof and bodies, never to
 +    // restore the in-memory proved bit across process or canonical transitions.
