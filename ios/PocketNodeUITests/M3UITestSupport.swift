@@ -22,6 +22,25 @@ enum M3UITest {
     static let mainnetAddress =
         "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqgedakp7g0hm0cdlq298xuyqpvl4ja0cfqhp5jft"
 
+    /// Scrolls up until `element` can be tapped. One swipe is not enough on
+    /// every phone: on a taller list the row stays below the screen edge, and a
+    /// lazy list has not loaded a row that far down, so it does not exist yet.
+    static func scrollUp(to element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 8) {
+        var swipes = 0
+        while !(element.exists && element.isHittable) && swipes < maxSwipes {
+            app.swipeUp()
+            swipes += 1
+        }
+    }
+
+    /// Waits for a row that appears under the one just tapped. When that row
+    /// lands below the screen edge the list never loads it, so nudge the list up.
+    static func waitForRowBelow(_ element: XCUIElement, in app: XCUIApplication, timeout: TimeInterval = 30) -> Bool {
+        if element.waitForExistence(timeout: 3) { return true }
+        app.swipeUp()
+        return element.waitForExistence(timeout: timeout)
+    }
+
     /// Answers the notifications step that follows PIN setup with "Not now", so a
     /// flow that is about something else reaches Home without the system prompt.
     @MainActor
