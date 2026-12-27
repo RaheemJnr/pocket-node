@@ -37,8 +37,9 @@ pub struct FilterProtocol {
     pub(crate) requested_filters: RwLock<HashSet<(PeerIndex, BlockNumber)>>,
     /// Peers whose hashes make up each checkpoint window.
     pub(crate) hash_suppliers: RwLock<HashMap<u32, HashSet<PeerIndex>>>,
-    /// Peers involved in a rejected window; others are asked first.
-    pub(crate) distrusted: RwLock<HashSet<PeerIndex>>,
+    /// How often each peer was involved in a window that did not verify, or
+    /// left one unanswered. Those with fewer are asked first.
+    pub(crate) distrust: RwLock<HashMap<PeerIndex, u32>>,
     /// Partly received window of a store without per-script scan states, with
     /// the script set it was matched against.
     unscoped_window: RwLock<Option<(Vec<packed::Byte32>, WindowProgress)>>,
@@ -56,7 +57,7 @@ impl FilterProtocol {
             requested_hashes: Default::default(),
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
-            distrusted: Default::default(),
+            distrust: Default::default(),
             unscoped_window: Default::default(),
             scheduler: Default::default(),
             last_ask_time: Arc::new(Default::default()),
@@ -80,15 +81,10 @@ impl FilterProtocol {
         *write_lock!(self.unscoped_window) = progress.map(|progress| (scripts, progress));
     }
 
-    /// Throw away everything held for a checkpoint window that did not verify,
-    /// and record a bad message against the peers that supplied its hashes.
-    /// The caller answers for `sender`, which served the filters.
-    pub(crate) async fn discard_window(
-        &self,
-        nc: &BoxedCKBProtocolContext,
-        index: u32,
-        sender: PeerIndex,
-    ) {
+    /// Throw away everything held for a checkpoint window that did not verify.
+    /// Either the hashes or the filters were wrong and nothing tells which, so
+    /// nobody is penalised: those involved are only asked later than others.
+    pub(crate) async fn discard_window(&self, index: u32, sender: PeerIndex) {
         let interval = self.peers.calc_check_point_number(1);
         write_lock!(self.windows).remove(index);
         write_lock!(self.hash_downloads).forget(index);
@@ -109,34 +105,18 @@ impl FilterProtocol {
         let suppliers = write_lock!(self.hash_suppliers)
             .remove(&index)
             .unwrap_or_default();
-        {
-            let mut distrusted = write_lock!(self.distrusted);
-            distrusted.insert(sender);
-            distrusted.extend(suppliers.iter().copied());
-        }
-        for supplier in suppliers.into_iter().filter(|peer| *peer != sender) {
-            StatusCode::BlockFilterHashesIsUnexpected
-                .with_context(format!("checkpoint window {index} did not verify"))
-                .process(
-                    Arc::clone(nc),
-                    &self.peers,
-                    supplier,
-                    "BlockFilter",
-                    "BlockFilterHashes",
-                )
-                .await;
+        let mut distrust = write_lock!(self.distrust);
+        for peer in suppliers.into_iter().chain([sender]).collect::<HashSet<_>>() {
+            *distrust.entry(peer).or_default() += 1;
         }
     }
 
-    /// Choose among `peers`, leaving those involved in a rejected window last.
+    /// Choose at random among the least distrusted of `peers`.
     pub(crate) fn preferred_hash_peer(&self, peers: Vec<PeerIndex>) -> Option<PeerIndex> {
-        let distrusted = read_lock!(self.distrusted);
-        let trusted: Vec<_> = peers
-            .iter()
-            .copied()
-            .filter(|peer| !distrusted.contains(peer))
-            .collect();
-        let candidates = if trusted.is_empty() { peers } else { trusted };
+        let distrust = read_lock!(self.distrust);
+        let count = |peer: &PeerIndex| distrust.get(peer).copied().unwrap_or(0);
+        let least = peers.iter().map(count).min()?;
+        let candidates: Vec<_> = peers.into_iter().filter(|p| count(p) == least).collect();
         candidates.choose(&mut rand::thread_rng()).copied()
     }
 
@@ -158,6 +138,20 @@ impl FilterProtocol {
         limit: usize,
         script_hashes: &[packed::Byte32],
     ) -> Result<Vec<packed::Byte32>, Status> {
+        Ok(self
+            .matched_positions(block_filters, limit, script_hashes)?
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect())
+    }
+
+    /// Matched block hashes with each one's position in the reply.
+    pub(crate) fn matched_positions(
+        &self,
+        block_filters: packed::BlockFilters,
+        limit: usize,
+        script_hashes: &[packed::Byte32],
+    ) -> Result<Vec<(usize, packed::Byte32)>, Status> {
         let reader = GCSFilterReader::new(SipHasher24Builder::new(0, 0), M, P);
         let mut matched = Vec::new();
         for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
@@ -181,7 +175,7 @@ impl FilterProtocol {
                     }
                 };
                 info!("check_filters_data matched, block_hash: {:#x}", block_hash);
-                matched.push(block_hash);
+                matched.push((index, block_hash));
             } else {
                 match block_filters.block_hashes().get(index) {
                     Some(h) => trace!("check_filters_data not matched, block_hash: {:#x}", h),
@@ -218,10 +212,18 @@ impl FilterProtocol {
         nc: BoxedCKBProtocolContext,
         immediately: bool,
     ) {
+        let mut wrong = Vec::new();
         let scan_states = {
             let mut matched = self.peers.matched_blocks().write().await;
             let result = crate::utils::scans::retry_missing(&self.storage, &self.peers)
-                .and_then(|()| crate::utils::scans::settle_ready(&self.storage, &mut matched));
+                .and_then(|()| {
+                    crate::utils::scans::settle_ready(
+                        &self.storage,
+                        &self.peers,
+                        &mut matched,
+                        &mut wrong,
+                    )
+                });
             if let Ok(Some(states)) = &result {
                 crate::utils::scans::service_proofs(
                     states,
@@ -235,27 +237,11 @@ impl FilterProtocol {
             }
             result
         };
+        for sender in wrong {
+            crate::protocols::synchronizer::penalise_wrong_number(&nc, &self.peers, sender).await;
+        }
         match scan_states {
             Ok(Some(states)) => {
-                let now = ckb_systemtime::unix_time_as_millis();
-                let stalled = read_lock!(self.scheduler).stalled(&states, now);
-                for (base, peer) in stalled {
-                    let interval = self.peers.calc_check_point_number(1);
-                    let Ok(index) = u32::try_from(base.saturating_sub(1) / interval) else {
-                        continue;
-                    };
-                    self.discard_window(&nc, index, peer).await;
-                    StatusCode::BlockFilterDataIsUnexpected
-                        .with_context(format!("checkpoint window {index} was not completed"))
-                        .process(
-                            Arc::clone(&nc),
-                            &self.peers,
-                            peer,
-                            "BlockFilter",
-                            "BlockFilters",
-                        )
-                        .await;
-                }
                 // Each script has its own contiguous cursor and outstanding
                 // request. Historical proof debt must not hold this selection.
                 let mut proved = self.peers.get_all_prove_states();
@@ -266,6 +252,7 @@ impl FilterProtocol {
                     return;
                 };
                 let tip = proof.get_last_header().header().number();
+                let now = ckb_systemtime::unix_time_as_millis();
                 let (checkpoint, _) = self.storage.get_last_check_point();
                 for _ in 0..states.len() {
                     let selected = write_lock!(self.scheduler).select(&states, tip, now);
@@ -285,13 +272,18 @@ impl FilterProtocol {
                     if !ready {
                         continue;
                     }
-                    let eligible: Vec<_> = proved
+                    let mut eligible: Vec<_> = proved
                         .iter()
                         .filter(|(_, state)| {
                             state.get_last_header().header().number() >= request.start
                         })
                         .map(|(peer, _)| *peer)
                         .collect();
+                    {
+                        // Stable, so equals keep the best-difficulty order.
+                        let distrust = read_lock!(self.distrust);
+                        eligible.sort_by_key(|peer| distrust.get(peer).copied().unwrap_or(0));
+                    }
                     let Some(peer) = read_lock!(self.scheduler).choose_peer(&request, &eligible)
                     else {
                         continue;
@@ -709,7 +701,7 @@ impl CKBProtocolHandler for FilterProtocol {
         debug!("FilterProtocol.disconnected peer={}", peer);
         write_lock!(self.requested_hashes).retain(|(asked, _)| *asked != peer);
         write_lock!(self.requested_filters).retain(|(asked, _)| *asked != peer);
-        write_lock!(self.distrusted).remove(&peer);
+        write_lock!(self.distrust).remove(&peer);
     }
 
     async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {

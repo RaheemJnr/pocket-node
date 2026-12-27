@@ -1,4 +1,5 @@
 //! Bounded checkpoint windows, bound to both canonical epoch and checkpoint values.
+use crate::utils::scans::Match;
 use ckb_types::packed;
 use std::{collections::VecDeque, sync::Arc};
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub(crate) struct WindowProgress {
     pub next: u64,
     /// Filter hash computed for block `next - 1`.
     pub hash: packed::Byte32,
-    pub matches: Vec<packed::Byte32>,
+    pub matches: Vec<Match>,
 }
 #[derive(Default)]
 pub(crate) struct FilterWindows {

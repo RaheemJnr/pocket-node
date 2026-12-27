@@ -44,13 +44,6 @@ impl ScanScheduler {
                     && s.settled.checked_add(1) == Some(progress.base)
             })
         });
-        // Retain only the retry routing metadata after expiry, not a pinned
-        // full checkpoint window for every stalled registration.
-        for flight in &mut self.in_flight {
-            if now_ms.saturating_sub(flight.sent_ms) >= REQUEST_TIMEOUT_MS {
-                flight.request.window = None;
-            }
-        }
         let mut new: Vec<_> = states
             .iter()
             .filter(|s| !self.queue.contains(&s.identity))
@@ -114,6 +107,7 @@ impl ScanScheduler {
         let previous = self
             .in_flight
             .iter()
+            .rev()
             .find(|f| f.request.identity == request.identity)
             .map(|f| f.peer);
         eligible
@@ -123,7 +117,9 @@ impl ScanScheduler {
             .or_else(|| eligible.first().copied())
     }
     pub fn sent(&mut self, request: &ScanRequest, peer: PeerIndex, now_ms: u64) {
-        self.completed(request);
+        // Peers asked earlier stay answerable: a slow reply is still a reply.
+        self.in_flight
+            .retain(|f| f.request.identity != request.identity || f.peer != peer);
         self.in_flight.push(InFlight {
             request: request.clone(),
             peer,
@@ -155,6 +151,13 @@ impl ScanScheduler {
             .find(|f| f.peer == peer && self.accepts(&f.request, peer, start, states))
             .map(|f| f.request.clone())
     }
+    /// Let every outstanding request reach the retry time, without a clock.
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        for flight in &mut self.in_flight {
+            flight.sent_ms = flight.sent_ms.saturating_sub(REQUEST_TIMEOUT_MS);
+        }
+    }
     pub fn completed(&mut self, request: &ScanRequest) {
         self.in_flight
             .retain(|f| f.request.identity != request.identity);
@@ -173,20 +176,6 @@ impl ScanScheduler {
             self.partial
                 .push((request.identity.clone(), request.epoch, progress));
         }
-    }
-    /// Partly received windows whose remaining filters were asked for and not
-    /// answered in time, as `(first unsettled block, peer asked)`.
-    pub fn stalled(&self, states: &[ScanState], now_ms: u64) -> Vec<(u64, PeerIndex)> {
-        self.in_flight
-            .iter()
-            .filter(|f| {
-                now_ms.saturating_sub(f.sent_ms) >= REQUEST_TIMEOUT_MS
-                    && f.request.start != f.request.base
-                    && states.iter().any(|s| Self::current(&f.request, s))
-                    && self.progress(&f.request).is_some()
-            })
-            .map(|f| (f.request.base, f.peer))
-            .collect()
     }
     /// Drop everything received or asked for within one checkpoint window.
     pub fn discard_window(&mut self, index: u32, interval: u64) {

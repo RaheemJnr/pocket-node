@@ -5,8 +5,65 @@ use crate::storage::{
     scan::{ScanState, ScanStorage},
     Storage,
 };
+use ckb_network::PeerIndex;
 use ckb_types::{packed, prelude::*, H256};
+use log::warn;
 use std::collections::{HashMap, HashSet};
+
+/// A matched filter: the block hash sent with it, the block number its
+/// position in the reply stands for, and the peer that sent it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Match {
+    pub hash: packed::Byte32,
+    pub number: u64,
+    pub peer: PeerIndex,
+}
+
+/// Two matches naming one block. The peer is given when it sent both.
+pub(crate) fn repeated(matches: &[Match]) -> Option<Option<PeerIndex>> {
+    let mut seen = HashMap::new();
+    matches.iter().find_map(|m| {
+        seen.insert(m.hash.clone(), m.peer)
+            .map(|first| (first == m.peer).then_some(m.peer))
+    })
+}
+
+fn number_of(block: &packed::Block) -> u64 {
+    block.header().raw().number().unpack()
+}
+
+/// Judge the bodies of a range without per-script state before it is indexed.
+/// `Ok` leaves the decision to indexing. `Err` means the range must be scanned
+/// again, naming the peer whose block number did not hold, if one did not.
+pub(crate) fn check_unscoped(
+    peers: &crate::protocols::Peers,
+    start_number: u64,
+    expected: &[packed::Byte32],
+    blocks: &[packed::Block],
+) -> std::result::Result<(), Option<PeerIndex>> {
+    let numbers: HashMap<_, _> = blocks
+        .iter()
+        .map(|block| (block.calc_header_hash(), number_of(block)))
+        .collect();
+    if numbers.len() != expected.len() || !expected.iter().all(|h| numbers.contains_key(h)) {
+        // Bodies of some other range.
+        return Ok(());
+    }
+    let recorded = crate::read_lock!(peers.unscoped_matches)
+        .get(&start_number)
+        .cloned()
+        .ok_or(None)?;
+    if !expected.iter().all(|h| recorded.iter().any(|m| m.hash == *h)) {
+        return Err(None);
+    }
+    match recorded
+        .iter()
+        .find(|m| numbers.get(&m.hash) != Some(&m.number))
+    {
+        Some(wrong) => Err(Some(wrong.peer)),
+        None => Ok(()),
+    }
+}
 
 /// Called under the same work guard as settlement and registration. Missing
 /// responses must lead to a new filter range, never cursor promotion or a global
@@ -31,17 +88,24 @@ pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) 
             })
             .collect();
         if !hashes.is_empty() {
-            storage.invalidate_scan_range(&state.identity, state.epoch, range.id)?;
-            missing.extend(hashes);
+            match storage.invalidate_scan_range(&state.identity, state.epoch, range.id) {
+                Ok(()) => missing.extend(hashes),
+                Err(error) => warn!("could not invalidate scan range: {}", error),
+            }
         }
     }
     peers.retry_missing_headers(&missing);
     Ok(())
 }
 
+/// Index every pending range whose bodies are here. A range that cannot be
+/// trusted or indexed is dropped for rescanning; it never holds up another
+/// script. Peers whose block numbers did not hold are added to `wrong`.
 pub(crate) fn settle_ready(
     storage: &Storage,
+    peers: &crate::protocols::Peers,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
+    wrong: &mut Vec<PeerIndex>,
 ) -> Result<Option<Vec<ScanState>>> {
     let Some(states) = storage.scan_states()? else {
         return Ok(None);
@@ -50,17 +114,39 @@ pub(crate) fn settle_ready(
         let Some(range) = state.pending else {
             continue;
         };
-        let bodies: Option<Vec<_>> = range
-            .matches
-            .iter()
-            .map(|hash| {
-                matched
-                    .get(&H256::from(*hash))
-                    .and_then(|(proved, body)| if *proved { body.clone() } else { None })
-            })
-            .collect();
-        if let Some(bodies) = bodies {
-            storage.index_scan_range(&state.identity, state.epoch, range.id, bodies)?;
+        let body = |hash: &H256| {
+            matched
+                .get(hash)
+                .and_then(|(proved, body)| if *proved { body.as_ref() } else { None })
+        };
+        // Block numbers are only held in memory: without them, as after a
+        // restart, the range is scanned again.
+        let recorded = crate::read_lock!(peers.scoped_matches)
+            .get(&range.id)
+            .cloned();
+        let trusted = recorded.is_some_and(|recorded| {
+            let mismatch = recorded.iter().find(|m| {
+                body(&m.hash.unpack()).is_some_and(|block| number_of(block) != m.number)
+            });
+            wrong.extend(mismatch.map(|m| m.peer));
+            mismatch.is_none()
+        });
+        if trusted {
+            let bodies: Option<Vec<_>> = range
+                .matches
+                .iter()
+                .map(|hash| body(&H256::from(*hash)).cloned())
+                .collect();
+            let Some(bodies) = bodies else {
+                continue;
+            };
+            match storage.index_scan_range(&state.identity, state.epoch, range.id, bodies) {
+                Ok(()) => continue,
+                Err(error) => warn!("could not index scan range: {}", error),
+            }
+        }
+        if let Err(error) = storage.invalidate_scan_range(&state.identity, state.epoch, range.id) {
+            warn!("could not invalidate scan range: {}", error);
         }
     }
     let states = storage
@@ -72,6 +158,12 @@ pub(crate) fn settle_ready(
         .flat_map(|r| r.matches.iter())
         .map(|h| H256::from(*h))
         .collect();
+    let ranges: HashSet<_> = states
+        .iter()
+        .filter_map(|s| s.pending.as_ref())
+        .map(|r| r.id)
+        .collect();
+    crate::write_lock!(peers.scoped_matches).retain(|id, _| ranges.contains(id));
     matched.retain(|hash, _| required.contains(hash));
     // Durable pending work is sufficient to refetch proof and bodies, never to
     // restore the in-memory proved bit across process or canonical transitions.

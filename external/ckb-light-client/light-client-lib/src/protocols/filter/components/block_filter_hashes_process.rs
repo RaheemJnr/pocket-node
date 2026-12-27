@@ -30,6 +30,10 @@ impl<'a> BlockFilterHashesProcess<'a> {
 
     pub async fn execute(self) -> Status {
         debug!("process BlockFilterHashes message");
+        let start_number: BlockNumber = self.message.start_number().unpack();
+        if !write_lock!(self.protocol.requested_hashes).remove(&(self.peer_index, start_number)) {
+            return StatusCode::Ignore.with_context("unsolicited block filter hashes");
+        }
         let peer_state = if let Some(peer_state) = self.protocol.peers.get_state(&self.peer_index) {
             peer_state
         } else {
@@ -44,10 +48,6 @@ impl<'a> BlockFilterHashesProcess<'a> {
             return StatusCode::Ignore.with_context(errmsg);
         };
 
-        let start_number: BlockNumber = self.message.start_number().unpack();
-        if !write_lock!(self.protocol.requested_hashes).remove(&(self.peer_index, start_number)) {
-            return StatusCode::Ignore.with_context("unsolicited block filter hashes");
-        }
         let parent_block_filter_hash = self.message.parent_block_filter_hash().to_entity();
         let block_filter_hashes = self
             .message

@@ -1,10 +1,10 @@
 //! Filter progress below the last checkpoint is saved one whole window at a
 //! time. Every message here answers a request the protocol actually sent.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
 use ckb_types::{
-    core::{EpochNumberWithFraction, HeaderBuilder},
+    core::{BlockBuilder, EpochNumberWithFraction, HeaderBuilder, TransactionBuilder},
     packed::{self, Script},
     prelude::*,
     utilities::{calc_filter_hash, merkle_mountain_range::VerifiableHeader},
@@ -159,6 +159,8 @@ struct Session {
     nc: MockNetworkContext,
     peers: Arc<Peers>,
     protocol: FilterProtocol,
+    /// Block hash sent for a position, where it is not the synthetic one.
+    named: HashMap<u64, packed::Byte32>,
 }
 
 impl Session {
@@ -169,6 +171,7 @@ impl Session {
             nc: MockNetworkContext::new(SupportProtocols::Filter),
             peers,
             protocol,
+            named: HashMap::new(),
         }
     }
 
@@ -223,10 +226,24 @@ impl Session {
             .await;
         let (peer, requested) = self.last_request(false);
         assert_eq!(requested, start);
+        self.reply(peer, filters, start, count).await;
+    }
+
+    async fn reply(&mut self, peer: PeerIndex, filters: &[packed::Bytes], start: u64, count: u64) {
         let range = start..start + count;
         let content = packed::BlockFilters::new_builder()
             .start_number(start)
-            .block_hashes(range.clone().map(block_hash).collect::<Vec<_>>())
+            .block_hashes(
+                range
+                    .clone()
+                    .map(|n| {
+                        self.named
+                            .get(&n)
+                            .cloned()
+                            .unwrap_or_else(|| block_hash(n))
+                    })
+                    .collect::<Vec<_>>(),
+            )
             .filters(
                 range
                     .map(|n| filters[n as usize - 1].clone())
@@ -236,6 +253,10 @@ impl Session {
         self.protocol
             .received(self.nc.context(), peer, message(content))
             .await;
+    }
+
+    fn expire(&self) {
+        self.protocol.scheduler.write().unwrap().expire();
     }
 
     async fn cached_len(&self) -> usize {
@@ -267,22 +288,18 @@ async fn split_peers(fixture: &Fixture, session: &mut Session, hashes: Vec<packe
 async fn forged_window_is_rejected() {
     let fixture = Fixture::new("window-forged", 0, true);
     let mut session = Session::new(&fixture);
-    let clock = ckb_systemtime::faketime();
-    clock.set_faketime(100_000);
     split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
     assert_eq!(session.cached_len().await, INTERVAL);
     session.supply_filters(&fixture.other, 1, 1000).await;
     assert_nothing_saved(&fixture, 0);
     session.supply_filters(&fixture.other, 1001, 999).await;
     assert_nothing_saved(&fixture, 0);
-    // The last block is never delivered.
-    clock.set_faketime(116_000);
-    session
-        .protocol
-        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-        .await;
+    // The last block is never delivered, so another peer is asked for it.
+    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
+    session.expire();
+    session.supply_filters(&fixture.genuine, 2000, 1).await;
+    assert_eq!(session.last_request(false).1, 2000);
     assert_nothing_saved(&fixture, 0);
-    assert!(session.nc.has_banned(SUPPLIER()).is_some());
     assert_eq!(session.cached_len().await, 0);
 }
 
@@ -294,21 +311,81 @@ async fn forged_window_ending_at_checkpoint_is_rejected() {
     session.supply_filters(&fixture.other, 1, 1000).await;
     session.supply_filters(&fixture.other, 1001, 1000).await;
     assert_nothing_saved(&fixture, 0);
-    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-    assert!(session.nc.has_banned(SENDER()).is_some());
+    // Which side was wrong is unknown, so neither is penalised.
+    assert!(session.nc.not_banned(SUPPLIER()));
+    assert!(session.nc.not_banned(SENDER()));
     assert_eq!(session.cached_len().await, 0);
 }
 
+/// A second filter peer, and the first half received from the first one.
+async fn half_received(fixture: &Fixture, session: &mut Session) -> PeerIndex {
+    split_peers(fixture, session, fixture.genuine_hashes()).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    let other = PeerIndex::new(3);
+    fixture.connect(&session.peers, other, 4000);
+    other
+}
+
+async fn complete_from(
+    fixture: &Fixture,
+    session: &mut Session,
+    other: PeerIndex,
+) {
+    assert!(session.nc.not_banned(SENDER()));
+    assert_eq!(session.cached_len().await, INTERVAL);
+    assert_nothing_saved(fixture, 0);
+    session.expire();
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+    assert_eq!(session.last_request(false), (other, 1001));
+    session.reply(other, &fixture.genuine, 1001, 1000).await;
+    assert!(fixture.state().pending.is_some());
+    assert!(session.nc.not_banned(SENDER()));
+}
+
 #[tokio::test]
-async fn empty_continuation_discards_the_window() {
+async fn unanswered_continuation_keeps_the_first_half() {
+    let fixture = Fixture::new("window-timeout", 0, true);
+    let mut session = Session::new(&fixture);
+    let other = half_received(&fixture, &mut session).await;
+    complete_from(&fixture, &mut session, other).await;
+}
+
+#[tokio::test]
+async fn empty_continuation_keeps_the_first_half() {
     let fixture = Fixture::new("window-empty-continuation", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
-    session.supply_filters(&fixture.other, 1, 1000).await;
-    session.supply_filters(&fixture.other, 1001, 0).await;
-    assert_nothing_saved(&fixture, 0);
-    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-    assert_eq!(session.cached_len().await, 0);
+    let other = half_received(&fixture, &mut session).await;
+    session.supply_filters(&fixture.genuine, 1001, 0).await;
+    complete_from(&fixture, &mut session, other).await;
+}
+
+#[tokio::test]
+async fn replies_slower_than_the_retry_time_still_complete_the_window() {
+    let fixture = Fixture::new("window-slow", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
+    for start in [1, 1001] {
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+            .await;
+        let first = session.last_request(false);
+        assert_eq!(first.1, start);
+        session.expire();
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+            .await;
+        assert_ne!(session.last_request(false).0, first.0, "asked elsewhere");
+        session
+            .reply(first.0, &fixture.genuine, start, 1000)
+            .await;
+    }
+    assert!(fixture.state().pending.is_some());
 }
 
 #[tokio::test]
@@ -353,8 +430,8 @@ async fn second_half_mismatch_discards_first_half() {
     // `other` differs from `genuine` at SECOND.
     session.supply_filters(&fixture.other, 1001, 1000).await;
     assert_nothing_saved(&fixture, 0);
-    assert!(session.nc.has_banned(SUPPLIER()).is_some());
-    assert!(session.nc.has_banned(SENDER()).is_some());
+    assert!(session.nc.not_banned(SUPPLIER()));
+    assert!(session.nc.not_banned(SENDER()));
     // Hashes again, from another peer, then filters from the window start.
     let replacement = PeerIndex::new(5);
     session.peers.remove_peer(SENDER()).await;
@@ -465,4 +542,241 @@ async fn tail_above_last_checkpoint_settles_each_reply() {
     filters.extend(tail);
     session.supply_filters(&filters, 2001, 10).await;
     assert_eq!(fixture.state().settled, 2010);
+}
+
+const A: &[u8] = b"a";
+const B: &[u8] = b"b";
+
+fn wallet(args: &'static [u8]) -> Script {
+    Script::new_builder()
+        .args(Bytes::from_static(args).pack())
+        .build()
+}
+
+/// A block holding one output of `lock`.
+fn block(number: u64, lock: Script) -> packed::Block {
+    let tx = TransactionBuilder::default()
+        .output(packed::CellOutput::new_builder().lock(lock).build())
+        .output_data(packed::Bytes::default())
+        .build();
+    BlockBuilder::default()
+        .epoch(EpochNumberWithFraction::new(0, 0, 10000).full_value())
+        .number(number)
+        .transaction(tx)
+        .build()
+        .data()
+}
+
+fn hash_of(block: &packed::Block) -> packed::Byte32 {
+    block.header().calc_header_hash()
+}
+
+fn found(fixture: &Fixture, block: &packed::Block) -> bool {
+    let tx = block.transactions().get(0).unwrap().calc_tx_hash();
+    fixture
+        .chain
+        .client_storage()
+        .get_transaction(&tx)
+        .is_some()
+}
+
+/// Scripts scanned through 1000, so that one reply ends the window. Each has
+/// one block of its own in it.
+struct Labelled {
+    fixture: Fixture,
+    mine: Vec<packed::Block>,
+}
+
+impl Labelled {
+    fn new(name: &str, args: &[&'static [u8]], scoped: bool) -> Self {
+        let mut fixture = Fixture::new(name, 1000, scoped);
+        let storage = fixture.chain.client_storage();
+        let mine: Vec<_> = args
+            .iter()
+            .zip([SECOND, 1700])
+            .map(|(args, number)| block(number, wallet(args)))
+            .collect();
+        let mut genuine = fixture.other.clone();
+        for (args, number) in args.iter().zip([SECOND, 1700]) {
+            genuine[number as usize - 1] = filter(wallet(args).calc_script_hash().as_slice());
+        }
+        let end = chain_hashes(&fixture.genesis, &genuine).pop().unwrap();
+        storage.update_check_points(1, &[end]);
+        storage.update_filter_scripts(
+            args.iter()
+                .map(|args| ScriptStatus {
+                    script: wallet(args),
+                    script_type: ScriptType::Lock,
+                    block_number: 1000,
+                })
+                .collect(),
+            SetScriptsCommand::All,
+        );
+        if scoped {
+            let states = args
+                .iter()
+                .map(|args| {
+                    let id = ScanIdentity::registered(storage, &wallet(args), ScriptType::Lock)
+                        .unwrap();
+                    ScanState::settled(id, [7; 16], 1000, 1000)
+                })
+                .collect();
+            storage.install_scan_states([7; 16], states).unwrap();
+        }
+        fixture.genuine = genuine;
+        Self { fixture, mine }
+    }
+
+    async fn session(&self) -> Session {
+        let mut session = Session::new(&self.fixture);
+        split_peers(&self.fixture, &mut session, self.fixture.genuine_hashes()).await;
+        for block in &self.mine {
+            let number: u64 = block.header().raw().number().unpack();
+            session.named.insert(number, hash_of(block));
+        }
+        session
+    }
+
+    fn settled(&self) -> Vec<u64> {
+        self.fixture
+            .chain
+            .client_storage()
+            .get_filter_scripts()
+            .iter()
+            .map(|s| s.block_number)
+            .collect()
+    }
+}
+
+/// Every block asked for is proved and arrives.
+async fn deliver(session: &mut Session, blocks: &[packed::Block]) {
+    let mut matched = session.peers.matched_blocks().write().await;
+    let hashes: Vec<_> = blocks.iter().map(hash_of).collect();
+    session
+        .peers
+        .mark_matched_blocks_proved(&mut matched, &hashes);
+    for block in blocks {
+        session.peers.add_block(&mut matched, block.clone());
+    }
+    drop(matched);
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+}
+
+#[tokio::test]
+async fn block_named_with_another_number_is_rescanned() {
+    let labelled = Labelled::new("label-inside", &[A], true);
+    let mut session = labelled.session().await;
+    let elsewhere = block(1200, wallet(B));
+    session.named.insert(SECOND, hash_of(&elsewhere));
+    session
+        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+        .await;
+    deliver(&mut session, &[elsewhere]).await;
+    assert_eq!(labelled.settled(), vec![1000]);
+    assert!(session.nc.has_banned(SENDER()).is_some());
+
+    session.named.insert(SECOND, hash_of(&labelled.mine[0]));
+    session.peers.remove_peer(SENDER()).await;
+    labelled
+        .fixture
+        .connect(&session.peers, PeerIndex::new(3), 4000);
+    // The window's hashes were not in doubt and are still held.
+    session.expire();
+    session
+        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+        .await;
+    deliver(&mut session, &labelled.mine).await;
+    assert_eq!(labelled.settled(), vec![2000]);
+    assert!(found(&labelled.fixture, &labelled.mine[0]));
+}
+
+#[tokio::test]
+async fn block_outside_the_range_does_not_hold_up_other_scripts() {
+    let labelled = Labelled::new("label-outside", &[A, B], true);
+    let mut session = labelled.session().await;
+    let outside = block(5000, wallet(B));
+    session.named.insert(SECOND, hash_of(&outside));
+    for _ in 0..2 {
+        session
+            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+            .await;
+    }
+    deliver(&mut session, &[outside, labelled.mine[1].clone()]).await;
+    assert_eq!(labelled.settled(), vec![1000, 2000]);
+    assert!(found(&labelled.fixture, &labelled.mine[1]));
+    assert!(session.nc.has_banned(SENDER()).is_some());
+    assert!(labelled
+        .fixture
+        .chain
+        .client_storage()
+        .scan_states()
+        .unwrap()
+        .unwrap()
+        .iter()
+        .all(|state| state.pending.is_none()));
+}
+
+#[tokio::test]
+async fn pending_range_without_block_numbers_is_rescanned_after_restart() {
+    let labelled = Labelled::new("label-restart", &[A], true);
+    let mut session = labelled.session().await;
+    session
+        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+        .await;
+    assert!(labelled.fixture.state().pending.is_some());
+    drop(session);
+    let mut session = labelled.session().await;
+    deliver(&mut session, &labelled.mine).await;
+    assert_nothing_saved(&labelled.fixture, 1000);
+    assert!(session.nc.not_banned(SENDER()));
+}
+
+#[tokio::test]
+async fn unscoped_bodies_must_have_the_named_numbers() {
+    for restart in [false, true] {
+        let labelled = Labelled::new("label-unscoped", &[A], false);
+        let storage = labelled.fixture.chain.client_storage();
+        let mut session = labelled.session().await;
+        let elsewhere = block(1200, wallet(B));
+        if !restart {
+            session.named.insert(SECOND, hash_of(&elsewhere));
+        }
+        session
+            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+            .await;
+        assert!(storage.get_earliest_matched_blocks().is_some());
+        let body = if restart {
+            labelled.mine[0].clone()
+        } else {
+            elsewhere
+        };
+        let peers = if restart {
+            let peers = labelled.fixture.chain.create_peers();
+            let mut matched = peers.matched_blocks().write().await;
+            peers.add_matched_blocks(&mut matched, vec![(hash_of(&body), true)]);
+            drop(matched);
+            peers
+        } else {
+            let mut matched = session.peers.matched_blocks().write().await;
+            session
+                .peers
+                .mark_matched_blocks_proved(&mut matched, &[hash_of(&body)]);
+            drop(matched);
+            Arc::clone(&session.peers)
+        };
+        let mut sync = labelled.fixture.chain.create_sync_protocol(peers);
+        let nc = MockNetworkContext::new(SupportProtocols::Sync);
+        let message = packed::SyncMessage::new_builder()
+            .set(packed::SendBlock::new_builder().block(body).build())
+            .build();
+        sync.received(nc.context(), SENDER(), message.as_bytes())
+            .await;
+        assert!(storage.get_earliest_matched_blocks().is_none());
+        assert_eq!(storage.get_min_filtered_block_number(), 1000);
+        assert_eq!(labelled.settled(), vec![1000]);
+        assert_eq!(nc.has_banned(SENDER()).is_some(), !restart);
+    }
 }
