@@ -1,27 +1,6 @@
 package com.rjnr.pocketnode.data.wallet
 
-/**
- * Where a restored discovery candidate should start scanning (#623).
- *
- * A candidate turns FOUND on its first matched transaction, which can happen
- * while its own scan cursor is far below the parent's saved height. Copying
- * the parent's height would skip the blocks in between for that script, so
- * the child starts at the lower of the two.
- */
-object DiscoveredProgress {
-    /**
-     * @param parentSaved how far the parent has synced (its sync position,
-     *   see [ParentSyncPosition]), null when nothing is known
-     * @param cursor the candidate script's live light-client scan cursor, null when unavailable
-     * @param registeredFromBlock the candidate row's registered-from block (0 = never registered)
-     * @return the height to start the child at, or null when no progress should be copied
-     */
-    fun childStart(parentSaved: Long?, cursor: Long?, registeredFromBlock: Long): Long? {
-        if (parentSaved == null) return null
-        val own = cursor?.takeIf { it > 0 } ?: registeredFromBlock.takeIf { it > 0 } ?: return null
-        return minOf(parentSaved, own)
-    }
-}
+// DiscoveredProgress itself lives in shared (SubAccountReconciler.kt); a copy here broke R8.
 
 /**
  * Reads live scan cursors from the light client (block numbers from one
