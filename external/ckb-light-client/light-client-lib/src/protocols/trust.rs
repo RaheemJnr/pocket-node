@@ -63,8 +63,13 @@ impl Trust {
     }
 
     pub fn distrust(&mut self, peer: PeerIndex) {
-        let key = self.key(peer);
-        self.distrust_key(key);
+        self.distrust_all([peer]);
+    }
+
+    /// Count one failure once against each address involved in it.
+    pub fn distrust_all(&mut self, peers: impl IntoIterator<Item = PeerIndex>) {
+        let keys: HashSet<_> = peers.into_iter().map(|peer| self.key(peer)).collect();
+        keys.into_iter().for_each(|key| self.distrust_key(key));
     }
 
     fn distrust_key(&mut self, key: String) {
@@ -123,7 +128,7 @@ impl Trust {
                 truth.get(block.checked_sub(checkpoint + 1)? as usize)
             }
         };
-        let mut keys = Vec::new();
+        let mut keys = HashSet::new();
         let mut suppliers = HashSet::new();
         for claim in self.claims.iter().filter(|c| c.window == window) {
             let wrong = claim
@@ -132,7 +137,7 @@ impl Trust {
                 .zip(claim.from..)
                 .any(|(hash, block)| at(block).is_some_and(|truth| truth != hash));
             if wrong && suppliers.insert(claim.peer) {
-                keys.push(claim.key.clone());
+                keys.insert(claim.key.clone());
             }
         }
         let mut senders = HashSet::new();
@@ -141,7 +146,7 @@ impl Trust {
             let wrong = at(f.block.saturating_sub(1)) == Some(&f.parent)
                 && at(f.block) == Some(&f.expected);
             if wrong && senders.insert(f.peer) {
-                keys.push(key.clone());
+                keys.insert(key.clone());
             }
         }
         self.claims.retain(|c| c.window != window);

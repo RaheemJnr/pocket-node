@@ -19,12 +19,12 @@ pub(crate) struct Match {
     pub peer: PeerIndex,
 }
 
-/// Two matches naming one block. The peer is given when it sent both.
-pub(crate) fn repeated(matches: &[Match]) -> Option<Option<PeerIndex>> {
+/// Two matches naming one block, as the peers that sent them.
+pub(crate) fn repeated(matches: &[Match]) -> Option<(PeerIndex, PeerIndex)> {
     let mut seen = HashMap::new();
     matches.iter().find_map(|m| {
         seen.insert(m.hash.clone(), m.peer)
-            .map(|first| (first == m.peer).then_some(m.peer))
+            .map(|first| (first, m.peer))
     })
 }
 

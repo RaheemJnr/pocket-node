@@ -23,12 +23,15 @@ struct InFlight {
     request: ScanRequest,
     peer: PeerIndex,
     sent_ms: u64,
+    timed_out: bool,
 }
 #[derive(Default)]
 pub(crate) struct ScanScheduler {
     queue: VecDeque<ScanIdentity>,
     in_flight: Vec<InFlight>,
     partial: Vec<(ScanIdentity, [u8; 16], WindowProgress)>,
+    /// Peers that let a request for the rest of a window time out.
+    silent: Vec<PeerIndex>,
 }
 impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
@@ -43,6 +46,10 @@ impl ScanScheduler {
         for flight in &mut self.in_flight {
             if now_ms.saturating_sub(flight.sent_ms) >= REQUEST_TIMEOUT_MS {
                 flight.request.window = None;
+                if !flight.timed_out && flight.request.start > flight.request.base {
+                    self.silent.push(flight.peer);
+                }
+                flight.timed_out = true;
             }
         }
         self.partial.retain(|(id, epoch, progress)| {
@@ -139,7 +146,11 @@ impl ScanScheduler {
             request: request.clone(),
             peer,
             sent_ms: now_ms,
+            timed_out: false,
         });
+    }
+    pub fn take_silent(&mut self) -> Vec<PeerIndex> {
+        std::mem::take(&mut self.silent)
     }
     pub fn accepts(
         &self,

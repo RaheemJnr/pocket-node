@@ -1,3 +1,4 @@
+use std::time::Instant;
 use crate::protocols::filter::windows::WindowProgress;
 use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
@@ -330,7 +331,7 @@ impl<'a> BlockFiltersProcess<'a> {
                         parent: parent_block_filter_hash,
                         expected: expected_hash,
                     });
-                    self.filter.discard_window(window, self.peer, &list).await;
+                    self.filter.discard_window(window, &[self.peer], &list).await;
                     self.filter.try_send_get_block_filter_hashes(self.nc).await;
                     return StatusCode::Ignore.with_context(errmsg);
                 }
@@ -391,6 +392,15 @@ impl<'a> BlockFiltersProcess<'a> {
 
         // At or below the last checkpoint, hold results until the chain reaches
         // the window end, where it has matched the stored checkpoint.
+        // Listed hashes are proved by the filters compared with them. The list
+        // may have changed between the parts of a window: then only the hashes
+        // this reply was compared with are.
+        let checked_from = start_number;
+        let digest = window_index.map(|_| {
+            let bytes: Vec<u8> = list.iter().flat_map(|h| h.as_slice().to_vec()).collect();
+            ckb_hash::blake2b_256(bytes)
+        });
+        let mut same_list = true;
         let mut start_number = start_number;
         let mut actual_blocks_count = actual_blocks_count;
         let mut possible_match_blocks = possible_match_blocks;
@@ -399,6 +409,7 @@ impl<'a> BlockFiltersProcess<'a> {
             if let Some(progress) = progress {
                 start_number = progress.base;
                 matches = progress.matches;
+                same_list = progress.list == digest;
             }
             matches.append(&mut possible_match_blocks);
             let next = filtered_block_number + 1;
@@ -408,6 +419,7 @@ impl<'a> BlockFiltersProcess<'a> {
                     next,
                     hash: parent_block_filter_hash,
                     matches,
+                    list: digest.filter(|_| same_list),
                 };
                 drop(matched_blocks);
                 if let Some(request) = &scoped_request {
@@ -432,6 +444,7 @@ impl<'a> BlockFiltersProcess<'a> {
                     self.filter.set_unscoped_progress(Some(progress));
                     let best_peer = self.other_best_peer(&tip_header);
                     self.filter.send_get_block_filters(self.nc, best_peer, next);
+                    *write_lock!(self.filter.unscoped_asked) = Some((best_peer, Instant::now()));
                 }
                 return Status::ok();
             }
@@ -441,7 +454,9 @@ impl<'a> BlockFiltersProcess<'a> {
                     write_lock!(self.filter.scheduler).completed(request);
                 }
                 drop(matched_blocks);
-                self.filter.discard_window(window, self.peer, &list).await;
+                self.filter
+                    .discard_window(window, &[self.peer], &list)
+                    .await;
                 self.filter.try_send_get_block_filter_hashes(self.nc).await;
                 return StatusCode::Ignore
                     .with_context("filters do not reach the stored checkpoint");
@@ -455,7 +470,11 @@ impl<'a> BlockFiltersProcess<'a> {
                     checkpoint,
                     parent,
                     &list,
-                    start_number - 1,
+                    if same_list {
+                        start_number - 1
+                    } else {
+                        checked_from
+                    },
                 );
                 write_lock!(self.filter.hash_suppliers).remove(&window);
                 for (peers, code) in [
@@ -484,24 +503,26 @@ impl<'a> BlockFiltersProcess<'a> {
         }
         let possible_match_blocks_len = possible_match_blocks.len();
 
-        if let Some(sender) = repeated(&possible_match_blocks) {
-            if let Some(window) = window_index {
-                self.filter.discard_window(window, self.peer, &list).await;
+        if let Some((first, second)) = repeated(&possible_match_blocks) {
+            let both = [self.peer, first, second];
+            match window_index {
+                Some(window) => self.filter.discard_window(window, &both, &list).await,
+                None => write_lock!(self.filter.peers.trust).distrust_all(both),
             }
             let errmsg = "one block named for two filters";
-            let Some(sender) = sender else {
+            // Across two peers nothing tells which one named it wrongly.
+            if first != second {
                 return StatusCode::Ignore.with_context(errmsg);
-            };
-            write_lock!(self.filter.peers.trust).distrust(sender);
+            }
             let status = StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
-            if sender == self.peer {
+            if first == self.peer {
                 return status;
             }
             status
                 .process(
                     self.nc,
                     &self.filter.peers,
-                    sender,
+                    first,
                     "BlockFilter",
                     "BlockFilters",
                 )

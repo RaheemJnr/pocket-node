@@ -21,6 +21,9 @@ pub(crate) struct WindowProgress {
     /// Filter hash computed for block `next - 1`.
     pub hash: packed::Byte32,
     pub matches: Vec<Match>,
+    /// Digest of the hash list the latest part was checked against, or `None`
+    /// once parts were checked against different lists.
+    pub list: Option<[u8; 32]>,
 }
 #[derive(Default)]
 pub(crate) struct FilterWindows {

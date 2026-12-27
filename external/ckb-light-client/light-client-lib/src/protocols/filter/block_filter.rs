@@ -47,6 +47,8 @@ pub struct FilterProtocol {
     /// Partly received window of a store without per-script scan states, with
     /// the script set it was matched against.
     unscoped_window: RwLock<Option<(Vec<packed::Byte32>, WindowProgress)>>,
+    /// Who was asked for the rest of that window, and when.
+    pub(crate) unscoped_asked: RwLock<Option<(PeerIndex, Instant)>>,
     pub(crate) scheduler: RwLock<super::scheduler::ScanScheduler>,
     pub(crate) last_ask_time: Arc<RwLock<Option<Instant>>>,
 }
@@ -62,6 +64,7 @@ impl FilterProtocol {
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
             unscoped_window: Default::default(),
+            unscoped_asked: Default::default(),
             scheduler: Default::default(),
             last_ask_time: Arc::new(Default::default()),
         }
@@ -81,12 +84,13 @@ impl FilterProtocol {
 
     pub(crate) fn set_unscoped_progress(&self, progress: Option<WindowProgress>) {
         let scripts = self.storage.get_scripts_hash(BlockNumber::MAX);
+        *write_lock!(self.unscoped_asked) = None;
         *write_lock!(self.unscoped_window) = progress.map(|progress| (scripts, progress));
     }
 
     /// Forget the hashes held for a window and who gave them, remembering what
-    /// each supplier said until the window verifies.
-    async fn drop_hashes(&self, index: u32, hashes: &[packed::Byte32]) {
+    /// each supplier said until the window verifies. Returns the suppliers.
+    async fn drop_hashes(&self, index: u32, hashes: &[packed::Byte32]) -> Vec<PeerIndex> {
         write_lock!(self.windows).remove(index);
         write_lock!(self.hash_downloads).forget(index);
         if self.peers.get_cached_block_filter_hashes().await.0 == index {
@@ -104,9 +108,7 @@ impl FilterProtocol {
                 trust.claim(index, range.peer, first + range.from as BlockNumber, said);
             }
         }
-        for peer in suppliers.iter().map(|r| r.peer).collect::<HashSet<_>>() {
-            trust.distrust(peer);
-        }
+        suppliers.iter().map(|r| r.peer).collect()
     }
 
     /// Throw away everything held for a checkpoint window that did not verify.
@@ -115,7 +117,7 @@ impl FilterProtocol {
     pub(crate) async fn discard_window(
         &self,
         index: u32,
-        sender: PeerIndex,
+        senders: &[PeerIndex],
         hashes: &[packed::Byte32],
     ) {
         let interval = self.peers.calc_check_point_number(1);
@@ -128,8 +130,9 @@ impl FilterProtocol {
                 *unscoped = None;
             }
         }
-        self.drop_hashes(index, hashes).await;
-        write_lock!(self.peers.trust).distrust(sender);
+        let mut involved = self.drop_hashes(index, hashes).await;
+        involved.extend_from_slice(senders);
+        write_lock!(self.peers.trust).distrust_all(involved);
     }
 
     /// A reply disagreed with a window's partly downloaded `hashes`. Either may
@@ -142,10 +145,11 @@ impl FilterProtocol {
         from: BlockNumber,
         said: &[packed::Byte32],
     ) {
-        self.drop_hashes(index, hashes).await;
+        let mut involved = self.drop_hashes(index, hashes).await;
+        involved.push(peer);
         let mut trust = write_lock!(self.peers.trust);
         trust.claim(index, peer, from, said);
-        trust.distrust(peer);
+        trust.distrust_all(involved);
     }
 
     /// Those of `peers` that are least distrusted.
@@ -303,6 +307,8 @@ impl FilterProtocol {
                 let (checkpoint, _) = self.storage.get_last_check_point();
                 for _ in 0..states.len() {
                     let selected = write_lock!(self.scheduler).select(&states, tip, now);
+                    let silent = write_lock!(self.scheduler).take_silent();
+                    write_lock!(self.peers.trust).distrust_all(silent);
                     let Some(mut request) = selected else {
                         break;
                     };
@@ -388,6 +394,14 @@ impl FilterProtocol {
             );
         }
         crate::utils::scans::prune_unscoped(&self.storage, &self.peers);
+        {
+            let mut asked = write_lock!(self.unscoped_asked);
+            if let Some((peer, _)) = asked.filter(|(_, at)| at.elapsed() > GET_BLOCK_FILTERS_TIMEOUT)
+            {
+                write_lock!(self.peers.trust).distrust(peer);
+                *asked = None;
+            }
+        }
         let proved = self.peers.get_all_prove_states();
         let best = {
             let trust = read_lock!(self.peers.trust);

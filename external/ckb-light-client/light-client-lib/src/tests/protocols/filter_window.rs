@@ -978,3 +978,63 @@ async fn one_silent_peer_does_not_stop_the_window() {
     assert!(fixture.state().pending.is_some());
     assert!(session.nc.not_banned(SENDER()));
 }
+
+#[tokio::test]
+async fn one_name_from_two_peers_lowers_both_and_the_window_completes() {
+    let fixture = Fixture::new("name-across-peers", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    // The first peer names its match as the block matched in the other half,
+    // then does not answer the continuation.
+    session.named.insert(FIRST, block_hash(SECOND));
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    session.named.clear();
+    let other = PeerIndex::new(3);
+    fixture.connect(&session.peers, other, 4000);
+    session.expire();
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.distrust(SENDER()) > session.distrust(other));
+    assert!(session.distrust(other) > 0);
+    assert!(session.nc.not_banned(SENDER()));
+    assert!(session.nc.not_banned(other));
+
+    assert_eq!(
+        session
+            .supply_hashes(&fixture, fixture.genuine_hashes())
+            .await,
+        other
+    );
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert_eq!(session.last_request(false).0, other);
+    assert!(fixture.state().pending.is_some(), "window verified");
+}
+
+#[tokio::test]
+async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() {
+    let fixture = Fixture::new("list-changed", 0, true);
+    let mut session = Session::new(&fixture);
+    let genuine = fixture.genuine_hashes();
+    split_peers(&fixture, &mut session, genuine.clone()).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    let earlier = PeerIndex::new(5);
+    session
+        .peers
+        .trust
+        .write()
+        .unwrap()
+        .claim(0, earlier, 1, &genuine[..999]);
+    let mut changed = genuine.clone();
+    changed[..999].fill(packed::Byte32::default());
+    session.protocol.windows.write().unwrap().remove(0);
+    session
+        .peers
+        .update_cached_block_filter_hashes(changed)
+        .await;
+    fixture.connect(&session.peers, earlier, 0);
+    session.expire();
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(session.nc.not_banned(earlier));
+}
