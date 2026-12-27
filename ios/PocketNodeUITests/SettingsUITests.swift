@@ -44,7 +44,7 @@ final class SettingsUITests: XCTestCase {
         reveal(app.staticTexts["settings.passcodeWarning"].firstMatch, in: app)
         for id in [
             "settings.securityChecklist", "settings.backup", "settings.wallets", "settings.addressBook", "settings.restoreHint",
-            "settings.syncOptions", "settings.nodeStatus", "settings.faq",
+            "settings.syncOptions", "settings.nodeStatus", "settings.faq", "settings.language",
             "settings.version", "settings.openSource", "settings.privacyPolicy",
         ] {
             reveal(app.descendants(matching: .any)[id].firstMatch, in: app)
@@ -54,6 +54,10 @@ final class SettingsUITests: XCTestCase {
         // "Version, 0.1.0 (1)".
         let version = app.descendants(matching: .any)["settings.version"].firstMatch
         XCTAssertNotNil(version.label.range(of: #"\d+(\.\d+)* \(\d+\)$"#, options: .regularExpression), version.label)
+
+        // The Language row names the language in use, in that language.
+        let language = app.descendants(matching: .any)["settings.language"].firstMatch
+        XCTAssertTrue(language.label.contains("English"), language.label)
 
         for absent in ["Theme", "Appearance", "Sync strategy", "Remove PIN"] {
             XCTAssertFalse(app.staticTexts[absent].exists, "\(absent) is not an iOS row")

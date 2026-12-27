@@ -5,6 +5,8 @@ import Foundation
 /// manager and Address book, then Sync & network, then Help & about) laid out
 /// as one iOS list. A section with no rows is left out.
 ///
+/// Language opens the app's page in the Settings app, where iOS owns the choice.
+///
 /// Not here on purpose: Appearance (iOS follows the system setting), Sync
 /// strategy, Remove PIN (the iOS app PIN is mandatory; Change PIN is offered
 /// and the lock screen's Forgot PIN is the way out), Update checks (the App
@@ -30,6 +32,7 @@ struct SettingsLayout {
         case nodeStatus
         case notifications
         case helpFaq
+        case language
         case version
         case openSource
         case privacyPolicy
@@ -80,6 +83,7 @@ struct SettingsLayout {
         all.append((.notifications, input.hasNotifications ? [.notifications] : []))
         all.append((.helpAbout, [
             input.hasFaq ? .helpFaq : nil,
+            .language,
             .version,
             .openSource,
             .privacyPolicy,
