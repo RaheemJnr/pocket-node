@@ -2,6 +2,7 @@ use super::{components, windows::WindowProgress, BAD_MESSAGE_BAN_TIME};
 use crate::protocols::{Peers, Status, StatusCode};
 use crate::storage::scan::{ScanState, ScanStorage};
 use crate::storage::{LightClientStorage, Storage};
+use crate::protocols::trust::Source;
 use crate::types::{Duration, Instant, RwLock};
 use crate::utils::network::prove_or_download_matched_blocks;
 use crate::{read_lock, write_lock};
@@ -27,9 +28,12 @@ pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_DURATION: Duration = Duration::fr
 
 const GET_BLOCK_FILTERS_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Registered scripts, whether each is a type script, and their cursors.
+pub(crate) type ScriptCursors = Vec<(packed::Script, bool, BlockNumber)>;
+
 /// `peer` gave entries `from..to` of a window's hash list.
 pub(crate) struct SuppliedRange {
-    pub peer: PeerIndex,
+    pub source: Source,
     pub from: usize,
     pub to: usize,
 }
@@ -46,7 +50,7 @@ pub struct FilterProtocol {
     pub(crate) hash_suppliers: RwLock<HashMap<u32, Vec<SuppliedRange>>>,
     /// Partly received window of a store without per-script scan states, with
     /// the script set it was matched against.
-    unscoped_window: RwLock<Option<(Vec<packed::Byte32>, WindowProgress)>>,
+    unscoped_window: RwLock<Option<(ScriptCursors, WindowProgress)>>,
     /// Who was asked for the rest of that window, and when.
     pub(crate) unscoped_asked: RwLock<Option<(PeerIndex, Instant)>>,
     pub(crate) scheduler: RwLock<super::scheduler::ScanScheduler>,
@@ -70,27 +74,40 @@ impl FilterProtocol {
         }
     }
 
+    /// Every registered script with its cursor. Which of them a reply was
+    /// matched against depends on both.
+    pub(crate) fn unscoped_scripts(&self) -> ScriptCursors {
+        self.storage
+            .get_filter_scripts()
+            .into_iter()
+            .map(|s| {
+                let kind = matches!(s.script_type, crate::storage::ScriptType::Type);
+                (s.script, kind, s.block_number)
+            })
+            .collect()
+    }
+
     pub(crate) fn unscoped_progress(&self) -> Option<WindowProgress> {
         let base = self
             .storage
             .get_min_filtered_block_number()
             .checked_add(1)?;
-        let scripts = self.storage.get_scripts_hash(BlockNumber::MAX);
+        let scripts = self.unscoped_scripts();
         read_lock!(self.unscoped_window)
             .as_ref()
             .filter(|(matched, progress)| *matched == scripts && progress.base == base)
             .map(|(_, progress)| progress.clone())
     }
 
-    pub(crate) fn set_unscoped_progress(&self, progress: Option<WindowProgress>) {
-        let scripts = self.storage.get_scripts_hash(BlockNumber::MAX);
+    /// `scripts` is [`Self::unscoped_scripts`] as it was while matching.
+    pub(crate) fn set_unscoped_progress(&self, progress: Option<(ScriptCursors, WindowProgress)>) {
         *write_lock!(self.unscoped_asked) = None;
-        *write_lock!(self.unscoped_window) = progress.map(|progress| (scripts, progress));
+        *write_lock!(self.unscoped_window) = progress;
     }
 
     /// Forget the hashes held for a window and who gave them, remembering what
     /// each supplier said until the window verifies. Returns the suppliers.
-    async fn drop_hashes(&self, index: u32, hashes: &[packed::Byte32]) -> Vec<PeerIndex> {
+    async fn drop_hashes(&self, index: u32, hashes: &[packed::Byte32]) -> Vec<Source> {
         write_lock!(self.windows).remove(index);
         write_lock!(self.hash_downloads).forget(index);
         if self.peers.get_cached_block_filter_hashes().await.0 == index {
@@ -105,10 +122,11 @@ impl FilterProtocol {
         let mut trust = write_lock!(self.peers.trust);
         for range in &suppliers {
             if let Some(said) = hashes.get(range.from..range.to) {
-                trust.claim(index, range.peer, first + range.from as BlockNumber, said);
+                let from = first + range.from as BlockNumber;
+                trust.claim(index, range.source.clone(), from, said);
             }
         }
-        suppliers.iter().map(|r| r.peer).collect()
+        suppliers.into_iter().map(|r| r.source).collect()
     }
 
     /// Throw away everything held for a checkpoint window that did not verify.
@@ -131,8 +149,9 @@ impl FilterProtocol {
             }
         }
         let mut involved = self.drop_hashes(index, hashes).await;
-        involved.extend_from_slice(senders);
-        write_lock!(self.peers.trust).distrust_all(involved);
+        let mut trust = write_lock!(self.peers.trust);
+        involved.extend(senders.iter().map(|peer| trust.source(*peer)));
+        trust.distrust_all(involved);
     }
 
     /// A reply disagreed with a window's partly downloaded `hashes`. Either may
@@ -146,9 +165,10 @@ impl FilterProtocol {
         said: &[packed::Byte32],
     ) {
         let mut involved = self.drop_hashes(index, hashes).await;
-        involved.push(peer);
         let mut trust = write_lock!(self.peers.trust);
-        trust.claim(index, peer, from, said);
+        let source = trust.source(peer);
+        involved.push(source.clone());
+        trust.claim(index, source, from, said);
         trust.distrust_all(involved);
     }
 
@@ -308,7 +328,11 @@ impl FilterProtocol {
                 for _ in 0..states.len() {
                     let selected = write_lock!(self.scheduler).select(&states, tip, now);
                     let silent = write_lock!(self.scheduler).take_silent();
-                    write_lock!(self.peers.trust).distrust_all(silent);
+                    {
+                        let mut trust = write_lock!(self.peers.trust);
+                        let silent: Vec<_> = silent.into_iter().map(|p| trust.source(p)).collect();
+                        trust.distrust_all(silent);
+                    }
                     let Some(mut request) = selected else {
                         break;
                     };
@@ -403,17 +427,23 @@ impl FilterProtocol {
             }
         }
         let proved = self.peers.get_all_prove_states();
+        let short = |prove_state: &crate::protocols::ProveState| {
+            prove_state.get_last_header().header().number() < start_number
+        };
+        // A peer proven below the requested block can only answer with nothing.
         let best = {
             let trust = read_lock!(self.peers.trust);
             proved.iter().min_by_key(|(peer, prove_state)| {
                 (
+                    short(prove_state),
                     trust.count(*peer),
                     std::cmp::Reverse(prove_state.get_last_header().total_difficulty()),
                 )
             })
         };
-        if let Some((peer, _prove_state)) = best {
+        if let Some((peer, prove_state)) = best {
             debug!("found best proved peer {}", peer);
+            let could_ask_more = could_ask_more && !short(prove_state);
 
             let mut matched_blocks = self.peers.matched_blocks().write().await;
             if let Some(db_matched_blocks) = self.storage.get_earliest_matched_blocks() {

@@ -596,7 +596,7 @@ async fn synchronizer_drops_stale_bodies_and_reloads_only_current_earliest_debt(
                 .map(|block| crate::utils::scans::Match {
                     hash: block.calc_header_hash(),
                     number: block.header().raw().number().unpack(),
-                    peer: PeerIndex::new(1),
+                    source: crate::protocols::trust::Trust::default().source(PeerIndex::new(1)),
                 })
                 .collect(),
         );

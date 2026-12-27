@@ -5,7 +5,7 @@ use log::{debug, trace};
 use crate::protocols::filter::block_filter::SuppliedRange;
 use crate::protocols::{FilterProtocol, Status, StatusCode};
 use crate::storage::LightClientStorage;
-use crate::write_lock;
+use crate::{read_lock, write_lock};
 
 pub struct BlockFilterHashesProcess<'a> {
     message: packed::BlockFilterHashesReader<'a>,
@@ -265,8 +265,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
                 if was_empty {
                     window.clear();
                 }
+                let source = read_lock!(self.protocol.peers.trust).source(self.peer_index);
                 window.push(SuppliedRange {
-                    peer: self.peer_index,
+                    source,
                     from: new_cached_hashes.len() - (end_index - start_index),
                     to: new_cached_hashes.len(),
                 });

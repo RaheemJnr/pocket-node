@@ -5,26 +5,26 @@ use crate::storage::{
     scan::{ScanState, ScanStorage},
     LightClientStorage, Storage,
 };
-use ckb_network::PeerIndex;
+use crate::protocols::trust::Source;
 use ckb_types::{packed, prelude::*, H256};
 use log::warn;
 use std::collections::{HashMap, HashSet};
 
 /// A matched filter: the block hash sent with it, the block number its
-/// position in the reply stands for, and the peer that sent it.
+/// position in the reply stands for, and who sent it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Match {
     pub hash: packed::Byte32,
     pub number: u64,
-    pub peer: PeerIndex,
+    pub source: Source,
 }
 
 /// Two matches naming one block, as the peers that sent them.
-pub(crate) fn repeated(matches: &[Match]) -> Option<(PeerIndex, PeerIndex)> {
+pub(crate) fn repeated(matches: &[Match]) -> Option<(Source, Source)> {
     let mut seen = HashMap::new();
     matches.iter().find_map(|m| {
-        seen.insert(m.hash.clone(), m.peer)
-            .map(|first| (first, m.peer))
+        seen.insert(m.hash.clone(), m.source.clone())
+            .map(|first| (first, m.source.clone()))
     })
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn check_unscoped(
     start_number: u64,
     expected: &[packed::Byte32],
     blocks: &[packed::Block],
-) -> std::result::Result<(), Option<PeerIndex>> {
+) -> std::result::Result<(), Option<Source>> {
     let numbers: HashMap<_, _> = blocks
         .iter()
         .map(|block| (block.calc_header_hash(), number_of(block)))
@@ -68,7 +68,7 @@ pub(crate) fn check_unscoped(
         .iter()
         .find(|m| numbers.get(&m.hash) != Some(&m.number))
     {
-        Some(wrong) => Err(Some(wrong.peer)),
+        Some(wrong) => Err(Some(wrong.source.clone())),
         None => Ok(()),
     }
 }
@@ -113,7 +113,7 @@ pub(crate) fn settle_ready(
     storage: &Storage,
     peers: &crate::protocols::Peers,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
-    wrong: &mut Vec<PeerIndex>,
+    wrong: &mut Vec<Source>,
 ) -> Result<Option<Vec<ScanState>>> {
     let Some(states) = storage.scan_states()? else {
         return Ok(None);
@@ -136,7 +136,7 @@ pub(crate) fn settle_ready(
             let mismatch = recorded.iter().find(|m| {
                 body(&m.hash.unpack()).is_some_and(|block| number_of(block) != m.number)
             });
-            wrong.extend(mismatch.map(|m| m.peer));
+            wrong.extend(mismatch.map(|m| m.source.clone()));
             mismatch.is_none()
         });
         if trusted {

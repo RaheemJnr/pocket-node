@@ -1019,12 +1019,11 @@ async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() 
     split_peers(&fixture, &mut session, genuine.clone()).await;
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     let earlier = PeerIndex::new(5);
-    session
-        .peers
-        .trust
-        .write()
-        .unwrap()
-        .claim(0, earlier, 1, &genuine[..999]);
+    {
+        let mut trust = session.peers.trust.write().unwrap();
+        let source = trust.source(earlier);
+        trust.claim(0, source, 1, &genuine[..999]);
+    }
     let mut changed = genuine.clone();
     changed[..999].fill(packed::Byte32::default());
     session.protocol.windows.write().unwrap().remove(0);
@@ -1037,4 +1036,68 @@ async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() 
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
     assert!(fixture.state().pending.is_some(), "window verified");
     assert!(session.nc.not_banned(earlier));
+}
+
+#[tokio::test]
+async fn rewound_script_discards_the_partial_window() {
+    let fixture = Fixture::new("rewound-script", 1, false);
+    let storage = fixture.chain.client_storage();
+    let at = |script: Script, block_number| ScriptStatus {
+        script,
+        script_type: ScriptType::Lock,
+        block_number,
+    };
+    // The first half matches only the fixture's script, which is not there yet.
+    storage.update_filter_scripts(
+        vec![at(wallet(A), 1), at(wallet(b"wallet"), 1500)],
+        SetScriptsCommand::All,
+    );
+    storage.update_min_filtered_block_number(1);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    session.supply_filters(&fixture.genuine, 2, 999).await;
+    storage.update_filter_scripts(vec![at(wallet(b"wallet"), 1)], SetScriptsCommand::Partial);
+    for _ in 0..3 {
+        if storage.get_earliest_matched_blocks().is_some() {
+            break;
+        }
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+            .await;
+        let (peer, start) = session.last_request(false);
+        let count = 1000.min(CHECK_POINT_INTERVAL + 1 - start);
+        session.reply(peer, &fixture.genuine, start, count).await;
+    }
+    let stored = storage.get_earliest_matched_blocks().expect("window saved");
+    assert!(
+        stored.blocks.iter().any(|b| b.hash == block_hash(FIRST)),
+        "the match in the first half was skipped"
+    );
+}
+
+#[tokio::test]
+async fn peer_proven_below_the_requested_block_is_not_asked() {
+    let fixture = Fixture::new("short-tip", 1, false);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    session.peers.trust.write().unwrap().distrust(SENDER());
+    fixture.connect(&session.peers, PeerIndex::new(3), 0);
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+    assert_eq!(session.last_request(false), (SENDER(), 2));
+}
+
+#[tokio::test]
+async fn empty_reply_between_windows_lowers_the_peer() {
+    for scoped in [true, false] {
+        let fixture = Fixture::new("empty-between", 0, scoped);
+        let mut session = Session::new(&fixture);
+        split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+        session.supply_filters(&fixture.genuine, 1, 0).await;
+        assert!(session.distrust(SENDER()) > 0);
+        assert!(session.nc.not_banned(SENDER()));
+    }
 }

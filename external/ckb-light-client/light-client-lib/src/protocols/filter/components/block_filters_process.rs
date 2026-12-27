@@ -1,7 +1,7 @@
-use std::time::Instant;
 use crate::protocols::filter::windows::WindowProgress;
 use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
+use crate::types::Instant;
 use crate::protocols::{Status, StatusCode};
 use crate::storage::scan::ScanStorage;
 use crate::storage::LightClientStorage;
@@ -156,10 +156,9 @@ impl<'a> BlockFiltersProcess<'a> {
         }
 
         if filters_count == 0 {
-            if progress.is_some() {
-                // What was received stays good; the rest is asked for again.
-                write_lock!(self.filter.peers.trust).distrust(self.peer);
-            }
+            // What was received stays good; the rest is asked for again, from
+            // others first.
+            write_lock!(self.filter.peers.trust).distrust(self.peer);
             info!("no new filters, ignore peer: {}", self.peer);
             return Status::ok();
         }
@@ -324,9 +323,10 @@ impl<'a> BlockFiltersProcess<'a> {
                         write_lock!(self.filter.scheduler).completed(request);
                     }
                     drop(matched_blocks);
+                    let source = read_lock!(self.filter.peers.trust).source(self.peer);
                     write_lock!(self.filter.peers.trust).failed(Failure {
                         window,
-                        peer: self.peer,
+                        source,
                         block: start_number + index as BlockNumber,
                         parent: parent_block_filter_hash,
                         expected: expected_hash,
@@ -359,6 +359,7 @@ impl<'a> BlockFiltersProcess<'a> {
                     .storage
                     .get_scripts_hash(start_number + limit as BlockNumber)
             };
+        let source = read_lock!(self.filter.peers.trust).source(self.peer);
         let possible_match_blocks: Vec<_> = return_if_failed!(self.filter.matched_positions(
             block_filters,
             limit,
@@ -368,7 +369,7 @@ impl<'a> BlockFiltersProcess<'a> {
         .map(|(index, hash)| Match {
             hash,
             number: start_number + index as BlockNumber,
-            peer: self.peer,
+            source: source.clone(),
         })
         .collect();
         let possible_match_blocks_len = possible_match_blocks.len();
@@ -421,8 +422,8 @@ impl<'a> BlockFiltersProcess<'a> {
                     matches,
                     list: digest.filter(|_| same_list),
                 };
-                drop(matched_blocks);
                 if let Some(request) = &scoped_request {
+                    drop(matched_blocks);
                     // The rest of the window is checked against the same hashes.
                     if let Some(held) = &request.window {
                         write_lock!(self.filter.windows).insert(
@@ -441,7 +442,10 @@ impl<'a> BlockFiltersProcess<'a> {
                     }
                     self.filter.try_send_get_block_filters(self.nc, true).await;
                 } else {
-                    self.filter.set_unscoped_progress(Some(progress));
+                    // Read the cursors before registration can change them.
+                    let scripts = self.filter.unscoped_scripts();
+                    drop(matched_blocks);
+                    self.filter.set_unscoped_progress(Some((scripts, progress)));
                     let best_peer = self.other_best_peer(&tip_header);
                     self.filter.send_get_block_filters(self.nc, best_peer, next);
                     *write_lock!(self.filter.unscoped_asked) = Some((best_peer, Instant::now()));
@@ -504,11 +508,12 @@ impl<'a> BlockFiltersProcess<'a> {
         let possible_match_blocks_len = possible_match_blocks.len();
 
         if let Some((first, second)) = repeated(&possible_match_blocks) {
-            let both = [self.peer, first, second];
-            match window_index {
-                Some(window) => self.filter.discard_window(window, &both, &list).await,
-                None => write_lock!(self.filter.peers.trust).distrust_all(both),
+            let both = [source, first.clone(), second.clone()];
+            write_lock!(self.filter.peers.trust).distrust_all(both);
+            if let Some(window) = window_index {
+                self.filter.discard_window(window, &[], &list).await;
             }
+            let (first, second) = (first.peer, second.peer);
             let errmsg = "one block named for two filters";
             // Across two peers nothing tells which one named it wrongly.
             if first != second {

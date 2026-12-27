@@ -1,3 +1,4 @@
+use crate::protocols::trust::Source;
 use std::sync::Arc;
 
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
@@ -15,12 +16,13 @@ use crate::utils::network::prove_or_download_matched_blocks;
 pub(crate) async fn penalise_wrong_number(
     nc: &BoxedCKBProtocolContext,
     peers: &Peers,
-    sender: PeerIndex,
+    sender: Source,
 ) {
-    crate::write_lock!(peers.trust).distrust(sender);
+    let peer = sender.peer;
+    crate::write_lock!(peers.trust).distrust_all([sender]);
     StatusCode::BlockFilterDataIsUnexpected
         .with_context("matched block has another number")
-        .process(Arc::clone(nc), peers, sender, "BlockFilter", "BlockFilters")
+        .process(Arc::clone(nc), peers, peer, "BlockFilter", "BlockFilters")
         .await;
 }
 

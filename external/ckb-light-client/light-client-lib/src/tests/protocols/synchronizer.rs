@@ -63,7 +63,7 @@ async fn test_sync_add_block() {
             vec![Match {
                 hash: proved_block_hash.clone(),
                 number: start_number,
-                peer: peer_index,
+                source: crate::protocols::trust::Trust::default().source(peer_index),
             }],
         );
         {
@@ -301,7 +301,7 @@ async fn scoped_live_body_settles_while_historical_proof_is_missing() {
             .scoped_matches
             .write()
             .unwrap()
-            .insert(range.id, vec![Match { hash, number, peer }]);
+            .insert(range.id, vec![Match { hash, number, source: crate::protocols::trust::Trust::default().source(peer) }]);
     }
     {
         let mut pending = peers.matched_blocks().write().await;
