@@ -588,9 +588,10 @@
     <string name="bg_sync_pill_body_dead">Android or your device\'s battery manager stopped background sync while the app was closed. It has been restarted. If this keeps happening, allow Pocket Node to run unrestricted in battery settings.</string>
     <string name="bg_sync_pill_action_enable">Enable</string>
     <string name="bg_sync_pill_action_dismiss">Dismiss</string>
-    <string name="sync_stall_banner_title">Sync hasn\'t progressed in %1$d min</string>
-    <string name="sync_stall_banner_body">If this wallet has years of history, scanning from that far back is slow. Switch to Recent activity to catch up faster.</string>
-    <string name="sync_stall_banner_action_switch_recent">Use Recent</string>
+    <string name="sync_stall_banner_title">Sync hasn\'t moved in %1$d min</string>
+    <string name="sync_stall_banner_body">Your balance and funds are safe. Scanning a long history can be slow. Keep the app open, or choose where the scan starts in Sync options.</string>
+    <string name="sync_stall_banner_body_no_peers">Pocket Node is not connected to any peers right now. Check your internet connection. Your balance and funds are safe, and sync continues once peers connect.</string>
+    <string name="sync_stall_banner_action_sync_options">Sync options</string>
     <string name="sync_stall_banner_action_dismiss">Dismiss</string>
     <string name="upgrade_rescan_banner_title">Some older transactions are hidden</string>
     <string name="upgrade_rescan_banner_body">Some of your older transactions are not shown after the last update. Scan to bring them back. Your funds are safe.</string>

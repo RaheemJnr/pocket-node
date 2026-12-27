@@ -1556,15 +1556,6 @@ class HomeViewModel @Inject constructor(
         _uiState.update { it.copy(showBgSyncStalePill = false) }
     }
 
-    /**
-     * One-tap recovery from a stall on a 2021-era wallet (#150): switch to
-     * RECENT sync mode. Delegates to [changeSyncMode] so the polling teardown,
-     * detector reset, and resync run via the existing path.
-     */
-    fun switchToRecentSyncFromStall() {
-        changeSyncMode(SyncMode.RECENT, customBlockHeight = null)
-    }
-
     override fun onCleared() {
         super.onCleared()
         // Do NOT call updateDownloader.cleanup() here. The downloader is a
