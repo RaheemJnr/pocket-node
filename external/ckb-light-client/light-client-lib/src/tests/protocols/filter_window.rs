@@ -1172,3 +1172,27 @@ async fn peer_caught_up_in_a_rejected_window_recovers() {
     assert!(fixture.state().pending.is_some(), "window verified");
     assert_eq!(session.distrust(SENDER()), 0);
 }
+
+#[tokio::test]
+async fn empty_hash_reply_moves_to_another_peer() {
+    let fixture = Fixture::new("empty-hashes", 0, true);
+    let mut session = Session::new(&fixture);
+    fixture.connect(&session.peers, SUPPLIER(), 0);
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
+        .await;
+    assert_eq!(session.window_hash_request(), (SUPPLIER(), 1));
+    let honest = PeerIndex::new(5);
+    fixture.connect(&session.peers, honest, 0);
+    session
+        .hash_reply(SUPPLIER(), 1, fixture.genesis.clone(), Vec::new())
+        .await;
+    assert!(session.distrust(SUPPLIER()) > 0);
+    assert!(session.nc.not_banned(SUPPLIER()));
+    session
+        .protocol
+        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
+        .await;
+    assert_eq!(session.window_hash_request(), (honest, 1));
+}

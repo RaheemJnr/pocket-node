@@ -272,6 +272,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
                     from: new_cached_hashes.len() - (end_index - start_index),
                     to: new_cached_hashes.len(),
                 });
+            } else {
+                // Nothing new: ask others first.
+                write_lock!(self.protocol.peers.trust).distrust(self.peer_index);
             }
             let covered_number = (cached_check_point_number
                 + new_cached_hashes.len() as BlockNumber)
