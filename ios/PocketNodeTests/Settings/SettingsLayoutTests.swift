@@ -30,7 +30,7 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(layout.rows(in: .wallet), [.wallets, .addressBook, .restoreHint])
         XCTAssertEqual(layout.rows(in: .syncNetwork), [.syncOptions, .nodeStatus])
         XCTAssertEqual(layout.rows(in: .notifications), [.notifications])
-        XCTAssertEqual(layout.rows(in: .helpAbout), [.helpFaq, .version, .openSource, .privacyPolicy])
+        XCTAssertEqual(layout.rows(in: .helpAbout), [.helpFaq, .language, .version, .openSource, .privacyPolicy])
     }
 
     func testRowsFollowWhatTheScreenWasGiven() {

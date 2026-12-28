@@ -376,6 +376,8 @@ struct SettingsView: View {
                 navigationRow(FaqCopy.settingsRow, systemImage: "questionmark.circle", action: onFaq)
                     .accessibilityIdentifier("settings.faq")
             }
+        case .language:
+            SettingsLanguageRow()
         case .version:
             LabeledContent {
                 Text(AppVersion.current)
