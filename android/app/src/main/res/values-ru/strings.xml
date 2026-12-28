@@ -447,8 +447,9 @@
     <string name="bg_sync_pill_action_enable">Включить</string>
     <string name="bg_sync_pill_action_dismiss">Закрыть</string>
     <string name="sync_stall_banner_title">Синхронизация не продвигается уже %1$d мин</string>
-    <string name="sync_stall_banner_body">Если у этого кошелька многолетняя история, сканирование с такого давнего момента идёт медленно. Переключитесь на «Недавнюю активность», чтобы догнать сеть быстрее.</string>
-    <string name="sync_stall_banner_action_switch_recent">Выбрать недавнюю</string>
+    <string name="sync_stall_banner_body">Ваш баланс и средства в безопасности. Сканирование долгой истории может идти медленно. Не закрывайте приложение или выберите, с какого момента начинать сканирование, в разделе «Параметры синхронизации».</string>
+    <string name="sync_stall_banner_body_no_peers">Pocket Node сейчас не подключён ни к одному пиру. Проверьте подключение к интернету. Ваш баланс и средства в безопасности, синхронизация продолжится, когда пиры подключатся.</string>
+    <string name="sync_stall_banner_action_sync_options">Параметры синхронизации</string>
     <string name="sync_stall_banner_action_dismiss">Закрыть</string>
     <string name="gap_limit_banner_title">Средства могут быть на других адресах</string>
     <string name="gap_limit_banner_body">Одна из прошлых транзакций отправила сдачу на адрес из вашей фразы восстановления, который это приложение пока не сканирует. Так бывает, если та же фраза использовалась в другом кошельке, например Neuron. Ваши средства в безопасности. Запустите глубокое сканирование, чтобы найти их.</string>
@@ -960,6 +961,7 @@
     <string name="nav_graph_dao">DAO</string>
     <string name="settings_sync_network">Синхронизация и сеть</string>
     <string name="settings_appearance">Оформление</string>
+    <string name="settings_language">Язык</string>
     <string name="mnemonic_import_sync_mode_change_failed">Не удалось изменить режим синхронизации: %1$s</string>
     <string name="wallet_secret_dialog_selected_count">Выбрано %1$d из 3</string>
     <string name="wallet_secret_dialog_word_position">Слово %1$d</string>

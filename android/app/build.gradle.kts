@@ -38,8 +38,8 @@ android {
         applicationId = "com.rjnr.pocketnode"
         minSdk = 26
         targetSdk = 36
-        versionCode = 33
-        versionName = "1.8.10"
+        versionCode = 36
+        versionName = "1.8.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

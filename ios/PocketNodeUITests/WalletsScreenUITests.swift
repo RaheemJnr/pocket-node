@@ -119,11 +119,11 @@ final class WalletsScreenUITests: XCTestCase {
         let app = launchWithFirstWallet()
 
         app.buttons["root.settings"].firstMatch.tap()
-        app.swipeUp()
         let store = app.buttons["settings.debugStoreUnlistedKeys"]
+        M3UITest.scrollUp(to: store, in: app)
         XCTAssertTrue(store.waitForExistence(timeout: 10))
         store.tap()
-        XCTAssertTrue(app.staticTexts["settings.debugStoreUnlistedKeysResult"].waitForExistence(timeout: 30))
+        XCTAssertTrue(M3UITest.waitForRowBelow(app.staticTexts["settings.debugStoreUnlistedKeysResult"], in: app))
 
         // The list is taller than the screen since Settings gained Android's
         // sections: back up to the Wallets row, which the swipe scrolled away.

@@ -58,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import com.composables.icons.lucide.FileText
+import com.composables.icons.lucide.Languages
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -314,6 +315,28 @@ fun SettingsScreen(
         )
     }
 
+    // Language sheet (#704). The tag is held in state and set on a pick: the
+    // system recreates the activity only when the pick changes the language in
+    // use, so pinning the language the phone already uses must still update
+    // the row and the sheet.
+    val languageStore = remember(context) { appLanguageStoreOrNull(context) }
+    var languageTag by remember(languageStore) { mutableStateOf(languageStore?.currentTag()) }
+    val languageTags = remember(languageStore) { languageStore?.supportedTags.orEmpty() }
+    var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
+    if (showLanguageSheet && languageStore != null) {
+        SettingsChoiceSheet(
+            onDismiss = { showLanguageSheet = false },
+            title = stringResource(R.string.settings_language),
+            content = {
+                AppLanguageChoices(languageTags, languageTag) { tag ->
+                    showLanguageSheet = false
+                    languageTag = tag
+                    languageStore.setTag(tag)
+                }
+            }
+        )
+    }
+
     // Theme selection dialog
     if (uiState.showThemeDialog) {
         SettingsChoiceSheet(
@@ -400,6 +423,10 @@ fun SettingsScreen(
             viewModel.requestNetworkSwitch(it)
         },
         showThemeDialog = { viewModel.showThemeDialog() },
+        languageSummary = languageStore?.let {
+            languageTag?.let(::languageOwnName) ?: stringResource(R.string.settings_system_default)
+        },
+        showLanguageSheet = { showLanguageSheet = true },
         onCheckForUpdate = { viewModel.checkForUpdate() },
         onVersionTap = { viewModel.onVersionRowTap() },
         onScanOtherAddresses = { (context as? FragmentActivity)?.let { viewModel.runGapLimitScan(it) } },
@@ -442,6 +469,9 @@ internal fun SettingsScreenUI(
     showSyncStrategyDialog: () -> Unit = {},
     requestNetworkSwitch: (NetworkType) -> Unit,
     showThemeDialog: () -> Unit,
+    // Null hides the Language row: this phone has no per-app language (#704).
+    languageSummary: String? = null,
+    showLanguageSheet: () -> Unit = {},
     onCheckForUpdate: () -> Unit = {},
     onVersionTap: () -> Unit = {},
     onScanOtherAddresses: () -> Unit = {},
@@ -492,6 +522,7 @@ internal fun SettingsScreenUI(
                         SettingsDestinationRow(Lucide.RefreshCw, stringResource(R.string.settings_sync_network), stringResource(R.string.settings_network_and_sync_preferences, uiState.currentNetwork.localizedName()), { destination = DEST_SYNC })
                         SettingsDestinationRow(Lucide.ShieldCheck, stringResource(R.string.settings_privacy_services), stringResource(R.string.settings_optional_external_connections), { destination = DEST_PRIVACY })
                         SettingsDestinationRow(Lucide.Moon, stringResource(R.string.settings_appearance), stringResource(when (uiState.themeMode) { ThemeMode.SYSTEM -> R.string.settings_theme_summary_system; ThemeMode.LIGHT -> R.string.settings_theme_summary_light; ThemeMode.DARK -> R.string.settings_theme_summary_dark }), showThemeDialog)
+                        if (languageSummary != null) SettingsDestinationRow(Lucide.Languages, stringResource(R.string.settings_language), languageSummary, showLanguageSheet)
                     }
                 }
                 item {

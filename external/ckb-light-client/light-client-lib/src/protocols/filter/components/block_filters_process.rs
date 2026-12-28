@@ -1,8 +1,11 @@
+use crate::protocols::filter::windows::WindowProgress;
+use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
 use crate::protocols::{Status, StatusCode};
 use crate::storage::scan::ScanStorage;
 use crate::storage::LightClientStorage;
 use crate::utils::network::prove_or_download_matched_blocks;
+use crate::utils::scans::{prune_unscoped, repeated, Match};
 use crate::{read_lock, write_lock};
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
 use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
@@ -33,6 +36,21 @@ impl<'a> BlockFiltersProcess<'a> {
             filter,
             peer,
         }
+    }
+
+    fn other_best_peer(&self, tip_header: &packed::Header) -> PeerIndex {
+        let others = self
+            .filter
+            .peers
+            .get_best_proved_peers(tip_header)
+            .into_iter()
+            .filter(|peer| *peer != self.peer)
+            .collect();
+        self.filter
+            .least_distrusted(others)
+            .choose(&mut rand::thread_rng())
+            .cloned()
+            .unwrap_or(self.peer)
     }
 
     pub async fn execute(self) -> Status {
@@ -70,6 +88,8 @@ impl<'a> BlockFiltersProcess<'a> {
             filters count: {filters_count}, blocks count: {blocks_count}."
         );
 
+        let requested =
+            write_lock!(self.filter.requested_filters).remove(&(self.peer, start_number));
         let scoped_request = match self.filter.storage.scan_states() {
             Ok(Some(states)) => {
                 let Some(request) =
@@ -83,7 +103,21 @@ impl<'a> BlockFiltersProcess<'a> {
             Err(error) => return StatusCode::InternalError.with_context(error.to_string()),
             Ok(None) => None,
         };
+        // What the earlier replies for this checkpoint window held, if any.
+        let progress = match &scoped_request {
+            Some(request) => read_lock!(self.filter.scheduler).progress(request),
+            None => self.filter.unscoped_progress(),
+        };
+        if scoped_request
+            .as_ref()
+            .is_some_and(|request| request.start != request.base && progress.is_none())
+        {
+            return StatusCode::Ignore.with_context("partly received window was discarded");
+        }
         if scoped_request.is_none() {
+            if !requested {
+                return StatusCode::Ignore.with_context("unsolicited block filters");
+            }
             let min_filtered_block_number = self.filter.storage.get_min_filtered_block_number();
             debug!("current min filtered block number: {min_filtered_block_number}");
             let Some(expected_start_number) = min_filtered_block_number.checked_add(1) else {
@@ -93,6 +127,9 @@ impl<'a> BlockFiltersProcess<'a> {
                 );
                 return Status::ok();
             };
+            let expected_start_number = progress
+                .as_ref()
+                .map_or(expected_start_number, |progress| progress.next);
             if expected_start_number != start_number {
                 info!(
                 "ignoring, the start_number of block_filters message {} is not continuous with min_filtered_block_number: {}",
@@ -118,6 +155,9 @@ impl<'a> BlockFiltersProcess<'a> {
         }
 
         if filters_count == 0 {
+            // What was received stays good; the rest is asked for again, from
+            // others first.
+            write_lock!(self.filter.peers.trust).distrust(self.peer);
             info!("no new filters, ignore peer: {}", self.peer);
             return Status::ok();
         }
@@ -129,6 +169,9 @@ impl<'a> BlockFiltersProcess<'a> {
             .peers
             .calc_check_point_number(finalized_check_point_index);
 
+        // Set for a reply at or below the last checkpoint, with its hash list.
+        let mut window_index = None;
+        let mut list = Vec::new();
         let (mut parent_block_filter_hash, expected_block_filter_hashes) = if start_number
             <= finalized_check_point_number
         {
@@ -136,9 +179,15 @@ impl<'a> BlockFiltersProcess<'a> {
             let (cached_check_point_index, mut cached_block_filter_hashes) = if let Some(request) =
                 &scoped_request
             {
-                let Some(window) = &request.window else {
+                // A request past the retry time no longer holds its window.
+                let held = match &request.window {
+                    Some(window) => Some(Arc::clone(window)),
+                    None => self.filter.scoped_window(start_number, request.epoch).await,
+                };
+                let Some(window) = held else {
                     return StatusCode::Ignore.with_context("scoped checkpoint window unavailable");
                 };
+                list = window.hashes.clone();
                 let index =
                     ((start_number - 1) / self.filter.peers.calc_check_point_number(1)) as u32;
                 let anchors = self.filter.storage.get_check_points(index, 2);
@@ -150,7 +199,9 @@ impl<'a> BlockFiltersProcess<'a> {
                 }
                 (index, window.hashes.clone())
             } else {
-                self.filter.peers.get_cached_block_filter_hashes().await
+                let cached = self.filter.peers.get_cached_block_filter_hashes().await;
+                list = cached.1.clone();
+                cached
             };
 
             let cached_check_point_number = self
@@ -183,6 +234,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 let errmsg = "cached block filter hashes is empty";
                 return StatusCode::Ignore.with_context(errmsg);
             }
+            window_index = Some(cached_check_point_index);
             if start_number == cached_check_point_number + 1 {
                 let Some(cached_check_point) = self
                     .filter
@@ -244,6 +296,11 @@ impl<'a> BlockFiltersProcess<'a> {
             limit
         };
 
+        if let Some(progress) = &progress {
+            // Continue the chain of the filters actually received.
+            parent_block_filter_hash = progress.hash.clone();
+        }
+
         for (index, (filter, expected_hash)) in block_filters
             .filters()
             .into_iter()
@@ -260,6 +317,23 @@ impl<'a> BlockFiltersProcess<'a> {
                     expected_hash,
                     current_hash,
                 );
+                if let Some(window) = window_index {
+                    if let Some(request) = &scoped_request {
+                        write_lock!(self.filter.scheduler).completed(request);
+                    }
+                    drop(matched_blocks);
+                    let source = read_lock!(self.filter.peers.trust).source(self.peer);
+                    write_lock!(self.filter.peers.trust).failed(Failure {
+                        window,
+                        source,
+                        block: start_number + index as BlockNumber,
+                        parent: parent_block_filter_hash,
+                        expected: expected_hash,
+                    });
+                    self.filter.discard_window(window, &[self.peer], &list).await;
+                    self.filter.try_send_get_block_filter_hashes(self.nc).await;
+                    return StatusCode::Ignore.with_context(errmsg);
+                }
                 return StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
             }
             parent_block_filter_hash = current_hash;
@@ -268,23 +342,36 @@ impl<'a> BlockFiltersProcess<'a> {
         if limit == 0 {
             return StatusCode::Ignore.with_context("no authenticated filter coverage");
         }
-        let possible_match_blocks = if let Some(request) = &scoped_request {
-            let script = match packed::Script::from_slice(
-                &request.identity.suffix[..request.identity.suffix.len() - 1],
-            ) {
-                Ok(script) => script,
-                Err(_) => {
-                    return StatusCode::InternalError.with_context("invalid registered scan script")
-                }
+        write_lock!(self.filter.requested_filters).forget_start(start_number);
+        let script_hashes = if let Some(request) = &scoped_request {
+                let script = match packed::Script::from_slice(
+                    &request.identity.suffix[..request.identity.suffix.len() - 1],
+                ) {
+                    Ok(script) => script,
+                    Err(_) => {
+                        return StatusCode::InternalError
+                            .with_context("invalid registered scan script")
+                    }
+                };
+                vec![script.calc_script_hash()]
+            } else {
+                self.filter
+                    .storage
+                    .get_scripts_hash(start_number + limit as BlockNumber)
             };
-            return_if_failed!(self.filter.check_filters_for_hashes(
-                block_filters,
-                limit,
-                &[script.calc_script_hash()]
-            ))
-        } else {
-            return_if_failed!(self.filter.check_filters_data(block_filters, limit))
-        };
+        let source = read_lock!(self.filter.peers.trust).source(self.peer);
+        let possible_match_blocks: Vec<_> = return_if_failed!(self.filter.matched_positions(
+            block_filters,
+            limit,
+            &script_hashes
+        ))
+        .into_iter()
+        .map(|(index, hash)| Match {
+            hash,
+            number: start_number + index as BlockNumber,
+            source: source.clone(),
+        })
+        .collect();
         let possible_match_blocks_len = possible_match_blocks.len();
         trace!(
             "peer {}, matched blocks: {}",
@@ -304,12 +391,168 @@ impl<'a> BlockFiltersProcess<'a> {
             return StatusCode::Ignore.with_context(errmsg);
         };
 
+        // At or below the last checkpoint, hold results until the chain reaches
+        // the window end, where it has matched the stored checkpoint.
+        // Listed hashes are proved by the filters compared with them. The list
+        // may have changed between the parts of a window: then only the hashes
+        // this reply was compared with are.
+        let checked_from = start_number;
+        let digest = window_index.map(|_| {
+            let bytes: Vec<u8> = list.iter().flat_map(|h| h.as_slice().to_vec()).collect();
+            ckb_hash::blake2b_256(bytes)
+        });
+        let mut same_list = true;
+        let mut start_number = start_number;
+        let mut actual_blocks_count = actual_blocks_count;
+        let mut possible_match_blocks = possible_match_blocks;
+        if let Some(window) = window_index {
+            let mut matches = Vec::new();
+            if let Some(progress) = progress {
+                start_number = progress.base;
+                matches = progress.matches;
+                same_list = progress.list == digest;
+            }
+            matches.append(&mut possible_match_blocks);
+            let next = filtered_block_number + 1;
+            if filtered_block_number < self.filter.peers.calc_check_point_number(window + 1) {
+                let progress = WindowProgress {
+                    base: start_number,
+                    next,
+                    hash: parent_block_filter_hash,
+                    matches,
+                    list: digest.filter(|_| same_list),
+                };
+                if let Some(request) = &scoped_request {
+                    drop(matched_blocks);
+                    // The rest of the window is checked against the same hashes.
+                    if let Some(held) = &request.window {
+                        write_lock!(self.filter.windows).insert(
+                            held.epoch,
+                            held.index,
+                            held.parent.clone(),
+                            held.end.clone(),
+                            held.hashes.clone(),
+                            held.hashes.len(),
+                        );
+                    }
+                    {
+                        let mut scheduler = write_lock!(self.filter.scheduler);
+                        scheduler.set_progress(request, Some(progress));
+                        scheduler.completed(request);
+                    }
+                    self.filter.try_send_get_block_filters(self.nc, true).await;
+                } else {
+                    // Read the cursors before registration can change them.
+                    let scripts = self.filter.unscoped_scripts();
+                    drop(matched_blocks);
+                    self.filter.set_unscoped_progress(Some((scripts, progress)));
+                    let best_peer = self.other_best_peer(&tip_header);
+                    self.filter.send_get_block_filters(self.nc, best_peer, next);
+                }
+                return Status::ok();
+            }
+            let end = self.filter.storage.get_check_points(window + 1, 1);
+            if end.first() != Some(&parent_block_filter_hash) {
+                if let Some(request) = &scoped_request {
+                    write_lock!(self.filter.scheduler).completed(request);
+                }
+                drop(matched_blocks);
+                self.filter
+                    .discard_window(window, &[self.peer], &list)
+                    .await;
+                self.filter.try_send_get_block_filter_hashes(self.nc).await;
+                return StatusCode::Ignore
+                    .with_context("filters do not reach the stored checkpoint");
+            }
+            // The window verified, which shows who was wrong about it before.
+            let checkpoint = self.filter.peers.calc_check_point_number(window);
+            let parent = self.filter.storage.get_check_points(window, 1);
+            if let Some(parent) = parent.first() {
+                let mut involved: Vec<_> = write_lock!(self.filter.hash_suppliers)
+                    .remove(&window)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|range| range.source)
+                    .collect();
+                involved.push(read_lock!(self.filter.peers.trust).source(self.peer));
+                let (suppliers, senders) = write_lock!(self.filter.peers.trust).verified(
+                    window,
+                    checkpoint,
+                    parent,
+                    &list,
+                    if same_list {
+                        start_number - 1
+                    } else {
+                        checked_from
+                    },
+                    involved,
+                );
+                for (peers, code) in [
+                    (suppliers, StatusCode::BlockFilterHashesIsUnexpected),
+                    (senders, StatusCode::BlockFilterDataIsUnexpected),
+                ] {
+                    for peer in peers {
+                        code.with_context(format!("checkpoint window {window} showed it wrong"))
+                            .process(
+                                Arc::clone(&self.nc),
+                                &self.filter.peers,
+                                peer,
+                                "BlockFilter",
+                                "BlockFilters",
+                            )
+                            .await;
+                    }
+                }
+            }
+            possible_match_blocks = matches;
+            actual_blocks_count = (next - start_number) as usize;
+            match &scoped_request {
+                Some(request) => write_lock!(self.filter.scheduler).set_progress(request, None),
+                None => self.filter.set_unscoped_progress(None),
+            }
+        }
+        let possible_match_blocks_len = possible_match_blocks.len();
+
+        if let Some((first, second)) = repeated(&possible_match_blocks) {
+            {
+                let mut trust = write_lock!(self.filter.peers.trust);
+                if first == second {
+                    trust.proven(first.clone());
+                } else {
+                    trust.distrust_all([source, first.clone(), second.clone()]);
+                }
+            }
+            if let Some(window) = window_index {
+                self.filter.discard_window(window, &[], &list).await;
+            }
+            let (first, second) = (first.peer, second.peer);
+            let errmsg = "one block named for two filters";
+            // Across two peers nothing tells which one named it wrongly.
+            if first != second {
+                return StatusCode::Ignore.with_context(errmsg);
+            }
+            let status = StatusCode::BlockFilterDataIsUnexpected.with_context(errmsg);
+            if first == self.peer {
+                return status;
+            }
+            status
+                .process(
+                    self.nc,
+                    &self.filter.peers,
+                    first,
+                    "BlockFilter",
+                    "BlockFilters",
+                )
+                .await;
+            return Status::ok();
+        }
+
         if let Some(request) = scoped_request {
             let hashes = possible_match_blocks
                 .iter()
-                .map(|h| h.as_slice().try_into().expect("hash length"))
+                .map(|m| m.hash.as_slice().try_into().expect("hash length"))
                 .collect();
-            if let Err(error) = self.filter.storage.begin_scan_range(
+            match self.filter.storage.begin_scan_range(
                 &request.identity,
                 request.epoch,
                 start_number,
@@ -321,10 +564,16 @@ impl<'a> BlockFiltersProcess<'a> {
                     .expect("hash length"),
                 hashes,
             ) {
-                return StatusCode::Ignore.with_context(error.to_string());
+                Ok(range) => {
+                    if !possible_match_blocks.is_empty() {
+                        write_lock!(self.filter.peers.scoped_matches)
+                            .insert(range.id, possible_match_blocks.clone());
+                    }
+                }
+                Err(error) => return StatusCode::Ignore.with_context(error.to_string()),
             }
             // Keep already validated bodies when different scan ranges share a hash.
-            for hash in possible_match_blocks {
+            for Match { hash, .. } in possible_match_blocks {
                 matched_blocks
                     .entry(hash.unpack())
                     .or_insert((hash == prove_state_block_hash, None));
@@ -339,13 +588,16 @@ impl<'a> BlockFiltersProcess<'a> {
         if possible_match_blocks_len != 0 {
             let blocks = possible_match_blocks
                 .iter()
-                .map(|block_hash| (block_hash.clone(), block_hash == &prove_state_block_hash))
+                .map(|m| (m.hash.clone(), m.hash == prove_state_block_hash))
                 .collect::<Vec<_>>();
+            write_lock!(self.filter.peers.unscoped_matches)
+                .insert(start_number, possible_match_blocks);
             self.filter.storage.add_matched_blocks(
                 start_number,
                 actual_blocks_count as u64,
                 blocks,
             );
+            prune_unscoped(&self.filter.storage, &self.filter.peers);
             let option = matched_blocks.is_empty();
             if option {
                 if let Some(db_matched_blocks) = self.filter.storage.get_earliest_matched_blocks() {
@@ -382,16 +634,7 @@ impl<'a> BlockFiltersProcess<'a> {
             .await;
         if could_request_more_block_filters {
             // send next batch GetBlockFilters message to a random best peer
-            let best_peer = self
-                .filter
-                .peers
-                .get_best_proved_peers(&tip_header)
-                .into_iter()
-                .filter(|peer| *peer != self.peer)
-                .collect::<Vec<_>>()
-                .choose(&mut rand::thread_rng())
-                .cloned()
-                .unwrap_or(self.peer);
+            let best_peer = self.other_best_peer(&tip_header);
             self.filter
                 .send_get_block_filters(self.nc, best_peer, filtered_block_number + 1);
         } else {

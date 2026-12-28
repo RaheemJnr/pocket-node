@@ -22123,6 +22123,35 @@
         }
       }
     },
+    "settings.language" : {
+      "comment" : "Settings row that opens the app's page in the iOS Settings app, where the app language is chosen. Its value is the language in use, written in that language",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Language"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Idioma"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Язык"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语言"
+          }
+        }
+      }
+    },
     "settings.open_source" : {
       "comment" : "Settings row that opens the app's source code",
       "localizations" : {

@@ -119,8 +119,8 @@ Watch for:
 - [ ] `SyncCoordinator: setScripts cmd=… walletId=… startBlock=…` fires once with the block height you entered (hex form). If `startBlock=0` despite picking CUSTOM, **stop** — that is the regression Step 4's test was supposed to catch.
 - [ ] `GatewayRepository: syncPoll synced=X tip=Y delta=Z progress=P` fires every 5s. `synced` must advance over time, even if slowly.
 - [ ] The Home screen's percentage starts at a non-zero value within a poll cycle or two (Step 3 truthful baseline). If it stays at 0% for >1 minute while logcat shows `synced` advancing, the baseline seed is broken.
-- [ ] After ~5 min of no `synced` advance (rare on testnet, simulate by enabling airplane mode mid-sync), the stall banner appears with "Sync hasn't progressed in N min".
-- [ ] Tap **Use Recent**. The banner clears, the sync mode flips to RECENT, polling resumes from the recent-checkpoint, and balance shows within ~2 min.
+- [ ] After ~5 min of no `synced` advance (rare on testnet, simulate by enabling airplane mode mid-sync), the stall banner appears with "Sync hasn't moved in N min". With no peers (airplane mode) it names the connection as the cause and shows only **Dismiss**.
+- [ ] With peers connected, tap **Sync options**. The sync mode sheet opens and the sync mode does not change until you pick one. The banner itself never changes where the scan starts.
 
 ### Failure modes to flag
 
@@ -129,7 +129,7 @@ Watch for:
 | `startBlock=0` after picking CUSTOM | `WalletPreferences.getCustomBlockHeight` regression or `SyncCoordinator` lookup path broken |
 | UI stuck at 0% while logcat advances | `SyncProgressTracker.seedStartHeight` not being called on wallet load |
 | Banner never fires after airplane-mode test | `SyncStallDetector` baseline reset on every emission, or `showSyncStallBanner` not wired into `HomeUiState` |
-| "Use Recent" button does nothing | `changeSyncMode(RECENT)` short-circuited by `currentSyncMode` guard (#108) — re-check the guard's intent |
+| "Sync options" button does nothing | `showSyncOptions()` not wired to the banner in `HomeScreen`, or `showSyncOptionsDialog` not read |
 
 If anything in the checklist fails, open an issue with the logcat trace attached.
 
