@@ -26,18 +26,10 @@ struct SendView: View {
     /// ``prefillForTestingIfRequested()``.
     var isSeededTestWallet = false
 
-    /// What the amount field is showing, as opposed to what the model kept.
-    ///
-    /// The field is bound to this rather than straight to the view model
-    /// because a `Binding` whose setter refuses an edit cannot correct the
-    /// field it is bound to: SwiftUI pushes a new string down only when the
-    /// binding's value differs from the one it last rendered, and refusing a
-    /// ninth decimal gives back exactly the string the previous keystroke
-    /// already rendered. The extra character the user typed would then stay on
-    /// screen while the amount behind it was the previous one, which is a
-    /// screen saying one number and a send meaning another. See
-    /// ``syncAmount(_:)``.
-    @State private var amountText = ""
+    /// A keystroke the model refused, shown for one turn before the field goes
+    /// back to the amount the model holds. Nil at every other time: the field
+    /// is the model's amount, not a copy of it. See ``amountBinding``.
+    @State private var refusedAmount: String?
 
     /// The contact picker's model, built when the sheet is opened so it reads
     /// the address book fresh each time.
@@ -250,7 +242,7 @@ struct SendView: View {
                 .font(.footnote.weight(.medium))
 
             HStack(spacing: 8) {
-                TextField(SendCopy.amountPlaceholder, text: $amountText)
+                TextField(SendCopy.amountPlaceholder, text: amountBinding)
                     .keyboardType(.decimalPad)
                     .disabled(model.isBusy)
                     .accessibilityIdentifier("send.amount")
@@ -288,40 +280,6 @@ struct SendView: View {
             Text(SendCopy.amountHint)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
-        }
-        // Typing: the model parses, and the field is put back when the model
-        // refused the edit.
-        .onChange(of: amountText) { _, typed in syncAmount(typed) }
-        // Everything that sets the amount without a keystroke: MAX, the debug
-        // drive hooks, and the clear a confirmed send does. `initial: true`
-        // also seeds the mirror, so a view rebuilt with a new identity over a
-        // view model that already holds an amount does not blank the field.
-        .onChange(of: model.amount, initial: true) { _, kept in
-            if amountText != kept { amountText = kept }
-        }
-    }
-
-    /// Hands a keystroke to the model and puts the field back if the model
-    /// refused it. An accepted edit is kept exactly as typed, so the two only
-    /// ever differ after a refusal.
-    ///
-    /// The correction is deferred by one main-actor turn rather than applied
-    /// inline. SwiftUI is in the middle of processing the change that brought
-    /// us here, and writing the state it is already reading would either be
-    /// coalesced away or be an "modifying state during view update" warning;
-    /// a turn later it is an ordinary state change and the field redraws.
-    ///
-    /// It cannot loop: the deferred write puts `amountText` at exactly the
-    /// value the model kept, so the `onChange` it triggers hands the model the
-    /// string it already holds, which it ignores (keeping the refusal's
-    /// message up), and this returns early.
-    @MainActor
-    private func syncAmount(_ typed: String) {
-        model.updateAmount(typed)
-        let kept = model.amount
-        guard kept != typed else { return }
-        Task { @MainActor in
-            if amountText != kept { amountText = kept }
         }
     }
 
@@ -487,11 +445,36 @@ struct SendView: View {
     /// property, so the address indicator is recomputed on every keystroke
     /// exactly as Android's `updateRecipient` does.
     ///
-    /// A plain setter binding is enough here where the amount needs a mirror
-    /// (see ``amountText``): nothing rewrites what was typed into this field,
-    /// so the field and the model can never end up holding different strings.
+    /// A plain setter binding is enough here where the amount needs more (see
+    /// ``amountBinding``): no edit of this field is ever refused.
     private var recipientBinding: Binding<String> {
         Binding(get: { model.recipient }, set: { model.updateRecipient($0) })
+    }
+
+    /// Each keystroke reaches the model in the field's own setter, and the
+    /// field reads the model's amount back, so the two cannot differ.
+    ///
+    /// Not a mirrored `@State` with `onChange`: SwiftUI runs an `onChange`
+    /// once per frame, so a key arriving in the same frame as the one before
+    /// stayed on screen and never reached the model.
+    ///
+    /// A refused edit is the one thing a setter binding cannot undo by itself:
+    /// SwiftUI redraws only when the value differs from the one it last read,
+    /// and the model gives back the string it already held. So the refused
+    /// text is what is read for one turn, then the model's amount again.
+    private var amountBinding: Binding<String> {
+        Binding(
+            get: { refusedAmount ?? model.amount },
+            set: { typed in
+                model.updateAmount(typed)
+                guard model.amount != typed else {
+                    refusedAmount = nil
+                    return
+                }
+                refusedAmount = typed
+                Task { @MainActor in refusedAmount = nil }
+            }
+        )
     }
 
     private var reviewBinding: Binding<Bool> {

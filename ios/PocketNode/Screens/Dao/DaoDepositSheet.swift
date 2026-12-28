@@ -13,11 +13,9 @@ struct DaoDepositSheet: View {
 
     @State private var showsRules = false
 
-    /// What the amount field shows, mirrored with the draft the model kept,
-    /// for the reason `SendView` mirrors its amount: a binding whose setter
-    /// refuses an edit cannot put the field back, so the refused character
-    /// would stay on screen while the draft behind it was the previous text.
-    @State private var draftText = ""
+    /// A keystroke the model refused, shown for one turn. Nil at every other
+    /// time: the field is the draft, not a copy of it. See ``draftBinding``.
+    @State private var refusedDraft: String?
 
     var body: some View {
         NavigationStack {
@@ -38,7 +36,7 @@ struct DaoDepositSheet: View {
                         Text(DaoCopy.amountLabel)
                             .font(.subheadline.weight(.medium))
                         HStack(spacing: 8) {
-                            TextField(String(102), text: $draftText)
+                            TextField(String(102), text: draftBinding)
                             .keyboardType(.decimalPad)
                             .textFieldStyle(.roundedBorder)
                             .font(.title3.monospacedDigit())
@@ -55,13 +53,6 @@ struct DaoDepositSheet: View {
                                 .foregroundStyle(theme.error)
                                 .accessibilityIdentifier("dao.amountError")
                         }
-                    }
-                    .onChange(of: draftText) { _, typed in syncDraft(typed) }
-                    // MAX, a locale change, a wallet switch and a cleared draft
-                    // all set the draft without a keystroke. `initial: true`
-                    // seeds the field with a draft kept from an earlier sheet.
-                    .onChange(of: model.service.depositDraft, initial: true) { _, kept in
-                        if draftText != kept { draftText = kept }
                     }
 
                     if let month = model.estimatedReward(days: 30), let year = model.estimatedReward(days: 360) {
@@ -115,17 +106,21 @@ struct DaoDepositSheet: View {
         .accessibilityIdentifier("dao.depositSheet")
     }
 
-    /// `SendView.syncAmount`'s twin: hands the keystroke to the model and, one
-    /// main-actor turn later, puts the field back if the model refused it. It
-    /// cannot loop: the write-back hands the model the draft it already holds,
-    /// which it ignores.
-    @MainActor
-    private func syncDraft(_ typed: String) {
-        model.updateDepositDraft(typed)
-        let kept = model.service.depositDraft
-        guard kept != typed else { return }
-        Task { @MainActor in
-            if draftText != kept { draftText = kept }
-        }
+    /// `SendView.amountBinding`'s twin: the keystroke reaches the draft in the
+    /// field's own setter, and a refused one is read back for one turn so that
+    /// SwiftUI redraws the field.
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { refusedDraft ?? model.service.depositDraft },
+            set: { typed in
+                model.updateDepositDraft(typed)
+                guard model.service.depositDraft != typed else {
+                    refusedDraft = nil
+                    return
+                }
+                refusedDraft = typed
+                Task { @MainActor in refusedDraft = nil }
+            }
+        )
     }
 }
