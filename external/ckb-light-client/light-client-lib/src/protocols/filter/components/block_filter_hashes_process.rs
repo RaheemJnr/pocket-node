@@ -265,6 +265,7 @@ impl<'a> BlockFilterHashesProcess<'a> {
                 if was_empty {
                     window.clear();
                 }
+                write_lock!(self.protocol.requested_hashes).forget_start(start_number);
                 let source = read_lock!(self.protocol.peers.trust).source(self.peer_index);
                 window.push(SuppliedRange {
                     source,

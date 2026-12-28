@@ -2,6 +2,7 @@
 //! distrust, kept per network address so it outlives a reconnect. What a
 //! rejected window was built from is kept until the window verifies, which
 //! shows who was wrong. Everything here is bounded and held in memory only.
+use crate::types::{Duration, Instant};
 use ckb_network::PeerIndex;
 use ckb_types::packed;
 use std::{
@@ -13,6 +14,26 @@ const MAX_ADDRESSES: usize = 256;
 /// Each claim holds at most one window of hashes (about 64 KB).
 const MAX_CLAIMS: usize = 8;
 const MAX_FAILURES: usize = 32;
+/// How long distrust from a failure that did not show who was at fault lasts.
+const DOUBT_TIME: Duration = Duration::from_secs(5 * 60);
+
+struct Record {
+    /// Failures this address was shown to be at fault for.
+    proven: u32,
+    /// Failures it was only involved in, the latest at `since`.
+    doubt: u32,
+    since: Instant,
+}
+
+impl Record {
+    fn doubt(&self) -> u32 {
+        if self.since.elapsed() < DOUBT_TIME {
+            self.doubt
+        } else {
+            0
+        }
+    }
+}
 
 /// A peer and the address it had when it gave something, so what is learnt
 /// about it later still follows it across a reconnect.
@@ -43,7 +64,7 @@ pub(crate) struct Failure {
 pub(crate) struct Trust {
     addresses: HashMap<PeerIndex, Arc<str>>,
     /// Least recently distrusted first.
-    counts: VecDeque<(Arc<str>, u32)>,
+    counts: VecDeque<(Arc<str>, Record)>,
     claims: VecDeque<Claim>,
     failures: VecDeque<Failure>,
 }
@@ -77,29 +98,55 @@ impl Trust {
         self.counts
             .iter()
             .find(|(k, _)| *k == key)
-            .map_or(0, |(_, count)| *count)
+            .map_or(0, |(_, r)| r.proven.saturating_add(r.doubt()))
     }
 
     pub fn distrust(&mut self, peer: PeerIndex) {
         self.distrust_all([self.source(peer)]);
     }
 
-    /// Count one failure once against each address involved in it.
+    /// Count one failure, for a while, against each address involved in it.
+    /// Nothing shows which of them was at fault.
     pub fn distrust_all(&mut self, sources: impl IntoIterator<Item = Source>) {
         let keys: HashSet<_> = sources.into_iter().map(|source| source.key).collect();
-        keys.into_iter().for_each(|key| self.distrust_key(key));
+        keys.into_iter().for_each(|key| self.record(key, false));
     }
 
-    fn distrust_key(&mut self, key: Arc<str>) {
-        let count = self
+    /// Count a failure for good against an address shown to be at fault.
+    pub fn proven(&mut self, source: Source) {
+        self.record(source.key, true);
+    }
+
+    fn record(&mut self, key: Arc<str>, proven: bool) {
+        let mut record = self
             .counts
             .iter()
             .position(|(k, _)| *k == key)
             .and_then(|at| self.counts.remove(at))
-            .map_or(0, |(_, count)| count);
-        self.counts.push_back((key, count.saturating_add(1)));
+            .map_or(
+                Record {
+                    proven: 0,
+                    doubt: 0,
+                    since: Instant::now(),
+                },
+                |(_, record)| record,
+            );
+        if proven {
+            record.proven = record.proven.saturating_add(1);
+        } else {
+            record.doubt = record.doubt().saturating_add(1);
+            record.since = Instant::now();
+        }
+        self.counts.push_back((key, record));
         while self.counts.len() > MAX_ADDRESSES {
             self.counts.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn age(&mut self) {
+        for (_, record) in &mut self.counts {
+            record.since = record.since.checked_sub(DOUBT_TIME).expect("uptime");
         }
     }
 
@@ -124,7 +171,8 @@ impl Trust {
 
     /// Window `window`, starting after block `checkpoint`, has verified:
     /// `truth[i]` is the hash of block `checkpoint + 1 + i`, proved from block
-    /// `proven` on. Returns the peers whose hashes, and whose filters, are now
+    /// `proven` on. `involved` contributed to it; those not found wrong, then
+    /// or before, are no longer in doubt. Returns the peers whose hashes, and whose filters, are now
     /// known to have been wrong.
     pub fn verified(
         &mut self,
@@ -133,6 +181,7 @@ impl Trust {
         parent: &packed::Byte32,
         truth: &[packed::Byte32],
         proven: u64,
+        involved: Vec<Source>,
     ) -> (HashSet<PeerIndex>, HashSet<PeerIndex>) {
         let at = |block: u64| {
             if block < proven {
@@ -144,6 +193,7 @@ impl Trust {
             }
         };
         let mut keys = HashSet::new();
+        let mut right: HashSet<_> = involved.into_iter().map(|s| s.key).collect();
         let mut suppliers = HashSet::new();
         for claim in self.claims.iter().filter(|c| c.window == window) {
             let wrong = claim
@@ -154,6 +204,8 @@ impl Trust {
             if wrong {
                 suppliers.insert(claim.source.peer);
                 keys.insert(claim.source.key.clone());
+            } else {
+                right.insert(claim.source.key.clone());
             }
         }
         let mut senders = HashSet::new();
@@ -164,11 +216,18 @@ impl Trust {
             if wrong {
                 senders.insert(f.source.peer);
                 keys.insert(f.source.key.clone());
+            } else {
+                right.insert(f.source.key.clone());
             }
         }
         self.claims.retain(|c| c.window != window);
         self.failures.retain(|f| f.window != window);
-        keys.into_iter().for_each(|key| self.distrust_key(key));
+        for (key, record) in &mut self.counts {
+            if right.contains(key) && !keys.contains(key) {
+                record.doubt = 0;
+            }
+        }
+        keys.into_iter().for_each(|key| self.record(key, true));
         (suppliers, senders)
     }
 }
@@ -186,6 +245,17 @@ mod tests {
         trust.distrust_all([source]);
         trust.connected(PeerIndex::new(2), "a".to_owned());
         assert_eq!(trust.count(PeerIndex::new(2)), 1);
+    }
+
+    #[test]
+    fn doubt_passes_and_proof_stays() {
+        let mut trust = Trust::default();
+        let peer = PeerIndex::new(1);
+        trust.distrust(peer);
+        trust.proven(trust.source(peer));
+        assert_eq!(trust.count(peer), 2);
+        trust.age();
+        assert_eq!(trust.count(peer), 1);
     }
 
     #[test]

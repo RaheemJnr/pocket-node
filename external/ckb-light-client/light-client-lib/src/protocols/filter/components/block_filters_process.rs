@@ -1,7 +1,6 @@
 use crate::protocols::filter::windows::WindowProgress;
 use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
-use crate::types::Instant;
 use crate::protocols::{Status, StatusCode};
 use crate::storage::scan::ScanStorage;
 use crate::storage::LightClientStorage;
@@ -343,6 +342,7 @@ impl<'a> BlockFiltersProcess<'a> {
         if limit == 0 {
             return StatusCode::Ignore.with_context("no authenticated filter coverage");
         }
+        write_lock!(self.filter.requested_filters).forget_start(start_number);
         let script_hashes = if let Some(request) = &scoped_request {
                 let script = match packed::Script::from_slice(
                     &request.identity.suffix[..request.identity.suffix.len() - 1],
@@ -448,7 +448,6 @@ impl<'a> BlockFiltersProcess<'a> {
                     self.filter.set_unscoped_progress(Some((scripts, progress)));
                     let best_peer = self.other_best_peer(&tip_header);
                     self.filter.send_get_block_filters(self.nc, best_peer, next);
-                    *write_lock!(self.filter.unscoped_asked) = Some((best_peer, Instant::now()));
                 }
                 return Status::ok();
             }
@@ -469,6 +468,13 @@ impl<'a> BlockFiltersProcess<'a> {
             let checkpoint = self.filter.peers.calc_check_point_number(window);
             let parent = self.filter.storage.get_check_points(window, 1);
             if let Some(parent) = parent.first() {
+                let mut involved: Vec<_> = write_lock!(self.filter.hash_suppliers)
+                    .remove(&window)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|range| range.source)
+                    .collect();
+                involved.push(read_lock!(self.filter.peers.trust).source(self.peer));
                 let (suppliers, senders) = write_lock!(self.filter.peers.trust).verified(
                     window,
                     checkpoint,
@@ -479,8 +485,8 @@ impl<'a> BlockFiltersProcess<'a> {
                     } else {
                         checked_from
                     },
+                    involved,
                 );
-                write_lock!(self.filter.hash_suppliers).remove(&window);
                 for (peers, code) in [
                     (suppliers, StatusCode::BlockFilterHashesIsUnexpected),
                     (senders, StatusCode::BlockFilterDataIsUnexpected),
@@ -508,8 +514,14 @@ impl<'a> BlockFiltersProcess<'a> {
         let possible_match_blocks_len = possible_match_blocks.len();
 
         if let Some((first, second)) = repeated(&possible_match_blocks) {
-            let both = [source, first.clone(), second.clone()];
-            write_lock!(self.filter.peers.trust).distrust_all(both);
+            {
+                let mut trust = write_lock!(self.filter.peers.trust);
+                if first == second {
+                    trust.proven(first.clone());
+                } else {
+                    trust.distrust_all([source, first.clone(), second.clone()]);
+                }
+            }
             if let Some(window) = window_index {
                 self.filter.discard_window(window, &[], &list).await;
             }

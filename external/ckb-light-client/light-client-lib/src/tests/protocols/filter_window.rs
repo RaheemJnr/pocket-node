@@ -1101,3 +1101,74 @@ async fn empty_reply_between_windows_lowers_the_peer() {
         assert!(session.nc.not_banned(SENDER()));
     }
 }
+
+const LONG: crate::types::Duration = crate::types::Duration::from_secs(60);
+
+#[tokio::test]
+async fn unanswered_hash_request_moves_to_another_peer() {
+    for scoped in [true, false] {
+        let fixture = Fixture::new("silent-supplier", 0, scoped);
+        let mut session = Session::new(&fixture);
+        fixture.connect(&session.peers, SUPPLIER(), 0);
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
+            .await;
+        assert_eq!(session.window_hash_request(), (SUPPLIER(), 1));
+        let honest = PeerIndex::new(5);
+        fixture.connect(&session.peers, honest, 0);
+        session.protocol.requested_hashes.write().unwrap().age(LONG);
+        assert_eq!(
+            session
+                .supply_hashes(&fixture, fixture.genuine_hashes())
+                .await,
+            honest
+        );
+        assert!(session.distrust(SUPPLIER()) > 0);
+        assert!(session.nc.not_banned(SUPPLIER()));
+        session.peers.remove_peer(SUPPLIER()).await;
+        session.peers.remove_peer(honest).await;
+        fixture.connect(&session.peers, SENDER(), 4000);
+        session.supply_filters(&fixture.genuine, 1, 1000).await;
+        assert_eq!(session.cached_len().await, INTERVAL);
+    }
+}
+
+#[tokio::test]
+async fn retried_filter_request_has_its_own_deadline() {
+    let fixture = Fixture::new("silent-retry", 0, false);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
+    let mut asked = Vec::new();
+    for _ in 0..3 {
+        session
+            .protocol
+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+            .await;
+        asked.push(session.last_request(false).0);
+        session.protocol.requested_filters.write().unwrap().age(LONG);
+    }
+    assert_ne!(asked[0], asked[1]);
+    assert!(session.distrust(asked[0]) > 0);
+    assert!(session.distrust(asked[1]) > 0);
+}
+
+#[tokio::test]
+async fn peer_caught_up_in_a_rejected_window_recovers() {
+    let fixture = Fixture::new("framed", 0, true);
+    let mut session = Session::new(&fixture);
+    split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    assert!(session.distrust(SENDER()) > 0);
+    let honest = PeerIndex::new(5);
+    fixture.connect(&session.peers, honest, 0);
+    session
+        .supply_hashes(&fixture, fixture.genuine_hashes())
+        .await;
+    session.peers.remove_peer(honest).await;
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert!(fixture.state().pending.is_some(), "window verified");
+    assert_eq!(session.distrust(SENDER()), 0);
+}

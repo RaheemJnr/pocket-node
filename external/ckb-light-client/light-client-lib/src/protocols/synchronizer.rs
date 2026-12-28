@@ -19,7 +19,7 @@ pub(crate) async fn penalise_wrong_number(
     sender: Source,
 ) {
     let peer = sender.peer;
-    crate::write_lock!(peers.trust).distrust_all([sender]);
+    crate::write_lock!(peers.trust).proven(sender);
     StatusCode::BlockFilterDataIsUnexpected
         .with_context("matched block has another number")
         .process(Arc::clone(nc), peers, peer, "BlockFilter", "BlockFilters")

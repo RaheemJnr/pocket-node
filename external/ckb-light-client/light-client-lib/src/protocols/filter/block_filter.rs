@@ -1,4 +1,8 @@
-use super::{components, windows::WindowProgress, BAD_MESSAGE_BAN_TIME};
+use super::{
+    components,
+    windows::{Requests, WindowProgress},
+    BAD_MESSAGE_BAN_TIME,
+};
 use crate::protocols::{Peers, Status, StatusCode};
 use crate::storage::scan::{ScanState, ScanStorage};
 use crate::storage::{LightClientStorage, Storage};
@@ -14,7 +18,7 @@ use ckb_types::{core::BlockNumber, packed, prelude::*};
 use golomb_coded_set::{GCSFilterReader, SipHasher24Builder, M, P};
 use log::{debug, info, log_enabled, trace, warn, Level};
 use rand::seq::SliceRandom as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -44,15 +48,13 @@ pub struct FilterProtocol {
     pub(crate) windows: RwLock<super::windows::FilterWindows>,
     hash_downloads: RwLock<super::windows::HashDownloads>,
     /// Requests awaiting a reply, as `(peer, start number)`.
-    pub(crate) requested_hashes: RwLock<HashSet<(PeerIndex, BlockNumber)>>,
-    pub(crate) requested_filters: RwLock<HashSet<(PeerIndex, BlockNumber)>>,
+    pub(crate) requested_hashes: RwLock<Requests>,
+    pub(crate) requested_filters: RwLock<Requests>,
     /// Which part of each checkpoint window's cached hashes each peer gave.
     pub(crate) hash_suppliers: RwLock<HashMap<u32, Vec<SuppliedRange>>>,
     /// Partly received window of a store without per-script scan states, with
     /// the script set it was matched against.
     unscoped_window: RwLock<Option<(ScriptCursors, WindowProgress)>>,
-    /// Who was asked for the rest of that window, and when.
-    pub(crate) unscoped_asked: RwLock<Option<(PeerIndex, Instant)>>,
     pub(crate) scheduler: RwLock<super::scheduler::ScanScheduler>,
     pub(crate) last_ask_time: Arc<RwLock<Option<Instant>>>,
 }
@@ -68,7 +70,6 @@ impl FilterProtocol {
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
             unscoped_window: Default::default(),
-            unscoped_asked: Default::default(),
             scheduler: Default::default(),
             last_ask_time: Arc::new(Default::default()),
         }
@@ -101,7 +102,6 @@ impl FilterProtocol {
 
     /// `scripts` is [`Self::unscoped_scripts`] as it was while matching.
     pub(crate) fn set_unscoped_progress(&self, progress: Option<(ScriptCursors, WindowProgress)>) {
-        *write_lock!(self.unscoped_asked) = None;
         *write_lock!(self.unscoped_window) = progress;
     }
 
@@ -418,14 +418,8 @@ impl FilterProtocol {
             );
         }
         crate::utils::scans::prune_unscoped(&self.storage, &self.peers);
-        {
-            let mut asked = write_lock!(self.unscoped_asked);
-            if let Some((peer, _)) = asked.filter(|(_, at)| at.elapsed() > GET_BLOCK_FILTERS_TIMEOUT)
-            {
-                write_lock!(self.peers.trust).distrust(peer);
-                *asked = None;
-            }
-        }
+        let overdue = write_lock!(self.requested_filters).overdue(GET_BLOCK_FILTERS_TIMEOUT);
+        self.distrust_overdue(overdue);
         let proved = self.peers.get_all_prove_states();
         let short = |prove_state: &crate::protocols::ProveState| {
             prove_state.get_last_header().header().number() < start_number
@@ -538,7 +532,18 @@ impl FilterProtocol {
         read_lock!(self.windows).get(epoch, wanted, &anchors[0], &anchors[1])
     }
 
+    fn distrust_overdue(&self, peers: Vec<PeerIndex>) {
+        let mut trust = write_lock!(self.peers.trust);
+        peers.into_iter().for_each(|peer| trust.distrust(peer));
+    }
+
+    fn expire_hash_requests(&self) {
+        let overdue = write_lock!(self.requested_hashes).overdue(GET_BLOCK_FILTERS_TIMEOUT);
+        self.distrust_overdue(overdue);
+    }
+
     async fn request_scoped_hashes(&self, states: &[ScanState], nc: BoxedCKBProtocolContext) {
+        self.expire_hash_requests();
         let Some(first) = states.first() else {
             return;
         };
@@ -619,6 +624,7 @@ impl FilterProtocol {
     }
 
     pub(crate) async fn try_send_get_block_filter_hashes(&self, nc: BoxedCKBProtocolContext) {
+        self.expire_hash_requests();
         match self.storage.scan_states() {
             Ok(Some(states)) => {
                 self.request_scoped_hashes(&states, nc).await;
@@ -802,8 +808,8 @@ impl CKBProtocolHandler for FilterProtocol {
 
     async fn disconnected(&mut self, _nc: BoxedCKBProtocolContext, peer: PeerIndex) {
         debug!("FilterProtocol.disconnected peer={}", peer);
-        write_lock!(self.requested_hashes).retain(|(asked, _)| *asked != peer);
-        write_lock!(self.requested_filters).retain(|(asked, _)| *asked != peer);
+        write_lock!(self.requested_hashes).forget_peer(peer);
+        write_lock!(self.requested_filters).forget_peer(peer);
         write_lock!(self.peers.trust).disconnected(peer);
     }
 
