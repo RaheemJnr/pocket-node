@@ -1,3 +1,4 @@
+use crate::protocols::trust::Source;
 use std::sync::Arc;
 
 use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
@@ -8,9 +9,22 @@ use ckb_types::{core::BlockView, packed, prelude::*};
 use log::{info, trace, warn};
 
 use super::BAD_MESSAGE_BAN_TIME;
-use crate::protocols::Peers;
+use crate::protocols::{Peers, StatusCode};
 use crate::storage::{LightClientStorage, Storage};
 use crate::utils::network::prove_or_download_matched_blocks;
+
+pub(crate) async fn penalise_wrong_number(
+    nc: &BoxedCKBProtocolContext,
+    peers: &Peers,
+    sender: Source,
+) {
+    let peer = sender.peer;
+    crate::write_lock!(peers.trust).proven(sender);
+    StatusCode::BlockFilterDataIsUnexpected
+        .with_context("matched block has another number")
+        .process(Arc::clone(nc), peers, peer, "BlockFilter", "BlockFilters")
+        .await;
+}
 
 pub struct SyncProtocol {
     storage: Storage,
@@ -112,7 +126,17 @@ impl CKBProtocolHandler for SyncProtocol {
                     break matched_blocks;
                 };
                 self.peers.add_block(&mut matched_blocks, new_block);
-                match crate::utils::scans::settle_ready(&self.storage, &mut matched_blocks) {
+                let mut wrong = Vec::new();
+                let settled = crate::utils::scans::settle_ready(
+                    &self.storage,
+                    &self.peers,
+                    &mut matched_blocks,
+                    &mut wrong,
+                );
+                for sender in wrong {
+                    penalise_wrong_number(&nc, &self.peers, sender).await;
+                }
+                match settled {
                     Ok(Some(_)) => return,
                     Err(error) => {
                         warn!("scoped body settlement unavailable: {}", error);
@@ -125,7 +149,20 @@ impl CKBProtocolHandler for SyncProtocol {
                 {
                     let blocks = self.peers.clear_matched_blocks(&mut matched_blocks);
                     if let Some(debt) = self.storage.get_earliest_matched_blocks() {
-                        if !self.storage.index_matched_range(
+                        let expected: Vec<_> =
+                            debt.blocks.iter().map(|b| b.hash.clone()).collect();
+                        if let Err(sender) = crate::utils::scans::check_unscoped(
+                            &self.peers,
+                            debt.start_number,
+                            &expected,
+                            &blocks,
+                        ) {
+                            warn!("matched bodies cannot be trusted; scan the range again");
+                            self.storage.remove_matched_blocks(debt.start_number);
+                            if let Some(sender) = sender {
+                                penalise_wrong_number(&nc, &self.peers, sender).await;
+                            }
+                        } else if !self.storage.index_matched_range(
                             debt.start_number,
                             debt.blocks_count,
                             blocks,
@@ -133,6 +170,7 @@ impl CKBProtocolHandler for SyncProtocol {
                             warn!("discarded stale or out-of-order matched bodies; reload durable debt");
                         }
                     }
+                    crate::utils::scans::prune_unscoped(&self.storage, &self.peers);
                     // Stale in-memory bodies are cleared even if their durable
                     // range was invalidated. Reload only the current earliest debt.
 

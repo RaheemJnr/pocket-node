@@ -9,6 +9,7 @@ mod filter;
 pub(crate) mod light_client;
 mod relayer;
 mod synchronizer;
+pub(crate) mod trust;
 
 #[cfg(test)]
 pub(crate) use filter::{GET_BLOCK_FILTERS_TOKEN, GET_BLOCK_FILTER_HASHES_TOKEN};

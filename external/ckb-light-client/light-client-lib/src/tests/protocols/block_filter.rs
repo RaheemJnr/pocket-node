@@ -229,8 +229,8 @@ async fn shorter_finalized_filter_reply_preserves_cache_and_next_request() {
 }
 
 #[tokio::test]
-async fn conflicting_shorter_finalized_filter_reply_preserves_cache() {
-    check_finalized_filter_reply(10, 3, true, 10, None).await;
+async fn conflicting_shorter_finalized_filter_reply_restarts_the_window() {
+    check_finalized_filter_reply(10, 3, true, 0, None).await;
 }
 
 #[tokio::test]
@@ -291,6 +291,7 @@ async fn check_finalized_filter_reply(
         .set(content)
         .build();
     let mut protocol = chain.create_filter_protocol(Arc::clone(&peers));
+    protocol.requested_hashes.write().unwrap().insert((peer, 1));
     protocol
         .received(nc.context(), peer, message.as_bytes())
         .await;
@@ -377,6 +378,11 @@ async fn test_block_filter_ignore_start_number() {
         .build();
 
     protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, min_filtered_block_number - 1));
+    protocol
         .received(nc.context(), peer_index, message.as_bytes())
         .await;
 
@@ -425,6 +431,11 @@ async fn test_block_filter_empty_filters() {
         .set(content)
         .build();
 
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, min_filtered_block_number + 1));
     protocol
         .received(nc.context(), peer_index, message.as_bytes())
         .await;
@@ -475,6 +486,11 @@ async fn test_block_filter_invalid_filters_count() {
         .set(content)
         .build();
 
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, min_filtered_block_number + 1));
     protocol
         .received(nc.context(), peer_index, message.as_bytes())
         .await;
@@ -533,6 +549,11 @@ async fn test_block_filter_start_number_greater_then_proved_number() {
         0,
         vec![Default::default(); proved_number as usize],
     );
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, start_number));
     protocol
         .received(nc.context(), peer_index, message.as_bytes())
         .await;
@@ -607,6 +628,11 @@ async fn test_block_filter_ok_with_blocks_not_matched() {
         .build();
 
     peers.mock_latest_block_filter_hashes(peer_index, 0, filter_hashes);
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, start_number));
     protocol
         .received(nc.context(), peer_index, message.as_bytes())
         .await;
@@ -722,6 +748,11 @@ async fn test_block_filter_ok_with_blocks_matched() {
 
     let mut protocol = chain.create_filter_protocol(Arc::clone(&peers));
     peers.mock_latest_block_filter_hashes(peer_index, 0, filter_hashes);
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, start_number));
     protocol.received(nc.context(), peer_index, message).await;
     assert!(nc.not_banned(peer_index));
 
@@ -1181,6 +1212,11 @@ async fn test_block_filter_without_enough_hashes() {
 
     let mut protocol = chain.create_filter_protocol(Arc::clone(&peers));
     peers.mock_latest_block_filter_hashes(peer_index, 0, filter_hashes);
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer_index, start_number));
     protocol.received(nc.context(), peer_index, message).await;
     assert!(nc.not_banned(peer_index));
 
@@ -1255,6 +1291,11 @@ async fn exhausted_filter_height_does_not_wrap_or_advance() {
     let message = packed::BlockFilterMessage::new_builder()
         .set(content)
         .build();
+    protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .insert((peer, 0));
     protocol
         .received(nc.context(), peer, message.as_bytes())
         .await;
@@ -1361,6 +1402,7 @@ async fn filter_hash_window_rejects_wrong_exact_checkpoint_endpoint() {
         .block_filter_hashes(hashes)
         .build();
     let mut protocol = chain.create_filter_protocol(peers.clone());
+    protocol.requested_hashes.write().unwrap().insert((peer, 1));
     protocol
         .received(
             nc.context(),
@@ -1563,14 +1605,25 @@ async fn scoped_delayed_response_retains_window_beyond_cache_capacity() {
                 .as_bytes(),
         )
         .await;
+    let continued = nc.sent_messages().borrow().iter().any(|(_, _, data)| {
+        matches!(
+            packed::BlockFilterMessageReader::from_slice(data).map(|m| m.to_enum()),
+            Ok(packed::BlockFilterMessageUnionReader::GetBlockFilters(req))
+                if Unpack::<u64>::unpack(&req.start_number()) == start + 1
+        )
+    });
+    assert!(
+        continued,
+        "valid delayed response survives unrelated cache churn"
+    );
     assert_eq!(
         storage
             .get_filter_scripts()
             .iter()
             .map(|s| s.block_number)
             .max(),
-        Some(start),
-        "valid delayed response survives unrelated cache churn"
+        Some(start - 1),
+        "a partly received window is not saved"
     );
 }
 
