@@ -6,10 +6,27 @@ import UIKit
 /// app's languages. iOS owns the choice and restarts the app when it changes,
 /// so there is nothing to store here and the node is not touched.
 ///
+/// iOS offers a per-app language only when the phone has two or more
+/// preferred languages. With one, the app's page in the Settings app has no
+/// Language entry, so the row says what to do first.
+///
 /// The row sets no colours or background of its own, so the list it sits in
 /// styles it.
 struct SettingsLanguageRow: View {
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            button
+            if SettingsLanguage.needsSecondLanguage() {
+                Text(SettingsLanguage.hint)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("settings.language.hint")
+            }
+        }
+    }
+
+    private var button: some View {
         Button(action: Self.openAppSettings) {
             HStack {
                 Label(SettingsLanguage.title, systemImage: "globe")
@@ -37,6 +54,18 @@ struct SettingsLanguageRow: View {
 enum SettingsLanguage {
     static var title: String {
         String(localized: "settings.language", defaultValue: "Language", comment: "Settings row that opens the app's page in the iOS Settings app, where the app language is chosen. Its value is the language in use, written in that language")
+    }
+
+    static var hint: String {
+        String(localized: "settings.language.hint", defaultValue: "To choose a language for Pocket Node, first add a second language in the Settings app, under General, Language & Region.", comment: "Shown under the Language row in Settings when the phone has only one preferred language, because iOS then offers no per-app language choice")
+    }
+
+    /// True when the phone has fewer than two preferred languages, which is
+    /// when iOS shows no Language entry on the app's page in the Settings app.
+    /// A language picked there keeps the phone's other languages in the list,
+    /// so the hint stays away once a choice exists.
+    static func needsSecondLanguage(preferredLanguages: [String] = Locale.preferredLanguages) -> Bool {
+        Set(preferredLanguages).count < 2
     }
 
     /// The language the app is showing, written in that language.

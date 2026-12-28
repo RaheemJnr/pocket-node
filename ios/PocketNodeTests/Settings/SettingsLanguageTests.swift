@@ -17,6 +17,19 @@ final class SettingsLanguageTests: XCTestCase {
         XCTAssertTrue(names.contains(SettingsLanguage.currentName()), SettingsLanguage.currentName())
     }
 
+    func testTheHintShowsOnlyWhenThePhoneHasFewerThanTwoLanguages() {
+        XCTAssertTrue(SettingsLanguage.needsSecondLanguage(preferredLanguages: []))
+        XCTAssertTrue(SettingsLanguage.needsSecondLanguage(preferredLanguages: ["en-NG"]))
+        XCTAssertTrue(SettingsLanguage.needsSecondLanguage(preferredLanguages: ["en-NG", "en-NG"]))
+        XCTAssertFalse(SettingsLanguage.needsSecondLanguage(preferredLanguages: ["en-NG", "es-ES"]))
+        XCTAssertFalse(SettingsLanguage.needsSecondLanguage(preferredLanguages: ["en-GB", "en-US", "ru"]))
+    }
+
+    func testTheHintNamesWhereToAddALanguage() {
+        XCTAssertFalse(SettingsLanguage.hint.isEmpty)
+        XCTAssertFalse(SettingsLanguage.hint.contains("\u{2014}"), "no em dash in copy")
+    }
+
     func testTheRowIsAlwaysInHelpAndAbout() {
         XCTAssertTrue(SettingsLayout(SettingsLayout.Input()).rows(in: .helpAbout).contains(.language))
         XCTAssertNil(SettingsLayout.url(for: .language), "it opens the Settings app, not a web page")

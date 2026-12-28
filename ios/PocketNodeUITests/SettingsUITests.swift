@@ -59,6 +59,12 @@ final class SettingsUITests: XCTestCase {
         let language = app.descendants(matching: .any)["settings.language"].firstMatch
         XCTAssertTrue(language.label.contains("English"), language.label)
 
+        // iOS offers a language per app only when the phone has two or more
+        // preferred languages; with fewer, the row says what to do first.
+        let phoneLanguages = Locale.preferredLanguages
+        let hint = app.descendants(matching: .any)["settings.language.hint"].firstMatch
+        XCTAssertEqual(hint.exists, Set(phoneLanguages).count < 2, "phone languages: \(phoneLanguages)")
+
         for absent in ["Theme", "Appearance", "Sync strategy", "Remove PIN"] {
             XCTAssertFalse(app.staticTexts[absent].exists, "\(absent) is not an iOS row")
         }
