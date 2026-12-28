@@ -19483,7 +19483,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..19342dafd0de2b365f01e817afa7d76e
  
      async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {
 diff --git a/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs b/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
-index 579e9974414dc920e05366be2429103b2f7fa40d..04ada623530bdbfa25fed4b86d9d22d9c9802bd0 100644
+index 579e9974414dc920e05366be2429103b2f7fa40d..01ba6fa5edfd63fdaf834e1282d80683008372ac 100644
 --- a/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
 +++ b/light-client-lib/src/protocols/filter/components/block_filter_hashes_process.rs
 @@ -1,10 +1,11 @@
@@ -19554,7 +19554,7 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..04ada623530bdbfa25fed4b86d9d22d9
                  let diff = end_number - next_cached_check_point_number;
                  let Some(index) = block_filter_hashes
                      .len()
-@@ -201,26 +225,63 @@ impl<'a> BlockFilterHashesProcess<'a> {
+@@ -201,26 +225,66 @@ impl<'a> BlockFilterHashesProcess<'a> {
                          "cached hash for block {} is {:#x} but new is {:#}",
                          number, old_hash, new_hash
                      );
@@ -19610,6 +19610,9 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..04ada623530bdbfa25fed4b86d9d22d9
 +                    from: new_cached_hashes.len() - (end_index - start_index),
 +                    to: new_cached_hashes.len(),
 +                });
++            } else {
++                // Nothing new: ask others first.
++                write_lock!(self.protocol.peers.trust).distrust(self.peer_index);
              }
 +            let covered_number = (cached_check_point_number
 +                + new_cached_hashes.len() as BlockNumber)
@@ -19624,7 +19627,7 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..04ada623530bdbfa25fed4b86d9d22d9
                  let best_peers = self
                      .protocol
                      .peers
-@@ -236,12 +297,12 @@ impl<'a> BlockFilterHashesProcess<'a> {
+@@ -236,12 +300,12 @@ impl<'a> BlockFilterHashesProcess<'a> {
                          }
                      })
                      .collect::<Vec<_>>();
@@ -29797,10 +29800,10 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..741026673ce78f3b29210b064b31f4db
 +}
 diff --git a/light-client-lib/src/tests/protocols/filter_window.rs b/light-client-lib/src/tests/protocols/filter_window.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f07d2e78e8e9859e317dc50a9785b52406929634
+index 0000000000000000000000000000000000000000..0d445a6f260158af79100351b86768974d5eeb85
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/filter_window.rs
-@@ -0,0 +1,1174 @@
+@@ -0,0 +1,1198 @@
 +//! Filter progress below the last checkpoint is saved one whole window at a
 +//! time. Every message here answers a request the protocol actually sent.
 +use std::{collections::HashMap, sync::Arc};
@@ -30974,6 +30977,30 @@ index 0000000000000000000000000000000000000000..f07d2e78e8e9859e317dc50a9785b524
 +    session.supply_filters(&fixture.genuine, 1001, 1000).await;
 +    assert!(fixture.state().pending.is_some(), "window verified");
 +    assert_eq!(session.distrust(SENDER()), 0);
++}
++
++#[tokio::test]
++async fn empty_hash_reply_moves_to_another_peer() {
++    let fixture = Fixture::new("empty-hashes", 0, true);
++    let mut session = Session::new(&fixture);
++    fixture.connect(&session.peers, SUPPLIER(), 0);
++    session
++        .protocol
++        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
++        .await;
++    assert_eq!(session.window_hash_request(), (SUPPLIER(), 1));
++    let honest = PeerIndex::new(5);
++    fixture.connect(&session.peers, honest, 0);
++    session
++        .hash_reply(SUPPLIER(), 1, fixture.genesis.clone(), Vec::new())
++        .await;
++    assert!(session.distrust(SUPPLIER()) > 0);
++    assert!(session.nc.not_banned(SUPPLIER()));
++    session
++        .protocol
++        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
++        .await;
++    assert_eq!(session.window_hash_request(), (honest, 1));
 +}
 diff --git a/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs b/light-client-lib/src/tests/protocols/light_client/send_blocks_proof.rs
 index 06bbe61fb902b9a7b2bfc686f2d6c9caa5fa3e32..d35198aaae3b0599d841f154153269b118819241 100644
