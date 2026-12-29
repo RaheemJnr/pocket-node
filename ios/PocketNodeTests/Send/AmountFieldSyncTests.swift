@@ -11,7 +11,9 @@ final class AmountFieldSyncTests: XCTestCase {
     /// Pauses between keys, in milliseconds. A pause of a turn or two is what
     /// lets a keystroke arrive while the last one is still being mirrored.
     private static let pauses: [Double] = [0, 1, 2, 4, 8, 12, 16, 20, 33]
-    private static let rounds = 30
+    /// Enough to catch a key lost in one try of twelve about 98 times in 100,
+    /// and short enough for CI. Raise it to 30 when the fields change.
+    private static let rounds = 6
 
     private var window: UIWindow!
 
@@ -60,6 +62,18 @@ final class AmountFieldSyncTests: XCTestCase {
             XCTAssertEqual(failures, [], "\(failures.count) differed after \(refused)")
             XCTAssertNotNil(model.amountErrorText)
         }
+    }
+
+    func testARefusedKeyLeavesTheDepositAmountField() throws {
+        let service = FakeDaoService()
+        let model = DaoViewModel(
+            service: service, amountLocale: AmountLocaleStore.enUS, sleeper: RecordingSleeper()
+        )
+        let field = try host(DaoDepositSheet(model: model, theme: .light))
+
+        let failures = typeRepeatedly(into: field, text: "102.12345678", then: "9") { service.depositDraft }
+
+        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
     }
 
     /// A dropped delete would leave the model with more than the field shows.

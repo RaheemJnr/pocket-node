@@ -26,9 +26,10 @@ struct SendView: View {
     /// ``prefillForTestingIfRequested()``.
     var isSeededTestWallet = false
 
-    /// A keystroke the model refused, shown for one turn before the field goes
-    /// back to the amount the model holds. Nil at every other time: the field
-    /// is the model's amount, not a copy of it. See ``amountBinding``.
+    /// A keystroke the model refused, held until SwiftUI has drawn it, and then
+    /// the field goes back to the amount the model holds. Nil at every other
+    /// time: the field is the model's amount, not a copy of it. See
+    /// ``amountBinding``.
     @State private var refusedAmount: String?
 
     /// The contact picker's model, built when the sheet is opened so it reads
@@ -243,6 +244,10 @@ struct SendView: View {
 
             HStack(spacing: 8) {
                 TextField(SendCopy.amountPlaceholder, text: amountBinding)
+                    .onChange(of: refusedAmount) { _, refused in
+                        guard refused != nil else { return }
+                        Task { @MainActor in refusedAmount = nil }
+                    }
                     .keyboardType(.decimalPad)
                     .disabled(model.isBusy)
                     .accessibilityIdentifier("send.amount")
@@ -461,7 +466,10 @@ struct SendView: View {
     /// A refused edit is the one thing a setter binding cannot undo by itself:
     /// SwiftUI redraws only when the value differs from the one it last read,
     /// and the model gives back the string it already held. So the refused
-    /// text is what is read for one turn, then the model's amount again.
+    /// text is what is read until it has been drawn, then the model's amount
+    /// again. The field's `onChange` is what says it was drawn: cleared here,
+    /// a turn later, it could go before the next frame of a real iPhone and
+    /// the refused key stayed on screen.
     private var amountBinding: Binding<String> {
         Binding(
             get: { refusedAmount ?? model.amount },
@@ -472,7 +480,6 @@ struct SendView: View {
                     return
                 }
                 refusedAmount = typed
-                Task { @MainActor in refusedAmount = nil }
             }
         )
     }

@@ -13,8 +13,9 @@ struct DaoDepositSheet: View {
 
     @State private var showsRules = false
 
-    /// A keystroke the model refused, shown for one turn. Nil at every other
-    /// time: the field is the draft, not a copy of it. See ``draftBinding``.
+    /// A keystroke the model refused, held until it has been drawn. Nil at
+    /// every other time: the field is the draft, not a copy of it. See
+    /// ``draftBinding``.
     @State private var refusedDraft: String?
 
     var body: some View {
@@ -37,6 +38,10 @@ struct DaoDepositSheet: View {
                             .font(.subheadline.weight(.medium))
                         HStack(spacing: 8) {
                             TextField(String(102), text: draftBinding)
+                            .onChange(of: refusedDraft) { _, refused in
+                                guard refused != nil else { return }
+                                Task { @MainActor in refusedDraft = nil }
+                            }
                             .keyboardType(.decimalPad)
                             .textFieldStyle(.roundedBorder)
                             .font(.title3.monospacedDigit())
@@ -107,8 +112,8 @@ struct DaoDepositSheet: View {
     }
 
     /// `SendView.amountBinding`'s twin: the keystroke reaches the draft in the
-    /// field's own setter, and a refused one is read back for one turn so that
-    /// SwiftUI redraws the field.
+    /// field's own setter, and a refused one is read back until it has
+    /// been drawn, so that SwiftUI redraws the field.
     private var draftBinding: Binding<String> {
         Binding(
             get: { refusedDraft ?? model.service.depositDraft },
@@ -119,7 +124,6 @@ struct DaoDepositSheet: View {
                     return
                 }
                 refusedDraft = typed
-                Task { @MainActor in refusedDraft = nil }
             }
         )
     }
