@@ -73,9 +73,9 @@ final class AmountFieldSyncTests: XCTestCase {
             for pause in Self.pauses {
                 while field.hasText { field.deleteBackward() }
                 spin(100)
-                field.insertText("10000")
+                field.insertText("1000000")
                 spin(100)
-                for _ in 0..<2 {
+                for _ in 0..<4 {
                     field.deleteBackward()
                     if pause > 0 { spin(pause) }
                 }
