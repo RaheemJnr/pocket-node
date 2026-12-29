@@ -74,6 +74,7 @@ final class AmountFieldSyncTests: XCTestCase {
         let failures = typeRepeatedly(into: field, text: "102.12345678", then: "9") { service.depositDraft }
 
         XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertNotNil(model.depositInputErrorText)
     }
 
     /// A dropped delete would leave the model with more than the field shows.
