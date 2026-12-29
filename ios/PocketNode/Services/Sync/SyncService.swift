@@ -1445,7 +1445,8 @@ final class SyncService: SyncStatusProviding {
             Logger(subsystem: "com.rjnr.pocketnode", category: "SyncService").error(
                 "could not open the data directory for \(name, privacy: .public): \(String(describing: error), privacy: .public)"
             )
-            directory = AppDirectories.url().appendingPathComponent(name, isDirectory: true)
+            directory = AppDirectories.url()
+                .appendingPathComponent(AppDirectories.folderName(network: name), isDirectory: true)
         }
         return directory.appendingPathComponent("pocket_node.db").path
     }

@@ -1065,6 +1065,7 @@ final class AppContainer {
         InstallMarker().clearForTesting()
         // A fresh device has not been asked about wallet notifications.
         UserDefaultsPreferences().resetEventNotifications()
+        AppDirectories.removeOfflineDataForTesting()
         #endif
     }
 }
