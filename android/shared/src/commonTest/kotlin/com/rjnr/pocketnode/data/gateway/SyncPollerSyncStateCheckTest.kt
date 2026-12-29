@@ -26,7 +26,7 @@ class SyncPollerSyncStateCheckTest {
 
     private class Source(
         var inputs: () -> SyncStateCheckInputs? = {
-            SyncStateCheckInputs({ "wallet-a" }, emptyList())
+            SyncStateCheckInputs({ "wallet-a" }, "TESTNET", emptyMap())
         },
     ) : SyncPollSource {
         var pollCount = 0

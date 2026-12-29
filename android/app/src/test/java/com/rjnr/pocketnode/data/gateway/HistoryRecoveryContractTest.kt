@@ -5,7 +5,6 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.storage.*
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -45,7 +44,7 @@ class HistoryRecoveryContractTest {
         every { getSyncMode(any(), any()) } returns SyncMode.RECENT
     }
     private fun assemblyContext() = SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
-        activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 0L }, onScriptsRegistered = {})
+        activeWalletId = "active", awaitNodeReady = { true }, onScriptsRegistered = {})
 
     private val childScript = script.copy(args = "0x" + "ab".repeat(20))
     private val siblingScript = script.copy(args = "0x" + "cd".repeat(20))
@@ -102,28 +101,28 @@ class HistoryRecoveryContractTest {
     /**
      * P3/P6: after an upgrade (the epoch recorded, no job queued) and on a
      * fresh install alike, registration is ordinary: each wallet resumes at
-     * its saved block, candidates register from their own historical start,
+     * its cursor, candidates register from their own historical start,
      * nothing is sent from genesis with historyRecovery, and no discovery job
      * is created implicitly.
      */
-    @Test fun `upgrade and fresh install register at saved blocks with no implicit recovery`() = runTest {
+    @Test fun `upgrade and fresh install register at their cursors with no implicit recovery`() = runTest {
         db.historyRecovery().recordEpoch("MAINNET", generation)
         db.subAccountCandidateDao().insertAll((1..3).map {
             com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity("active", "path$it", it,
                 "0x${(it + 80).toString(16)}", "PENDING", 1)
         })
-        val saved = mapOf("active" to 19_100_000L, "inactive" to 19_050_000L)
         val payloads = mutableListOf<String>()
         val api = mockk<LightClientApi>(relaxed = true) {
             every { getTipHeader() } returns tip()
-            every { getScripts() } returns "[]"
+            every { getScripts() } returns "[" + cursor(script, 19_100_000L) + "," + cursor(inactiveScript, 19_050_000L) + "]"
             every { setScripts(capture(payloads), any()) } returns true
         }
-        // No record and no cursor: each wallet resumes from its legacy saved point, read from the store.
-        val coordinator = SyncCoordinator(registry(), savedStore(saved), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+        // No record: each wallet resumes from its cursor, never below it to its start choice.
+        val coordinator = SyncCoordinator(registry(), startStore(mapOf("active" to 100L, "inactive" to 100L)),
+            RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
-            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { saved[it] ?: 0L }, onScriptsRegistered = {}))
+            activeWalletId = "active", awaitNodeReady = { true }, onScriptsRegistered = {}))
         val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single())
         assertTrue("nothing registers from genesis with recovery", sent.none { it.historyRecovery })
         assertEquals("0x" + 19_100_000L.toString(16), sent.single { it.script == script }.blockNumber)
@@ -161,18 +160,21 @@ class HistoryRecoveryContractTest {
         val coordinator = SyncCoordinator(registry(), mockk(relaxed = true), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
-            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 800L }, onScriptsRegistered = {}))
+            activeWalletId = "active", awaitNodeReady = { true }, onScriptsRegistered = {}))
         val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single()).single { it.script == script }
         val start = sent.blockNumber.removePrefix("0x").toLong(16)
         assertTrue("starts at or below the native cursor 500, got $start", start in 1..500)
     }
 
-    /** A store holding these saved points (start choice equal to the saved point); writes are no-ops. */
-    private fun savedStore(saved: Map<String, Long>) = mockk<SyncProgressStore>(relaxed = true) {
-        coEvery { getAllForNetwork("MAINNET") } returns saved.map { (id, block) ->
-            SyncProgressRecord(id, "MAINNET", block, block, 0L)
-        }
+    /** The real start store over this test's database, seeded with these start choices. */
+    private suspend fun startStore(starts: Map<String, Long>): SyncStartStore {
+        for ((id, block) in starts) db.syncStartDao().seed(id, "MAINNET", block, 0L)
+        return RoomKmpSyncStartStore(db.syncStartDao())
     }
+
+    /** A get_scripts entry: the script registered with its cursor at [block]. */
+    private fun cursor(script: Script, block: Long) =
+        """{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x${block.toString(16)}"}"""
 
     @Test fun `an unseeded script registers from the wallet's own start`() = runTest {
         db.historyRecovery().recordEpoch("MAINNET", generation)
@@ -182,15 +184,16 @@ class HistoryRecoveryContractTest {
             every { getTipHeader() } returns tip()
             every { getScripts() } returns "[" +
                 """{"script":${json.encodeToString(script)},"script_type":"lock","block_number":"0x1312d00","history_unseeded":true},""" +
-                """{"script":${json.encodeToString(inactiveScript.copy(hashType = "data"))},"script_type":"lock","block_number":"0x0","history_unseeded":true}""" +
+                """{"script":${json.encodeToString(inactiveScript.copy(hashType = "data"))},"script_type":"lock","block_number":"0x0","history_unseeded":true},""" +
+                cursor(inactiveScript, 19_100_000L) +
                 "]"
             every { setScripts(capture(payloads), any()) } returns true
         }
-        val saved = mapOf("active" to 19_100_000L, "inactive" to 19_100_000L)
-        val coordinator = SyncCoordinator(registry(), savedStore(saved), RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
+        val coordinator = SyncCoordinator(registry(), startStore(mapOf("active" to 19_100_000L, "inactive" to 19_100_000L)),
+            RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             mockk(relaxed = true), api, assemblyPreferences(), json, NoopLogger, historyRecovery = db.historyRecovery())
         coordinator.registerAllWalletScripts(SyncCoordinator.SyncContext(network = NetworkType.MAINNET,
-            activeWalletId = "active", awaitNodeReady = { true }, getWalletSyncBlock = { 19_100_000L }, onScriptsRegistered = {}))
+            activeWalletId = "active", awaitNodeReady = { true }, onScriptsRegistered = {}))
         val sent = json.decodeFromString<List<JniScriptStatus>>(payloads.single())
         assertEquals("0x" + (15_000_000L - 1_000L).toString(16), sent.single { it.script == script }.blockNumber)
         assertEquals("0x" + 19_100_000L.toString(16), sent.single { it.script == inactiveScript }.blockNumber)

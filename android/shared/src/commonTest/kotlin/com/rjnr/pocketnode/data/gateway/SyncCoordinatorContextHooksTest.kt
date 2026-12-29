@@ -1,5 +1,7 @@
 package com.rjnr.pocketnode.data.gateway
 
+import com.rjnr.pocketnode.data.storage.SyncStartRow
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
@@ -9,13 +11,12 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
+import com.rjnr.pocketnode.data.sync.state.SyncStateJson
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,7 +64,7 @@ class SyncCoordinatorContextHooksTest {
         .enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         .enqueueFlag("setScripts", true)
     private val preferences = FakeSyncPreferences()
-    private val rows = FakeSyncProgressStore()
+    private val rows = FakeSyncStartStore()
     private val directory = SyncWalletDirectory()
     private val clock = FakeClock()
 
@@ -77,9 +78,9 @@ class SyncCoordinatorContextHooksTest {
         override suspend fun updateState(parentId: String, derivationPath: String, state: String) = Unit
     }
 
-    private fun coordinator(store: SyncProgressStore = rows) = SyncCoordinator(
+    private fun coordinator(store: SyncStartStore = rows) = SyncCoordinator(
         walletRegistry = directory,
-        syncProgressStore = store,
+        syncStartStore = store,
         subAccountCandidateStore = candidateStore,
         transactionStore = EmptyTransactionStore,
         lightClient = fake,
@@ -92,12 +93,10 @@ class SyncCoordinatorContextHooksTest {
 
     private fun context(
         active: String,
-        saved: Map<String, Long> = emptyMap(),
     ) = SyncCoordinator.SyncContext(
         network = network,
         activeWalletId = active,
         awaitNodeReady = { true },
-        getWalletSyncBlock = { id -> saved[id] ?: 0L },
         onScriptsRegistered = {},
     )
 
@@ -165,9 +164,9 @@ class SyncCoordinatorContextHooksTest {
         // filtered out first, it is not the reference.
         preferences.setSyncStrategy(SyncStrategy.BALANCED)
         directory.replace(listOf(wallet("A", 1, 3), wallet("B", 2, 2), wallet("C", 3, 1)), "A")
-        val saved = mapOf("A" to 10L, "B" to 1_000_000L, "C" to 1L)
+        fake.enqueue("getScripts", SyncStateJson.scripts(argsFor(1) to 10L, argsFor(2) to 1_000_000L, argsFor(3) to 1L))
 
-        coordinator().registerAllWalletScripts(context("A", saved).copy(includeWallet = { it != "B" }))
+        coordinator().registerAllWalletScripts(context("A").copy(includeWallet = { it != "B" }))
 
         assertEquals(listOf(argsFor(1), argsFor(3)), lastSetArgs())
     }
@@ -176,9 +175,9 @@ class SyncCoordinatorContextHooksTest {
     fun `the BALANCED re-evaluation applies the same filter`() = runTest {
         preferences.setSyncStrategy(SyncStrategy.BALANCED)
         directory.replace(listOf(wallet("A", 1, 3), wallet("B", 2, 2), wallet("C", 3, 1)), "A")
-        val saved = mapOf("A" to 10L, "B" to 1_000_000L, "C" to 1L)
+        fake.enqueue("getScripts", SyncStateJson.scripts(argsFor(1) to 10L, argsFor(2) to 1_000_000L, argsFor(3) to 1L))
 
-        coordinator().maybeReregisterBalanced(context("A", saved).copy(includeWallet = { it != "B" }))
+        coordinator().maybeReregisterBalanced(context("A").copy(includeWallet = { it != "B" }))
 
         assertEquals(listOf(argsFor(1), argsFor(3)), lastSetArgs())
     }
@@ -191,12 +190,12 @@ class SyncCoordinatorContextHooksTest {
             SubAccountCandidateRecord("A", "m/44'/309'/1'/0/0", 1, argsFor(9)),
         )
         directory.replace(listOf(wallet("A", 1), wallet("B", 2)), "A")
-        // A's legacy saved point (no record, no cursor) is read from the store.
-        rows.rows["A" to network.name] = SyncProgressRecord("A", network.name, 5_000L, 5_000L, 0L)
+        // A has no record and no cursor: it resumes from its start choice.
+        rows.rows["A" to network.name] = SyncStartRow("A", network.name, 5_000L, 0L)
         val calls = mutableListOf<Pair<Set<String>, Map<String, Long>>>()
 
         coordinator().registerAllWalletScripts(
-            context("A", saved = mapOf("A" to 5_000L)).copy(
+            context("A").copy(
                 onLandedSet = { ids, starts -> calls += ids to starts },
                 syncModeOverride = { id -> if (id == "B") SyncMode.RECENT to null else null },
             )
@@ -243,7 +242,7 @@ class SyncCoordinatorContextHooksTest {
         val coordinator = coordinator()
         var lockedDuring = false
         var finished = false
-        var rowDuring: SyncProgressRecord? = null
+        var rowDuring: SyncStartRow? = null
         lateinit var registration: Job
 
         registration = launch {
@@ -266,7 +265,7 @@ class SyncCoordinatorContextHooksTest {
         assertTrue(finished, "a cancellation does not cut it short")
         assertEquals(
             historicalStartBlock(preferences.getSyncMode(walletId = "A"), null, tip, network),
-            rowDuring?.lightStartBlockNumber,
+            rowDuring?.startBlock,
             "the bookkeeping row was already written",
         )
     }
@@ -274,10 +273,10 @@ class SyncCoordinatorContextHooksTest {
     @Test
     fun `afterLandedLocked still runs when the bookkeeping after the set throws`() = runTest {
         directory.replace(listOf(wallet("A", 1)), "A")
-        val failing = object : SyncProgressStore by rows {
-            override suspend fun updateLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int =
+        val failing = object : SyncStartStore by rows {
+            override suspend fun setExact(walletId: String, network: String, block: Long, ts: Long): Int =
                 throw IllegalStateException("disk full")
-            override suspend fun lowerLightStart(walletId: String, network: String, lightStart: Long, ts: Long): Int =
+            override suspend fun lower(walletId: String, network: String, block: Long, ts: Long): Int =
                 throw IllegalStateException("disk full")
         }
         var afterCalls = 0

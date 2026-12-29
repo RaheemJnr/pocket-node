@@ -9,10 +9,10 @@ import com.rjnr.pocketnode.data.database.entity.SubAccountCandidateEntity
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.storage.RoomSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
 import com.rjnr.pocketnode.data.storage.RoomTransactionStore
 import com.rjnr.pocketnode.data.storage.RoomWalletRegistry
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
+import com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore
 import com.rjnr.pocketnode.data.wallet.SubAccountDiscovery
 import com.rjnr.pocketnode.data.wallet.WalletPreferences
 import io.mockk.mockk
@@ -50,7 +50,7 @@ class CandidateRegistrationRecordingTest {
             .build()
         coordinator = SyncCoordinator(
             RoomWalletRegistry(db.walletDao()),
-            RoomSyncProgressStore(db.syncProgressDao()),
+            RoomKmpSyncStartStore(db.syncStartDao()),
             RoomSubAccountCandidateStore(db.subAccountCandidateDao()),
             RoomTransactionStore(
                 db.transactionDao(),

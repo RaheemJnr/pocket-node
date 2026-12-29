@@ -149,7 +149,7 @@ class GatewayRepositorySelfTransferWiringTest {
             walletMigrationHelper = mockk(relaxed = true),
             walletDao = db.walletDao(),
             appDatabase = db,
-            syncProgressDao = db.syncProgressDao(),
+            syncStartDao = db.syncStartDao(),
             sendPipeline = sendPipeline,
             syncCoordinator = mockk(relaxed = true),
             daoGateway = mockk(relaxed = true),

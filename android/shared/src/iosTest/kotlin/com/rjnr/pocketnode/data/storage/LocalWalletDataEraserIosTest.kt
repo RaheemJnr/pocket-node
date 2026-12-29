@@ -210,7 +210,7 @@ class LocalWalletDataEraserIosTest {
     }
 
     private suspend fun seedSecondWallet(db: PocketNodeCoreDatabase) {
-        db.syncProgress().upsert(SyncProgressRow("w2", "TESTNET", 1L, 2L, 3L))
+        db.syncStart().seed("w2", "TESTNET", 1L, 3L)
         db.transactions().insert(
             TransactionRow(
                 txHash = "0xaa2", blockNumber = "0x1", blockHash = "0xbb", timestamp = 1L, balanceChange = "0x1",
@@ -253,7 +253,7 @@ class LocalWalletDataEraserIosTest {
     }
 
     private suspend fun seedEveryTable(db: PocketNodeCoreDatabase) {
-        db.syncProgress().upsert(SyncProgressRow("w1", "TESTNET", 1L, 2L, 3L))
+        db.syncStart().seed("w1", "TESTNET", 1L, 3L)
         db.transactions().insert(
             TransactionRow(
                 txHash = "0xaa", blockNumber = "0x1", blockHash = "0xbb", timestamp = 1L, balanceChange = "0x1",

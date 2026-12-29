@@ -281,7 +281,7 @@ final class MultiWalletHardeningTests: XCTestCase {
                 "VALUES ('c1', 'w1', 'alice', 'ckb1alice', 'MAINNET', NULL, NULL, 1, 2, NULL, 0)",
             at: otherPath
         )
-        execute("INSERT INTO sync_progress VALUES ('w1', 'MAINNET', 1, 2, 3)", at: otherPath)
+        execute("INSERT INTO sync_start VALUES ('w1', 'MAINNET', 1, 3)", at: otherPath)
         let sync = makeSync(network: .testnet, databaseDirectory: dbDir)
         addTeardownBlock { [sync] in await sync.shutdown() }
 
@@ -289,7 +289,7 @@ final class MultiWalletHardeningTests: XCTestCase {
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: otherPath))
         XCTAssertEqual(count("contacts", at: otherPath), 1, "the address book is kept")
-        XCTAssertEqual(count("sync_progress", at: otherPath), 0, "the wallet rows are gone")
+        XCTAssertEqual(count("sync_start", at: otherPath), 0, "the wallet rows are gone")
     }
 
     /// One that cannot be opened as this build's database is left alone and

@@ -23,7 +23,7 @@ import kotlin.coroutines.CoroutineContext
 
 /**
  * 1.8.7.1 hotfix: the 1.8.6 -> 1.8.7 upgrade wiped the native scan data and,
- * through [VerificationCacheGate.reconcile], every wallet's `sync_progress`.
+ * through [VerificationCacheGate.reconcile], every wallet's saved sync point.
  * Registration then fell back to the mode-derived start (the tip for
  * NEW_WALLET), so funds older than that start never came back.
  *
@@ -44,7 +44,7 @@ internal const val OWN_START_MARGIN_BLOCKS = 1_000L
 /** How long "Not now" on the upgrade-scan banner hides it before it is offered again. */
 internal const val UPGRADE_SNOOZE_MS = 7L * 24 * 60 * 60 * 1000
 
-/** How close to the tip the saved progress must be to count as synced. */
+/** How close to the tip the sync position must be to count as synced. */
 internal const val SYNCED_TOLERANCE_BLOCKS = 100L
 
 /**
@@ -81,9 +81,9 @@ internal fun upgradeOwnStart(
 }
 
 /**
- * The value written to `sync_progress` for an own start. Registration reads a
- * saved block of 0 as "no progress" and falls back to the mode start (the tip
- * for NEW_WALLET), so a genesis start outside FULL_HISTORY is stored as 1.
+ * The start choice written for an own start. Outside FULL_HISTORY a start of
+ * 0 reads as "nothing known" and would fall back to the mode start (the tip
+ * for NEW_WALLET), so a genesis start there is stored as 1.
  */
 internal fun ownStartSavedBlock(ownStart: Long, syncMode: SyncMode): Long =
     if (ownStart == 0L && syncMode != SyncMode.FULL_HISTORY) 1L else ownStart
@@ -103,9 +103,9 @@ internal fun optimisticBlockAt(tipNumber: Long, tipTimestampMs: Long, timeMs: Lo
 /**
  * Whether a leftover UNVERIFIED row lies below the wallet's current start.
  *
- * Neither `sync_progress.lightStartBlockNumber` nor the light client's
- * registered scripts hold the start: every registration rewrites the first
- * to the resume block, and the second reports the scan cursor. The start in
+ * Neither the start choice (`sync_start`) nor the light client's
+ * registered scripts hold the start in force: the first keeps the lowest
+ * start registered, and the second reports the scan cursor. The start in
  * force is the one the last applied sync setting produced, and a resync that
  * lands writes that setting:
  *  - FULL_HISTORY starts at 0, so nothing lies below it.
@@ -401,7 +401,7 @@ class UpgradeRescanFlags(context: Context) {
  * A wallet is affected when all of these hold:
  *  - no done flag for this wallet and network, and "Not now" was not tapped in
  *    the last [UPGRADE_SNOOZE_MS];
- *  - its saved progress is within [SYNCED_TOLERANCE_BLOCKS] of the tip, so
+ *  - its sync position is within [SYNCED_TOLERANCE_BLOCKS] of the tip, so
  *    the registered range has been fully scanned;
  *  - it still has non-local UNVERIFIED transactions (the 1.8.7 reconcile left
  *    every cached row UNVERIFIED; the scan re-confirms the ones it reaches);
@@ -437,7 +437,7 @@ class UpgradeRescanAdvisor @Inject constructor(
     private val syncPreferences: SyncPreferences,
     private val lightClient: LightClientApi,
     private val json: Json,
-    // The one resume rule (record, cursor, legacy saved point), read fresh:
+    // The one resume rule (record, then cursor), read fresh:
     // a cached record can be higher than the truth after a reorg lowering or
     // a rescan the user asked for.
     private val syncPositions: SyncPositions,
@@ -510,8 +510,7 @@ class UpgradeRescanAdvisor @Inject constructor(
      * True when the wallet's scan is within [SYNCED_TOLERANCE_BLOCKS] of the
      * tip, by the resume rule's sync position ([SyncPositions.syncPosition]):
      * the proven record (the lower of synced_to and the cursor), else the
-     * cursor, else the legacy saved block. None of them known (or no
-     * decodable lock): not synced.
+     * cursor. Neither known (or no decodable lock): not synced.
      */
     private suspend fun isSyncedNearTip(walletId: String, network: NetworkType, tipNumber: Long): Boolean {
         val lock = walletLock(walletId) ?: return false

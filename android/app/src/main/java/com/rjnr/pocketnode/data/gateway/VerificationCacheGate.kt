@@ -152,8 +152,8 @@ class VerificationCacheGate @Inject constructor(
                     val db = database.openHelper.writableDatabase
                     db.execSQL("INSERT OR REPLACE INTO dao_history_archive SELECT c.walletId, c.network, c.txHash, c.`index`, c.depositBlockNumber, COALESCE(c.withdrawBlockNumber, a.withdrawBlockHint), c.capacity, c.status FROM dao_cells c LEFT JOIN dao_history_archive a ON a.walletId = c.walletId AND a.network = c.network AND a.txHash = c.txHash AND a.outputIndex = c.`index` WHERE c.network = ?", arrayOf(network.name))
                     // 1.8.7.1: read each wallet's own start BEFORE the rows
-                    // below lose their block numbers. 1.8.7 dropped
-                    // sync_progress here, so registration restarted from the
+                    // below lose their block numbers. 1.8.7 dropped every
+                    // wallet's sync point here, so registration restarted from the
                     // mode start (the tip for NEW_WALLET) and older funds never
                     // came back. The native cells are still gone (that is the
                     // trust boundary); only the position to rescan from is kept.
@@ -163,22 +163,21 @@ class VerificationCacheGate @Inject constructor(
                     // generation does not make it less "last known". It stays
                     // until a live read replaces it.
                     db.execSQL("DELETE FROM header_cache WHERE network = ?", arrayOf(network.name))
-                    // Sync diet step 4 (K3): each wallet's row is lowered to its
-                    // own start, never deleted or raised. The start choice
-                    // (SyncStartStore's column) and the legacy saved point both
-                    // keep the lower of their value and the seed, so a retried
-                    // handoff is a no-op. Every wallet with a row has a seed
-                    // (its row is evidence); one without a row gets it here.
+                    // Sync diet step 4: each wallet's start choice is lowered to
+                    // its own start, never deleted or raised: it keeps the lower
+                    // of its value and the seed, so a retried handoff is a
+                    // no-op. Every wallet with a start has a seed (its start is
+                    // evidence); one without a start gets it here.
                     val now = System.currentTimeMillis()
                     for (seed in seeds) {
                         val block = seed.savedBlock ?: continue
                         db.execSQL(
-                            "UPDATE sync_progress SET lightStartBlockNumber = MIN(lightStartBlockNumber, ?), localSavedBlockNumber = MIN(localSavedBlockNumber, ?), updatedAt = ? WHERE walletId = ? AND network = ?",
-                            arrayOf<Any?>(block, block, now, seed.walletId, network.name),
+                            "UPDATE sync_start SET startBlock = MIN(startBlock, ?), updatedAt = ? WHERE walletId = ? AND network = ?",
+                            arrayOf<Any?>(block, now, seed.walletId, network.name),
                         )
                         db.execSQL(
-                            "INSERT OR IGNORE INTO sync_progress (walletId, network, lightStartBlockNumber, localSavedBlockNumber, updatedAt) VALUES (?, ?, ?, ?, ?)",
-                            arrayOf<Any?>(seed.walletId, network.name, block, block, now),
+                            "INSERT OR IGNORE INTO sync_start (walletId, network, startBlock, updatedAt) VALUES (?, ?, ?, ?)",
+                            arrayOf<Any?>(seed.walletId, network.name, block, now),
                         )
                     }
                     // #627: an EMPTY verdict came from evidence being re-verified,
@@ -262,14 +261,8 @@ class VerificationCacheGate @Inject constructor(
     private fun ownStarts(db: SupportSQLiteDatabase, network: NetworkType): List<OwnStartSeed> {
         val net = network.name
         val previous = mutableMapOf<String, Long>()
-        db.query("SELECT walletId, lightStartBlockNumber, localSavedBlockNumber FROM sync_progress WHERE network = ?", arrayOf<Any?>(net)).use { c ->
-            // A saved point of 0 means "unknown" (a resync zeroes it and, since
-            // K3, nothing raises it again): it never pulls the start down.
-            while (c.moveToNext()) {
-                val start = c.getLong(1)
-                val saved = c.getLong(2)
-                previous[c.getString(0)] = (if (saved == 0L) start else minOf(start, saved)).coerceAtLeast(0L)
-            }
+        db.query("SELECT walletId, startBlock FROM sync_start WHERE network = ?", arrayOf<Any?>(net)).use { c ->
+            while (c.moveToNext()) previous[c.getString(0)] = c.getLong(1).coerceAtLeast(0L)
         }
         val walletIds = linkedSetOf<String>()
         db.query("SELECT walletId FROM wallets").use { c -> while (c.moveToNext()) walletIds += c.getString(0) }

@@ -32,8 +32,8 @@ interface VerificationCacheRoomDao : HistoryRecoveryRoomDao {
     /**
      * A real chain-cache handoff (a new verification generation). The
      * evidence is re-verified, so balances go and history is quarantined, but
-     * each wallet keeps its position: progress is rebased to the wallet's own
-     * start rather than deleted, and no recovery job is queued, so nothing
+     * each wallet keeps its position: its start is lowered to its own start
+     * rather than deleted, and no recovery job is queued, so nothing
      * rescans from genesis. [modeStarts] is each wallet's mode-derived start
      * where the caller knows it.
      */
@@ -41,7 +41,7 @@ interface VerificationCacheRoomDao : HistoryRecoveryRoomDao {
     @Transaction
     suspend fun invalidate(network: String, generation: String, modeStarts: Map<String, Long>) {
         captureArchive(network)
-        rebaseProgress(network, modeStarts, com.rjnr.pocketnode.core.time.SystemClock.nowMs())
+        rebaseStarts(network, modeStarts, com.rjnr.pocketnode.core.time.SystemClock.nowMs())
         clearBalances(network)
         clearHeaders(network)
         clearDaoCells(network)

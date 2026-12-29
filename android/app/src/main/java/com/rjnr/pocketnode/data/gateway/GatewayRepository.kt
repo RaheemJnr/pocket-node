@@ -4,13 +4,12 @@ import com.rjnr.pocketnode.core.log.Logger
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.database.DatabaseMaintenanceUtil
-import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
+import com.rjnr.pocketnode.data.database.dao.SyncStartDao
 import com.rjnr.pocketnode.data.database.dao.WalletDao
 import com.rjnr.pocketnode.data.database.entity.PendingBroadcastEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.*
 import com.rjnr.pocketnode.data.sync.SyncEngine
-import com.rjnr.pocketnode.data.storage.toRecord
 import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.sync.state.SyncStateCheckInputs
 import com.rjnr.pocketnode.data.sync.contract.SyncServiceCommands
@@ -70,7 +69,9 @@ class GatewayRepository @Inject constructor(
     private val walletMigrationHelper: WalletMigrationHelper,
     private val walletDao: WalletDao,
     private val appDatabase: AppDatabase,
-    private val syncProgressDao: SyncProgressDao,
+    // Only for the per-wallet delete on wallet removal; every read and write
+    // of the start goes through [syncStartStore].
+    private val syncStartDao: SyncStartDao,
     // The shared send path: preview, build, reserve, broadcast, retry.
     private val sendPipeline: SendPipeline,
     private val syncCoordinator: SyncCoordinator,
@@ -93,13 +94,11 @@ class GatewayRepository @Inject constructor(
     private val recoveryLifetime: DaoRecoveryLifetime,
     // 1.8.7.1: Home's one-time scan offer for funds the 1.8.7 upgrade hid.
     private val upgradeRescan: UpgradeRescanAdvisor? = null,
-    // The wallets' start choices (sync diet step 4). Defaults to the same rows
-    // the DAO above serves, so a test that builds the repository by hand needs
-    // no extra argument; Hilt always passes the app singleton.
+    // The wallets' start choices (sync diet step 4). Defaults to the same
+    // table the DAO above serves, so a test that builds the repository by hand
+    // needs no extra argument; Hilt always passes the app singleton.
     private val syncStartStore: com.rjnr.pocketnode.data.storage.SyncStartStore =
-        com.rjnr.pocketnode.data.storage.SyncProgressStartStore(
-            com.rjnr.pocketnode.data.storage.RoomSyncProgressStore(syncProgressDao),
-        ),
+        com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore(syncStartDao),
 ) : TipSource, SyncPollSource {
 
     /** Read-only unverified history and durable revalidation state for presentation. */
@@ -144,14 +143,18 @@ class GatewayRepository @Inject constructor(
     /**
      * Inputs for the sync state shadow check (logs only): the coordinator's
      * args-to-wallet map, as the progress fan-out reads it, and this network's
-     * saved progress. Read without the registration lock.
+     * start choices. Read without the registration lock.
      */
-    override suspend fun syncStateCheckInputs(): SyncStateCheckInputs = SyncStateCheckInputs(
-        walletIdForArgs = { args ->
-            syncCoordinator.getWalletIdForScript(args) ?: syncCoordinator.getWalletIdForScript(args.lowercase())
-        },
-        progress = syncProgressDao.getAllForNetwork(currentNetwork.name).map { it.toRecord() },
-    )
+    override suspend fun syncStateCheckInputs(): SyncStateCheckInputs {
+        val network = currentNetwork.name
+        return SyncStateCheckInputs(
+            walletIdForArgs = { args ->
+                syncCoordinator.getWalletIdForScript(args) ?: syncCoordinator.getWalletIdForScript(args.lowercase())
+            },
+            network = network,
+            starts = syncStartStore.getAll(network),
+        )
+    }
 
     override fun activeWalletAndNetworkOrNull(): Pair<String, String>? {
         val id = activeWalletId
@@ -273,7 +276,7 @@ class GatewayRepository @Inject constructor(
             try {
                 // Migrate single-wallet to multi-wallet schema (idempotent, no-op if already done)
                 walletMigrationHelper.migrateIfNeeded()
-                // Copy per-wallet lastSyncedBlock from SharedPreferences to Room sync_progress (#105)
+                // Seed each wallet's start from the pre-Room lastSyncedBlock prefs (#105)
                 walletMigrationHelper.migrateSyncProgressToRoomIfNeeded()
                 // Migrate key material from ESP to Room (one-time, for upgrading users)
                 keyManager.migrateEspToRoomIfNeeded(appDatabase)
@@ -301,34 +304,6 @@ class GatewayRepository @Inject constructor(
                 nodeLifecycle.markInitFailed()
             }
         }
-    }
-
-    /**
-     * Read the last fully-processed block for a wallet on a given network.
-     * Returns 0L when no sync_progress row exists (wallet never synced).
-     */
-    suspend fun getWalletSyncBlock(walletId: String, network: NetworkType = currentNetwork): Long {
-        if (walletId.isEmpty()) return 0L
-        return syncProgressDao.get(walletId, network.name)?.localSavedBlockNumber ?: 0L
-    }
-
-    /**
-     * Lower the saved sync point of a wallet on a given network to [block],
-     * never raising it, keeping `lightStartBlockNumber`. A wallet with no
-     * sync_progress row gets none: there is no saved point to lower.
-     *
-     * Sync diet step 4 (K3): nothing advances the saved point any more. It is
-     * read only by the legacy fallback of the resume rule and the BALANCED
-     * filter (K4 removes it), so it may only stay put or fall: too low costs a
-     * rescan, too high would skip blocks.
-     */
-    suspend fun lowerWalletSyncBlock(
-        walletId: String,
-        block: Long,
-        network: NetworkType = currentNetwork,
-    ) {
-        if (walletId.isEmpty()) return
-        syncProgressDao.lowerLocalSaved(walletId, network.name, block, System.currentTimeMillis())
     }
 
     /**
@@ -456,9 +431,9 @@ class GatewayRepository @Inject constructor(
      *   registered, nothing to do.
      *
      * Must run after the delete commits, so no set includes the deleted wallet.
-     * Afterwards the deleted wallet's progress is removed again under the
-     * registration lock: a poll tick that read the old set before the new
-     * one landed may have written it back (#563 review F1), and no tick can
+     * Afterwards the deleted wallet's start choice is removed again under the
+     * registration lock: a registration that read the old set before the new
+     * one landed may have written it back (#563 review F1), and none can
      * interleave with the lock held.
      */
     suspend fun onWalletDeleted(deletedWalletId: String) {
@@ -477,7 +452,7 @@ class GatewayRepository @Inject constructor(
             }
         } finally {
             withContext(NonCancellable) {
-                syncCoordinator.withRegistrationLock { syncProgressDao.deleteForWallet(deletedWalletId) }
+                syncCoordinator.withRegistrationLock { syncStartDao.deleteForWallet(deletedWalletId) }
             }
         }
     }
@@ -734,8 +709,8 @@ class GatewayRepository @Inject constructor(
 
         // Where this wallet resumes, by the one rule every registration uses
         // (SyncPositions): the proven sync record (the lower of synced_to
-        // and the script's cursor), else the cursor, else the legacy saved
-        // point, else its own start, else the mode start. A script the light
+        // and the script's cursor), else the cursor, else its own start,
+        // else the mode start. A script the light
         // client reports unseeded registers from the wallet's own start,
         // never the tip.
         val unseededCursor = syncCoordinator.unseededScripts()[info.script]
@@ -906,7 +881,7 @@ class GatewayRepository @Inject constructor(
                 val previousInitialSync = walletPreferences.hasCompletedInitialSync(walletId = wId)
                 // Nothing about this wallet is persisted until the set is
                 // certain to land: a concurrent registration (a wallet
-                // switch) must still see its saved progress and old mode, or
+                // switch) must still see its start choice and old mode, or
                 // it registers the wallet from the new start and a stale
                 // abort here leaves the light client rewound while the prefs
                 // say otherwise. The new mode reaches the start-block
@@ -925,9 +900,6 @@ class GatewayRepository @Inject constructor(
                                 recordUpgradeResyncLanded()
                                 context.onScriptsRegistered()
                             },
-                            getWalletSyncBlock = { id ->
-                                if (id == walletId) 0L else getWalletSyncBlock(id)
-                            },
                             syncModeOverride = { id ->
                                 if (id == walletId) syncMode to customBlockHeight else null
                             },
@@ -940,13 +912,8 @@ class GatewayRepository @Inject constructor(
                                 if (activeWalletId != walletId) throw ActiveWalletChangedException()
                                 // Flag, then write: a write that throws or is
                                 // cancelled midway is still undone (the
-                                // rollback is idempotent). The saved point is
-                                // zeroed and stays zeroed even if the set does
-                                // not land: it only ever falls (K3), and a
-                                // zero only sends the legacy fallback to the
-                                // wallet's own start, a lower resume.
+                                // rollback is idempotent).
                                 persisted = true
-                                lowerWalletSyncBlock(walletId, 0L)
                                 walletPreferences.setSyncMode(syncMode, walletId = wId)
                                 if (syncMode == SyncMode.CUSTOM) {
                                     walletPreferences.setCustomBlockHeight(customBlockHeight, walletId = wId)
@@ -975,15 +942,12 @@ class GatewayRepository @Inject constructor(
                 }
             }
             SyncStrategy.ACTIVE_ONLY -> {
-                // Clear saved sync progress when explicitly resyncing
-                // (per-wallet), under the registration lock right before the
-                // set (#539). Not put back if the set does not land: the
-                // saved point only ever falls (K3, see above).
+                // Per-wallet resync, bound under the registration lock right
+                // before the set (#539).
                 registerAccount(
                     syncMode, customBlockHeight, savePreference = true, forceResync = true,
                     expectedWalletId = walletId,
                     beforeSet = {
-                        lowerWalletSyncBlock(walletId, 0L)
                         bindCountResync()
                     },
                     onSetLanded = {
@@ -1241,8 +1205,8 @@ class GatewayRepository @Inject constructor(
         // Note the cursor of EVERY registered wallet, not just the active one,
         // with the coordinator (SyncCoordinator.noteCursors): any that moved
         // (or the first poll of the process) re-checks the BALANCED set. The
-        // poll no longer writes the saved sync point (sync diet step 4, K3);
-        // the BALANCED filter weighs wallets by their sync record.
+        // app keeps no saved sync point (sync diet step 4); the BALANCED
+        // filter weighs wallets by their sync record, else their cursor.
         //
         // The node read and the check run as one step under the registration
         // lock (#539 S-A). The poll only tries the lock; while a registration
@@ -1622,7 +1586,6 @@ class GatewayRepository @Inject constructor(
             network = currentNetwork,
             activeWalletId = activeWalletId,
             awaitNodeReady = ::awaitNodeReady,
-            getWalletSyncBlock = { walletId -> getWalletSyncBlock(walletId) },
             onScriptsRegistered = {
                 _isRegistered.value = true
                 markCellCountRegistered(countActivation)

@@ -66,7 +66,7 @@ class SyncPollerBlockedSyncStateCheckTest {
             return Result.success(AccountStatusResponse("addr", true, "1005", "1000", 1.0, true))
         }
         override suspend fun syncStateCheckInputs(): SyncStateCheckInputs =
-            SyncStateCheckInputs({ "wallet-a" }, emptyList())
+            SyncStateCheckInputs({ "wallet-a" }, "TESTNET", emptyMap())
     }
 
     private class Rig {
