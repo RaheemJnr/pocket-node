@@ -14,7 +14,7 @@ final class ActivityUITests: XCTestCase {
     }
 
     func testHomeReachesActivityAndEachFilterHasItsOwnEmptyMessage() throws {
-        let app = M3UITest.launch(extraEnvironment: ["POCKETNODE_UITEST_OFFLINE": "1"])
+        let app = M3UITest.launch()
 
         let activity = app.buttons["home.activity"]
         XCTAssertTrue(activity.waitForExistence(timeout: 30), "Home never came up")

@@ -39,6 +39,7 @@ final class OnboardingUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -50,6 +51,7 @@ final class OnboardingUITests: XCTestCase {
     /// with the backup nag gone -> Receive with a `ckt1` address.
     func testCreateWalletFlowShowsATestnetReceiveAddress() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
@@ -137,6 +139,7 @@ final class OnboardingUITests: XCTestCase {
     /// iOS's own `WalletCreatorTests` pins independently.
     func testImportingTheTestPhraseShowsThePinnedTestnetAddress() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
@@ -187,6 +190,7 @@ final class OnboardingUITests: XCTestCase {
     /// not come back (the question counts as asked).
     func testTheNotificationsStepFollowsThePinAndNotNowReachesHome() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
@@ -227,6 +231,7 @@ final class OnboardingUITests: XCTestCase {
     /// relaunch must land back on the PIN step, not on Home.
     func testQuittingBeforeThePinIsSetResumesAtThePinStep() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         app.launch()
@@ -249,6 +254,7 @@ final class OnboardingUITests: XCTestCase {
         // Relaunch without the reset: the wallet from the run above is still
         // stored, and it has no PIN.
         let relaunched = XCUIApplication()
+        relaunched.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         relaunched.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         relaunched.launch()
 
