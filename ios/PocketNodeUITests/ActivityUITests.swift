@@ -2,8 +2,9 @@ import XCTest
 
 /// M3 acceptance: the activity list, offline.
 ///
-/// The seeded wallet has no history and the node has no peers, so every filter
-/// is empty. That is the point: the three empty messages are different on
+/// `POCKETNODE_UITEST_OFFLINE` gives the node no peers and the seeded wallet no
+/// history (its public testnet address has real payments), so every filter is
+/// empty. That is the point: the three empty messages are different on
 /// purpose, and a filter switch that silently kept the previous tab's message
 /// would be invisible to a view-model test that only checks the filter value.
 @MainActor
@@ -13,7 +14,7 @@ final class ActivityUITests: XCTestCase {
     }
 
     func testHomeReachesActivityAndEachFilterHasItsOwnEmptyMessage() throws {
-        let app = M3UITest.launch()
+        let app = M3UITest.launch(extraEnvironment: ["POCKETNODE_UITEST_OFFLINE": "1"])
 
         let activity = app.buttons["home.activity"]
         XCTAssertTrue(activity.waitForExistence(timeout: 30), "Home never came up")

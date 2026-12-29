@@ -56,8 +56,30 @@ enum AppDirectories {
     /// The light client's per-network data directory,
     /// `Application Support/PocketNode/<network>`, created if missing.
     static func dataDirectory(network: String, fileManager: FileManager = .default) throws -> URL {
-        try dataDirectory(in: applicationSupport(fileManager: fileManager), network: network, fileManager: fileManager)
+        #if DEBUG
+        let network = isOfflineForTesting ? "\(network)-offline" : network
+        #endif
+        return try dataDirectory(in: applicationSupport(fileManager: fileManager), network: network, fileManager: fileManager)
     }
+
+    #if DEBUG
+    /// `POCKETNODE_UITEST_OFFLINE=1`, for a UI test that needs an empty wallet
+    /// with no peers. The seeded wallet's testnet address is public and has real
+    /// payments, and the data directory keeps saved peers and transactions
+    /// between launches, so the app uses a separate one, emptied by
+    /// ``removeOfflineDataForTesting()``, and no boot nodes.
+    static let isOfflineForTesting =
+        ProcessInfo.processInfo.environment["POCKETNODE_UITEST_OFFLINE"] == "1"
+
+    static func removeOfflineDataForTesting() {
+        guard isOfflineForTesting else { return }
+        for network in ["mainnet", "testnet"] {
+            try? FileManager.default.removeItem(
+                at: url().appendingPathComponent("\(network)-offline", isDirectory: true)
+            )
+        }
+    }
+    #endif
 
     // MARK: - Testable core
     //
