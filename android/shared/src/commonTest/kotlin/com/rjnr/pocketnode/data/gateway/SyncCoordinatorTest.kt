@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
  * `balancedFilterAlgorithm` top-level function and the lookup mapping.
  *
  * The I/O wrapper [SyncCoordinator.applyBalancedFilter] reads
- * sync_progress rows; covered by manual smoke. The pure algorithm
+ * sync records and cursors (SyncCoordinatorLightStartTest). The pure algorithm
  * tests are duplicated from the earlier `GatewayRepositoryBalancedTest`
  * with a few new cases targeting [SyncCoordinator.getWalletIdForScript]
  * via reflection on a freshly-constructed instance.
@@ -53,7 +53,7 @@ class SyncCoordinatorTest {
 
     @Test
     fun `balancedFilterAlgorithm tolerates missing progress rows`() {
-        // Newly-imported wallet with no sync_progress row yet (progress treated
+        // Newly-imported wallet with no record or cursor yet (progress treated
         // as 0). Reference max from the other two; new wallet's missing entry
         // becomes a fresh laggard but the active wallet still passes.
         val wallets = listOf(wallet("a"), wallet("b"), wallet("c"))

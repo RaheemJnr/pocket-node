@@ -8,7 +8,6 @@ import com.rjnr.pocketnode.core.prefs.SyncPreferences
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
 import com.rjnr.pocketnode.data.database.AppDatabase
 import com.rjnr.pocketnode.data.database.entity.DaoCellEntity
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.TransactionEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.CellInput
@@ -21,11 +20,9 @@ import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.OutPoint
 import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
-import com.rjnr.pocketnode.data.storage.RoomSyncProgressStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
+import com.rjnr.pocketnode.data.storage.RoomKmpSyncStartStore
 import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
@@ -140,9 +137,9 @@ class UpgradeRescanTest {
         wallet("recent", "bb", SyncMode.RECENT)
         wallet("full", "cc", SyncMode.FULL_HISTORY)
         wallet("empty", "dd", SyncMode.NEW_WALLET)
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 19_000_000, 19_100_000, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("recent", "TESTNET", 18_900_000, 19_100_000, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("full", "TESTNET", 19_050_000, 19_100_000, 1))
+        db.syncStartDao().seed("new", "TESTNET", 19_000_000, 1)
+        db.syncStartDao().seed("recent", "TESTNET", 18_900_000, 1)
+        db.syncStartDao().seed("full", "TESTNET", 19_050_000, 1)
         tx("n1", "new", 18_500_000)
         tx("n2", "new", 18_700_000)
         tx("r1", "recent", 18_950_000)
@@ -161,12 +158,11 @@ class UpgradeRescanTest {
     @Test fun `handoff seeds every wallet's own start instead of dropping sync progress`() = runTest {
         seed186()
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
-        val rows = db.syncProgressDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
-        assertEquals(18_499_000L, rows.getValue("new").localSavedBlockNumber)
-        assertEquals(18_499_000L, rows.getValue("new").lightStartBlockNumber)
+        val rows = db.syncStartDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
+        assertEquals(18_499_000L, rows.getValue("new").startBlock)
         // DAO deposit at 18.8M is older than the RECENT wallet's only tx.
-        assertEquals(18_799_000L, rows.getValue("recent").localSavedBlockNumber)
-        assertEquals(0L, rows.getValue("full").localSavedBlockNumber)
+        assertEquals(18_799_000L, rows.getValue("recent").startBlock)
+        assertEquals(0L, rows.getValue("full").startBlock)
         // No history and no previous row: registration keeps using the mode start.
         assertNull(rows["empty"])
         // History is still quarantined: the native cells are re-verified, not trusted.
@@ -186,22 +182,21 @@ class UpgradeRescanTest {
     }
 
     /**
-     * Sync diet step 4 (K3): a resync zeroes the saved point and nothing raises
-     * it again, so 0 means "unknown". The handoff keeps a New wallet or Recent
-     * wallet at its start choice, never genesis; Full history stays at 0.
+     * With no history the handoff keeps a New wallet or Recent wallet at its
+     * start choice, never genesis; Full history stays at 0.
      */
-    @Test fun `a zero saved point is unknown and never pulls the handoff to genesis`() = runTest {
+    @Test fun `a start choice with no history never pulls the handoff to genesis`() = runTest {
         wallet("new", "aa", SyncMode.NEW_WALLET)
         wallet("recent", "bb", SyncMode.RECENT)
         wallet("full", "cc", SyncMode.FULL_HISTORY)
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 19_000_000, 0, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("recent", "TESTNET", 18_900_000, 0, 1))
-        db.syncProgressDao().upsert(SyncProgressEntity("full", "TESTNET", 0, 0, 1))
+        db.syncStartDao().seed("new", "TESTNET", 19_000_000, 1)
+        db.syncStartDao().seed("recent", "TESTNET", 18_900_000, 1)
+        db.syncStartDao().seed("full", "TESTNET", 0, 1)
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
-        val rows = db.syncProgressDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
-        assertEquals(19_000_000L, rows.getValue("new").lightStartBlockNumber)
-        assertEquals(18_900_000L, rows.getValue("recent").lightStartBlockNumber)
-        assertEquals(0L, rows.getValue("full").lightStartBlockNumber)
+        val rows = db.syncStartDao().getAllForNetwork("TESTNET").associateBy { it.walletId }
+        assertEquals(19_000_000L, rows.getValue("new").startBlock)
+        assertEquals(18_900_000L, rows.getValue("recent").startBlock)
+        assertEquals(0L, rows.getValue("full").startBlock)
         val flags = UpgradeRescanFlags(context)
         assertEquals(19_000_000L, flags.proofSeed("new", "TESTNET"))
         assertEquals(18_900_000L, flags.proofSeed("recent", "TESTNET"))
@@ -236,7 +231,7 @@ class UpgradeRescanTest {
         assertTrue(flags.needsFullHistory("new", "TESTNET"))
         assertNull(flags.proofSeed("new", "TESTNET"))
         // The seeded rescan refreshes the rows; the background proof must not run on them.
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", tip - 50, tip, 1))
+        scanned("new", tip)
         db.transactionDao().updateStatusOnly("n1", "CONFIRMED", cachedAt = tipTs)
         every { light.fetchTransaction(any()) } answers { committed("0xb6") }
         every { light.fetchHeader("0xb6") } returns header(18_600_000L)
@@ -250,10 +245,10 @@ class UpgradeRescanTest {
 
     @Test fun `a second handoff over quarantined history neither moves the start up nor marks it done`() = runTest {
         wallet("new", "aa", SyncMode.NEW_WALLET)
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 19_000_000, 19_100_000, 1))
+        db.syncStartDao().seed("new", "TESTNET", 19_000_000, 1)
         tx("n1", "new", 0, status = "UNVERIFIED")
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client("b".repeat(32)), NetworkType.TESTNET)
-        assertEquals(19_000_000L, db.syncProgressDao().get("new", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals(19_000_000L, db.syncStartDao().get("new", "TESTNET")!!.startBlock)
         assertFalse(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
     }
 
@@ -276,14 +271,9 @@ class UpgradeRescanTest {
         }
         val coordinator = SyncCoordinator(
             walletRegistry = registry,
-            // Reads the real rows (the legacy saved point is the resume
-            // source here: no record, no cursor); writes stay no-ops.
-            syncProgressStore = mockk<SyncProgressStore>(relaxed = true) {
-                coEvery { updateLightStart(any(), any(), any(), any()) } returns 1
-                coEvery { getAllForNetwork(any()) } coAnswers {
-                    RoomSyncProgressStore(db.syncProgressDao()).getAllForNetwork(firstArg())
-                }
-            },
+            // The real starts: with no record and no cursor each wallet
+            // resumes from its own start.
+            syncStartStore = RoomKmpSyncStartStore(db.syncStartDao()),
             subAccountCandidateStore = mockk(relaxed = true),
             transactionStore = mockk(relaxed = true),
             lightClient = light,
@@ -296,8 +286,6 @@ class UpgradeRescanTest {
                 network = NetworkType.TESTNET,
                 activeWalletId = "new",
                 awaitNodeReady = { true },
-                // GatewayRepository.getWalletSyncBlock: the saved row, else 0.
-                getWalletSyncBlock = { db.syncProgressDao().get(it, "TESTNET")?.localSavedBlockNumber ?: 0L },
                 onScriptsRegistered = {},
             )
         )
@@ -320,18 +308,35 @@ class UpgradeRescanTest {
 
     /** The record a fresh `get_sync_state` read answers with; null: none. */
     private var freshRecord: ScriptSyncState? = null
+    /** Each lock script's cursor in the light client: how far its scan has reached. */
+    private val cursors = java.util.concurrent.ConcurrentHashMap<Script, Long>()
     private val positionsLight = mockk<LightClientApi>(relaxed = true) {
         every { callRpc(any()) } answers { syncStateResponse(freshRecord) }
-        every { getScripts() } returns "[]"
+        every { getScripts() } answers {
+            cursors.entries.joinToString(",", "[", "]") { (script, block) ->
+                """{"script":{"code_hash":"${script.codeHash}","hash_type":"${script.hashType}","args":"${script.args}"},""" +
+                    """"script_type":"lock","block_number":"0x${block.toString(16)}"}"""
+            }
+        }
     }
 
-    private fun positions(): SyncPositions {
-        val store = RoomSyncProgressStore(db.syncProgressDao())
-        return SyncPositions(
-            positionsLight, store, SyncProgressStartStore(store), EmptyTransactionStore, null, NoopLogger,
-            EmptyCoroutineContext,
-        )
+    private suspend fun lockOf(walletId: String): Script =
+        WalletDerivation.lockScriptFromAddress(db.walletDao().getById(walletId)!!.testnetAddress)
+
+    /** The light client has scanned [walletId]'s lock up to [block]. */
+    private suspend fun scanned(walletId: String, block: Long) {
+        cursors[lockOf(walletId)] = block
     }
+
+    /** The light client does not list [walletId]'s lock. */
+    private suspend fun unscanned(walletId: String) {
+        cursors.remove(lockOf(walletId))
+    }
+
+    private fun positions(): SyncPositions = SyncPositions(
+        positionsLight, RoomKmpSyncStartStore(db.syncStartDao()), EmptyTransactionStore, null, NoopLogger,
+        EmptyCoroutineContext,
+    )
 
     private fun jsonHex(n: Long?) = if (n == null) "null" else "\"0x${n.toString(16)}\""
 
@@ -352,7 +357,8 @@ class UpgradeRescanTest {
     /** What the 1.8.7 reconcile plus a NEW_WALLET restart at the tip leave behind. */
     private suspend fun seed187(mode: SyncMode = SyncMode.NEW_WALLET) {
         wallet("w", "aa", mode, createdAt = tipTs - 90 * day)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        db.syncStartDao().seed("w", "TESTNET", tip - 50, 1)
+        scanned("w", tip)
         tx("old", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
     }
 
@@ -374,7 +380,7 @@ class UpgradeRescanTest {
 
     @Test fun `custom start that covered the rows gets no banner, one above them does`() = runTest {
         wallet("w", "aa", SyncMode.CUSTOM, createdAt = tipTs - 90 * day)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         // Last written by 1.8.6 five days ago: its block is at most ~14,400 below the tip.
         tx("old", "w", 0, status = "UNVERIFIED", cachedAt = tipTs - 5 * day)
         heights["w"] = tip - 1_000_000L
@@ -394,18 +400,18 @@ class UpgradeRescanTest {
 
     @Test fun `fresh install is never offered a scan`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET, createdAt = tipTs - day)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         tx("new", "w", tip - 10)
         assertFalse(offered())
     }
 
     @Test fun `no offer while the scan is still catching up`() = runTest {
         seed187()
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        scanned("w", 18_500_000)
         assertFalse(offered())
     }
 
-    // ---- Synced near the tip: the light client's record, else the saved block ----
+    // ---- Synced near the tip: the light client's record, else its cursor ----
 
     /** Makes a fresh sync record read answer with this record for [walletId]'s lock. */
     private suspend fun record(walletId: String, floor: Long? = 1L, syncedTo: Long? = tip) {
@@ -414,38 +420,38 @@ class UpgradeRescanTest {
         freshRecord = ScriptSyncState(Script.SECP256K1_CODE_HASH, "type", args, "lock", floor, syncedTo, tip, null, null, null)
     }
 
-    @Test fun `banner offered when the record is near the tip even if the saved block is far behind`() = runTest {
+    @Test fun `banner offered when the record is near the tip even with no cursor`() = runTest {
         seed187()
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
-        assertFalse(offered())
+        unscanned("w")
+        assertFalse("no record and no cursor: not synced", offered())
         record("w", syncedTo = tip - 50)
         assertTrue(offered())
     }
 
-    @Test fun `banner not offered when the record is far behind even if the saved block is near the tip`() = runTest {
+    @Test fun `banner not offered when the record is far behind even if the cursor is near the tip`() = runTest {
         seed187()
         assertTrue(offered())
         record("w", syncedTo = 18_500_000)
         assertFalse(offered())
     }
 
-    @Test fun `banner falls back to the saved block with no record`() = runTest {
+    @Test fun `banner falls back to the cursor with no record`() = runTest {
         seed187()
         assertTrue(offered())
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        scanned("w", 18_500_000)
         assertFalse(offered())
     }
 
-    @Test fun `banner falls back to the saved block when the record has no floor or no synced to`() = runTest {
+    @Test fun `banner falls back to the cursor when the record has no floor or no synced to`() = runTest {
         seed187()
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_000_000, 18_500_000, 1))
+        scanned("w", 18_500_000)
         record("w", floor = null, syncedTo = tip)
         assertFalse("a record without a floor is not proven", offered())
         record("w", floor = 1L, syncedTo = null)
         assertFalse("a record without a synced to is not proven", offered())
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         record("w", floor = null, syncedTo = 18_500_000)
-        assertTrue("the saved block near the tip still counts", offered())
+        assertTrue("the cursor near the tip still counts", offered())
     }
 
     @Test fun `the done flag hides the offer`() = runTest {
@@ -743,7 +749,7 @@ class UpgradeRescanTest {
         seed186()
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         for (id in listOf("new", "recent", "full")) {
-            db.syncProgressDao().upsert(SyncProgressEntity(id, "TESTNET", tip - 50, tip, 1))
+            scanned(id, tip)
         }
         every { light.fetchTransaction(any()) } answers { committed("0xb6") }
         every { light.fetchHeader("0xb6") } returns header(18_600_000L)
@@ -799,21 +805,21 @@ class UpgradeRescanTest {
 
     @Test fun `part B proof waits until the wallet is synced`() = runTest {
         handedOff()
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        scanned("new", 18_600_000)
         background()
         io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
         assertEquals(18_499_000L, UpgradeRescanFlags(context).proofSeed("new", "TESTNET"))
     }
 
-    @Test fun `part B proof runs when the record is near the tip even if the saved block is far behind`() = runTest {
+    @Test fun `part B proof runs when the record is near the tip even with no cursor`() = runTest {
         handedOff()
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        unscanned("new")
         record("new", syncedTo = tip - 50)
         background()
         assertTrue(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
     }
 
-    @Test fun `part B proof does not run when the record is far behind even if the saved block is near the tip`() = runTest {
+    @Test fun `part B proof does not run when the record is far behind even if the cursor is near the tip`() = runTest {
         handedOff()
         record("new", syncedTo = 18_500_000)
         background()
@@ -821,15 +827,15 @@ class UpgradeRescanTest {
         assertEquals(18_499_000L, UpgradeRescanFlags(context).proofSeed("new", "TESTNET"))
     }
 
-    @Test fun `part B proof falls back to the saved block with no record or an unproven one`() = runTest {
+    @Test fun `part B proof falls back to the cursor with no record or an unproven one`() = runTest {
         handedOff()
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", 18_499_000, 18_600_000, 1))
+        scanned("new", 18_600_000)
         background()
         io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
         record("new", floor = null, syncedTo = tip)
         background()
         io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
-        db.syncProgressDao().upsert(SyncProgressEntity("new", "TESTNET", tip - 50, tip, 1))
+        scanned("new", tip)
         record("new", floor = 1L, syncedTo = null)
         background()
         assertTrue(UpgradeRescanFlags(context).isDone("new", "TESTNET"))
@@ -838,7 +844,7 @@ class UpgradeRescanTest {
     @Test fun `a fresh install never runs the proof`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET)
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         assertTrue(UpgradeRescanFlags(context).isDone("w", "TESTNET"))
         background("w")
         io.mockk.verify(exactly = 0) { light.fetchTransaction(any()) }
@@ -850,7 +856,7 @@ class UpgradeRescanTest {
     /** Wallet "w" restarted at the tip by 1.8.7; its only leftover row sits under "other". */
     private suspend fun sharedOnly(body: JniTransactionView) {
         wallet("w", "aa", SyncMode.NEW_WALLET, createdAt = tipTs - 90 * day)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         tx("x", "other", 0, status = "UNVERIFIED", cachedAt = tipTs - 30 * day)
         every { light.fetchTransaction("x") } returns json.encodeToString(
             JniFetchTransactionResponse("fetched", JniTransactionWithStatus(transaction = body, txStatus = JniTxStatus("committed", "0xb1")))
@@ -920,15 +926,15 @@ class UpgradeRescanTest {
      */
     @Test fun `path 3a 1_8_6 upgrade seeds the own start and a passing proof leaves no banner`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 19_000_000, 19_100_000, 1))
+        db.syncStartDao().seed("w", "TESTNET", 19_000_000, 1)
         tx("t1", "w", 18_600_000)
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         val flags = UpgradeRescanFlags(context)
-        assertEquals(18_599_000L, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals(18_599_000L, db.syncStartDao().get("w", "TESTNET")!!.startBlock)
         assertEquals(18_599_000L, flags.proofSeed("w", "TESTNET"))
         assertEquals("UNVERIFIED", db.transactionDao().getByTxHash("t1")!!.status)
         // The seeded rescan reaches the tip; the proof then runs and passes.
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_599_000, tip, 1))
+        scanned("w", tip)
         every { light.fetchTransaction(any()) } answers { committed("0xb6") }
         every { light.fetchHeader("0xb6") } returns header(18_600_000L)
         advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
@@ -945,7 +951,7 @@ class UpgradeRescanTest {
         seed187()
         appliedGeneration()
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(applied), NetworkType.TESTNET)
-        assertEquals(tip, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals("the start is kept", tip - 50, db.syncStartDao().get("w", "TESTNET")!!.startBlock)
         assertEquals(applied, db.historyRecovery().generation("TESTNET"))
         assertNull(UpgradeRescanFlags(context).proofSeed("w", "TESTNET"))
         assertFalse(UpgradeRescanFlags(context).isDone("w", "TESTNET"))
@@ -963,7 +969,7 @@ class UpgradeRescanTest {
         flags.markDone("w", "TESTNET")
         flags.setProofPending("w", "TESTNET", 18_000_000L)
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(applied), NetworkType.TESTNET)
-        assertEquals(tip, db.syncProgressDao().get("w", "TESTNET")!!.localSavedBlockNumber)
+        assertEquals("the start is kept", tip - 50, db.syncStartDao().get("w", "TESTNET")!!.startBlock)
         every { light.fetchTransaction(any()) } answers { committed("0xb6") }
         every { light.fetchHeader(any()) } returns header(17_000_000L)
         advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)
@@ -978,10 +984,10 @@ class UpgradeRescanTest {
         wallet("w", "aa", SyncMode.NEW_WALLET)
         VerificationCacheGate(context, db, DaoRecoveryLifetime(), prefs).reconcile(client(), NetworkType.TESTNET)
         val flags = UpgradeRescanFlags(context)
-        assertNull(db.syncProgressDao().get("w", "TESTNET"))
+        assertNull(db.syncStartDao().get("w", "TESTNET"))
         assertNull(flags.proofSeed("w", "TESTNET"))
         assertTrue(flags.isDone("w", "TESTNET"))
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", tip - 50, tip, 1))
+        scanned("w", tip)
         assertFalse(offered("w"))
     }
 
@@ -993,7 +999,7 @@ class UpgradeRescanTest {
      */
     @Test fun `a new generation clears an old done flag so the proof runs and a failure offers the banner`() = runTest {
         wallet("w", "aa", SyncMode.NEW_WALLET)
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 19_000_000, 19_100_000, 1))
+        db.syncStartDao().seed("w", "TESTNET", 19_000_000, 1)
         tx("t1", "w", 18_600_000)
         appliedGeneration()
         val flags = UpgradeRescanFlags(context)
@@ -1004,7 +1010,7 @@ class UpgradeRescanTest {
         assertNull(flags.planned("w", "TESTNET"))
         assertEquals(18_599_000L, flags.proofSeed("w", "TESTNET"))
         // Synced; the proof finds a payment to this wallet below the seed.
-        db.syncProgressDao().upsert(SyncProgressEntity("w", "TESTNET", 18_599_000, tip, 1))
+        scanned("w", tip)
         every { light.fetchTransaction(any()) } answers { committed("0xb1") }
         every { light.fetchHeader("0xb1") } returns header(1_000L)
         advisor().runBackgroundChecks("w", NetworkType.TESTNET, tip)

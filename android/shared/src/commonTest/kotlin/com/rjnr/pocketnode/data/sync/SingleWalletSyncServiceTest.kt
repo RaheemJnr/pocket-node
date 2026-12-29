@@ -1,5 +1,6 @@
 package com.rjnr.pocketnode.data.sync
 
+import com.rjnr.pocketnode.data.storage.SyncStartRow
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
 import com.rjnr.pocketnode.core.time.Clock
@@ -18,10 +19,9 @@ import com.rjnr.pocketnode.data.storage.EmptySubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.wallet.AddressUtils
 import com.rjnr.pocketnode.data.wallet.SubAccountReconciler
 import kotlinx.coroutines.CoroutineDispatcher
@@ -75,7 +75,7 @@ class SingleWalletSyncServiceTest {
 
     private val fake = FakeLightClientApi()
     private val preferences = FakeSyncPreferences()
-    private val progressStore = FakeSyncProgressStore()
+    private val progressStore = FakeSyncStartStore()
     private val registry = SyncWalletDirectory()
     private val clock = FakeClock()
 
@@ -83,7 +83,7 @@ class SingleWalletSyncServiceTest {
 
     private val coordinator = SyncCoordinator(
         walletRegistry = registry,
-        syncProgressStore = progressStore,
+        syncStartStore = progressStore,
         subAccountCandidateStore = EmptySubAccountCandidateStore,
         transactionStore = EmptyTransactionStore,
         lightClient = fake,
@@ -112,7 +112,7 @@ class SingleWalletSyncServiceTest {
             // on `Dispatchers.Default`, outside the scheduler's virtual time,
             // and the assertions would race the poll.
             engine = SyncEngine(fake, preferences, json, NoopLogger, clock, scopeContext),
-            syncProgressStore = progressStore,
+            startStore = progressStore,
             directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,
@@ -200,8 +200,7 @@ class SingleWalletSyncServiceTest {
         assertTrue(register(SyncMode.RECENT))
 
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(tip - 200_000L, row?.lightStartBlockNumber, "the registered start block")
-        assertEquals(tip - 200_000L, row?.localSavedBlockNumber, "and nothing processed past it yet")
+        assertEquals(tip - 200_000L, row?.startBlock, "the registered start block")
         assertEquals(clock.now, row?.updatedAt)
 
         assertEquals(SyncMode.RECENT, preferences.getSyncModeOrNull(walletId = walletId))
@@ -219,11 +218,10 @@ class SingleWalletSyncServiceTest {
 
         // What was asked of the light client is unchanged.
         assertEquals(expectedHexFor(SyncMode.RECENT, null), onlyRegisteredBlockHex())
-        // What progress and the saved sync point describe is what it reports,
+        // What progress and the start choice describe is what it reports,
         // never 0 and never the request.
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(reported, row?.lightStartBlockNumber)
-        assertEquals(reported, row?.localSavedBlockNumber)
+        assertEquals(reported, row?.startBlock)
     }
 
     @Test
@@ -239,8 +237,7 @@ class SingleWalletSyncServiceTest {
         // The set landed and the write after it failed: the row holds what the
         // light client really runs from, not the request.
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(reported, row?.lightStartBlockNumber)
-        assertEquals(reported, row?.localSavedBlockNumber)
+        assertEquals(reported, row?.startBlock)
     }
 
     @Test
@@ -252,8 +249,7 @@ class SingleWalletSyncServiceTest {
         assertTrue(register(SyncMode.RECENT))
 
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(1L, row?.lightStartBlockNumber)
-        assertEquals(1L, row?.localSavedBlockNumber)
+        assertEquals(1L, row?.startBlock)
     }
 
     @Test
@@ -262,8 +258,7 @@ class SingleWalletSyncServiceTest {
         assertTrue(register(SyncMode.RECENT))
 
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(tip - 200_000L, row?.lightStartBlockNumber)
-        assertEquals(tip - 200_000L, row?.localSavedBlockNumber)
+        assertEquals(tip - 200_000L, row?.startBlock)
     }
 
     @Test
@@ -289,7 +284,7 @@ class SingleWalletSyncServiceTest {
 
         assertFalse(service.registerWallet(SyncMode.RECENT, null, walletId) { true })
 
-        assertTrue(progressStore.rows.isEmpty(), "no sync_progress row for a refused registration")
+        assertTrue(progressStore.rows.isEmpty(), "no start choice for a refused registration")
         assertNull(preferences.getSyncModeOrNull(walletId = walletId))
         assertFalse(preferences.hasCompletedInitialSync(walletId = walletId))
         assertFalse(service.isRegistered.value)
@@ -326,28 +321,24 @@ class SingleWalletSyncServiceTest {
 
     @Test
     fun `a later launch re-registers from the block already processed`() = runTest {
-        progressStore.rows[walletId to network.name] = SyncProgressRecord(
-            walletId = walletId,
-            network = network.name,
-            lightStartBlockNumber = 1_000L,
-            localSavedBlockNumber = 5_000L,
-            updatedAt = clock.now,
-        )
+        progressStore.rows[walletId to network.name] = SyncStartRow(walletId = walletId, network = network.name, startBlock = 1_000L, updatedAt = clock.now)
         // Only a wallet with a stored mode re-registers, as on a real launch.
         preferences.setSyncMode(SyncMode.RECENT, walletId = walletId)
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
+        // The light client's cursor: where the wallet's scan got to.
+        fake.enqueue("getScripts", scriptsAt(5_000L))
         activate()
 
         service.reregisterFromSavedProgress { true }
 
-        // 5000 = 0x1388: the saved progress, not the block the mode implies.
+        // 5000 = 0x1388: the cursor, not the start choice or the block the mode implies.
         assertEquals("0x1388", onlyRegisteredBlockHex())
         assertTrue(service.isRegistered.value)
     }
 
     @Test
-    fun `with no saved row the re-registration falls back to the stored mode`() = runTest {
+    fun `with no start and no position the re-registration falls back to the stored mode`() = runTest {
         preferences.setSyncMode(SyncMode.FULL_HISTORY, walletId = walletId)
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueueFlag("setScripts", true)
@@ -368,19 +359,15 @@ class SingleWalletSyncServiceTest {
 
     @Test
     fun `changing the mode is not undone by the next launch`() = runTest {
-        // The regression this guards: `setScriptsAndRecord` writes through
-        // `updateLightStart`, which preserves `localSavedBlockNumber` on
-        // purpose. Leaving RECENT's progress behind would have the relaunch
-        // resume from it and quietly ignore the new mode.
+        // The regression this guards: leaving RECENT's start behind would
+        // have the relaunch resume from it and quietly ignore the new mode.
         assertTrue(register(SyncMode.RECENT))
-        assertEquals(tip - 200_000L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
         fake.calls.clear()
         assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
 
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(0L, row?.lightStartBlockNumber, "the new mode's start block")
-        assertEquals(0L, row?.localSavedBlockNumber, "and the old mode's progress is gone")
+        assertEquals(0L, row?.startBlock, "the new mode's start block")
 
         fake.calls.clear()
         service.reregisterFromSavedProgress { true }
@@ -402,7 +389,7 @@ class SingleWalletSyncServiceTest {
         val mainnetService = SingleWalletSyncService(
             coordinator = SyncCoordinator(
                 walletRegistry = registry,
-                syncProgressStore = progressStore,
+                syncStartStore = progressStore,
                 subAccountCandidateStore = EmptySubAccountCandidateStore,
                 transactionStore = EmptyTransactionStore,
                 lightClient = fake,
@@ -412,7 +399,7 @@ class SingleWalletSyncServiceTest {
                 clock = tickingClock,
             ),
             engine = engine,
-            syncProgressStore = progressStore,
+            startStore = progressStore,
             directory = registry,
             syncPreferences = preferences,
             logger = NoopLogger,
@@ -468,14 +455,8 @@ class SingleWalletSyncServiceTest {
     }
 
     @Test
-    fun `the poll never advances the saved progress when the script has moved on`() = runTest {
-        progressStore.rows[walletId to network.name] = SyncProgressRecord(
-            walletId = walletId,
-            network = network.name,
-            lightStartBlockNumber = 500L,
-            localSavedBlockNumber = 500L,
-            updatedAt = 1L,
-        )
+    fun `the poll never advances the start when the script has moved on`() = runTest {
+        progressStore.rows[walletId to network.name] = SyncStartRow(walletId = walletId, network = network.name, startBlock = 500L, updatedAt = 1L)
         // 900 = 0x384, the block the registered script has scanned to.
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueue("getScripts", scriptsAt(900L))
@@ -486,19 +467,18 @@ class SingleWalletSyncServiceTest {
         advanceTimeBy(10)
         polling.stopPolling()
 
-        // Sync diet step 4 (K3): the saved point is no longer advanced (it
-        // was 900 before); the resume comes from the record or the cursor.
-        assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+        // Sync diet step 4: the poll writes nothing (a saved point went to
+        // 900 before K3); the resume comes from the record or the cursor.
         assertEquals(
             500L,
-            progressStore.rows[walletId to network.name]?.lightStartBlockNumber,
+            progressStore.rows[walletId to network.name]?.startBlock,
             "the registration block is left alone",
         )
         polling.close()
     }
 
     @Test
-    fun `a poll read before a re-registration notes nothing and no poll writes the saved point`() = runTest {
+    fun `a poll read before a re-registration notes nothing and no poll writes the start`() = runTest {
         assertTrue(register(SyncMode.RECENT))
         // What a poll already in flight is carrying: the epoch as it was when
         // its `readChainSyncState` ran, and a block from the RECENT range.
@@ -507,39 +487,29 @@ class SingleWalletSyncServiceTest {
 
         fake.enqueueFlag("setScripts", true)
         assertTrue(service.registerWallet(SyncMode.FULL_HISTORY, null, walletId) { true })
-        assertEquals(0L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
         assertFalse(service.recordProgress(statusesAt(staleBlock), epochDuringPoll), "a stale read is dropped")
 
         assertEquals(
             0L,
-            progressStore.rows[walletId to network.name]?.localSavedBlockNumber,
+            progressStore.rows[walletId to network.name]?.startBlock,
             "the old range's block would be higher than the reset row forever",
         )
 
         // The same block on the current epoch is noted as a move (the first
-        // sighting in this process) but, since K3, still never written.
+        // sighting in this process) but still never written.
         assertTrue(service.recordProgress(statusesAt(staleBlock), service.registrationEpoch))
-        assertEquals(0L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
     }
 
     @Test
-    fun `a 1_8_10 row keeps its saved point across polls and resumes from the record`() = runTest {
-        progressStore.rows[walletId to network.name] = SyncProgressRecord(
-            walletId = walletId,
-            network = network.name,
-            lightStartBlockNumber = 22_000_000L,
-            localSavedBlockNumber = 23_000_000L,
-            updatedAt = 1L,
-        )
+    fun `a 1_8_10 wallet keeps its start across polls and resumes from the record`() = runTest {
+        progressStore.rows[walletId to network.name] = SyncStartRow(walletId = walletId, network = network.name, startBlock = 22_000_000L, updatedAt = 1L)
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         activate()
         registerFromSavedProgress(service)
 
         for (i in 1..3) service.recordProgress(statusesAt(23_000_000L + 200L * i), service.registrationEpoch)
-
-        assertEquals(23_000_000L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "never raised")
-        // K2: the proven record wins over the legacy saved point.
+        // K2: the proven record wins over the start choice.
         fake.reset()
         fake.enqueue(
             "callRpc",
@@ -562,39 +532,31 @@ class SingleWalletSyncServiceTest {
     }
 
     @Test
-    fun `a resync to a later start never raises the saved point`() = runTest {
+    fun `a resync to a later start sets the start choice to the user's pick`() = runTest {
         assertTrue(register(SyncMode.RECENT))
         val earlier = tip - 200_000L
-        assertEquals(earlier, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
 
         fake.calls.clear()
         assertTrue(service.registerWallet(SyncMode.CUSTOM, tip - 100_000L, walletId) { true })
 
         val row = progressStore.rows[walletId to network.name]
-        assertEquals(tip - 100_000L, row?.lightStartBlockNumber, "the start choice is the user's new pick")
-        assertEquals(earlier, row?.localSavedBlockNumber, "K3: the saved point keeps the lower value")
+        assertEquals(tip - 100_000L, row?.startBlock, "the start choice is the user's new pick")
     }
 
     @Test
-    fun `the poll never rewinds the saved progress`() = runTest {
-        progressStore.rows[walletId to network.name] = SyncProgressRecord(
-            walletId = walletId,
-            network = network.name,
-            lightStartBlockNumber = 500L,
-            localSavedBlockNumber = 500L,
-            updatedAt = 1L,
-        )
-        // A script mid-rescan can report a block behind the saved one.
+    fun `the poll never rewinds the start`() = runTest {
+        progressStore.rows[walletId to network.name] = SyncStartRow(walletId = walletId, network = network.name, startBlock = 500L, updatedAt = 1L)
+        // A script mid-rescan can report a block behind the start.
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueue("getScripts", scriptsAt(400L))
         val polling = makeService(StandardTestDispatcher(testScheduler))
         activate(polling)
         registerFromSavedProgress(polling)
+        val afterRegistration = progressStore.startOf(walletId, network.name)
         polling.startPolling()
         advanceTimeBy(10)
         polling.stopPolling()
-
-        assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber)
+        assertEquals(afterRegistration, progressStore.startOf(walletId, network.name), "the poll writes no start")
         polling.close()
     }
 
@@ -680,13 +642,7 @@ class SingleWalletSyncServiceTest {
     fun `a failing reconciler never breaks the poll`() = runTest {
         val candidates = FakeSubAccountCandidateStore(listOf(pendingCandidate()))
         val reconciler = SubAccountReconciler(candidates, NoopLogger, { error("probe blew up") }, clock)
-        progressStore.rows[walletId to network.name] = SyncProgressRecord(
-            walletId = walletId,
-            network = network.name,
-            lightStartBlockNumber = 500L,
-            localSavedBlockNumber = 500L,
-            updatedAt = 1L,
-        )
+        progressStore.rows[walletId to network.name] = SyncStartRow(walletId = walletId, network = network.name, startBlock = 500L, updatedAt = 1L)
         fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER)
         fake.enqueue("getScripts", scriptsAt(900L))
         val polling = makeService(StandardTestDispatcher(testScheduler), reconciler)
@@ -695,8 +651,6 @@ class SingleWalletSyncServiceTest {
         polling.startPolling()
         advanceTimeBy(60_000)
         polling.stopPolling()
-
-        assertEquals(500L, progressStore.rows[walletId to network.name]?.localSavedBlockNumber, "the saved point is never advanced")
         assertTrue(fake.callsTo("getTipHeader").size > 1, "and the loop kept polling after the failure")
         polling.close()
     }

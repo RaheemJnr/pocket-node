@@ -15,9 +15,6 @@ import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.gateway.models.getCheckpoint
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
 import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
@@ -79,7 +76,8 @@ import kotlin.coroutines.CoroutineContext
 class SingleWalletSyncService(
     private val coordinator: SyncCoordinator,
     private val engine: SyncEngine,
-    private val syncProgressStore: SyncProgressStore,
+    /** The wallets' start choices (`sync_start`). */
+    private val startStore: SyncStartStore,
     private val directory: SyncWalletDirectory,
     private val syncPreferences: SyncPreferences,
     private val logger: Logger,
@@ -100,9 +98,6 @@ class SingleWalletSyncService(
      * Android poll has always run in.
      */
     private val scope = CoroutineScope(SupervisorJob() + scopeContext)
-
-    /** The wallets' start choices, read through their own seam (sync diet step 4). */
-    private val startStore: SyncStartStore = SyncProgressStartStore(syncProgressStore)
 
     /** The active wallet: what the poll reports on and what registration keeps first. */
     data class ActiveSlot(
@@ -240,7 +235,7 @@ class SingleWalletSyncService(
     /**
      * Get the progress tracker ready for the active wallet, before its first
      * poll: reset it, seed it from the block the wallet's sync started at (its
-     * `sync_progress` row, when there is one), then clear the derived state.
+     * start choice, when there is one), then clear the derived state.
      * Android's `onActiveWalletChanged` does the same on a switch, so the
      * percentage is measured from this wallet's start, not the last one's
      * (so a switch never reuses the previous wallet's baseline).
@@ -259,7 +254,7 @@ class SingleWalletSyncService(
 
     /**
      * The first block a restore hint may claim [walletId] was scanned from on
-     * [network], given its saved [lightStart] (null with no row): the light
+     * [network], given its start choice [lightStart] (null with none): the light
      * client's sync record when the record is known, the start choice
      * otherwise. A wallet not in the list, or a network other
      * than the active wallet's (the light client only runs one), answers
@@ -284,7 +279,7 @@ class SingleWalletSyncService(
      *
      * [modeOverride] is a (walletId, (mode, customHeight)) a fresh mode choice
      * registers that wallet with, from its mode's historical start rather than
-     * its saved progress. Only wallets with a stored sync mode (or the
+     * its sync position. Only wallets with a stored sync mode (or the
      * modeOverride's) take part: a wallet with none is waiting for the user to
      * choose, and registering it on the defaulted mode would skip its history.
      */
@@ -299,7 +294,6 @@ class SingleWalletSyncService(
             network = network,
             activeWalletId = slot.walletId,
             awaitNodeReady = { nodeReady() },
-            getWalletSyncBlock = { id -> if (modeOverride?.first == id) 0L else savedBlockFor(id, network) },
             onScriptsRegistered = {},
             liveActiveWalletId = { activeSlot?.walletId ?: "" },
             syncModeOverride = { id -> modeOverride?.takeIf { it.first == id }?.second },
@@ -329,15 +323,14 @@ class SingleWalletSyncService(
      * `forceResync` branch, run through the coordinator's all-wallets
      * registration so the other wallets and the candidates stay registered.
      * This wallet registers from its mode's historical start; the others
-     * resume from their saved progress.
+     * resume from their sync position.
      *
      * The preferences are written only once the light client has accepted a
      * set that carries this wallet, at the moment it lands, so a refused
      * registration leaves nothing behind claiming the wallet is set up. The
-     * wallet's `sync_progress` row is then replaced with the new start in one
-     * write, still under the registration lock: the old mode's progress no
-     * longer describes anything, and leaving it would have the next launch
-     * resume from where the PREVIOUS mode got to.
+     * wallet's start choice is then set to the new start in one write, still
+     * under the registration lock: the old mode's start no longer describes
+     * the user's choice.
      *
      * [expectedWalletId] is the wallet the choice was made for. The choice
      * applies only while that wallet is active: it is compared with the
@@ -406,33 +399,20 @@ class SingleWalletSyncService(
                 effective[target]?.let { landedStart = it }
             },
             afterLandedLocked = {
-                // The coordinator's bookkeeping wrote the row through
-                // `updateLightStart`, which deliberately keeps
-                // `localSavedBlockNumber`. Right for a re-registration, wrong
-                // for a new mode: the start choice becomes the landed start,
-                // and the saved point (legacy, K4 removes it) only falls to
-                // it, never rises (sync diet step 4, K3). Two atomic
-                // statements, not one transaction: both run under the
-                // registration lock, and a crash between them leaves the
-                // saved point lowered and the old start, which only costs a
-                // rescan. A later start keeps the lower saved point;
-                // Android zeroes it instead. A wallet with no row (the
-                // coordinator's own write failed) gets one at its start.
+                // The coordinator's bookkeeping wrote the start choice
+                // already (exactly, as this wallet has a mode override). Set
+                // again here from the landed start, which the light client
+                // may have clamped lower. Seeded, then lowered, before the
+                // exact write: a wallet with no row (the coordinator's own
+                // write failed) gets one at its start, and an older higher
+                // start already falls to the landed one, so a failed exact
+                // write never leaves the start above where the light client
+                // runs from.
                 landedStart?.let { start ->
                     val now = clock.nowMs()
-                    if (syncProgressStore.lowerLocalSaved(target, net.name, start, now) == 0) {
-                        syncProgressStore.upsert(
-                            SyncProgressRecord(
-                                walletId = target,
-                                network = net.name,
-                                lightStartBlockNumber = start,
-                                localSavedBlockNumber = start,
-                                updatedAt = now,
-                            )
-                        )
-                    } else {
-                        startStore.setExact(target, net.name, start, now)
-                    }
+                    startStore.seed(target, net.name, start, now)
+                    startStore.lower(target, net.name, start, now)
+                    startStore.setExact(target, net.name, start, now)
                 }
             },
         )
@@ -474,8 +454,8 @@ class SingleWalletSyncService(
      * sync mode from what this device already synced.
      *
      * The resume block is each wallet's sync position by the one resume rule
-     * (SyncPositions: the proven sync record, else the cursor, else the legacy
-     * saved point the poll advances, see [recordProgress]). So this resumes
+     * (SyncPositions: the proven sync record, else the cursor, else the
+     * wallet's own start). So this resumes
      * where the device actually got to, and a mode change is not quietly
      * undone by it.
      *
@@ -552,17 +532,6 @@ class SingleWalletSyncService(
     }
 
     /**
-     * The last block fully processed for [id], or 0 when nothing is recorded.
-     * K4: remove legacy_saved. Only the BALANCED filter's legacy step reads it
-     * now (through the context); resume starts come from SyncPositions.
-     */
-    private suspend fun savedBlockFor(id: String, network: NetworkType): Long =
-        syncProgressStore.getAllForNetwork(network.name)
-            .firstOrNull { it.walletId == id }
-            ?.localSavedBlockNumber
-            ?: 0L
-
-    /**
      * The light client's live scan cursor for the lock script with `scriptArgs`
      * (case-insensitive), or null when it is not registered or the node cannot
      * answer. Used to start a discovered account where its own scan got to.
@@ -600,8 +569,8 @@ class SingleWalletSyncService(
 
         /**
          * The sync state shadow check's inputs: the same args-to-wallet
-         * mapping and wallet filter as [recordProgressLocked], and the saved
-         * progress for the active network. Read without the registration lock.
+         * mapping and wallet filter as [recordProgressLocked], and the start
+         * choices for the active network. Read without the registration lock.
          */
         override suspend fun syncStateCheckInputs(): SyncStateCheckInputs? {
             val network = activeSlot?.network ?: return null
@@ -610,7 +579,8 @@ class SingleWalletSyncService(
                     (coordinator.getWalletIdForScript(args) ?: coordinator.getWalletIdForScript(args.lowercase()))
                         ?.takeIf { it.isNotEmpty() && directory.contains(it) }
                 },
-                progress = syncProgressStore.getAllForNetwork(network.name),
+                network = network.name,
+                starts = startStore.getAll(network.name),
             )
         }
 
@@ -648,7 +618,7 @@ class SingleWalletSyncService(
      * Notes each registered wallet's scan cursor with the coordinator
      * ([SyncCoordinator.noteCursors]) and answers whether any moved, which
      * drives the BALANCED re-check. Writes nothing: since sync diet step 4
-     * (K3) the poll no longer advances the saved sync point.
+     * the poll keeps no saved sync point.
      *
      * The script's wallet comes from the coordinator's args map (the exact
      * args, then their lowercase form). Discovery candidates (registered with

@@ -28,6 +28,7 @@ import com.rjnr.pocketnode.data.database.MIGRATION_16_17
 import com.rjnr.pocketnode.data.database.MIGRATION_17_18
 import com.rjnr.pocketnode.data.database.MIGRATION_20_21
 import com.rjnr.pocketnode.data.database.MIGRATION_21_22
+import com.rjnr.pocketnode.data.database.MIGRATION_22_23
 import com.rjnr.pocketnode.data.database.MIGRATION_19_20
 import com.rjnr.pocketnode.data.database.MIGRATION_18_19
 import com.rjnr.pocketnode.data.database.dao.BalanceCacheDao
@@ -36,7 +37,7 @@ import com.rjnr.pocketnode.data.database.dao.DaoCellDao
 import com.rjnr.pocketnode.data.database.dao.HeaderCacheDao
 import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
 import com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao
-import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
+import com.rjnr.pocketnode.data.database.dao.SyncStartDao
 import com.rjnr.pocketnode.data.database.dao.TransactionDao
 import com.rjnr.pocketnode.data.database.dao.WalletDao
 import com.rjnr.pocketnode.data.migration.WalletMigrationHelper
@@ -167,7 +168,7 @@ object AppModule {
     fun provideAppDatabase(@ApplicationContext context: Context): AppDatabase =
         Room.databaseBuilder(context, AppDatabase::class.java, "pocket_node.db")
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23)
             .build()
 
     @Provides
@@ -212,7 +213,7 @@ object AppModule {
     fun provideContactDao(db: AppDatabase): ContactDao = db.contactDao()
 
     @Provides
-    fun provideSyncProgressDao(db: AppDatabase): SyncProgressDao = db.syncProgressDao()
+    fun provideSyncStartDao(db: AppDatabase): SyncStartDao = db.syncStartDao()
 
     @Provides
     @Singleton
@@ -302,7 +303,7 @@ object AppModule {
         walletMigrationHelper: WalletMigrationHelper,
         walletDao: WalletDao,
         appDatabase: AppDatabase,
-        syncProgressDao: SyncProgressDao,
+        syncStartDao: SyncStartDao,
         sendPipeline: com.rjnr.pocketnode.data.send.SendPipeline,
         syncCoordinator: com.rjnr.pocketnode.data.gateway.SyncCoordinator,
         daoGateway: com.rjnr.pocketnode.data.gateway.DaoGateway,
@@ -320,7 +321,7 @@ object AppModule {
         recoveryLifetime: com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime,
         upgradeRescan: com.rjnr.pocketnode.data.gateway.UpgradeRescanAdvisor,
         syncStartStore: com.rjnr.pocketnode.data.storage.SyncStartStore,
-    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncProgressDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, eventPassRunner, logger, recoveryLifetime, upgradeRescan, syncStartStore)
+    ): GatewayRepository = GatewayRepository(keyManager, walletPreferences, json, cacheManager, walletMigrationHelper, walletDao, appDatabase, syncStartDao, sendPipeline, syncCoordinator, daoGateway, gapLimitGateway, lightClient, ledgerReader, subAccountReconciler, syncServiceCommands, nodeLifecycle, syncEngine, startupReconciler, eventPassRunner, logger, recoveryLifetime, upgradeRescan, syncStartStore)
 
     /**
      * Production activity probe for sub-account discovery (#82 phase 2):

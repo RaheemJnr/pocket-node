@@ -41,8 +41,26 @@ internal val CORE_MIGRATION_4_5: Migration = object : Migration(4, 5) {
     }
 }
 
-/** Both migrations, in the order [createPocketNodeCoreDatabase] registers them. */
-internal val CORE_MANUAL_MIGRATIONS: Array<Migration> = arrayOf(CORE_MIGRATION_3_4, CORE_MIGRATION_4_5)
+/**
+ * v6: each wallet's start moves from `sync_progress` into `sync_start`, and
+ * `sync_progress` is dropped (sync diet step 4, K4). The same statements as
+ * the Android app's `MIGRATION_22_23`; see [SyncStartMigration]. Safe to run
+ * again, and on a file that has no `sync_progress`.
+ */
+internal val CORE_MIGRATION_5_6: Migration = object : Migration(5, 6) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL(SyncStartMigration.CREATE_TABLE)
+        val hasProgress = connection.prepare(SyncStartMigration.HAS_PROGRESS).use { it.step() }
+        if (hasProgress) {
+            connection.execSQL(SyncStartMigration.COPY_FROM_PROGRESS)
+            connection.execSQL(SyncStartMigration.LOWER_FROM_PROGRESS)
+        }
+        connection.execSQL(SyncStartMigration.DROP_PROGRESS)
+    }
+}
+
+/** The manual migrations, in the order [createPocketNodeCoreDatabase] registers them. */
+internal val CORE_MANUAL_MIGRATIONS: Array<Migration> = arrayOf(CORE_MIGRATION_3_4, CORE_MIGRATION_4_5, CORE_MIGRATION_5_6)
 
 /** `dao_cells` ... `contacts`, from the v5 schema JSON, every statement `IF NOT EXISTS`. */
 private val V3_ADDITIONS = listOf(

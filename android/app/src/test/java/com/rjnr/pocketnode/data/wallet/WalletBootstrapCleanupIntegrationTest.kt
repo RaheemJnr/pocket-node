@@ -26,7 +26,7 @@ class WalletBootstrapCleanupIntegrationTest {
             val manager = manager(f)
             if (roomSource) f.legacy.migrateWallet("default", f.material.privateKey, null, "raw_key", false)
             val preferences = WalletPreferences(f.context, NoopLogger)
-            WalletMigrationHelper(f.db.walletDao(), manager, preferences, f.db, f.db.syncProgressDao(), f.legacy, NoopLogger).migrateIfNeeded()
+            WalletMigrationHelper(f.db.walletDao(), manager, preferences, f.db, f.db.syncStartDao(), f.legacy, NoopLogger).migrateIfNeeded()
             val id = f.db.walletDao().getActive()!!.walletId
             f.backup.writeBackup("default", f.material, "111111".toCharArray())
             val weak = File(f.context.cacheDir, "integration-backups/default.enc")

@@ -16,7 +16,7 @@ import com.rjnr.pocketnode.data.gateway.models.TransactionRecord
 import com.rjnr.pocketnode.data.storage.FakeBalanceCache
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastRoomDao
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionRoomDao
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.InMemoryHeaderCache
@@ -70,7 +70,7 @@ class ActivityFeedTest {
     private val candidates = FakeSubAccountCandidateStore()
     private val syncPreferences = FakeSyncPreferences()
     private val uiPreferences = FakeUiPreferences()
-    private val progressStore = FakeSyncProgressStore()
+    private val progressStore = FakeSyncStartStore()
 
     private fun feedOver(
         api: LightClientApi,
@@ -92,7 +92,7 @@ class ActivityFeedTest {
         )
         val coordinator = SyncCoordinator(
             walletRegistry = walletRegistry,
-            syncProgressStore = progressStore,
+            syncStartStore = progressStore,
             subAccountCandidateStore = candidates,
             transactionStore = transactionStore,
             lightClient = api,

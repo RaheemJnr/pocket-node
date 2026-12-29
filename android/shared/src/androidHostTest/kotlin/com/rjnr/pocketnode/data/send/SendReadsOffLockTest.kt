@@ -21,7 +21,7 @@ import com.rjnr.pocketnode.data.storage.FakeBalanceCache
 import com.rjnr.pocketnode.data.storage.FakeHeaderCache
 import com.rjnr.pocketnode.data.storage.FakePendingBroadcastStore
 import com.rjnr.pocketnode.data.storage.FakeSubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.FakeTransactionStore
 import com.rjnr.pocketnode.data.storage.FakeWalletRegistry
 import com.rjnr.pocketnode.data.storage.PendingBroadcastRecord
@@ -137,7 +137,7 @@ class SendReadsOffLockTest {
         val pipeline = SendPipeline(
             api, TransactionBuilder(NetworkValidator()), ledger, pending, tx,
             SyncEngine(api, prefs, json, NoopLogger, queryContext = query),
-            SyncCoordinator(FakeWalletRegistry(), FakeSyncProgressStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json,
+            SyncCoordinator(FakeWalletRegistry(), FakeSyncStartStore(), FakeSubAccountCandidateStore(), tx, api, prefs, json,
                 NoopLogger, queryContext = query),
             FakeUiPreferences(), json, NoopLogger, NoDaoRecoveryAdoption, queryContext = query,
         )

@@ -58,7 +58,7 @@ class PublishedHistoryUpgradeTest {
             }).build())
         helper.writableDatabase; helper.close()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"$generation"}}""" }
-        val database = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22).build()
+        val database = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23).build()
         try {
             val gate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
             gate.reconcile(client, NetworkType.MAINNET)
@@ -67,9 +67,8 @@ class PublishedHistoryUpgradeTest {
             fun scalar(query: String) = sql.query(query).use { c -> check(c.moveToFirst()); c.getString(0) }
             assertEquals("no recovery jobs", "0", scalar("SELECT COUNT(*) FROM history_recovery_jobs"))
             assertEquals("0", scalar("SELECT COUNT(*) FROM history_script_recovery_jobs"))
-            val progress = database.syncProgressDao().get("w", "MAINNET")!!
-            assertEquals(18_000_000L, progress.lightStartBlockNumber)
-            assertEquals(19_100_000L, progress.localSavedBlockNumber)
+            // 22 -> 23 keeps the lower of the start and the saved point.
+            assertEquals(18_000_000L, database.syncStartDao().get("w", "MAINNET")!!.startBlock)
             assertEquals("1", scalar("SELECT COUNT(*) FROM balance_cache WHERE walletId='w'"))
             assertEquals("LOCKED", scalar("SELECT status FROM dao_cells WHERE txHash='dao'"))
             val tx = database.transactionDao().getByTxHash("confirmed")!!
@@ -123,7 +122,7 @@ class PublishedHistoryUpgradeTest {
                 override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
             }).build())
         helper.writableDatabase; helper.close()
-        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22).build()
+        fun open() = Room.databaseBuilder(context, AppDatabase::class.java, name).addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23).build()
         val client = mockk<LightClientApi> { every { callRpc("get_verification_epoch") } returns """{"result":{"version":1,"generation":"${"a".repeat(32)}"}}""" }
         try {
             var database = open()
@@ -154,13 +153,11 @@ class PublishedHistoryUpgradeTest {
                 // tip and never genesis. Own start = min(previous registration
                 // start 12,000,000, earliest archived tx 16,000,000 - 1000,
                 // earliest archived DAO deposit 16,000,000 - 1000).
-                val rebased = database.syncProgressDao().get("inactive", "MAINNET")!!
-                assertEquals(12_000_000L, rebased.localSavedBlockNumber)
-                assertEquals(12_000_000L, rebased.lightStartBlockNumber)
-                assertNull("nothing known about this wallet: it registers from its mode start", database.syncProgressDao().get("empty", "MAINNET"))
+                assertEquals(12_000_000L, database.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
+                assertNull("nothing known about this wallet: it registers from its mode start", database.syncStartDao().get("empty", "MAINNET"))
                 assertEquals(0, jobRows(database))
                 assertEquals("a".repeat(32), database.historyRecovery().generation("MAINNET"))
-                assertEquals(200L, database.syncProgressDao().get("inactive", "TESTNET")!!.localSavedBlockNumber)
+                assertEquals(100L, database.syncStartDao().get("inactive", "TESTNET")!!.startBlock)
                 val sql = database.openHelper.readableDatabase
                 fun scalar(query: String) = sql.query(query).use { c -> check(c.moveToFirst()); c.getString(0) }
                 assertEquals("the saved balance is a last known figure and survives the handoff", "1", scalar("SELECT COUNT(*) FROM balance_cache WHERE network='MAINNET'"))
@@ -198,16 +195,17 @@ class PublishedHistoryUpgradeTest {
                 assertEquals("inactive", scalar("SELECT walletId FROM wallet_vault"))
                 assertTrue(database.historyRecovery().archive("active", "MAINNET").isEmpty())
                 assertEquals("UNVERIFIED", database.transactionDao().getByTxHash("historic")!!.status)
-                // Progress made after the handoff, then a restart.
-                database.syncProgressDao().upsert(com.rjnr.pocketnode.data.database.entity.SyncProgressEntity("inactive", "MAINNET", 12_000_000, 23_000_000, 2))
+                // The user picks a later start after the handoff, then a restart.
+                database.syncStartDao().setExact("inactive", "MAINNET", 15_000_000, 2)
             } finally { database.close() }
             database = open()
             try {
                 val freshGate = VerificationCacheGate(context, database, com.rjnr.pocketnode.data.gateway.DaoRecoveryLifetime(), com.rjnr.pocketnode.data.wallet.WalletPreferences(context, com.rjnr.pocketnode.core.log.NoopLogger))
                 assertFalse(freshGate.isReady("MAINNET"))
                 freshGate.reconcile(client, NetworkType.MAINNET)
-                // The same generation again: no second handoff, progress kept.
-                assertEquals(23_000_000L, database.syncProgressDao().get("inactive", "MAINNET")!!.localSavedBlockNumber)
+                // The same generation again: no second handoff, the start kept
+                // (a second handoff would lower it to the own start 12,000,000).
+                assertEquals(15_000_000L, database.syncStartDao().get("inactive", "MAINNET")!!.startBlock)
                 assertEquals(0, jobRows(database))
                 assertEquals(2, database.historyRecovery().archive("inactive", "MAINNET").size)
             } finally { database.close() }

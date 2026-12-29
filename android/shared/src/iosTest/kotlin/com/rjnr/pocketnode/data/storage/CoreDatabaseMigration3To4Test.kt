@@ -46,7 +46,7 @@ class CoreDatabaseMigration3To4Test {
 
         val db = createIosPocketNodeCoreDatabase(path)
         try {
-            assertNotNull(db.syncProgress().get("w1", "TESTNET"), "the v3 checkpoint survived")
+            assertNotNull(db.syncStart().get("w1", "TESTNET"), "the v3 checkpoint survived as a start")
             assertEquals(listOf("0xdao"), db.daoCells().getActiveByNetwork("TESTNET").map { it.txHash })
             assertEquals(1, db.contacts().count())
 

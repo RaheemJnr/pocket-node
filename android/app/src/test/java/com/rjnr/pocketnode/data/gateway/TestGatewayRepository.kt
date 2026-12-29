@@ -2,7 +2,7 @@ package com.rjnr.pocketnode.data.gateway
 
 import com.rjnr.pocketnode.core.log.NoopLogger
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
+import com.rjnr.pocketnode.data.database.dao.SyncStartDao
 import com.rjnr.pocketnode.data.migration.WalletMigrationHelper
 import com.rjnr.pocketnode.data.sync.SyncEngine
 import com.rjnr.pocketnode.data.wallet.KeyManager
@@ -34,7 +34,7 @@ internal fun testGatewayRepository(
     daoGateway: DaoGateway = mockk(relaxed = true),
     ledgerReader: LedgerReader = mockk(relaxed = true),
     json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true },
-    syncProgressDao: SyncProgressDao = db.syncProgressDao(),
+    syncStartDao: SyncStartDao = db.syncStartDao(),
     walletMigrationHelper: WalletMigrationHelper = mockk(relaxed = true),
     recoveryLifetime: DaoRecoveryLifetime = DaoRecoveryLifetime(),
     upgradeRescan: UpgradeRescanAdvisor? = null,
@@ -46,7 +46,7 @@ internal fun testGatewayRepository(
     walletMigrationHelper = walletMigrationHelper,
     walletDao = db.walletDao(),
     appDatabase = appDatabase,
-    syncProgressDao = syncProgressDao,
+    syncStartDao = syncStartDao,
     sendPipeline = mockk(relaxed = true),
     syncCoordinator = syncCoordinator,
     daoGateway = daoGateway,

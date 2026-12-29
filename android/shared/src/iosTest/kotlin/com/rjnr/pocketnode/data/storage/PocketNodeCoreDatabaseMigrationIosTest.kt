@@ -20,7 +20,8 @@ import kotlin.test.assertNotNull
  * is the part the generator cannot: that a device which installed the v1
  * build opens the upgraded database with its checkpoints intact instead of
  * being thrown back to its sync mode's start block, and that the three new
- * tables are usable immediately afterwards.
+ * tables are usable immediately afterwards. The walk now runs on to v6, where
+ * the checkpoint's start lands in `sync_start`.
  *
  * The v1 file is written by hand rather than by an older build of the code,
  * which no longer exists. The statements are `schemas/...PocketNodeCoreDatabase/1.json`
@@ -39,7 +40,7 @@ class PocketNodeCoreDatabaseMigrationIosTest {
     }
 
     @Test
-    fun `a v1 file keeps its sync checkpoints and gains the three new tables`() = runTest {
+    fun `a v1 file keeps its sync start and gains the three new tables`() = runTest {
         writeVersion1Database()
 
         val db = createIosPocketNodeCoreDatabase(path)
@@ -48,10 +49,9 @@ class PocketNodeCoreDatabaseMigrationIosTest {
             // whole point of an auto-migration rather than a destructive one:
             // losing it would re-register the wallet from its mode's start
             // block and resync from scratch.
-            val progress = db.syncProgress().get("w1", "TESTNET")
-            assertNotNull(progress, "the v1 row survived the migration")
-            assertEquals(1_000L, progress.lightStartBlockNumber)
-            assertEquals(2_000L, progress.localSavedBlockNumber)
+            val start = db.syncStart().get("w1", "TESTNET")
+            assertNotNull(start, "the v1 row survived the migration")
+            assertEquals(1_000L, start.startBlock, "the lower of the start and the saved point")
 
             // And the three tables v2 adds are there and writable.
             val transactions = RoomKmpTransactionStore(db.transactions())
