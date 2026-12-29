@@ -56,10 +56,20 @@ enum AppDirectories {
     /// The light client's per-network data directory,
     /// `Application Support/PocketNode/<network>`, created if missing.
     static func dataDirectory(network: String, fileManager: FileManager = .default) throws -> URL {
+        try dataDirectory(
+            in: applicationSupport(fileManager: fileManager),
+            network: folderName(network: network),
+            fileManager: fileManager
+        )
+    }
+
+    /// The folder ``dataDirectory(network:fileManager:)`` uses, for the one
+    /// caller that needs the path when creating it failed.
+    static func folderName(network: String) -> String {
         #if DEBUG
-        let network = isOfflineForTesting ? "\(network)-offline" : network
+        if isOfflineForTesting { return "\(network)-offline" }
         #endif
-        return try dataDirectory(in: applicationSupport(fileManager: fileManager), network: network, fileManager: fileManager)
+        return network
     }
 
     #if DEBUG
