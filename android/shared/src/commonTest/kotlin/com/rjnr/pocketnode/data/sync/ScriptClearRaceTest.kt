@@ -12,7 +12,7 @@ import com.rjnr.pocketnode.data.gateway.models.Script
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
 import com.rjnr.pocketnode.data.storage.EmptySubAccountCandidateStore
 import com.rjnr.pocketnode.data.storage.EmptyTransactionStore
-import com.rjnr.pocketnode.data.storage.FakeSyncProgressStore
+import com.rjnr.pocketnode.data.storage.FakeSyncStartStore
 import com.rjnr.pocketnode.data.storage.SyncWalletDirectory
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.wallet.AddressUtils
@@ -54,11 +54,11 @@ class ScriptClearRaceTest {
     }
 
     private val preferences = HookedPrefs(inner)
-    private val rows = FakeSyncProgressStore()
+    private val rows = FakeSyncStartStore()
     private val registry = SyncWalletDirectory()
     private val clock = FakeClock()
     private val coordinator = SyncCoordinator(
-        walletRegistry = registry, syncProgressStore = rows,
+        walletRegistry = registry, syncStartStore = rows,
         subAccountCandidateStore = EmptySubAccountCandidateStore, transactionStore = EmptyTransactionStore,
         lightClient = fake, syncPreferences = preferences, json = json, logger = NoopLogger,
         clock = clock, queryContext = Dispatchers.Unconfined,
@@ -66,7 +66,7 @@ class ScriptClearRaceTest {
     private val service = SingleWalletSyncService(
         coordinator = coordinator,
         engine = SyncEngine(fake, preferences, json, NoopLogger, clock, Dispatchers.Unconfined),
-        syncProgressStore = rows, directory = registry, syncPreferences = preferences,
+        startStore = rows, directory = registry, syncPreferences = preferences,
         logger = NoopLogger, clock = clock,
     )
 

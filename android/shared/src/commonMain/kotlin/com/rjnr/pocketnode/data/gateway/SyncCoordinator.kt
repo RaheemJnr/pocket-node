@@ -14,9 +14,7 @@ import com.rjnr.pocketnode.data.gateway.models.getCheckpoint
 import com.rjnr.pocketnode.data.gateway.models.toFromBlock
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateRecord
 import com.rjnr.pocketnode.data.storage.SubAccountCandidateStore
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
-import com.rjnr.pocketnode.data.storage.SyncProgressStartStore
-import com.rjnr.pocketnode.data.storage.SyncProgressStore
+import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
@@ -128,7 +126,7 @@ internal fun clampPartialRewinds(
  * The start block the light client really runs a registration from. It clamps a
  * start above what a wallet has already scanned (it never skips a block range
  * over kept cells), so a resync to a later start while an earlier scan is
- * unfinished continues the earlier scan. Progress and the saved start must
+ * unfinished continues the earlier scan. Progress and the start choice must
  * describe that, not the request. Only ever lower than the request: a reading
  * above it (the scan moved on) or no reading keeps the request, and nothing is
  * ever reset to 0 or the tip. A wallet that asked for a later start is never
@@ -227,7 +225,7 @@ class ActiveWalletChangedException : Exception("Active wallet changed during reg
 
 class SyncCoordinator(
     private val walletRegistry: WalletRegistry,
-    private val syncProgressStore: SyncProgressStore,
+    private val syncStartStore: SyncStartStore,
     private val subAccountCandidateStore: SubAccountCandidateStore,
     private val transactionStore: TransactionStore,
     private val lightClient: LightClientApi,
@@ -270,14 +268,12 @@ class SyncCoordinator(
 
     /**
      * The one rule for where a wallet resumes syncing (sync diet step 4):
-     * record, then cursor, then the legacy saved point, then its own start,
-     * then the mode start. Public so the app's own registration path, the
+     * record, then cursor, then its own start, then the mode start. Public so the app's own registration path, the
      * upgrade rescan check and the sub-account adopt use the same rule.
      */
     val syncPositions = SyncPositions(
         lightClient = lightClient,
-        syncProgressStore = syncProgressStore,
-        syncStartStore = SyncProgressStartStore(syncProgressStore),
+        syncStartStore = syncStartStore,
         transactionStore = transactionStore,
         historyRecovery = historyRecovery,
         logger = logger,
@@ -296,8 +292,8 @@ class SyncCoordinator(
      * [read] plus the record of each wallet in [wallets] it does not list.
      * `REQUEST_ALL` lists registered scripts only, but the light client keeps
      * the record of a script taken out of the set (BALANCED dropped it,
-     * ACTIVE_ONLY, the cap). Without it such a wallet is measured by its saved
-     * point again, which can be above what was scanned: BALANCED would bring
+     * ACTIVE_ONLY, the cap). Without it such a wallet used to be measured by
+     * its saved point, which could be above what was scanned: BALANCED would bring
      * it back and an empty wallet would register above the gap. A wallet whose
      * own read fails stays unlisted and falls back as before.
      */
@@ -371,7 +367,7 @@ class SyncCoordinator(
      * Scripts the light client reports as `history_unseeded`: its store upgrade
      * found no registration start for them, so it kept their cells but claims
      * no coverage below its own point. Such a wallet registers from its own
-     * start ([SyncPositions.resumeStartFrom]), not its saved progress. Keyed on the full
+     * start ([SyncPositions.resumeStartFrom]), not its cursor. Keyed on the full
      * script (code hash, hash type and args), with the native cursor it
      * reports. Empty when unreadable.
      */
@@ -386,12 +382,6 @@ class SyncCoordinator(
         val network: NetworkType,
         val activeWalletId: String,
         val awaitNodeReady: suspend () -> Boolean,
-        /**
-         * A wallet's legacy saved point, read only by the BALANCED filter's
-         * legacy step (K4: remove legacy_saved). Resume starts come from
-         * [syncPositions], never from here.
-         */
-        val getWalletSyncBlock: suspend (walletId: String) -> Long,
         val onScriptsRegistered: () -> Unit,
         /**
          * The active wallet as of NOW, read when the BALANCED filter and the
@@ -412,7 +402,7 @@ class SyncCoordinator(
          * stored prefs, or null for the prefs. A resync passes its new
          * choice here so it can write the prefs only once the set is
          * certain to land (#431). A wallet named here is also the only one
-         * whose saved light start this registration may raise; every other
+         * whose start choice this registration may raise; every other
          * wallet's may only go down (sync diet step 3a).
          */
         val syncModeOverride: (walletId: String) -> Pair<SyncMode, Long?>? = { null },
@@ -465,7 +455,7 @@ class SyncCoordinator(
          * from [registerAllWalletScripts] landed: after the bookkeeping
          * writes, and even when one of them threw. Never runs for a set that
          * did not land. A caller that has to replace a row the bookkeeping
-         * wrote (a fresh mode choice resets the saved progress) does it here,
+         * wrote (a fresh mode choice sets the start exactly) does it here,
          * before any poll or other registration can see the row in between.
          */
         val afterLandedLocked: suspend () -> Unit = {},
@@ -561,7 +551,7 @@ class SyncCoordinator(
     /**
      * Run [block] holding the registration lock, queueing behind any
      * registration in flight. For registrations whose inputs (wallet set,
-     * saved progress, prefs) must be read under the lock so a queued call
+     * start choices, prefs) must be read under the lock so a queued call
      * never applies a set computed before the one ahead of it landed (#539).
      * [block] must not wait for the node or the tip, and must not call a
      * registration path that takes the lock itself.
@@ -635,7 +625,7 @@ class SyncCoordinator(
     /**
      * Per wallet: the scan cursor the sync poll last reported, in memory only.
      * Drives the BALANCED re-check ([noteCursors]) now that the poll no longer
-     * advances the saved sync point (sync diet step 4, K3).
+     * keeps a saved sync point (sync diet step 4).
      */
     @Volatile
     private var lastSeenCursors: Map<String, Long> = emptyMap()
@@ -669,7 +659,7 @@ class SyncCoordinator(
 
     /**
      * Set lock scripts on the light client and persist the per-wallet
-     * starting block into sync_progress.
+     * start choice into sync_start ([SyncStartStore]).
      *
      * `walletIds` is parallel to `statuses` — same length, same order.
      * For single-wallet PARTIAL paths, pass `listOf(activeWalletId)`.
@@ -832,30 +822,21 @@ class SyncCoordinator(
             if (startBlock != requestedStart) {
                 logger.i(TAG, "setScripts walletId=$walletId: light client runs from $startBlock, not the requested $requestedStart")
             }
-            // Atomic UPDATE preserves localSavedBlockNumber. Falls through to
-            // upsert only when no row exists yet (no race possible, nothing to
-            // overwrite): a new row's saved point is its start, never above it.
+            // One atomic statement each. A wallet with no start yet is
+            // seeded (insert-or-ignore: a row that appeared meanwhile is kept).
             //
-            // The light start is the wallet's start intent, so an ordinary
-            // registration (which resumes from the saved point) may only
+            // The start choice is the wallet's start intent, so an ordinary
+            // registration (which resumes from its sync position) may only
             // lower it; writing the resume block made it climb on every
             // launch. Only a wallet whose start the user just changed
             // (exactStartWalletIds) gets the exact, possibly higher, value.
             val rowsUpdated = if (walletId in exactStartWalletIds) {
-                syncProgressStore.updateLightStart(walletId, network.name, startBlock, now)
+                syncStartStore.setExact(walletId, network.name, startBlock, now)
             } else {
-                syncProgressStore.lowerLightStart(walletId, network.name, startBlock, now)
+                syncStartStore.lower(walletId, network.name, startBlock, now)
             }
             if (rowsUpdated == 0) {
-                syncProgressStore.upsert(
-                    SyncProgressRecord(
-                        walletId = walletId,
-                        network = network.name,
-                        lightStartBlockNumber = startBlock,
-                        localSavedBlockNumber = startBlock,
-                        updatedAt = now,
-                    )
-                )
+                syncStartStore.seed(walletId, network.name, startBlock, now)
             }
         }
         return true
@@ -970,14 +951,11 @@ class SyncCoordinator(
      * max-progress wallet by more than [BALANCED_LAG_THRESHOLD] blocks.
      * Active wallet always passes regardless of its own lag.
      *
-     * A wallet's position is the resume rule's first steps
-     * ([SyncPositions.position]) without a cursor: its proven record's
-     * `synced_to`, else its legacy saved point, else 0 (an unknown wallet is
-     * dropped until it is active, as before). Since K3 nothing advances the
-     * saved point, so a wallet measured by it (no record, old native library)
-     * can only look further behind than it is, never ahead. No cursor, so the poll's cheap
-     * pre-check ([maybeReregisterBalanced]) needs no extra chain read per tick
-     * and decides exactly as the registration it triggers.
+     * A wallet's position is its proven record's `synced_to`
+     * ([SyncPositions.position], no cursor cap), else its cursor, else 0: an
+     * unknown wallet is dropped until it is active, as before. No cursor cap,
+     * so the poll's cheap pre-check ([maybeReregisterBalanced]) needs no extra
+     * chain read per tick and decides exactly as the registration it triggers.
      *
      * Reference = max position across the candidate set, NOT the active
      * wallet's progress: survives wallet-switch correctly.
@@ -989,33 +967,21 @@ class SyncCoordinator(
         wallets: List<WalletRecord>,
         activeWalletId: String,
         network: NetworkType,
-        // Per-wallet legacy saved point when the caller knows better than the
-        // stored rows, e.g. a resync whose wallet restarts from 0 but whose
-        // row is only zeroed once the set lands (#431).
-        progressOf: (suspend (walletId: String) -> Long)? = null,
         // This pass's fresh `get_sync_state` read (sync diet step 3c). Null
         // when no read was made: no record is used.
         syncRead: SyncStateResult? = null,
-        // Wallets the record may measure; a resync's wallet restarts, so its
-        // progress is the caller's, not its old position.
+        // Wallets the record and cursor may measure; a resync's wallet
+        // restarts, so its progress is 0, not its old position.
         useRecordFor: (walletId: String) -> Boolean = { true },
     ): List<WalletRecord> {
         if (wallets.size <= 1) return wallets
 
-        // K4: remove legacy_saved. The bulk read is only needed when the
-        // caller supplies no progress of its own (#539).
-        val rows = if (progressOf == null) {
-            syncProgressStore.getAllForNetwork(network.name).associateBy { it.walletId }
-        } else {
-            emptyMap()
-        }
-        // The cursors the last poll tick noted ([noteCursors]), in memory.
-        // Since K3 nothing advances the saved point, so a registered wallet
-        // with no proven record is measured by its cursor, not by a frozen
-        // saved point that would drop it for good. Before the first poll of a
-        // process (a cold start registers first) a wallet may have none yet:
-        // then the light client's own cursors are read once, here, so a
-        // caught-up wallet is not dropped for where it started.
+        // The cursors the last poll tick noted ([noteCursors]), in memory. A
+        // registered wallet with no proven record is measured by its cursor.
+        // Before the first poll of a process (a cold start registers first) a
+        // wallet may have none yet: then the light client's own cursors are
+        // read once, here, so a caught-up wallet is not dropped for where it
+        // started.
         val cursors = lastSeenCursors.let { seen ->
             if (wallets.all { seen.containsKey(it.walletId) }) {
                 seen
@@ -1032,21 +998,14 @@ class SyncCoordinator(
             }
         }
         val progress = wallets.associate { wallet ->
-            // K4: remove legacy_saved
-            val legacySaved: suspend () -> Long = {
-                progressOf?.invoke(wallet.walletId) ?: rows[wallet.walletId]?.localSavedBlockNumber ?: 0L
-            }
             wallet.walletId to (
                 if (useRecordFor(wallet.walletId)) {
-                    syncPositions.position(
-                        wallet.walletId, network, lockArgsOf(wallet), syncRead,
-                        cursor = null,
-                        // Record first (inside position), then this tick's
-                        // cursor, then the legacy saved point.
-                        legacySaved = { cursors[wallet.walletId]?.takeIf { it > 0L } ?: legacySaved() },
-                    )?.block ?: 0L
+                    // Record first (inside position), then this tick's cursor.
+                    syncPositions.position(wallet.walletId, lockArgsOf(wallet), syncRead, cursor = null)?.block
+                        ?: cursors[wallet.walletId]?.takeIf { it > 0L }
+                        ?: 0L
                 } else {
-                    legacySaved()
+                    0L
                 }
                 )
         }
@@ -1119,7 +1078,7 @@ class SyncCoordinator(
      *
      * The node and tip waits run first, outside the registration lock.
      * Everything the set is computed from (wallets, strategy, active wallet,
-     * BALANCED filter, saved progress, sync prefs, candidates) is read under
+     * BALANCED filter, start choices, sync prefs, candidates) is read under
      * the lock, so a registration that queued behind another applies a set
      * computed after that one landed, never a stale one (#539).
      */
@@ -1224,7 +1183,7 @@ class SyncCoordinator(
         // Step 1: BALANCED filter runs BEFORE the cap (Q2=A in design).
         val candidateWallets = when (strategy) {
             SyncStrategy.BALANCED -> applyBalancedFilter(
-                allWallets, activeWalletId, ctx.network, progressOf = ctx.getWalletSyncBlock,
+                allWallets, activeWalletId, ctx.network,
                 syncRead = syncRead,
                 useRecordFor = { id -> ctx.syncModeOverride(id) == null },
             )
@@ -1282,7 +1241,7 @@ class SyncCoordinator(
                     // The user's new start (a resync, or iOS's mode choice) is
                     // exact: it registers from its mode start. Every other
                     // wallet resumes by the one rule (SyncPositions): record,
-                    // cursor, legacy saved point, own start, mode start. An
+                    // cursor, own start, mode start. An
                     // unseeded script (see unseededScripts) registers from the
                     // wallet's own start, never the tip and never above its
                     // native cursor.

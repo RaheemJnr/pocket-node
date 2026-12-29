@@ -125,19 +125,20 @@ class SubAccountReconciler(
 object DiscoveredProgress {
 
     /**
-     * @param parentSaved the parent's saved block, or null with no progress row.
+     * @param parentPosition the parent's sync position (`SyncPositions.syncPosition`),
+     *   or null when none is known.
      * @param cursor the candidate script's live scan cursor from the light
      *   client, or null when it is not registered or the node cannot say.
      * @param registeredFromBlock the lowest block the candidate was ever
      *   registered from (0 = never).
      * @return the block to start the account at, or null to copy no progress
      *   (the account then registers from its copied sync mode's start): with
-     *   no parent row, or when neither the cursor nor a registration start is
+     *   no parent position, or when neither the cursor nor a registration start is
      *   known.
      */
-    fun childStart(parentSaved: Long?, cursor: Long?, registeredFromBlock: Long): Long? {
-        if (parentSaved == null) return null
+    fun childStart(parentPosition: Long?, cursor: Long?, registeredFromBlock: Long): Long? {
+        if (parentPosition == null) return null
         val own = cursor?.takeIf { it > 0 } ?: registeredFromBlock.takeIf { it > 0 } ?: return null
-        return minOf(parentSaved, own)
+        return minOf(parentPosition, own)
     }
 }

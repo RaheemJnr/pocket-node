@@ -12,7 +12,6 @@ import com.rjnr.pocketnode.data.crypto.KeystoreEncryptionManager
 import com.rjnr.pocketnode.data.crypto.KeystoreV2MigrationHelper
 import com.rjnr.pocketnode.data.crypto.WalletKeyBundle
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.gateway.GatewayRepository
 import com.rjnr.pocketnode.data.gateway.SyncProgress
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
@@ -141,7 +140,7 @@ class AddWalletViewModelCancelAddTest {
         importOperations = nativeInput.operations(walletRepository, walletKeyWriter, MnemonicManager(), importer),
     )
 
-    /** Two existing wallets with keys and a sync_progress row each; [first] stays active. */
+    /** Two existing wallets with keys and a start row each; [first] stays active. */
     private suspend fun seedExisting(): Pair<String, String> {
         val second = walletRepository.createWallet(
             name = "Second",
@@ -152,7 +151,7 @@ class AddWalletViewModelCancelAddTest {
             persistKeys = { id, bundle -> persist(id, bundle, KeyManager.WALLET_TYPE_MNEMONIC) },
         ).getOrThrow().walletId
         for (id in listOf(first, second)) {
-            db.syncProgressDao().upsert(SyncProgressEntity(id, NetworkType.TESTNET.name, 1L, 1L, 0L))
+            db.syncStartDao().seed(id, NetworkType.TESTNET.name, 1L, 0L)
         }
         assertEquals(first, walletRepository.getActive()?.walletId)
         return first to second
@@ -176,11 +175,11 @@ class AddWalletViewModelCancelAddTest {
         assertNull(db.walletDao().getById(added))
         assertNull(db.keyMaterialDao().getByWalletId(added))
         assertTrue(db.subAccountCandidateDao().getForParent(added).isEmpty())
-        assertNull(db.syncProgressDao().get(added, NetworkType.TESTNET.name))
+        assertNull(db.syncStartDao().get(added, NetworkType.TESTNET.name))
         for (id in listOf(first, second)) {
             assertNotNull(db.walletDao().getById(id))
             assertNotNull(db.keyMaterialDao().getByWalletId(id))
-            assertNotNull(db.syncProgressDao().get(id, NetworkType.TESTNET.name))
+            assertNotNull(db.syncStartDao().get(id, NetworkType.TESTNET.name))
         }
         assertEquals(first, walletRepository.getActive()?.walletId)
         assertEquals(first, prefs.getActiveWalletId())
@@ -222,7 +221,7 @@ class AddWalletViewModelCancelAddTest {
         assertTrue(vm.uiState.value.cancelRemovesWallet)
         // The import recorded discovery slots and the poll a progress row for it.
         assertTrue(db.subAccountCandidateDao().getForParent(added).isNotEmpty())
-        db.syncProgressDao().upsert(SyncProgressEntity(added, NetworkType.TESTNET.name, 1L, 1L, 0L))
+        db.syncStartDao().seed(added, NetworkType.TESTNET.name, 1L, 0L)
 
         vm.cancelAddedWallet()
         drainUntil { !vm.uiState.value.showSyncModeDialog }

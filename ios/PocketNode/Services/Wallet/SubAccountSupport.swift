@@ -8,15 +8,15 @@ import Foundation
 /// A sub-account copies its parent's sync choice (mode and custom height, on
 /// both networks) before it is listed, so it never shows up without a start:
 /// a wallet with no mode is never registered. It then copies the parent's
-/// `sync_progress` row on the open network only for an account found by
+/// start choice on the open network only for an account found by
 /// discovery (its script was scanned alongside the parent's), so that
 /// registration does not rescan a window already covered. A manual add copies
 /// no progress: it registers from the copied mode's start. The two async
 /// hooks default to doing nothing.
 struct SubAccountSupport {
     let preferences: any SyncPreferences
-    /// Starts a discovered account's `sync_progress` (open network) at the
-    /// LOWER of the parent's saved height and where the account's own script
+    /// Seeds a discovered account's start choice (open network) at the
+    /// LOWER of the parent's sync position and where the account's own script
     /// scan got to (``DiscoveredProgress``): a candidate is found on its first
     /// matching transaction, which can be long before its scan reaches the
     /// parent's height. Copies nothing when that is unknown. Best effort: a

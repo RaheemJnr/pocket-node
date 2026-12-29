@@ -5,9 +5,8 @@ import com.rjnr.pocketnode.core.crypto.hexToByteArray
 import kotlinx.coroutines.CancellationException
 import com.rjnr.pocketnode.core.log.Logger
 import com.rjnr.pocketnode.data.database.AppDatabase
-import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
+import com.rjnr.pocketnode.data.database.dao.SyncStartDao
 import com.rjnr.pocketnode.data.database.dao.WalletDao
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.WalletEntity
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.crypto.KeyStoreMigrationHelper
@@ -30,11 +29,11 @@ private const val TAG = "WalletMigrationHelper"
 class WalletMigrationHelper @Inject constructor(
     private val walletDao: WalletDao,
     private val keyManager: KeyManager,
-    // Concrete (#461): uses the internal legacy sync_progress migration API,
+    // Concrete (#461): uses the internal legacy synced-block migration API,
     // which is deliberately not part of any shared preference interface.
     private val walletPreferences: WalletPreferences,
     private val database: AppDatabase,
-    private val syncProgressDao: SyncProgressDao,
+    private val syncStartDao: SyncStartDao,
     private val keyStoreMigrationHelper: KeyStoreMigrationHelper,
     private val logger: Logger,
 ) {
@@ -134,16 +133,18 @@ class WalletMigrationHelper @Inject constructor(
     }
 
     /**
-     * Idempotent migration: copy per-wallet `lastSyncedBlock` from SharedPreferences
-     * to the v7 `sync_progress` Room table, then delete the prefs keys.
+     * Idempotent migration: seed each wallet's start choice (`sync_start`) from
+     * its pre-v7 per-wallet `lastSyncedBlock` in SharedPreferences, then delete
+     * the prefs keys.
      * Returns true if the migration ran (regardless of whether rows were written),
      * false if the guard flag was already set.
      *
      * Key format read from SharedPrefs: "${walletId}_${network.lowercase()}_last_synced_block"
      * (matches WalletPreferences.walletNetworkKey at WalletPreferences.kt:78-79, 144).
      *
-     * Migrated rows seed `lightStartBlockNumber = localSavedBlockNumber` because
-     * the original start block was never recorded.
+     * The block seeds the start because the original start block was never
+     * recorded. Insert-or-ignore: a start already recorded for that wallet and
+     * network is never overwritten.
      */
     suspend fun migrateSyncProgressToRoomIfNeeded(): Boolean {
         if (walletPreferences.isSyncProgressMigratedToRoom()) return false
@@ -157,15 +158,7 @@ class WalletMigrationHelper @Inject constructor(
                 for (net in networks) {
                     val block = walletPreferences.getLegacySyncedBlock(wallet.walletId, net)
                         ?: continue
-                    syncProgressDao.upsert(
-                        SyncProgressEntity(
-                            walletId = wallet.walletId,
-                            network = net.name,
-                            lightStartBlockNumber = block,
-                            localSavedBlockNumber = block,
-                            updatedAt = now
-                        )
-                    )
+                    syncStartDao.seed(wallet.walletId, net.name, block, now)
                 }
             }
         }
@@ -178,7 +171,7 @@ class WalletMigrationHelper @Inject constructor(
             networks
         )
 
-        logger.d(TAG, "sync_progress migration complete: ${wallets.size} wallets x ${networks.size} networks")
+        logger.d(TAG, "Legacy synced-block migration complete: ${wallets.size} wallets x ${networks.size} networks")
         return true
     }
 }

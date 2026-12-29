@@ -62,7 +62,7 @@ class WalletMigrationHelperTest {
         legacyPrefs = context.getSharedPreferences("ckb_wallet_prefs", Context.MODE_PRIVATE)
         legacyPrefs.edit().clear().commit()
         walletPreferences = WalletPreferences(context, NoopLogger)
-        helper = WalletMigrationHelper(walletDao, keyManager, walletPreferences, db, db.syncProgressDao(), keyStoreMigrationHelper, NoopLogger)
+        helper = WalletMigrationHelper(walletDao, keyManager, walletPreferences, db, db.syncStartDao(), keyStoreMigrationHelper, NoopLogger)
     }
 
     /**
@@ -240,18 +240,39 @@ class WalletMigrationHelperTest {
 
         // Assert
         assertTrue(ran)
-        val mainnet = db.syncProgressDao().get(walletId, "MAINNET")
-        val testnet = db.syncProgressDao().get(walletId, "TESTNET")
-        assertEquals(12345L, mainnet!!.localSavedBlockNumber)
-        assertEquals(12345L, mainnet.lightStartBlockNumber)   // seed = local per Q4=i
-        assertEquals(678L, testnet!!.localSavedBlockNumber)
-        assertEquals(678L, testnet.lightStartBlockNumber)
+        val mainnet = db.syncStartDao().get(walletId, "MAINNET")
+        val testnet = db.syncStartDao().get(walletId, "TESTNET")
+        // The pre-v7 saved block seeds the start.
+        assertEquals(12345L, mainnet!!.startBlock)
+        assertEquals(678L, testnet!!.startBlock)
 
         // Prefs keys deleted
         assertFalse(legacyPrefs.contains("${walletId}_mainnet_last_synced_block"))
         assertFalse(legacyPrefs.contains("${walletId}_testnet_last_synced_block"))
         // Guard flag set
         assertTrue(legacyPrefs.getBoolean("sync_progress_migrated_to_room_v7", false))
+    }
+
+    @Test
+    fun `migrateSyncProgressToRoomIfNeeded never overwrites an existing start`() = runTest {
+        val walletId = "wallet-mig-existing"
+        walletDao.insert(WalletEntity(
+            walletId = walletId, name = "E", type = "mnemonic",
+            derivationPath = "m/44'/309'/0'/0/0", parentWalletId = null,
+            accountIndex = 0, mainnetAddress = "ckb1e", testnetAddress = "ckt1e",
+            isActive = true, createdAt = 0L
+        ))
+        db.syncStartDao().seed(walletId, "MAINNET", 500L, 1L)
+        db.syncStartDao().seed(walletId, "TESTNET", 9_000L, 1L)
+        legacyPrefs.edit()
+            .putLong("${walletId}_mainnet_last_synced_block", 12345L)
+            .putLong("${walletId}_testnet_last_synced_block", 678L)
+            .commit()
+
+        assertTrue(helper.migrateSyncProgressToRoomIfNeeded())
+
+        assertEquals(500L, db.syncStartDao().get(walletId, "MAINNET")!!.startBlock)
+        assertEquals(9_000L, db.syncStartDao().get(walletId, "TESTNET")!!.startBlock)
     }
 
     @Test
@@ -278,8 +299,8 @@ class WalletMigrationHelperTest {
         val ran = helper.migrateSyncProgressToRoomIfNeeded()
         assertTrue(ran)  // ran (set guard flag), but no rows written
 
-        assertNull(db.syncProgressDao().get(walletId, "MAINNET"))
-        assertNull(db.syncProgressDao().get(walletId, "TESTNET"))
+        assertNull(db.syncStartDao().get(walletId, "MAINNET"))
+        assertNull(db.syncStartDao().get(walletId, "TESTNET"))
     }
 
     @Test
@@ -296,7 +317,7 @@ class WalletMigrationHelperTest {
             .commit()
 
         helper.migrateSyncProgressToRoomIfNeeded()
-        assertNull(db.syncProgressDao().get(walletId, "MAINNET"))
+        assertNull(db.syncStartDao().get(walletId, "MAINNET"))
     }
 
     @Test

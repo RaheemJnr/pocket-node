@@ -186,19 +186,12 @@ class MigrationTest {
     }
 
     @Test
-    fun `v7 sync_progress table is accessible and round-trips`() = runTest {
-        val entity = com.rjnr.pocketnode.data.database.entity.SyncProgressEntity(
-            walletId = "w-mig",
-            network = "MAINNET",
-            lightStartBlockNumber = 1000L,
-            localSavedBlockNumber = 1500L,
-            updatedAt = System.currentTimeMillis()
-        )
-        db.syncProgressDao().upsert(entity)
+    fun `v23 sync_start table is accessible and round-trips`() = runTest {
+        db.syncStartDao().seed("w-mig", "MAINNET", 1000L, 42L)
 
-        val r = db.syncProgressDao().get("w-mig", "MAINNET")
+        val r = db.syncStartDao().get("w-mig", "MAINNET")
         assertNotNull(r)
-        assertEquals(1500L, r!!.localSavedBlockNumber)
-        assertEquals(1000L, r.lightStartBlockNumber)
+        assertEquals(1000L, r!!.startBlock)
+        assertEquals(42L, r.updatedAt)
     }
 }

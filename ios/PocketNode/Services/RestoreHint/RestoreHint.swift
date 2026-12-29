@@ -297,7 +297,7 @@ enum RestoreHintFile {
 /// Android wallet with no sub-accounts exports.
 enum RestoreHintPayloadBuilder {
     /// - Parameters:
-    ///   - lightStart: `sync_progress.lightStartBlockNumber` (replaced by the
+    ///   - lightStart: the start choice, `sync_start` (replaced by the
     ///     light client's sync record when known), or nil with no row.
     ///     Registrations before sync diet step 3a rewrote it to the block they
     ///     resumed from, so it is never used alone.

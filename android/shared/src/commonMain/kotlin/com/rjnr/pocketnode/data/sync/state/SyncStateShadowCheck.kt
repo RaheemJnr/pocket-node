@@ -5,7 +5,6 @@ import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.models.JniHeaderView
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
-import com.rjnr.pocketnode.data.storage.SyncProgressRecord
 import com.rjnr.pocketnode.data.storage.SyncStartStore
 import com.rjnr.pocketnode.data.sync.CatchUp
 import kotlinx.coroutines.CancellationException
@@ -23,13 +22,13 @@ import kotlin.coroutines.CoroutineContext
  * no longer in the list). Both platforms answer it from
  * `SyncCoordinator.getWalletIdForScript`, the map the progress fan-out uses.
  *
- * [progress] is every `sync_progress` row for the active network. Only its
- * start choice (`lightStartBlockNumber`) is read; the saved sync point is not
- * compared since sync diet step 4 (K3) stopped advancing it.
+ * [starts] is every wallet's start choice on [network], the active network
+ * (walletId to block, from `SyncStartStore.getAll`).
  */
 class SyncStateCheckInputs(
     val walletIdForArgs: (String) -> String?,
-    val progress: List<SyncProgressRecord>,
+    val network: String,
+    val starts: Map<String, Long>,
 )
 
 /**
@@ -44,7 +43,7 @@ class SyncStateCheckInputs(
  * (one hold of the light client store, so they describe one state): the
  * record (`synced_to`, `floor`, `ready_for_send`, `tip`) and `legacy_cursor`,
  * the script's cursor (what `get_scripts` reports as its block number). From
- * the app: the light start (`sync_progress.lightStartBlockNumber`). The only
+ * the app: the light start (the wallet's start choice). The only
  * separate reads are the tip header (for its timestamp) and `get_scripts`
  * (only to notice a registered script the record list does not have).
  *
@@ -214,7 +213,6 @@ class SyncStateShadowCheck(
     ) {
         checks++
         val now = clock.nowMs()
-        val rows = inputs.progress.associateBy { it.walletId }
 
         // Every lock script either side knows, keyed by the full script.
         val records = state.scripts.filter { it.scriptType == "lock" }
@@ -228,8 +226,8 @@ class SyncStateShadowCheck(
             val args = record?.args ?: status!!.script.args
             val walletId = inputs.walletIdForArgs(args)?.takeIf { it.isNotEmpty() } ?: continue
             if (!seen.add(walletId)) continue
-            val row = rows[walletId]
-            if (published) lowerStartChoice(walletId, record, row, generation)
+            val lightStart = inputs.starts[walletId]
+            if (published) lowerStartChoice(walletId, inputs.network, record, lightStart, generation)
             val cursor = record?.legacyCursor
             val appReady = if (record != null && tip != null && cursor != null) {
                 CatchUp.isTipFresh(now, tip.second) && CatchUp.isScriptCaughtUp(record.tip, cursor)
@@ -237,8 +235,8 @@ class SyncStateShadowCheck(
                 null
             }
             countReadyFlip(walletId, record?.readyForSend, appReady)
-            val decided = decide(record, row, appReady)
-            report(walletId, decided, record, row, appReady)
+            val decided = decide(record, lightStart, appReady)
+            report(walletId, decided, record, lightStart, appReady)
         }
         // Wallets not compared this time (unregistered, or gone) drop their
         // state quietly, but only when the registered list was read: a failed
@@ -297,19 +295,20 @@ class SyncStateShadowCheck(
      */
     private suspend fun lowerStartChoice(
         walletId: String,
+        network: String,
         record: ScriptSyncState?,
-        row: SyncProgressRecord?,
+        lightStart: Long?,
         generation: Long,
     ) {
         val store = startStore ?: return
         val floor = record?.floor ?: return
-        if (record.syncedTo == null || row == null) return
+        if (record.syncedTo == null || lightStart == null) return
         try {
             if (cache != null && cache.generation != generation) return
-            val current = store.get(walletId, row.network)
+            val current = store.get(walletId, network)
             if (current == null || current <= floor) return
             if (cache != null && cache.generation != generation) return
-            if (store.lower(walletId, row.network, floor, clock.nowMs()) > 0) {
+            if (store.lower(walletId, network, floor, clock.nowMs()) > 0) {
                 logger.i(TAG, "start choice lowered wallet=$walletId from=$current to=$floor")
             }
         } catch (e: CancellationException) {
@@ -338,7 +337,7 @@ class SyncStateShadowCheck(
      */
     private fun decide(
         record: ScriptSyncState?,
-        row: SyncProgressRecord?,
+        lightStart: Long?,
         appReady: Boolean?,
     ): Map<String, String?> {
         val decided = mutableMapOf<String, String?>()
@@ -355,8 +354,8 @@ class SyncStateShadowCheck(
             decided[RECORD_BEHIND] = if (cursor - syncedTo > BEHIND_WINDOW) "" else null
         }
         val floor = record.floor
-        if (floor != null && row != null) {
-            decided[FLOOR_MISMATCH] = if (floor != row.lightStartBlockNumber) "" else null
+        if (floor != null && lightStart != null) {
+            decided[FLOOR_MISMATCH] = if (floor != lightStart) "" else null
         }
         val ready = record.readyForSend
         if (ready != null && appReady != null) {
@@ -373,7 +372,7 @@ class SyncStateShadowCheck(
         walletId: String,
         decided: Map<String, String?>,
         record: ScriptSyncState?,
-        row: SyncProgressRecord?,
+        lightStart: Long?,
         appReady: Boolean?,
     ) {
         val streaks = pending.getOrPut(walletId) { mutableMapOf() }
@@ -397,7 +396,7 @@ class SyncStateShadowCheck(
                 TAG,
                 "sync state disagrees wallet=$walletId kind=$kind$side " +
                     "synced_to=${record?.syncedTo} cursor=${record?.legacyCursor} floor=${record?.floor} " +
-                    "light_start=${row?.lightStartBlockNumber} record_ready=${record?.readyForSend} app_ready=$appReady",
+                    "light_start=$lightStart record_ready=${record?.readyForSend} app_ready=$appReady",
             )
         }
         // Undecided kinds keep their streak and logged state as they were.

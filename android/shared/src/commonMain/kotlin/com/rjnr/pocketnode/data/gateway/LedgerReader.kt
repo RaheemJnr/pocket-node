@@ -260,7 +260,7 @@ class LedgerReader(
                             )
                         )
                         requestPartialRescan(scriptStatuses)
-                        // Deliberately NOT persisted in sync_progress: the
+                        // Deliberately NOT persisted as a start: the
                         // light client's own storage carries the rewind for this
                         // session. Persisting the regression made it survive
                         // restarts, re-registering from the rewound block

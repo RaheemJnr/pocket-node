@@ -50,7 +50,7 @@ class WalletPreferences @Inject constructor(
         Context.MODE_PRIVATE
     )
 
-    // --- sync_progress prefs → Room migration (#105 / #112) ---
+    // --- legacy synced-block prefs → Room migration (#105 / #112, now seeds sync_start) ---
     // Self-contained API so SharedPreferences never escapes this class.
     // Deliberately not on any of the shared interfaces: it is a one-shot
     // Android upgrade path, not a preference domain iOS will ever have.
