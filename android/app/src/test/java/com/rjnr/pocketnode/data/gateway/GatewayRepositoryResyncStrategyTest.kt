@@ -130,6 +130,8 @@ class GatewayRepositoryResyncStrategyTest {
             """"parent_hash":"0x00","transactions_root":"0x00","proposals_hash":"0x00",""" +
             """"extra_hash":"0x00","dao":"0x00","nonce":"0x0"}"""
 
+    private lateinit var lightClient: LightClientReadOnly
+
     @Before
     fun setUp() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
@@ -156,7 +158,7 @@ class GatewayRepositoryResyncStrategyTest {
         every { keyManager.deriveWalletInfoFromEntity(any()) } answers {
             realKeyManager.deriveWalletInfoFromEntity(firstArg())
         }
-        val lightClient = mockk<LightClientReadOnly>(relaxed = true)
+        lightClient = mockk(relaxed = true)
         coEvery { lightClient.getTipHeader() } returns tipJson(tip)
         coEvery { lightClient.getScripts() } returns null
 
@@ -301,6 +303,17 @@ class GatewayRepositoryResyncStrategyTest {
         repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
 
         assertEquals(mapOf(activeScript.args to 40_000L), registeredBlocks())
+    }
+
+    /** A tip-relative mode start is a stand-in until the tip is known: the recorded start wins. */
+    @Test
+    fun `ACTIVE_ONLY registration with no tip yet keeps the recorded start`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        coEvery { lightClient.getTipHeader() } returns null
+
+        repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
+
+        assertEquals(mapOf(activeScript.args to ACTIVE_PROGRESS), registeredBlocks())
     }
 
     @Test

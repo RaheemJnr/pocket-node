@@ -3,6 +3,7 @@ package com.rjnr.pocketnode.data.gateway
 import com.rjnr.pocketnode.data.storage.SyncStartRow
 import com.rjnr.pocketnode.core.prefs.FakeSyncPreferences
 import com.rjnr.pocketnode.core.prefs.SyncStrategy
+import com.rjnr.pocketnode.core.time.Clock
 import com.rjnr.pocketnode.core.time.FakeClock
 import com.rjnr.pocketnode.data.gateway.models.JniScriptStatus
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
@@ -74,6 +75,29 @@ class SyncCoordinatorRegistrationStartTest {
         queryContext = Dispatchers.Unconfined,
         syncStateCache = cache,
     )
+
+    /** The same coordinator before any peer has sent a tip header: the tip wait expires. */
+    private fun coordinatorWithoutTip(): SyncCoordinator {
+        fake.reset()
+        fake.enqueue("getTipHeader", null).enqueueFlag("setScripts", true)
+        return SyncCoordinator(
+            walletRegistry = directory,
+            syncStartStore = rows,
+            subAccountCandidateStore = FakeSubAccountCandidateStore(),
+            transactionStore = EmptyTransactionStore,
+            lightClient = fake,
+            syncPreferences = prefs,
+            json = json,
+            logger = logger,
+            // Every read moves time on, so the bounded tip wait ends.
+            clock = object : Clock {
+                private var now = 0L
+                override fun nowMs(): Long = now.also { now += 1_000L }
+            },
+            queryContext = Dispatchers.Unconfined,
+            syncStateCache = cache,
+        )
+    }
 
     private fun context(
         active: String,
@@ -283,5 +307,39 @@ class SyncCoordinatorRegistrationStartTest {
         coordinator.registerAllWalletScripts(context("A"))
 
         assertEquals(setOf(argsFor(1), argsFor(2)), registeredStarts().keys)
+    }
+
+    // An upgraded 1.8.6 wallet: no sync record, no cursor, and the start the
+    // upgrade kept. On testnet a tip-relative mode start is 0 until the tip is
+    // known, which must not replace that start.
+    @Test
+    fun `with no tip yet a Recent or New wallet keeps its recorded start`() = runTest {
+        for (mode in listOf(SyncMode.RECENT, SyncMode.NEW_WALLET)) {
+            val early = coordinatorWithoutTip()
+            directory.replace(listOf(wallet("A", 1)), "A")
+            prefs.setSyncMode(mode, walletId = "A")
+            row("A", lightStart = 23_557_000L)
+            syncState()
+            cursors()
+
+            early.registerAllWalletScripts(context("A"))
+
+            assertEquals(23_557_000L, registeredStarts()[argsFor(1)], mode.name)
+            assertEquals(23_557_000L, rows.rows["A" to network.name]!!.startBlock, mode.name)
+        }
+    }
+
+    @Test
+    fun `with no tip yet a Full history wallet still registers from genesis`() = runTest {
+        val early = coordinatorWithoutTip()
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(SyncMode.FULL_HISTORY, walletId = "A")
+        row("A", lightStart = 23_557_000L)
+        syncState()
+        cursors()
+
+        early.registerAllWalletScripts(context("A"))
+
+        assertEquals(0L, registeredStarts()[argsFor(1)])
     }
 }

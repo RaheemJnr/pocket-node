@@ -163,6 +163,15 @@ fun historicalStartBlock(
 }
 
 /**
+ * False when [historicalStartBlock] is only a stand-in: a mode that counts back
+ * from the tip, asked before any tip is known.
+ */
+fun isModeStartKnown(syncMode: SyncMode, customHeight: Long?, tipHeight: Long): Boolean =
+    tipHeight > 0 ||
+        syncMode == SyncMode.FULL_HISTORY ||
+        (syncMode == SyncMode.CUSTOM && customHeight != null)
+
+/**
  * #382 (sub-PR 3 review P1): the block gap-limit candidates register from.
  * Candidates must scan HISTORY — inheriting the parent's resume height meant
  * a tip-synced wallet registered them at ~tip, where the Neuron change can
@@ -1254,6 +1263,7 @@ class SyncCoordinator(
                             freshRead = syncRead,
                             cursor = unseededCursor ?: cursors[lockScript],
                             unseeded = unseededCursor != null,
+                            modeStartKnown = isModeStartKnown(syncMode, customHeight, tipHeight),
                         ).block
                     }
                     // Same guards as registerAccount: a start past the tip
