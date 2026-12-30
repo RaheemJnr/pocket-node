@@ -20,6 +20,7 @@ import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
 import com.rjnr.pocketnode.data.sync.state.ModeStartKind
+import com.rjnr.pocketnode.data.sync.state.ResumePlan
 import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.sync.state.lockRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateReader
@@ -538,6 +539,8 @@ class SyncCoordinator(
          * throws ([effectiveRegisteredStart]). [exactStartWalletIds] are the
          * wallets whose sync start the user explicitly changed: only their
          * light start may move up (see [setScriptsAndRecordLocked]).
+         * [resumePlans] carries, per resumed wallet, what its resume decision
+         * means for its recorded start ([ResumePlan]).
          */
         suspend fun setScriptsLocked(
             statuses: List<JniScriptStatus>,
@@ -549,11 +552,13 @@ class SyncCoordinator(
             requireActiveInLandedSet: Boolean = false,
             onReported: (Map<String, Long>?) -> Unit = {},
             exactStartWalletIds: Set<String> = emptySet(),
+            resumePlans: Map<String, ResumePlan> = emptyMap(),
         ): Boolean = setScriptsAndRecordLocked(
             statuses, walletIds, cmd, network, allowRewind = false,
             onLanded = onLanded, forActiveWallet = forActiveWallet,
             requireActiveInLandedSet = requireActiveInLandedSet, onReported = onReported,
             exactStartWalletIds = exactStartWalletIds,
+            resumePlans = resumePlans,
         )
     }
 
@@ -707,6 +712,7 @@ class SyncCoordinator(
         requireActiveInLandedSet: Boolean = false,
         onReported: (Map<String, Long>?) -> Unit = {},
         exactStartWalletIds: Set<String> = emptySet(),
+        resumePlans: Map<String, ResumePlan> = emptyMap(),
     ): Boolean {
         require(statuses.size == walletIds.size) {
             "setScriptsAndRecord: statuses (${statuses.size}) and walletIds (${walletIds.size}) must be parallel"
@@ -839,19 +845,28 @@ class SyncCoordinator(
             // lower it; writing the resume block made it climb on every
             // launch. Only a wallet whose start the user just changed
             // (exactStartWalletIds) gets the exact, possibly higher, value.
-            val rowsUpdated = if (walletId in exactStartWalletIds) {
-                syncStartStore.setExact(walletId, network.name, startBlock, now)
-            } else {
-                syncStartStore.lower(walletId, network.name, startBlock, now)
+            // A start the user chose (a new start, a rewind) is recorded as
+            // is. An ordinary resume follows its [ResumePlan].
+            val exact = walletId in exactStartWalletIds
+            val plan = if (exact || allowRewind) null else resumePlans[walletId]
+            val rowsUpdated = when {
+                exact -> syncStartStore.setExact(walletId, network.name, startBlock, now)
+                // A stand-in or capped 0 or 1 is not where this wallet's
+                // coverage starts: keep what is recorded.
+                plan != null && !plan.genesisAllowed && startBlock <= 1L -> 0
+                else -> syncStartStore.lower(walletId, network.name, startBlock, now)
             }
-            // A 0 nobody chose is a Recent or New wallet registered before any
-            // tip (testnet). Saved, it would be the wallet's start from then on.
-            // A rewind or a new start the user asked for is recorded as is.
-            val standIn = startBlock == 0L && !allowRewind && walletId !in exactStartWalletIds &&
-                syncPreferences.getSyncMode(walletId = walletId)
-                    .let { it == SyncMode.RECENT || it == SyncMode.NEW_WALLET }
-            if (rowsUpdated == 0 && !standIn) {
-                syncStartStore.seed(walletId, network.name, startBlock, now)
+            if (rowsUpdated == 0) {
+                // A wallet with no start is seeded with where its coverage
+                // begins, never with a resume block; a PARTIAL re-register that
+                // is not a rewind (after a send) says nothing about that.
+                val seed = when {
+                    exact || allowRewind -> startBlock
+                    plan != null -> plan.seed
+                    cmd == CMD_SET_SCRIPTS_PARTIAL -> null
+                    else -> startBlock
+                }
+                seed?.let { syncStartStore.seed(walletId, network.name, it, now) }
             }
         }
         return true
@@ -1261,6 +1276,7 @@ class SyncCoordinator(
                     // wallet's own start, never the tip and never above its
                     // native cursor.
                     val unseededCursor = unseeded[lockScript]
+                    var resumePlan: ResumePlan? = null
                     val startBlock = if (unseededCursor == null && ctx.syncModeOverride(wallet.walletId) != null) {
                         modeStart
                     } else {
@@ -1270,6 +1286,7 @@ class SyncCoordinator(
                             cursor = unseededCursor ?: cursors[lockScript],
                             unseeded = unseededCursor != null,
                             modeStartKind = modeStartKind(syncMode, customHeight, tipHeight),
+                            onPlan = { resumePlan = it },
                         ).block
                     }
                     // Same guards as registerAccount: a start past the tip
@@ -1298,12 +1315,12 @@ class SyncCoordinator(
                     ).toString(16)
                     val candidates =
                         pendingCandidateStatuses(wallet.walletId, lockScript, candidateHex)
-                    Triple(wallet.walletId, own, candidates)
+                    OwnRegistration(wallet.walletId, own, candidates, resumePlan)
                 }
             }.awaitAll().filterNotNull()
         }
 
-        val registrations = perWallet.flatMap { it.third }
+        val registrations = perWallet.flatMap { it.candidates }
         val pairs = perWallet.flatMap { (_, own, candidates) ->
             listOf(own) + candidates.map { "" to it.status }
         }
@@ -1320,7 +1337,7 @@ class SyncCoordinator(
         val ownStartBlocks = perWallet.mapNotNull { (_, own, _) ->
             own.second.blockNumber.removePrefix("0x").toLongOrNull(16)?.let { own.first to it }
         }.toMap()
-        val ownWalletIds = perWallet.map { it.first }.filter { it.isNotEmpty() }.toSet()
+        val ownWalletIds = perWallet.map { it.walletId }.filter { it.isNotEmpty() }.toSet()
         // A wallet named by syncModeOverride is the user's explicit new sync
         // start (a resync, or iOS's mode choice): the only light start this
         // registration may raise.
@@ -1337,6 +1354,7 @@ class SyncCoordinator(
                 forActiveWallet = activeWalletId,
                 requireActiveInLandedSet = ctx.requireActiveInLandedSet,
                 exactStartWalletIds = exactStartWalletIds,
+                resumePlans = perWallet.mapNotNull { own -> own.plan?.let { own.walletId to it } }.toMap(),
                 // At the moment the set lands, before any bookkeeping write
                 // that may throw or be cancelled (#539).
                 onLanded = {
@@ -1373,6 +1391,14 @@ class SyncCoordinator(
         // EMPTY coverage gate can actually pass (it is inert at 0).
         recordCandidateRegistrations(registrations)
     }
+
+    /** One wallet's part of a [registerAllWalletScripts] set. */
+    private data class OwnRegistration(
+        val walletId: String,
+        val own: Pair<String, JniScriptStatus>,
+        val candidates: List<CandidateRegistration>,
+        val plan: ResumePlan?,
+    )
 
     companion object {
         private const val TAG = "SyncCoordinator"

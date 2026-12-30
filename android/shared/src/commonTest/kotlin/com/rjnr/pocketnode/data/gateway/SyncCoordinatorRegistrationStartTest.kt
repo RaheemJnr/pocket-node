@@ -407,4 +407,106 @@ class SyncCoordinatorRegistrationStartTest {
 
         assertEquals(0L, rows.rows["A" to network.name]!!.startBlock)
     }
+
+    private fun storedStart() = rows.rows["A" to network.name]?.startBlock
+
+    // Review finding 1A: an unseeded script caps the start at its cursor, 0.
+    @Test
+    fun `an unseeded script at cursor 0 with no tip does not lower the recorded start`() = runTest {
+        val early = coordinatorWithoutTip()
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(SyncMode.RECENT, walletId = "A")
+        row("A", lightStart = 23_557_000L)
+        syncState()
+        fake.enqueue(
+            "getScripts",
+            SyncStateJson.scripts(argsFor(1) to 0L).replace("}]", ",\"history_unseeded\":true}]"),
+        )
+
+        early.registerAllWalletScripts(context("A"))
+
+        assertEquals(1L, registeredStarts()[argsFor(1)])
+        assertEquals(23_557_000L, storedStart())
+    }
+
+    // Review finding 1B: a record proven at genesis.
+    @Test
+    fun `a genesis record with no tip does not lower the recorded start`() = runTest {
+        val early = coordinatorWithoutTip()
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(SyncMode.RECENT, walletId = "A")
+        row("A", lightStart = 23_557_000L)
+        syncState(SyncStateJson.entry(argsFor(1), floor = 0, syncedTo = 0))
+        cursors()
+
+        early.registerAllWalletScripts(context("A"))
+
+        assertEquals(1L, registeredStarts()[argsFor(1)])
+        assertEquals(23_557_000L, storedStart())
+    }
+
+    /** The first launch of a wallet with nothing recorded, before any tip. */
+    private suspend fun registerBeforeAnyTip(mode: SyncMode) {
+        val early = coordinatorWithoutTip()
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(mode, walletId = "A")
+        syncState()
+        cursors()
+        early.registerAllWalletScripts(context("A"))
+        assertNull(storedStart())
+        fake.reset()
+        fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER).enqueueFlag("setScripts", true)
+    }
+
+    // Review finding 2: the next launch resumes far above where the scan began.
+    @Test
+    fun `a wallet first seen with the tip known is seeded with its record floor`() = runTest {
+        registerBeforeAnyTip(SyncMode.RECENT)
+        syncState(SyncStateJson.entry(argsFor(1), floor = 0, syncedTo = tip - 50_000L))
+        cursors(1 to tip - 50_000L)
+
+        coordinator.registerAllWalletScripts(context("A"))
+
+        assertEquals(tip - 50_000L, registeredStarts()[argsFor(1)])
+        assertEquals(1L, storedStart())
+    }
+
+    @Test
+    fun `with no record floor the seed is the mode start not the resume block`() = runTest {
+        registerBeforeAnyTip(SyncMode.RECENT)
+        syncState()
+        cursors(1 to tip - 50_000L)
+
+        coordinator.registerAllWalletScripts(context("A"))
+
+        assertEquals(tip - 200_000L, storedStart())
+    }
+
+    // A New wallet's mode start is the tip, above what it has scanned: the seed
+    // never goes above the resume block.
+    @Test
+    fun `a New wallet with no record floor is not seeded above its resume block`() = runTest {
+        registerBeforeAnyTip(SyncMode.NEW_WALLET)
+        syncState()
+        cursors(1 to tip - 50_000L)
+
+        coordinator.registerAllWalletScripts(context("A"))
+
+        assertEquals(tip - 50_000L, storedStart())
+    }
+
+    // The re-register after a send (ten blocks below the tip) is not a start.
+    @Test
+    fun `a partial re-register of a wallet with no start seeds none`() = runTest {
+        fake.enqueue("getScripts", SyncStateJson.scripts())
+
+        coordinator.setScriptsAndRecord(
+            listOf(JniScriptStatus(script(1), "lock", "0x" + (tip - 10).toString(16))),
+            listOf("A"),
+            SyncCoordinator.CMD_SET_SCRIPTS_PARTIAL,
+            network,
+        )
+
+        assertNull(storedStart())
+    }
 }
