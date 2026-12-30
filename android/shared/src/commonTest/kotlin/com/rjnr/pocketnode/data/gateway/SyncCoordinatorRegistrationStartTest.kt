@@ -342,4 +342,69 @@ class SyncCoordinatorRegistrationStartTest {
 
         assertEquals(0L, registeredStarts()[argsFor(1)])
     }
+
+    // The saved start wins over a Recent or New mode start: a 1.8.6 wallet with
+    // no record and no cursor, synced to near the tip, must not rescan 200,000 blocks.
+    @Test
+    fun `with the tip known a Recent or New wallet resumes from its recorded start near the tip`() = runTest {
+        for (mode in listOf(SyncMode.RECENT, SyncMode.NEW_WALLET)) {
+            fake.reset()
+            fake.enqueue("getTipHeader", LightClientFixtures.TIP_HEADER).enqueueFlag("setScripts", true)
+            directory.replace(listOf(wallet("A", 1)), "A")
+            prefs.setSyncMode(mode, walletId = "A")
+            // NEW_WALLET's mode start is the tip itself, so this is below both.
+            row("A", lightStart = tip - 1_000L)
+            syncState()
+            cursors()
+
+            coordinator.registerAllWalletScripts(context("A"))
+
+            assertEquals(tip - 1_000L, registeredStarts()[argsFor(1)], mode.name)
+            assertEquals(tip - 1_000L, rows.rows["A" to network.name]!!.startBlock, mode.name)
+        }
+    }
+
+    @Test
+    fun `a chosen custom height below the recorded start still wins`() = runTest {
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(SyncMode.CUSTOM, walletId = "A")
+        prefs.setCustomBlockHeight(5_000L, walletId = "A")
+        row("A", lightStart = tip - 1_000L)
+        syncState()
+        cursors()
+
+        coordinator.registerAllWalletScripts(context("A"))
+
+        assertEquals(5_000L, registeredStarts()[argsFor(1)])
+    }
+
+    // Testnet, before any tip: a Recent or New wallet with nothing recorded
+    // registers from 0, but that 0 is not saved as its start.
+    @Test
+    fun `with no tip and nothing recorded a Recent or New wallet saves no start`() = runTest {
+        for (mode in listOf(SyncMode.RECENT, SyncMode.NEW_WALLET)) {
+            val early = coordinatorWithoutTip()
+            directory.replace(listOf(wallet("A", 1)), "A")
+            prefs.setSyncMode(mode, walletId = "A")
+            syncState()
+            cursors()
+
+            early.registerAllWalletScripts(context("A"))
+
+            assertNull(rows.rows["A" to network.name], mode.name)
+        }
+    }
+
+    @Test
+    fun `with no tip and nothing recorded a Full history wallet saves genesis`() = runTest {
+        val early = coordinatorWithoutTip()
+        directory.replace(listOf(wallet("A", 1)), "A")
+        prefs.setSyncMode(SyncMode.FULL_HISTORY, walletId = "A")
+        syncState()
+        cursors()
+
+        early.registerAllWalletScripts(context("A"))
+
+        assertEquals(0L, rows.rows["A" to network.name]!!.startBlock)
+    }
 }

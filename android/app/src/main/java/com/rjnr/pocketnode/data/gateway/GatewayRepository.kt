@@ -732,7 +732,7 @@ class GatewayRepository @Inject constructor(
                 // is "not listed" here (and a transient genesis reading).
                 cursor = unseededCursor ?: getExistingScriptBlock().takeIf { it > 0L },
                 unseeded = unseededCursor != null,
-                modeStartKnown = isModeStartKnown(syncMode, customBlockHeight, tipHeight),
+                modeStartKind = modeStartKind(syncMode, customBlockHeight, tipHeight),
             )
             if (resume.reason == SyncPositions.REASON_MODE) {
                 logger.d(TAG, "First time sync, calculating from mode: $syncMode")

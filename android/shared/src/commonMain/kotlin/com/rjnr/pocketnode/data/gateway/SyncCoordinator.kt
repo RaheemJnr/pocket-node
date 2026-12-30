@@ -19,6 +19,7 @@ import com.rjnr.pocketnode.data.storage.TransactionStore
 import com.rjnr.pocketnode.data.storage.WalletRecord
 import com.rjnr.pocketnode.data.storage.WalletRegistry
 import com.rjnr.pocketnode.data.sync.state.ScriptSyncState
+import com.rjnr.pocketnode.data.sync.state.ModeStartKind
 import com.rjnr.pocketnode.data.sync.state.SyncPositions
 import com.rjnr.pocketnode.data.sync.state.lockRecord
 import com.rjnr.pocketnode.data.sync.state.SyncStateReader
@@ -162,14 +163,13 @@ fun historicalStartBlock(
     }
 }
 
-/**
- * False when [historicalStartBlock] is only a stand-in: a mode that counts back
- * from the tip, asked before any tip is known.
- */
-fun isModeStartKnown(syncMode: SyncMode, customHeight: Long?, tipHeight: Long): Boolean =
-    tipHeight > 0 ||
-        syncMode == SyncMode.FULL_HISTORY ||
-        (syncMode == SyncMode.CUSTOM && customHeight != null)
+/** How [historicalStartBlock]'s answer for these inputs was arrived at. */
+fun modeStartKind(syncMode: SyncMode, customHeight: Long?, tipHeight: Long): ModeStartKind = when {
+    syncMode == SyncMode.FULL_HISTORY -> ModeStartKind.CHOSEN
+    syncMode == SyncMode.CUSTOM && customHeight != null -> ModeStartKind.CHOSEN
+    tipHeight > 0 -> ModeStartKind.FROM_TIP
+    else -> ModeStartKind.NO_TIP
+}
 
 /**
  * #382 (sub-PR 3 review P1): the block gap-limit candidates register from.
@@ -844,7 +844,13 @@ class SyncCoordinator(
             } else {
                 syncStartStore.lower(walletId, network.name, startBlock, now)
             }
-            if (rowsUpdated == 0) {
+            // A 0 nobody chose is a Recent or New wallet registered before any
+            // tip (testnet). Saved, it would be the wallet's start from then on.
+            // A rewind or a new start the user asked for is recorded as is.
+            val standIn = startBlock == 0L && !allowRewind && walletId !in exactStartWalletIds &&
+                syncPreferences.getSyncMode(walletId = walletId)
+                    .let { it == SyncMode.RECENT || it == SyncMode.NEW_WALLET }
+            if (rowsUpdated == 0 && !standIn) {
                 syncStartStore.seed(walletId, network.name, startBlock, now)
             }
         }
@@ -1263,7 +1269,7 @@ class SyncCoordinator(
                             freshRead = syncRead,
                             cursor = unseededCursor ?: cursors[lockScript],
                             unseeded = unseededCursor != null,
-                            modeStartKnown = isModeStartKnown(syncMode, customHeight, tipHeight),
+                            modeStartKind = modeStartKind(syncMode, customHeight, tipHeight),
                         ).block
                     }
                     // Same guards as registerAccount: a start past the tip

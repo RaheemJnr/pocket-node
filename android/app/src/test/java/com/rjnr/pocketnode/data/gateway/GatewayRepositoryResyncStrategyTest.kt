@@ -317,6 +317,16 @@ class GatewayRepositoryResyncStrategyTest {
     }
 
     @Test
+    fun `ACTIVE_ONLY registration resumes from a recorded start near the tip on Recent`() = runBlocking {
+        walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
+        seedStart(ACTIVE, tip - 1_000L)
+
+        repository.registerAccountWithStrategy(savePreference = false).getOrThrow()
+
+        assertEquals(mapOf(activeScript.args to tip - 1_000L), registeredBlocks())
+    }
+
+    @Test
     fun `ACTIVE_ONLY resync ignores the sync record and registers from the new start`() = runBlocking {
         walletPreferences.setSyncStrategy(SyncStrategy.ACTIVE_ONLY)
         bridge.syncStateAnswer = syncStateWith(activeScript.args, syncedTo = 19_000_123L)
