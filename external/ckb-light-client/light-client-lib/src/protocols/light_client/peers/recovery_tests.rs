@@ -288,6 +288,11 @@ async fn invalid_hints_and_silent_peer_recover_through_timeout() {
         clock.set_faketime(START + MESSAGE_TIMEOUT + 1);
         let survivor = PeerIndex::new(2);
         connect_proved(&mut f, survivor).await;
+        // Refresh only the peer's last-state timestamp so the last-state timeout
+        // cannot select it; the captured proof request keeps its START when_sent.
+        f.peers
+            .update_last_state(f.peer, LastState::new(VerifiableHeader::from(f.wire.clone())))
+            .unwrap();
         assert_eq!(
             f.peers
                 .get_state(&f.peer)
@@ -295,7 +300,7 @@ async fn invalid_hints_and_silent_peer_recover_through_timeout() {
                 .get_last_state()
                 .unwrap()
                 .update_ts(),
-            START
+            START + MESSAGE_TIMEOUT + 1
         );
         assert_eq!(
             f.peers

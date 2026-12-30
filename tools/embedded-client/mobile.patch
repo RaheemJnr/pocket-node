@@ -21962,10 +21962,10 @@ index 0000000000000000000000000000000000000000..fe677ca44c415ae3909efe4d0711f04f
 +}
 diff --git a/light-client-lib/src/protocols/light_client/peers/recovery_tests.rs b/light-client-lib/src/protocols/light_client/peers/recovery_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..24ca7cf368d0131f37339e95dd742c61069ca3b5
+index 0000000000000000000000000000000000000000..5e100982d5537946715856802a28482b97037df4
 --- /dev/null
 +++ b/light-client-lib/src/protocols/light_client/peers/recovery_tests.rs
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,468 @@
 +use super::BlocksProofRequest;
 +use crate::{
 +    protocols::{
@@ -22256,6 +22256,11 @@ index 0000000000000000000000000000000000000000..24ca7cf368d0131f37339e95dd742c61
 +        clock.set_faketime(START + MESSAGE_TIMEOUT + 1);
 +        let survivor = PeerIndex::new(2);
 +        connect_proved(&mut f, survivor).await;
++        // Refresh only the peer's last-state timestamp so the last-state timeout
++        // cannot select it; the captured proof request keeps its START when_sent.
++        f.peers
++            .update_last_state(f.peer, LastState::new(VerifiableHeader::from(f.wire.clone())))
++            .unwrap();
 +        assert_eq!(
 +            f.peers
 +                .get_state(&f.peer)
@@ -22263,7 +22268,7 @@ index 0000000000000000000000000000000000000000..24ca7cf368d0131f37339e95dd742c61
 +                .get_last_state()
 +                .unwrap()
 +                .update_ts(),
-+            START
++            START + MESSAGE_TIMEOUT + 1
 +        );
 +        assert_eq!(
 +            f.peers

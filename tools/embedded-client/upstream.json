@@ -2,7 +2,7 @@
   "upstream_repository": "nervosnetwork/ckb-light-client",
   "upstream_commit": "9ce5fc6507ce1379dd8bd4b947426078bb2062e8",
   "archive_sha256": "24cb4a3043a96b42de717e8db4f60dcc6b5b2056265102960a97a9a3cad85f0f",
-  "mobile_patch_sha256": "9b46b2a4cd720d9a44640538070e0d7d3e2883edb92c133c02524c1021a815c5",
+  "mobile_patch_sha256": "7d2f1be0d9cae228dbf12826ddb6c7c9a3a127ca28f461e9816d547c765c5dd7",
   "upstream_files": {
     ".github/codecov.yaml": "35efb16290fe39a272f173155117104119f4de0d46725bf21a4fcb201f873abe",
     ".github/workflows/ci.yaml": "28eb6793d401496217141e70079ad646d23766aadd16e8ea63a63f813eef3399",
@@ -185,7 +185,7 @@
     "light-client-lib/src/protocols/light_client/constant.rs": "f46ee46bc7674167ea6bbb639c76a40f6ac7e551bac0f046d6a100a7ff099c23",
     "light-client-lib/src/protocols/light_client/mod.rs": "be9b4a496e371afe5f03e820a0a4bdb5d8a975f6462e9a9fd368085aaef0ad98",
     "light-client-lib/src/protocols/light_client/peers/maintainer_tests.rs": "3d996fe99e4deb6eff3f420a9f66eb28dd905c4678acbc19d65a1cd37bd37b54",
-    "light-client-lib/src/protocols/light_client/peers/recovery_tests.rs": "1942493a0e7d0a7fd153049598372c77d1623268d12e8f2952e65d3369f65c72",
+    "light-client-lib/src/protocols/light_client/peers/recovery_tests.rs": "feb77e85bb8e66dc27541f0ebed4990f46f94979f49303efe793d5bcd015a907",
     "light-client-lib/src/protocols/light_client/peers.rs": "08a15b26cfee643b2e325b41a2f4e0e0bfda2ab03750aa6a106bc9ac4d54efd9",
     "light-client-lib/src/protocols/light_client/prelude.rs": "b925d9d7e5a630d172e324a40d08c84adf2f11e6b7dccfdccf7aa0db2ddcb366",
     "light-client-lib/src/protocols/light_client/recovery.rs": "88165a9465a4e0b03951edca108c234a43cc1b29be0c4d85e2ea655f9ba93997",
