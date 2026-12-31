@@ -28,9 +28,9 @@ SDK-verified signer with the expected SHA-256 fingerprint. Published assets are:
 * `release-provenance.json` (signed APK/certificate/native digests, source/build
   evidence, workflow run URL, and limitations)
 
-Existing v1.8.6 release notes already include an APK SHA-256 and a signing
-continuity statement. These files automate and extend that information; they do
-not retroactively verify or alter any published release.
+Only a release published by this workflow carries all four files. Releases
+v1.8.7 to v1.8.13 were uploaded by hand with the APK and `SHA256SUMS` only, and
+these files do not retroactively verify or alter any published release.
 
 Download all assets, then run `sha256sum -c SHA256SUMS`. Verify the APK signature
 with Android SDK `apksigner verify --print-certs PocketNode-<tag>.apk`, and compare

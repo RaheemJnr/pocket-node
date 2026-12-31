@@ -10,13 +10,13 @@ Key/mnemonic exposure, authentication bypass, transaction manipulation, unsafe s
 
 ## Versions and release status
 
-This policy was updated against the **unreleased maintenance branch on 2026-10-29**. The security model below describes that branch's implementation unless explicitly stated otherwise. No release was made by this documentation update. The Android build still declares version 1.8.6; that version string does not establish that a published APK contains these changes.
+This policy was reviewed against the source of **Android 1.8.14 on 2026-12-31**. The security model below describes that source unless explicitly stated otherwise. The maintenance work it describes first shipped in v1.8.7 (2026-11-16).
 
 | Platform/version | Security maintenance status |
 | --- | --- |
-| Android v1.8.6 | Published baseline at this review. Reports accepted; the maintenance changes described below are not claimed to be in this APK. |
-| Older Android versions | Reports accepted, but no separate backport commitment. Fixes target the next qualified Android release; use the latest official release. |
-| Android maintenance branch | Unreleased work requiring final review and release/device qualification. No fixed release version is assigned here. |
+| Latest Android release | Supported. Security fixes ship in the next release from `main`. |
+| Android v1.8.7 and later | Reports accepted. Contains the vault, reset, attempt-state and outbound-only network changes described below; update to the latest release for later fixes. |
+| Android v1.8.6 and older | Reports accepted, but no backports. These versions predate the changes described below; update to the latest release. |
 | iOS development tree | Development implementation, not a supported production release under this policy. Android vault/migration claims do not establish iOS parity. |
 
 Use the [official releases](https://github.com/RaheemJnr/pocket-node/releases) and the notes for the exact release you install. Do not infer remediation from a branch commit, closed tracker, passing host tests, or an unchanged version number.
@@ -57,7 +57,7 @@ See [PinPolicy](android/shared/src/commonMain/kotlin/com/rjnr/pocketnode/data/au
 
 ### Backups and transaction boundaries
 
-The maintenance branch no longer writes or refreshes six-digit-PIN-only compatibility backups. Historical PBKDF2 v1 and Argon2id v2 files remain readable for authenticated recovery and checked retirement. Six digits provide only one million combinations: a slower KDF and app attempt counter do not make stolen PIN-only ciphertext a strong backup. Such copies can remain under the retention rules above, including deliberately preserved recovery backups.
+The app no longer writes or refreshes six-digit-PIN-only compatibility backups. Historical PBKDF2 v1 and Argon2id v2 files remain readable for authenticated recovery and checked retirement. Six digits provide only one million combinations: a slower KDF and app attempt counter do not make stolen PIN-only ciphertext a strong backup. Such copies can remain under the retention rules above, including deliberately preserved recovery backups.
 
 `android:allowBackup="false"` disables the application's normal Android backup participation; it is not a physical-erasure guarantee or protection against a compromised platform or previously exported copies. Keep an independent offline recovery phrase/private key as appropriate to the wallet. Raw-private-key imports do not acquire a mnemonic merely by migration.
 
@@ -69,7 +69,7 @@ The iOS tree uses a separate Keychain/Secure Enclave wallet-key implementation w
 
 ## Network services and privacy
 
-The embedded light client connects directly to CKB peers on the selected mainnet or testnet. Both platforms' bundled maintenance configurations specify an empty P2P listener list (outbound connections and discovery remain enabled; UPnP remains disabled). Generated configurations are refreshed at the next native initialization, including for existing installations. An already-running process needs normal restart/initialization to receive the new resources. This policy applies to bundled mobile configurations, not arbitrary custom native configurations.
+The embedded light client connects directly to CKB peers on the selected mainnet or testnet. Both platforms' bundled configurations specify an empty P2P listener list (outbound connections and discovery remain enabled; UPnP remains disabled). Generated configurations are refreshed at the next native initialization, including for existing installations. An already-running process needs normal restart/initialization to receive the new resources. This policy applies to bundled mobile configurations, not arbitrary custom native configurations.
 
 The embedded bridge does **not start an HTTP RPC server**. The TOML `127.0.0.1:9000` RPC setting is inert in this bridge; the startup log mentioning RPC is not evidence of a listener. App queries use JNI on Android and UniFFI on iOS. P2P and RPC are separate services. See [native lifecycle](external/ckb-light-client/light-client-lib/src/bridge_core/lifecycle.rs) and [Android configuration](android/app/src/main/assets/mainnet.toml).
 
@@ -77,10 +77,12 @@ Direct P2P is not anonymity: peers can observe connection metadata and protocol 
 
 ## Builds, release verification and limits
 
-The unreleased release workflow builds without private signing credentials, signs/verifies in a separate job that executes no release-tag/downloaded helper code, and confines repository release-write permission to a separate publishing job. A future authorized run is configured to publish the APK, `SHA256SUMS`, `SIGNING-CERTIFICATE-SHA256.txt`, and `release-provenance.json`. This update did not run that workflow, publish these assets, rotate a key, or attest a historical release. Existing v1.8.6 notes already provide an APK checksum and signing-continuity statement.
+Releases v1.8.7 to v1.8.13 were published with the APK and `SHA256SUMS` only. They carry no certificate file and no build provenance, so the digest shows that a download is intact, not who built it or from which source.
+
+The current release workflow has not published a release yet. It builds without private signing credentials, signs/verifies in a separate job that executes no release-tag/downloaded helper code, and confines repository release-write permission to a separate publishing job. When it is used to publish, a release carries the APK, `SHA256SUMS`, `SIGNING-CERTIFICATE-SHA256.txt`, and `release-provenance.json`. None of this attests a release published without it.
 
 Verify the APK digest and APK signature, then compare the certificate with an independently trusted fingerprint. Files beside the APK are not independent authenticity proof. Build provenance records source/toolchain/native-library evidence supplied by the build job; a malicious build can fabricate claims. The signer binds the artifact, native bytes and expected certificate, not source-to-binary correctness. The manifest is neither a signed attestation nor proof of reproducibility. See [release artifact semantics and verification commands](tools/release/README.md).
 
 The old BouncyCastle/CKB Java SDK runtime-risk description no longer describes the app dependency model: these libraries remain differential-test dependencies, and the Android runtime-classpath guard rejects them. This is not a claim that all dependencies or native code are vulnerability-free.
 
-Host tests and source review support the described boundaries, but do not establish every Android Keystore/provider or iOS Secure Enclave behavior on physical devices. The maintenance network checks parse the bundled resources and exercise isolated native startup/shutdown without live peers; they do not prove outbound chain sync. Physical signed-upgrade, device-authentication, background/lifecycle, and outbound sync qualification remain necessary before release. No independent third-party audit or complete device qualification is claimed by this policy.
+Host tests and source review support the described boundaries, but do not establish every Android Keystore/provider or iOS Secure Enclave behavior on physical devices. The maintenance network checks parse the bundled resources and exercise isolated native startup/shutdown without live peers; they do not prove outbound chain sync. Physical signed-upgrade, device-authentication, background/lifecycle, and outbound sync behavior need checks on real devices. No independent third-party audit or complete device qualification is claimed by this policy.
