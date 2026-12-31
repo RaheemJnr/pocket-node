@@ -1461,6 +1461,7 @@ class HomeViewModelWalletChangeTest {
         gateway.peerOutage.elapsedRealtime = { fakeNow }
         peersJson = "[]"
         val vm = newViewModel()
+        assertTrue("nothing is known before the first read", vm.uiState.value.isFindingPeers)
         vm.started()
         recoveryLifetime.onStarted()
         settle()
@@ -1468,7 +1469,8 @@ class HomeViewModelWalletChangeTest {
         assertTrue("but it is not synced either", vm.uiState.value.isFindingPeers)
 
         fakeNow += com.rjnr.pocketnode.data.gateway.PeerOutage.STARTUP_GRACE_MS
-        scheduler.advanceTimeBy(16_000L)
+        // Read again within one short tick, not at the next 15 second balance retry.
+        scheduler.advanceTimeBy(6_000L)
         settle { vm.uiState.value.isOffline }
         assertTrue(vm.uiState.value.isOffline)
         assertFalse(vm.uiState.value.isFindingPeers)

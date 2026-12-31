@@ -18,6 +18,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -358,6 +360,9 @@ internal fun SendScreenUI(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                // Notices, large text or a short screen must never push the Send button out of
+                // reach. When everything fits, the weighted spacer still keeps it at the bottom.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = com.rjnr.pocketnode.ui.util.screenHorizontalPadding(), vertical = 16.dp),
             // verticalArrangement = Arrangement.spacedBy(16.dp)
         )
@@ -864,7 +869,8 @@ internal fun SendScreenUI(
                 onClick = { sendTransaction() },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp),
+                    .height(56.dp)
+                    .testTag("send-submit"),
                 enabled = !uiState.isLoading && uiState.isBalanceLive &&
                         ((uiState.sendMode == SendMode.SINGLE && uiState.recipientAddress.isNotBlank()) ||
                             (uiState.sendMode == SendMode.BULK && uiState.bulkRecipientsText.isNotBlank())) &&

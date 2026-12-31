@@ -52,6 +52,9 @@ private const val TAG = "HomeViewModel"
 //     bypass the timer and refresh immediately if the cached price is old.
 private const val PRICE_REFRESH_INTERVAL_MS: Long = PricePolicy.REFRESH_INTERVAL_MS
 private const val BALANCE_RETRY_TICK_MS: Long = 15_000L
+
+/** How often the peers are read until the first one is found or the phone counts as offline (#657). */
+private const val FIRST_PEER_TICK_MS: Long = 5_000L
 private const val PRICE_STALENESS_THRESHOLD_MS: Long = PricePolicy.STALENESS_THRESHOLD_MS
 
 @HiltViewModel
@@ -131,6 +134,8 @@ class HomeViewModel @Inject constructor(
             isPriceServiceEnabled = walletPreferences.isPriceServiceEnabled(),
             // Seeded so the first frame on testnet never shows the fiat placeholder.
             currentNetwork = repository.currentNetwork,
+            // Nothing is known about the peers yet, so the chip must not start at "Synced".
+            isFindingPeers = true,
         )
     )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -266,6 +271,13 @@ class HomeViewModel @Inject constructor(
                 // With no peers the tip stops moving, so the sync flow has nothing new
                 // to emit and would never report the peers going away (#657).
                 refreshPeerCountIfIdle()
+            }
+        }
+
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(FIRST_PEER_TICK_MS)
+                if (_uiState.value.isFindingPeers) refreshPeerCountIfIdle()
             }
         }
 
@@ -1117,7 +1129,7 @@ class HomeViewModel @Inject constructor(
                     tipBlockNumber = "",
                     peerCount = 0,
                     isOffline = false,
-                    isFindingPeers = false,
+                    isFindingPeers = true,
                     isSyncing = true,
                     error = null,
                     showSyncStallBanner = false,

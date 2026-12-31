@@ -4,9 +4,13 @@ import android.app.Application
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.ui.screens.home.OfflineChip
 import com.rjnr.pocketnode.ui.screens.home.WalletBalanceCard
@@ -54,6 +58,13 @@ class OfflineNoticeTest {
     fun `send explains there are no peers`() {
         send(offline = true)
         compose.onNodeWithTag("send-no-peers").assertExists()
+    }
+
+    @Test
+    @Config(qualifiers = "en-rUS-w320dp-h480dp")
+    fun `the send button can be reached on a short screen with the notice up`() {
+        send(offline = true)
+        compose.onNodeWithTag("send-submit").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(56.dp)
     }
 
     @Test
