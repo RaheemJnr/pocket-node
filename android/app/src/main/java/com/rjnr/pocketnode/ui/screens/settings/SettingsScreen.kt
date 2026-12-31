@@ -318,20 +318,23 @@ fun SettingsScreen(
     // Language sheet (#704). The tag is held in state and set on a pick: the
     // system recreates the activity only when the pick changes the language in
     // use, so pinning the language the phone already uses must still update
-    // the row and the sheet.
-    val languageStore = remember(context) { appLanguageStoreOrNull(context) }
-    var languageTag by remember(languageStore) { mutableStateOf(languageStore?.currentTag()) }
-    val languageTags = remember(languageStore) { languageStore?.supportedTags.orEmpty() }
+    // the row and the sheet. Below Android 13 nothing recreates the activity
+    // for the app, so it asks for that itself.
+    val languageStore = remember(context) { appLanguageStore(context) }
+    var languageTag by remember(languageStore) { mutableStateOf(languageStore.currentTag()) }
+    val languageTags = remember(languageStore) { languageStore.supportedTags }
     var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
-    if (showLanguageSheet && languageStore != null) {
+    if (showLanguageSheet) {
         SettingsChoiceSheet(
             onDismiss = { showLanguageSheet = false },
             title = stringResource(R.string.settings_language),
             content = {
                 AppLanguageChoices(languageTags, languageTag) { tag ->
                     showLanguageSheet = false
+                    val changed = tag != languageTag
                     languageTag = tag
                     languageStore.setTag(tag)
+                    if (changed && !languageStore.recreatesActivity) (context as? android.app.Activity)?.recreate()
                 }
             }
         )
@@ -423,9 +426,7 @@ fun SettingsScreen(
             viewModel.requestNetworkSwitch(it)
         },
         showThemeDialog = { viewModel.showThemeDialog() },
-        languageSummary = languageStore?.let {
-            languageTag?.let(::languageOwnName) ?: stringResource(R.string.settings_system_default)
-        },
+        languageSummary = languageTag?.let(::languageOwnName) ?: stringResource(R.string.settings_system_default),
         showLanguageSheet = { showLanguageSheet = true },
         onCheckForUpdate = { viewModel.checkForUpdate() },
         onVersionTap = { viewModel.onVersionRowTap() },
@@ -469,7 +470,7 @@ internal fun SettingsScreenUI(
     showSyncStrategyDialog: () -> Unit = {},
     requestNetworkSwitch: (NetworkType) -> Unit,
     showThemeDialog: () -> Unit,
-    // Null hides the Language row: this phone has no per-app language (#704).
+    // Null hides the Language row (#704); the screen always passes one, previews and tests may not.
     languageSummary: String? = null,
     showLanguageSheet: () -> Unit = {},
     onCheckForUpdate: () -> Unit = {},
