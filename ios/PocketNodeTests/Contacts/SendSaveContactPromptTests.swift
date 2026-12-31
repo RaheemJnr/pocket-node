@@ -33,6 +33,31 @@ final class SendSaveContactPromptTests: XCTestCase {
         await model.confirm()
     }
 
+    // MARK: - The name on the review sheet
+
+    func testTheReviewNamesOnlyASavedRecipient() async {
+        book.setStored([ContactFixtures.alice])
+
+        let saved = await model.contactName(for: address)
+        let unsaved = await model.contactName(for: ContactFixtures.bob.address)
+
+        XCTAssertEqual(saved, ContactFixtures.alice.name)
+        XCTAssertNil(unsaved)
+    }
+
+    func testABookThatCannotBeReadGivesNoNameAndStillOpensTheReview() async {
+        book.setStored([ContactFixtures.alice])
+        book.lookupError = NSError(domain: "db", code: 1)
+        model.updateRecipient(address)
+        model.updateAmount("100")
+        await model.submit()
+
+        let name = await model.contactName(for: address)
+        XCTAssertNil(name)
+        XCTAssertEqual(model.review?.recipient, address)
+        XCTAssertNil(model.alert)
+    }
+
     // MARK: - After a success
 
     func testASentPaymentToAnUnsavedAddressOffersToSaveIt() async {

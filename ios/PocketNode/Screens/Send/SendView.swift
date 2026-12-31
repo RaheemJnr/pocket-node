@@ -91,6 +91,7 @@ struct SendView: View {
                     locale: model.displayLocale,
                     theme: theme,
                     acknowledged: $model.sweepAcknowledged,
+                    recipientName: { await model.contactName(for: review.recipient) },
                     onConfirm: { Task { await model.confirm() } },
                     onCancel: { model.cancelReview() }
                 )
