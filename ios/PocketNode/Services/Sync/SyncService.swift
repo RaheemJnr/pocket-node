@@ -73,6 +73,14 @@ struct BalanceStatus: Equatable {
     /// tell "nothing yet" from "zero".
     var hasValue: Bool = false
 
+    /// The block this number is complete to, which the sync position can be
+    /// ahead of. Nil when the read did not name one.
+    var asOfBlock: Int64?
+
+    static func block(of response: BalanceResponse) -> Int64? {
+        Hex.parse(response.asOfBlock).flatMap { $0 > 0 ? Int64($0) : nil }
+    }
+
     /// `"12,345.60"` in en_US, `"12.345,60"` in es_ES: formatted by the shared
     /// core in `locale`. No `CKB` suffix: the view decides how the unit is set.
     func formatted(_ locale: AmountLocale) -> String {
@@ -1282,7 +1290,10 @@ final class SyncService: SyncStatusProviding {
                 guard let cached = await readCachedBalance(box, network: net.name, walletId: id).response else { return }
                 guard let self, self.cacheEpoch == epoch, cached.address == address,
                       self.knownBalances[id] == nil else { return }
-                self.knownBalances[id] = BalanceStatus(shannons: cached.capacityAsLong(), isCached: true, hasValue: true)
+                self.knownBalances[id] = BalanceStatus(
+                    shannons: cached.capacityAsLong(), isCached: true, hasValue: true,
+                    asOfBlock: BalanceStatus.block(of: cached)
+                )
             }
         }
     }
@@ -1300,13 +1311,16 @@ final class SyncService: SyncStatusProviding {
         balance = BalanceStatus(
             shannons: response.capacityAsLong(),
             isCached: isCached,
-            hasValue: true
+            hasValue: true,
+            asOfBlock: BalanceStatus.block(of: response)
         )
         // The send status poller reads this from a Kotlin thread; see
         // `balanceBox`.
         balanceBox.set(BalanceReading(shannons: balance.shannons, isCached: isCached))
         if let id = activeWalletId {
-            knownBalances[id] = BalanceStatus(shannons: balance.shannons, isCached: true, hasValue: true)
+            knownBalances[id] = BalanceStatus(
+                shannons: balance.shannons, isCached: true, hasValue: true, asOfBlock: balance.asOfBlock
+            )
         }
     }
 

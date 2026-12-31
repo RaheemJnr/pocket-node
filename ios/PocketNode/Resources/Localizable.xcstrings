@@ -12462,6 +12462,35 @@
         }
       }
     },
+    "home.last_known_balance_as_of" : {
+      "comment" : "Home balance card while there are no peers. The argument is an already formatted block number",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Last known balance, as of block %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Último saldo conocido, hasta el bloque %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Последний известный баланс на блоке %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上次已知余额，截至区块 %@"
+          }
+        }
+      }
+    },
     "home.no_address_yet" : {
       "comment" : "Home header: the wallet has no address yet",
       "localizations" : {
@@ -12516,6 +12545,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "尚未注册"
+          }
+        }
+      }
+    },
+    "home.offline" : {
+      "comment" : "Home sync card: the light client has no peers",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offline"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sin conexión"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет сети"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "离线"
           }
         }
       }
@@ -20176,6 +20234,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "最低转账金额为 61 CKB"
+          }
+        }
+      }
+    },
+    "send.no_peers_notice" : {
+      "comment" : "Send screen notice while the light client has no peers. It does not block sending",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No peers connected. A transaction sent now will not reach the network until your phone is connected again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No hay pares conectados. Una transacción enviada ahora no llegará a la red hasta que tu teléfono vuelva a conectarse."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет подключённых пиров. Отправленная сейчас транзакция не попадёт в сеть, пока телефон снова не подключится."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未连接任何节点。现在发送的交易要等手机重新连接后才能到达网络。"
           }
         }
       }

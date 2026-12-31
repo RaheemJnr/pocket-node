@@ -7,6 +7,9 @@ import Foundation
 enum SendCopy {
     // MARK: Form
 
+    static var noPeers: String {
+        String(localized: "send.no_peers_notice", defaultValue: "No peers connected. A transaction sent now will not reach the network until your phone is connected again.", comment: "Send screen notice while the light client has no peers. It does not block sending")
+    }
     static var title: String {
         String(localized: "send.title", defaultValue: "Send CKB", comment: "Send screen title and its send button")
     }

@@ -28,6 +28,8 @@ struct HomeView: View {
     /// when taken.
     var syncChoiceRequest: Binding<Bool>?
 
+    @Environment(\.scenePhase) private var scenePhase
+
     /// Whether the sync-mode sheet is up. Both the "choose" button on a wallet
     /// that has never synced and the "Change" link on one that has present it.
     @State private var isChoosingSyncMode = false
@@ -51,6 +53,11 @@ struct HomeView: View {
         // Covers both the first draw and returning from a pushed screen, so a
         // backup finished on `BackupView` clears the banner on the way back.
         .onAppear { model.refresh() }
+        // Cancelled when the screen is left, and not run in the background.
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
+            await model.pollPeers()
+        }
         .onChange(of: syncChoiceRequest?.wrappedValue ?? false, initial: true) { _, requested in
             guard requested else { return }
             isChoosingSyncMode = true
@@ -172,8 +179,8 @@ struct HomeView: View {
                     .accessibilityIdentifier("home.balance")
             }
 
-            if model.isBalanceCached {
-                Text(HomeCopy.lastKnownBalance)
+            if let caption = model.balanceCaption {
+                Text(caption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.balanceCached")
@@ -206,12 +213,12 @@ struct HomeView: View {
 
             if model.needsSyncMode {
                 chooseSyncPrompt
-            } else if !model.hasSyncReading {
+            } else if !model.hasSyncReading && !(model.isOffline && model.isRegistered) {
                 waitingForFirstReading
             } else if model.syncStatus.isSyncing {
                 syncProgress
             } else {
-                syncedChip
+                connectionChip
             }
 
             if let error = model.syncError {
@@ -370,6 +377,29 @@ struct HomeView: View {
                         .accessibilityIdentifier("home.syncEta")
                 }
             }
+        }
+    }
+
+    /// "Synced" is only true with peers to be synced with (#657).
+    @ViewBuilder
+    private var connectionChip: some View {
+        switch model.connection {
+        case .offline:
+            Label(HomeCopy.offline, systemImage: "wifi.slash")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("home.syncOffline")
+        case .findingPeers:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(HomeCopy.startingUp)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityIdentifier("home.syncFindingPeers")
+        case .connected, .unknown:
+            syncedChip
         }
     }
 

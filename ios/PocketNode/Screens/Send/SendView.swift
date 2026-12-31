@@ -36,6 +36,8 @@ struct SendView: View {
     /// the address book fresh each time.
     @State private var pickerModel: ContactPickerModel?
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -47,6 +49,10 @@ struct SendView: View {
                         .accessibilityIdentifier("send.dustWarning")
                 }
                 feeRow
+                if model.isOffline {
+                    warningCard(SendCopy.noPeers)
+                        .accessibilityIdentifier("send.noPeers")
+                }
                 Divider()
                 if model.hasWatchedTransaction, !model.showsStatusSheet {
                     reopenStatusRow
@@ -129,6 +135,10 @@ struct SendView: View {
             if finished { onFinished() }
         }
         .onAppear(perform: prefillForTestingIfRequested)
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
+            await model.pollPeers()
+        }
         // What can actually be spent, asked again whenever the balance or the
         // send's phase moves: a send that has just been broadcast reserves
         // coins long before the balance read notices.

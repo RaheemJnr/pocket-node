@@ -14,6 +14,12 @@ enum HomeCopy {
     static var lastKnownBalance: String {
         String(localized: "home.last_known_balance", defaultValue: "Last known balance, checking for a newer one", comment: "Home balance card: the cached balance is shown while a fresh one loads")
     }
+    static func lastKnownBalance(asOfBlock block: String) -> String {
+        String(localized: "home.last_known_balance_as_of", defaultValue: "Last known balance, as of block \(block)", comment: "Home balance card while there are no peers. The argument is an already formatted block number")
+    }
+    static var offline: String {
+        String(localized: "home.offline", defaultValue: "Offline", comment: "Home sync card: the light client has no peers")
+    }
     static var syncTitle: String {
         String(localized: "home.sync_title", defaultValue: "Sync", comment: "Home sync card title, and the sync mode sheet's title")
     }

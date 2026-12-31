@@ -458,7 +458,8 @@ final class AppContainer {
             refreshHistory: { [self] in
                 // Failures are Activity's to show; a pull on Home just tries.
                 try? await makeActivityService()?.refreshHistory()
-            }
+            },
+            lightClient: lightClient
         )
     }
 
@@ -657,7 +658,10 @@ final class AppContainer {
 
     /// Backs the Send screen.
     func makeSendViewModel() -> SendViewModel {
-        SendViewModel(service: send, amountLocale: amountLocale, contacts: contacts, drafts: sendDrafts)
+        SendViewModel(
+            service: send, amountLocale: amountLocale, contacts: contacts, drafts: sendDrafts,
+            lightClient: lightClient
+        )
     }
 
     /// The one place the address book is wired: the sync stack's database for
