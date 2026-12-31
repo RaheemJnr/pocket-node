@@ -401,11 +401,13 @@ impl<'a> BlockFiltersProcess<'a> {
                     let joined = held
                         .iter()
                         .find(|m| m.identity == state.identity && m.start == next);
-                    // A script waiting on its own window keeps what it received.
+                    // A script waiting on its own window keeps what it received,
+                    // and one carried in another's window stays with that one.
                     let joins = next >= start_number
                         && next <= filtered_block_number
                         && (state.identity == request.identity
-                            || !scheduler.holds_window(&state.identity));
+                            || !(scheduler.holds_window(&state.identity)
+                                || scheduler.carried_elsewhere(state, &request.identity)));
                     if joined.is_none() && !joins {
                         continue;
                     }
@@ -479,6 +481,12 @@ impl<'a> BlockFiltersProcess<'a> {
                     list: digest.filter(|_| same_list),
                 };
                 if let Some((request, _)) = &scoped_request {
+                    // Saved while the matched-work guard is still held.
+                    {
+                        let mut scheduler = write_lock!(self.filter.scheduler);
+                        scheduler.set_progress(request, Some(progress));
+                        scheduler.completed(request);
+                    }
                     drop(matched_blocks);
                     // The rest of the window is checked against the same hashes.
                     if let Some(held) = &request.window {
@@ -490,11 +498,6 @@ impl<'a> BlockFiltersProcess<'a> {
                             held.hashes.clone(),
                             held.hashes.len(),
                         );
-                    }
-                    {
-                        let mut scheduler = write_lock!(self.filter.scheduler);
-                        scheduler.set_progress(request, Some(progress));
-                        scheduler.completed(request);
                     }
                     self.filter.try_send_get_block_filters(self.nc, true).await;
                 } else {
@@ -576,8 +579,9 @@ impl<'a> BlockFiltersProcess<'a> {
                 .iter()
                 .flat_map(|m| m.matches.iter().cloned())
                 .collect();
-            possible_match_blocks.sort_by_key(|m| m.number);
-            possible_match_blocks.dedup_by_key(|m| m.number);
+            possible_match_blocks
+                .sort_by(|a, b| (a.number, a.hash.as_slice()).cmp(&(b.number, b.hash.as_slice())));
+            possible_match_blocks.dedup_by(|a, b| a.number == b.number && a.hash == b.hash);
         }
         let possible_match_blocks_len = possible_match_blocks.len();
 
@@ -647,7 +651,6 @@ impl<'a> BlockFiltersProcess<'a> {
                 }
                 Err(error) => return StatusCode::Ignore.with_context(error.to_string()),
             }
-            // Keep already validated bodies when different scan ranges share a hash.
             // Keep already validated bodies when different scan ranges share a hash.
             for Match { hash, .. } in possible_match_blocks {
                 matched_blocks

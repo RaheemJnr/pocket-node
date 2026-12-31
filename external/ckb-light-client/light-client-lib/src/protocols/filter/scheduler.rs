@@ -160,8 +160,13 @@ impl ScanScheduler {
     /// Part of another script's partly received window, which that script's
     /// requests will finish.
     fn carried(&self, state: &ScanState) -> bool {
+        self.carried_elsewhere(state, &state.identity)
+    }
+    /// Part of a held window of a script other than itself and `lead`.
+    pub fn carried_elsewhere(&self, state: &ScanState, lead: &ScanIdentity) -> bool {
         self.partial.iter().any(|(owner, epoch, progress)| {
             *owner != state.identity
+                && owner != lead
                 && *epoch == state.epoch
                 && progress.members.iter().any(|m| {
                     m.identity == state.identity && state.settled.checked_add(1) == Some(m.start)

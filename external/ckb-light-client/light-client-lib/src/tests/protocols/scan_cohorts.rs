@@ -650,3 +650,440 @@ async fn cohort_shares_a_checkpoint_window_received_in_parts() {
         ]
     );
 }
+
+/// A held window shared by several scripts, when something goes wrong or a
+/// second window is held beside it.
+mod held_window {
+    use super::*;
+    use crate::protocols::CHECK_POINT_INTERVAL;
+    use std::collections::HashMap;
+
+    const END: u64 = CHECK_POINT_INTERVAL;
+
+    fn chain_from(parent: &packed::Byte32, filters: &[packed::Bytes]) -> Vec<packed::Byte32> {
+        let mut parent = parent.clone();
+        filters
+            .iter()
+            .map(|d| {
+                parent = ckb_types::utilities::calc_filter_hash(&parent, d).pack();
+                parent.clone()
+            })
+            .collect()
+    }
+
+    impl Cohort {
+        fn genesis(&self) -> packed::Byte32 {
+            self.storage().get_check_points(0, 1)[0].clone()
+        }
+        fn install_checkpoint(&self) {
+            let end = chain_from(&self.genesis(), &self.filters[..END as usize])
+                .pop()
+                .unwrap();
+            self.storage()
+                .update_check_points(1, std::slice::from_ref(&end));
+            self.storage().update_max_check_point_index(1);
+        }
+        fn genuine_list(&self) -> Vec<packed::Byte32> {
+            chain_from(&self.genesis(), &self.filters[..END as usize])
+        }
+        fn hold(&self, list: Vec<packed::Byte32>) -> bool {
+            let genesis = self.genesis();
+            let end = self.storage().get_check_points(1, 1)[0].clone();
+            let n = list.len();
+            self.protocol
+                .windows
+                .write()
+                .unwrap()
+                .insert([7; 16], 0, genesis, end, list, n)
+        }
+        async fn reply_with(
+            &mut self,
+            peer: PeerIndex,
+            filters: &[packed::Bytes],
+            start: u64,
+            count: u64,
+            named: &HashMap<u64, packed::Byte32>,
+        ) {
+            let end = (start - 1 + count).min(filters.len() as u64);
+            let response = packed::BlockFilters::new_builder()
+                .start_number(start)
+                .block_hashes(
+                    (start..=end)
+                        .map(|n| named.get(&n).cloned().unwrap_or_else(|| block_hash(n)))
+                        .collect::<Vec<_>>(),
+                )
+                .filters(filters[start as usize - 1..end as usize].to_vec())
+                .build();
+            self.protocol
+                .received(
+                    self.nc.context(),
+                    peer,
+                    packed::BlockFilterMessage::new_builder()
+                        .set(response)
+                        .build()
+                        .as_bytes(),
+                )
+                .await;
+        }
+        async fn drain_honest(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                self.notify().await;
+                let requests = self.take_requests();
+                if requests.is_empty() {
+                    break;
+                }
+                for (peer, start) in requests {
+                    self.reply(peer, start, 1000).await;
+                }
+            }
+        }
+        fn ranges(&self) -> Vec<(u64, Option<(u64, u64, Vec<[u8; 32]>)>)> {
+            self.states()
+                .iter()
+                .map(|s| {
+                    (
+                        s.settled,
+                        s.pending
+                            .as_ref()
+                            .map(|p| (p.start, p.end, p.matches.clone())),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl Cohort {
+        /// C (script 2, at 1500) leaves, A's part 1 (11..=1010) is answered by
+        /// `filters`/`named`, C registers again: it can only join part 2.
+        /// Returns the part-2 request.
+        async fn part_one(
+            &mut self,
+            filters: &[packed::Bytes],
+            named: &HashMap<u64, packed::Byte32>,
+        ) -> (PeerIndex, u64) {
+            let c = self.scripts.pop().unwrap();
+            let status = || ScriptStatus {
+                script: c.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 1500,
+            };
+            self.storage()
+                .update_filter_scripts(vec![status()], SetScriptsCommand::Delete);
+            self.notify().await;
+            let r = self.take_requests();
+            assert_eq!(r.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
+            self.reply_with(r[0].0, filters, 11, 1000, named).await;
+            self.storage()
+                .update_filter_scripts(vec![status()], SetScriptsCommand::Partial);
+            self.scripts.push(c);
+            let next = self.take_requests();
+            assert_eq!(
+                next.iter().map(|r| r.1).collect::<Vec<_>>(),
+                vec![1011],
+                "part 2 request"
+            );
+            next[0]
+        }
+    }
+
+    async fn assert_untouched(cohort: &Cohort, settled: &[u64]) {
+        let states = cohort.states();
+        assert_eq!(states.len(), settled.len());
+        for (s, n) in states.iter().zip(settled) {
+            assert_eq!(s.settled, *n, "scan position moved");
+            assert!(s.pending.is_none(), "matched range saved: {:?}", s.pending);
+        }
+        let mut cursors: Vec<u64> = cohort
+            .storage()
+            .get_filter_scripts()
+            .iter()
+            .map(|s| s.block_number)
+            .collect();
+        cursors.sort();
+        let mut want = settled.to_vec();
+        want.sort();
+        assert_eq!(cursors, want, "filter script cursor moved");
+        assert!(
+            cohort
+                .protocol
+                .peers
+                .scoped_matches
+                .read()
+                .unwrap()
+                .is_empty(),
+            "block numbers recorded"
+        );
+        assert!(
+            cohort
+                .protocol
+                .peers
+                .matched_blocks()
+                .read()
+                .await
+                .is_empty(),
+            "matched blocks queued"
+        );
+        let scheduler = cohort.protocol.scheduler.read().unwrap();
+        for s in &states {
+            assert!(!scheduler.holds_window(&s.identity), "partial window kept");
+        }
+    }
+
+    fn assert_untouched_partial(cohort: &Cohort) {
+        for s in cohort.states() {
+            assert!(s.pending.is_none(), "saved before the window verified");
+        }
+        assert!(cohort
+            .protocol
+            .peers
+            .scoped_matches
+            .read()
+            .unwrap()
+            .is_empty());
+    }
+
+    fn hits(n: u64) -> Vec<usize> {
+        match n {
+            600 => vec![0, 1],
+            1600 => vec![0, 2],
+            1900 => vec![1],
+            _ => vec![],
+        }
+    }
+
+    fn honest_ranges() -> Vec<(u64, Option<(u64, u64, Vec<[u8; 32]>)>)> {
+        vec![
+            (10, Some((11, END, vec![hash32(600), hash32(1600)]))),
+            (300, Some((301, END, vec![hash32(600), hash32(1900)]))),
+            (1500, Some((1501, END, vec![hash32(1600)]))),
+        ]
+    }
+
+    #[tokio::test]
+    async fn failed_window_saves_no_member_then_recovers() {
+        let mut cohort = Cohort::new("held-fail-members", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        assert_untouched_partial(&cohort);
+        let mut forged = cohort.filters.clone();
+        forged[1599] = filter_with(&[]);
+        cohort
+            .reply_with(next[0].0, &forged, 1011, 1000, &HashMap::new())
+            .await;
+        assert_untouched(&cohort, &[10, 300, 1500]).await;
+        assert!(cohort.hold(cohort.genuine_list()));
+        cohort.protocol.scheduler.write().unwrap().expire();
+        cohort.drain_honest(10).await;
+        assert_eq!(cohort.ranges(), honest_ranges());
+    }
+
+    #[tokio::test]
+    async fn forged_list_held_for_members_is_discarded() {
+        let mut cohort = Cohort::new("held-forged-list-members", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        let mut forged = cohort.filters.clone();
+        forged[599] = filter_with(&[]);
+        let mut list = chain_from(&cohort.genesis(), &forged[..END as usize]);
+        *list.last_mut().unwrap() = cohort.genuine_list().pop().unwrap();
+        assert!(cohort.hold(list));
+        let next = vec![cohort.part_one(&forged, &HashMap::new()).await];
+        assert_untouched_partial(&cohort);
+        assert!(cohort
+            .protocol
+            .scheduler
+            .read()
+            .unwrap()
+            .holds_window(&cohort.states()[0].identity));
+        cohort
+            .reply_with(next[0].0, &forged, 1011, 1000, &HashMap::new())
+            .await;
+        assert_untouched(&cohort, &[10, 300, 1500]).await;
+        assert!(cohort.hold(cohort.genuine_list()));
+        cohort.protocol.scheduler.write().unwrap().expire();
+        cohort.drain_honest(10).await;
+        assert_eq!(cohort.ranges(), honest_ranges());
+    }
+
+    #[tokio::test]
+    async fn lead_removed_mid_window() {
+        let mut cohort = Cohort::new("held-lead-removed", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        let lead = cohort.scripts[0].clone();
+        cohort.storage().update_filter_scripts(
+            vec![ScriptStatus {
+                script: lead,
+                script_type: ScriptType::Lock,
+                block_number: 10,
+            }],
+            SetScriptsCommand::Delete,
+        );
+        cohort.scripts.remove(0);
+        cohort.reply(next[0].0, 1011, 1000).await;
+        assert_untouched(&cohort, &[300, 1500]).await;
+        cohort.drain_honest(10).await;
+        assert_eq!(cohort.ranges(), honest_ranges()[1..].to_vec());
+    }
+
+    #[tokio::test]
+    async fn lead_reregistered_later_mid_window() {
+        let mut cohort = Cohort::new("held-lead-rereg", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        let lead = cohort.scripts[0].clone();
+        let status = |n| ScriptStatus {
+            script: lead.clone(),
+            script_type: ScriptType::Lock,
+            block_number: n,
+        };
+        cohort
+            .storage()
+            .update_filter_scripts(vec![status(10)], SetScriptsCommand::Delete);
+        cohort
+            .storage()
+            .update_filter_scripts(vec![status(1200)], SetScriptsCommand::Partial);
+        cohort.reply(next[0].0, 1011, 1000).await;
+        assert!(cohort.states().iter().all(|s| s.pending.is_none()));
+        cohort.drain_honest(10).await;
+        assert_eq!(
+            cohort.ranges(),
+            vec![
+                (1200, Some((1201, END, vec![hash32(1600)]))),
+                (300, Some((301, END, vec![hash32(600), hash32(1900)]))),
+                (1500, Some((1501, END, vec![hash32(1600)]))),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lead_reregistered_same_block_mid_window() {
+        let mut cohort = Cohort::new("held-lead-rereg-same", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        let lead = cohort.scripts[0].clone();
+        let status = || ScriptStatus {
+            script: lead.clone(),
+            script_type: ScriptType::Lock,
+            block_number: 10,
+        };
+        let before = cohort.states()[0].identity.clone();
+        cohort
+            .storage()
+            .update_filter_scripts(vec![status()], SetScriptsCommand::Delete);
+        cohort
+            .storage()
+            .update_filter_scripts(vec![status()], SetScriptsCommand::Partial);
+        cohort.reply(next[0].0, 1011, 1000).await;
+        cohort.drain_honest(10).await;
+        assert_eq!(cohort.ranges(), honest_ranges());
+    }
+
+    #[tokio::test]
+    async fn late_member_inside_received_part_scans_its_own_range() {
+        let mut cohort = Cohort::new("held-late-inside", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        let d = script(9);
+        cohort.storage().update_filter_scripts(
+            vec![ScriptStatus {
+                script: d.clone(),
+                script_type: ScriptType::Lock,
+                block_number: 500,
+            }],
+            SetScriptsCommand::Partial,
+        );
+        cohort.scripts.push(d);
+        for (peer, start) in next {
+            cohort.reply(peer, start, 1000).await;
+        }
+        let d_state = cohort.states()[3].clone();
+        assert_eq!(d_state.settled, 500, "D must not skip 501..1010");
+        cohort.drain_honest(10).await;
+        let ranges = cohort.ranges();
+        assert_eq!(ranges[..3].to_vec(), honest_ranges());
+        assert_eq!(ranges[3], (END, None));
+    }
+
+    #[tokio::test]
+    async fn one_hash_named_for_two_members_in_part_two() {
+        let mut cohort = Cohort::new("held-dup-across", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &HashMap::new()).await];
+        let mut named = HashMap::new();
+        named.insert(1600, block_hash(1900));
+        let filters = cohort.filters.clone();
+        cohort
+            .reply_with(next[0].0, &filters, 1011, 1000, &named)
+            .await;
+        assert_untouched(&cohort, &[10, 300, 1500]).await;
+    }
+
+    #[tokio::test]
+    async fn one_hash_named_for_two_members_across_parts() {
+        let mut cohort = Cohort::new("held-dup-peers", &[10, 300, 1500], END, hits);
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        let mut named = HashMap::new();
+        named.insert(600, block_hash(1900));
+        let filters = cohort.filters.clone();
+        let next = vec![cohort.part_one(&filters, &named).await];
+        cohort.reply(next[0].0, 1011, 1000).await;
+        assert_untouched(&cohort, &[10, 300, 1500]).await;
+    }
+
+    #[tokio::test]
+    async fn script_carried_in_one_window_does_not_join_another() {
+        // B is too far ahead of A to share its request; C sits above B.
+        let mut cohort = Cohort::new("held-twice", &[10, 1200, 1500], END + 10, |n| {
+            if n == 1600 {
+                vec![0, 2]
+            } else {
+                vec![]
+            }
+        });
+        cohort.install_checkpoint();
+        assert!(cohort.hold(cohort.genuine_list()));
+        cohort.notify().await;
+        let requests = cohort.take_requests();
+        assert_eq!(
+            requests.iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![1201, 11]
+        );
+        cohort.reply(requests[1].0, 11, 1000).await;
+        let a_next = cohort.take_requests();
+        assert_eq!(a_next.iter().map(|r| r.1).collect::<Vec<_>>(), vec![1011]);
+        // B's short part reaches C, so B's window carries it.
+        cohort.reply(requests[0].0, 1201, 400).await;
+        assert!(cohort.take_requests().is_empty(), "A's request covers B");
+        // A's window completes over C's next block and leaves C to B.
+        cohort.reply(a_next[0].0, 1011, 1000).await;
+        assert_eq!(
+            cohort.ranges(),
+            vec![
+                (10, Some((11, END, vec![hash32(1600)]))),
+                (1200, None),
+                (1500, None),
+            ]
+        );
+        let b_next = cohort.take_requests();
+        assert_eq!(b_next.iter().map(|r| r.1).collect::<Vec<_>>(), vec![1601]);
+        cohort.reply(b_next[0].0, 1601, 1000).await;
+        assert_eq!(
+            cohort.ranges()[2],
+            (1500, Some((1501, END, vec![hash32(1600)])))
+        );
+        assert_eq!(cohort.states()[1].settled, END);
+    }
+}
