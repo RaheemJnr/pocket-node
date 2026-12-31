@@ -94,7 +94,7 @@ final class AmountFieldSyncTests: XCTestCase {
                     field.deleteBackward()
                     if pause > 0 { spin(pause) }
                 }
-                spin(100)
+                settle { field.text == "100" && model.amount == "100" }
                 let shown = field.text ?? ""
                 if shown != "100" || model.amount != "100" {
                     failures.append("round \(round), \(pause) ms: field \(shown), model \(model.amount)")
@@ -116,12 +116,12 @@ final class AmountFieldSyncTests: XCTestCase {
         )
 
         await model.setMaxAmount()
-        spin(200)
+        settle { field.text == model.amount }
         XCTAssertFalse(model.amount.isEmpty)
         XCTAssertEqual(field.text, model.amount)
 
         model.applyPrefill(SendFixtures.testnetAddress)
-        spin(200)
+        settle { field.text == "" }
         XCTAssertEqual(field.text, "")
     }
 
@@ -153,6 +153,15 @@ final class AmountFieldSyncTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(milliseconds / 1000))
     }
 
+    /// Lets the last key finish. A refused key leaves the field one redraw
+    /// later, and on a loaded Mac that redraw can take longer than 100 ms. A
+    /// key that is lost, or that stays, is still wrong when the time is up.
+    private func settle(_ isDone: () -> Bool) {
+        spin(100)
+        let deadline = Date().addingTimeInterval(3)
+        while !isDone(), Date() < deadline { spin(20) }
+    }
+
     /// One line for each round that ended with the field, the model and the
     /// typed text not all the same.
     private func typeRepeatedly(
@@ -167,7 +176,7 @@ final class AmountFieldSyncTests: XCTestCase {
                     field.insertText(String(key))
                     if pause > 0 { spin(pause) }
                 }
-                spin(100)
+                settle { field.text == text && held() == text }
                 let shown = field.text ?? ""
                 let kept = held()
                 if shown != text || kept != text {
