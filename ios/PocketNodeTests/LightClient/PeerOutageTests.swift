@@ -14,10 +14,24 @@ actor PeerCountRunner: NodeRunner {
     private var peers = 0
     private var failing = false
     private var rawStatus: UInt8 = 1
+    private var holding = false
+    private var held: CheckedContinuation<Void, Never>?
+    private var heldArrived: CheckedContinuation<Void, Never>?
 
     func set(peers: Int) { self.peers = peers; failing = false }
     func failPeerReads() { failing = true }
     func set(status: UInt8) { rawStatus = status }
+
+    /// The next peer read takes its count, then waits for `releasePeerRead`.
+    func holdNextPeerRead() { holding = true }
+    func waitForHeldPeerRead() async {
+        guard held == nil else { return }
+        await withCheckedContinuation { heldArrived = $0 }
+    }
+    func releasePeerRead() {
+        held?.resume()
+        held = nil
+    }
 
     func initialize(configPath: String, dataDir: String, listener: StatusListener?) async throws {}
     func start() async throws {}
@@ -27,7 +41,16 @@ actor PeerCountRunner: NodeRunner {
     func tipHeader() async throws -> String { "{}" }
     func nodeInfo() async throws -> String {
         if failing { throw LightClientError.Network(reason: "unreadable") }
-        return "{\"connections\":\"0x\(String(peers, radix: 16))\"}"
+        let count = peers
+        if holding {
+            holding = false
+            await withCheckedContinuation {
+                held = $0
+                heldArrived?.resume()
+                heldArrived = nil
+            }
+        }
+        return "{\"connections\":\"0x\(String(count, radix: 16))\"}"
     }
 }
 
@@ -136,6 +159,39 @@ final class LightClientServicePeerTests: XCTestCase {
 
         XCTAssertTrue(service.isFindingPeers)
         XCTAssertFalse(service.isOffline)
+    }
+
+    /// Its count is from before the app was suspended, so taking it would end
+    /// the grace and the next 0 would say offline at once.
+    func testAPeerReadFromBeforeTheBackgroundIsDroppedAfterTheReturn() async {
+        let service = makeService()
+        service.becameActive()
+        await runner.set(peers: 2)
+        await runner.holdNextPeerRead()
+        let slowRead = Task { await service.refresh() }
+        await runner.waitForHeldPeerRead()
+
+        service.enteredBackground()
+        service.becameActive()
+        await runner.releasePeerRead()
+        await slowRead.value
+        await runner.set(peers: 0)
+        await service.refresh()
+
+        XCTAssertTrue(service.isFindingPeers)
+        XCTAssertFalse(service.isOffline)
+    }
+
+    func testAStoppedNodeStaysOfflineAfterTheReturn() async {
+        let service = makeService()
+        service.becameActive()
+        await runner.set(status: 2)
+        await service.refresh()
+        service.enteredBackground()
+
+        service.becameActive()
+
+        XCTAssertTrue(service.isOffline)
     }
 
     /// `.inactive` and back reaches `becameActive` with no background between.

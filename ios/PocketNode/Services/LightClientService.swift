@@ -156,6 +156,9 @@ final class LightClientService {
     @ObservationIgnored private var outage: PeerOutage
     @ObservationIgnored private var isBackgrounded = false
     @ObservationIgnored private var hasBeenActive = false
+    /// Moves on every trip to the background and back. A peer read that began
+    /// before the move describes sockets iOS may have killed since.
+    @ObservationIgnored private var activation = 0
 
     static let peerPollInterval = Duration.seconds(5)
 
@@ -301,13 +304,14 @@ final class LightClientService {
         }
 
         do {
+            let readDuring = activation
             let json = try await runner.nodeInfo()
             if let info = Self.decode(json),
                let connections = (info["connections"] as? String).flatMap(Hex.parse) {
                 peerCount = connections
                 // A background catch-up's reads are not about what the user
-                // is looking at.
-                if !isBackgrounded {
+                // is looking at, and neither is a read from before the return.
+                if !isBackgrounded, readDuring == activation {
                     outage.record(peerCount: connections)
                     publishConnection()
                 }
@@ -332,15 +336,19 @@ final class LightClientService {
 
     func enteredBackground() {
         isBackgrounded = true
+        activation += 1
     }
 
     /// The app is active. Only a return from the background (or the first
     /// activation of this launch) restarts the peer grace: `.inactive` on its
-    /// own never suspends the app.
+    /// own never suspends the app. A stopped node stays offline: it cannot
+    /// find a peer before the app is relaunched.
     func becameActive() {
         guard isBackgrounded || !hasBeenActive else { return }
         isBackgrounded = false
         hasBeenActive = true
+        activation += 1
+        guard status != .stopped else { return }
         outage.restartGrace()
         publishConnection()
     }
