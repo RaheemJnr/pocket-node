@@ -14,6 +14,9 @@ final class AmountFieldSyncTests: XCTestCase {
     /// Enough to catch a key lost in one try of twelve about 98 times in 100,
     /// and short enough for CI. Raise it to 30 when the fields change.
     private static let rounds = 6
+    /// A key that stays costs the full wait each time. Stopping here keeps a
+    /// real failure, and its details, inside the CI time limit.
+    private static let maxFailures = 3
 
     private var window: UIWindow!
 
@@ -32,7 +35,7 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "12.5") { model.amount }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
         XCTAssertEqual(model.amountShannons, 1_250_000_000, "what the total is made from")
     }
 
@@ -45,7 +48,7 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "102.5") { service.depositDraft }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
     }
 
     /// A ninth decimal and a letter leave the field again at any speed, with
@@ -59,7 +62,7 @@ final class AmountFieldSyncTests: XCTestCase {
         for refused in ["9", "x"] {
             let failures = typeRepeatedly(into: field, text: "1.12345678", then: refused) { model.amount }
 
-            XCTAssertEqual(failures, [], "\(failures.count) differed after \(refused)")
+            XCTAssertEqual(failures, [], "\(failures.count) differed after \(refused), stops at \(Self.maxFailures)")
             XCTAssertNotNil(model.amountErrorText)
         }
     }
@@ -73,7 +76,7 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "102.12345678", then: "9") { service.depositDraft }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
         XCTAssertNotNil(model.depositInputErrorText)
     }
 
@@ -84,7 +87,7 @@ final class AmountFieldSyncTests: XCTestCase {
             SendView(model: model, theme: .light, makeScanner: { _ in fatalError() }, onFinished: {})
         )
         var failures: [String] = []
-        for round in 0..<Self.rounds {
+        search: for round in 0..<Self.rounds {
             for pause in Self.pauses {
                 while field.hasText { field.deleteBackward() }
                 spin(100)
@@ -98,11 +101,12 @@ final class AmountFieldSyncTests: XCTestCase {
                 let shown = field.text ?? ""
                 if shown != "100" || model.amount != "100" {
                     failures.append("round \(round), \(pause) ms: field \(shown), model \(model.amount)")
+                    if failures.count == Self.maxFailures { break search }
                 }
             }
         }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
     }
 
     /// An amount set without a key, and cleared again, reaches the field.
@@ -116,12 +120,12 @@ final class AmountFieldSyncTests: XCTestCase {
         )
 
         await model.setMaxAmount()
-        settle { field.text == model.amount }
+        settle(200) { field.text == model.amount }
         XCTAssertFalse(model.amount.isEmpty)
         XCTAssertEqual(field.text, model.amount)
 
         model.applyPrefill(SendFixtures.testnetAddress)
-        settle { field.text == "" }
+        settle(200) { field.text == "" }
         XCTAssertEqual(field.text, "")
     }
 
@@ -156,8 +160,8 @@ final class AmountFieldSyncTests: XCTestCase {
     /// Lets the last key finish. A refused key leaves the field one redraw
     /// later, and on a loaded Mac that redraw can take longer than 100 ms. A
     /// key that is lost, or that stays, is still wrong when the time is up.
-    private func settle(_ isDone: () -> Bool) {
-        spin(100)
+    private func settle(_ atLeast: Double = 100, _ isDone: () -> Bool) {
+        spin(atLeast)
         let deadline = Date().addingTimeInterval(3)
         while !isDone(), Date() < deadline { spin(20) }
     }
@@ -181,6 +185,7 @@ final class AmountFieldSyncTests: XCTestCase {
                 let kept = held()
                 if shown != text || kept != text {
                     failures.append("round \(round), \(pause) ms: field \(shown), model \(kept)")
+                    if failures.count == Self.maxFailures { return failures }
                 }
             }
         }
