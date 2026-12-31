@@ -216,6 +216,8 @@ struct HomeView: View {
             } else if !model.hasSyncReading && !(model.isOffline && model.isRegistered) {
                 waitingForFirstReading
             } else if model.syncStatus.isSyncing {
+                // The progress is where the scan stopped; nothing moves offline.
+                if model.isOffline { connectionChip }
                 syncProgress
             } else {
                 connectionChip
