@@ -41,4 +41,20 @@ class TimeUtilsTest {
         assertNotEquals("—", result)
         assertTrue(result.isNotBlank())
     }
+
+    @Test
+    fun `formatBlockTimestamp follows a default locale change`() {
+        val before = java.util.Locale.getDefault()
+        try {
+            // 1_700_000_000_000 ms = Nov 14 2023, an earlier year, so the month name is shown.
+            java.util.Locale.setDefault(java.util.Locale.US)
+            val english = formatBlockTimestamp("1700000000000")
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("es"))
+            val spanish = formatBlockTimestamp("1700000000000")
+            assertTrue(english, english.startsWith("Nov"))
+            assertTrue(spanish, spanish.startsWith("nov"))
+        } finally {
+            java.util.Locale.setDefault(before)
+        }
+    }
 }

@@ -21,6 +21,15 @@ class SyncNotificationManager @Inject constructor(
         context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     init {
+        refreshChannelLabels()
+    }
+
+    /**
+     * Creates the channel, or gives an existing one its name and description
+     * in the language now in use. Android keeps the user's own settings on an
+     * existing channel.
+     */
+    fun refreshChannelLabels() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             context.getString(R.string.sync_notification_channel_name),

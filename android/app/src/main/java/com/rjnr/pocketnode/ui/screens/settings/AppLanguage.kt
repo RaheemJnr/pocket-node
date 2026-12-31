@@ -23,6 +23,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.rjnr.pocketnode.R
+import com.rjnr.pocketnode.core.locale.AppLanguageHost
+import com.rjnr.pocketnode.core.locale.SavedAppLanguage
+import org.xmlpull.v1.XmlPullParser
 import java.util.Locale
 
 /**
@@ -39,8 +42,11 @@ interface AppLanguageStore {
     /** The tag the user picked, or null when the app follows the phone. */
     fun currentTag(): String?
 
-    /** Applies [tag] now; null goes back to following the phone. The system recreates the activity. */
+    /** Applies [tag] now; null goes back to following the phone. */
     fun setTag(tag: String?)
+
+    /** True when the system recreates the activity after a pick; false when the caller has to. */
+    val recreatesActivity: Boolean
 }
 
 /** Android 13+: the system keeps the choice, across restarts and app updates. */
@@ -63,7 +69,51 @@ class SystemAppLanguageStore(private val context: Context) : AppLanguageStore {
     override fun setTag(tag: String?) {
         manager.applicationLocales = if (tag == null) LocaleList.getEmptyLocaleList() else LocaleList.forLanguageTags(tag)
     }
+
+    override val recreatesActivity: Boolean get() = true
 }
+
+/**
+ * Android 8 to 12: the system has no per-app language, so the app keeps the
+ * choice ([SavedAppLanguage]) and applies it itself. The choice survives
+ * restarts and app updates like any other preference.
+ */
+class SavedAppLanguageStore(private val context: Context) : AppLanguageStore {
+    override val supportedTags: List<String> get() = pickerTags(generatedLocaleTags(context))
+
+    override fun currentTag(): String? {
+        val saved = SavedAppLanguage.savedTag(context) ?: return null
+        return matchSupportedTag(Locale.forLanguageTag(saved), supportedTags) ?: saved
+    }
+
+    override fun setTag(tag: String?) {
+        SavedAppLanguage.save(context, tag)
+        (context.applicationContext as? AppLanguageHost)?.onAppLanguageChanged()
+    }
+
+    override val recreatesActivity: Boolean get() = false
+}
+
+/**
+ * The tags in the locale list the build generates (generateLocaleConfig), read
+ * from the resource itself: `LocaleConfig` only exists on Android 13+.
+ */
+internal fun generatedLocaleTags(context: Context): List<String> {
+    val tags = mutableListOf<String>()
+    val parser = context.resources.getXml(R.xml._generated_res_locale_config)
+    try {
+        while (parser.next() != XmlPullParser.END_DOCUMENT) {
+            if (parser.eventType == XmlPullParser.START_TAG && parser.name == "locale") {
+                parser.getAttributeValue(ANDROID_NAMESPACE, "name")?.let(tags::add)
+            }
+        }
+    } finally {
+        parser.close()
+    }
+    return tags
+}
+
+private const val ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
 
 /**
  * The tags the picker offers, in one fixed order (by tag: English, Spanish,
@@ -75,9 +125,10 @@ internal fun pickerTags(generated: List<String>): List<String> =
 
 private val PSEUDO_LOCALE_REGIONS = setOf("XA", "XB")
 
-/** The store for this phone, or null where the system has no per-app language (below Android 13). */
-fun appLanguageStoreOrNull(context: Context): AppLanguageStore? =
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemAppLanguageStore(context.applicationContext) else null
+/** The store for this phone: the system's on Android 13+, the app's own below that. */
+fun appLanguageStore(context: Context): AppLanguageStore =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) SystemAppLanguageStore(context.applicationContext)
+    else SavedAppLanguageStore(context.applicationContext)
 
 /**
  * The supported tag that [picked] belongs to. The system page can hand back a
