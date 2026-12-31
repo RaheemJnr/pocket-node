@@ -334,7 +334,9 @@ If the banner does not appear and sync is genuinely stuck:
 
 1. Check your internet connection.
 2. Open **Settings → Node status**. Peer count should be at least 3. If it is 0 or 1, the light client is having trouble finding peers; force-close the app and reopen to trigger a fresh peer discovery.
-3. If the peer count is healthy but sync is still flat, open **Settings → Sync Options** and pick **Recent activity** (the last 30 days) or a specific block that is before your wallet's first activity.
+3. If the peer count is healthy but sync is still flat, open **Settings → Sync Options**.
+   - If your wallet's first activity was within the last 30 days, pick **Recent activity**.
+   - Otherwise, pick a specific block that is before your wallet's first activity.
 
 ### Balance is wrong or missing
 
