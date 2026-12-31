@@ -69,9 +69,12 @@ object SavedAppLanguage {
         config.setLocales(locales)
         @Suppress("DEPRECATION") // No replacement updates the application's own resources in place.
         app.resources.updateConfiguration(config, app.resources.displayMetrics)
-        Locale.setDefault(locales[0])
-        LocaleList.setDefault(locales)
-        return config
+        // Android may move the best language the app has to the front of the
+        // list, so everything below uses what it actually applied.
+        val applied = Configuration(app.resources.configuration)
+        Locale.setDefault(applied.locales[0])
+        LocaleList.setDefault(applied.locales)
+        return applied
     }
 
     /**

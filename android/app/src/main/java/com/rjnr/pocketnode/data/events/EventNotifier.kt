@@ -42,11 +42,11 @@ class EventNotifier @Inject constructor(
 
     /**
      * The channel is created on the first post, not at construction, so a user who never turns
-     * wallet notifications on never sees it in the system settings. An existing channel is left
-     * alone, which keeps whatever the user set on it.
+     * wallet notifications on never sees it in the system settings. Creating it again only
+     * updates its name and description (the app language may have changed); Android keeps
+     * whatever the user set on it.
      */
     private fun ensureChannel() {
-        if (notificationManager.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             context.getString(R.string.event_notification_channel_name),
@@ -56,6 +56,11 @@ class EventNotifier @Inject constructor(
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         notificationManager.createNotificationChannel(channel)
+    }
+
+    /** After a language change: an existing channel gets its labels in the new language. */
+    fun refreshChannelLabels() {
+        if (notificationManager.getNotificationChannel(CHANNEL_ID) != null) ensureChannel()
     }
 
     /** True on Android 13+ while the user has not granted POST_NOTIFICATIONS. */

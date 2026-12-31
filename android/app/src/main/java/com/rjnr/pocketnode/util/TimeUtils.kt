@@ -7,9 +7,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private val FMT_TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.getDefault())
-private val FMT_MONTH_DAY = DateTimeFormatter.ofPattern("MMM dd", Locale.getDefault())
-private val FMT_FULL = DateTimeFormatter.ofPattern("MMM dd, yyyy", Locale.getDefault())
+// Built per call: the default locale changes when the user picks an app
+// language, and month names must follow without a process restart.
+private fun formatter(pattern: String) = DateTimeFormatter.ofPattern(pattern, Locale.getDefault())
 
 /**
  * Formats a raw CKB block timestamp string into a human-readable date/time.
@@ -32,9 +32,9 @@ fun formatBlockTimestamp(raw: String?): String {
         val dt = LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault())
         val today = LocalDate.now(ZoneId.systemDefault())
         when {
-            dt.toLocalDate() == today -> dt.format(FMT_TIME)
-            dt.year == today.year -> dt.format(FMT_MONTH_DAY)
-            else -> dt.format(FMT_FULL)
+            dt.toLocalDate() == today -> dt.format(formatter("HH:mm"))
+            dt.year == today.year -> dt.format(formatter("MMM dd"))
+            else -> dt.format(formatter("MMM dd, yyyy"))
         }
     } catch (e: Exception) {
         "—"

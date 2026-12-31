@@ -140,4 +140,20 @@ class SavedAppLanguageTest {
         assertNull(SavedAppLanguage.savedTag(app))
         manager.applicationLocales = LocaleList.getEmptyLocaleList()
     }
+
+    @Test fun `notification channel names follow the saved language`() {
+        val manager = app.getSystemService(android.app.NotificationManager::class.java)
+        val sync = com.rjnr.pocketnode.data.sync.SyncNotificationManager(app)
+        val english = app.getString(R.string.sync_notification_channel_name)
+        val channelId = manager.notificationChannels.single().id
+        assertEquals(english, manager.getNotificationChannel(channelId).name.toString())
+
+        SavedAppLanguage.save(app, "ru")
+        SavedAppLanguage.applyTo(app)
+        sync.refreshChannelLabels()
+
+        val russian = app.getString(R.string.sync_notification_channel_name)
+        assertFalse(english == russian)
+        assertEquals(russian, manager.getNotificationChannel(channelId).name.toString())
+    }
 }

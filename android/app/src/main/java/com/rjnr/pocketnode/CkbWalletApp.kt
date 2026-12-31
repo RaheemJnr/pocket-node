@@ -26,6 +26,10 @@ class CkbWalletApp : Application(), Configuration.Provider, AppLanguageHost {
 
     @Inject lateinit var amountLocaleSource: AmountLocaleSource
 
+    @Inject lateinit var syncNotificationManager: dagger.Lazy<com.rjnr.pocketnode.data.sync.SyncNotificationManager>
+
+    @Inject lateinit var eventNotifier: dagger.Lazy<com.rjnr.pocketnode.data.events.EventNotifier>
+
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
@@ -56,9 +60,18 @@ class CkbWalletApp : Application(), Configuration.Provider, AppLanguageHost {
         // The system just put the phone's languages back into the application's
         // resources; a saved language goes in front again.
         amountLocaleSource.onConfigurationChanged(SavedAppLanguage.applyTo(this, newConfig))
+        refreshNotificationChannelLabels()
     }
 
     override fun onAppLanguageChanged() {
         amountLocaleSource.onConfigurationChanged(SavedAppLanguage.applyTo(this))
+        refreshNotificationChannelLabels()
+    }
+
+    // Channel names shown in the system's notification settings are stored by
+    // Android, so they are written again in the language now in use.
+    private fun refreshNotificationChannelLabels() {
+        syncNotificationManager.get().refreshChannelLabels()
+        eventNotifier.get().refreshChannelLabels()
     }
 }

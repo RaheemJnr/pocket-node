@@ -252,6 +252,15 @@ android {
         }
     }
 
+    // The Settings language option (#704) can pick a language the phone does not
+    // list. Google Play installs only the phone's languages from a bundle with
+    // language splits, so every language ships in the base install.
+    bundle {
+        language {
+            enableSplit = false
+        }
+    }
+
     buildTypes {
         // Pseudo-locales (en-XA accented, ar-XB mirrored) let a debug build show
         // untranslated strings and truncating layouts before real locales exist.
