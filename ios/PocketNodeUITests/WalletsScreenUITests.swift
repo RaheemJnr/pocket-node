@@ -16,6 +16,7 @@ final class WalletsScreenUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -119,11 +120,11 @@ final class WalletsScreenUITests: XCTestCase {
         let app = launchWithFirstWallet()
 
         app.buttons["root.settings"].firstMatch.tap()
-        app.swipeUp()
         let store = app.buttons["settings.debugStoreUnlistedKeys"]
+        M3UITest.scrollUp(to: store, in: app)
         XCTAssertTrue(store.waitForExistence(timeout: 10))
         store.tap()
-        XCTAssertTrue(app.staticTexts["settings.debugStoreUnlistedKeysResult"].waitForExistence(timeout: 30))
+        XCTAssertTrue(M3UITest.waitForRowBelow(app.staticTexts["settings.debugStoreUnlistedKeysResult"], in: app))
 
         // The list is taller than the screen since Settings gained Android's
         // sections: back up to the Wallets row, which the swipe scrolled away.
@@ -150,6 +151,7 @@ final class WalletsScreenUITests: XCTestCase {
     /// PIN set, on Home.
     private func launchWithFirstWallet() -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_ALLOW_ADD_WALLET"] = "1"

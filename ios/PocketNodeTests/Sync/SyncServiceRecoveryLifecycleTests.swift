@@ -45,19 +45,20 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
 
     /// P4: the first launch after the database auto-migration over a store
     /// whose generation was already applied. Only the epoch row is new: it is
-    /// recorded, progress is kept, nothing is invalidated and no job is queued.
+    /// recorded, the start is kept, nothing is invalidated and no job is queued.
     func testSameGenerationFirstLaunchAfterUpgradeKeepsProgressAndQueuesNothing() async throws {
         let fixture = try LifecycleFixture()
         defer { fixture.close() }
         fixture.preferences.setSyncMode(mode: .recent, network: .testnet, walletId: wallet.id)
         try fixture.writeGeneration()
         let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
-        try await probe.seedProgress(walletId: wallet.id, block: 450_000)
+        // Below the Recent mode start (tip 500,000 minus 200,000).
+        try await probe.seedStart(walletId: wallet.id, block: 250_000)
         let service = fixture.service()
         service.activate(list: WalletList(records: [wallet], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         try await waitForRegistration(fixture.api)
-        XCTAssertEqual(fixture.api.lastStart, 450_000, "resumes at its saved block")
+        XCTAssertEqual(fixture.api.lastStart, 250_000, "resumes at its own start")
         let epoch = try await probe.epoch()
         XCTAssertEqual(epoch, RecoveryLifecycleApi.generation)
         probe.close()
@@ -66,7 +67,7 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
 
     /// A handoff rebases every wallet to its own start, and a Full history wallet's own
     /// start is genesis whether or not it is the active one: the inactive one must not be
-    /// rescanned from its saved block instead.
+    /// rescanned from its earlier start instead.
     func testHandoffKeepsEveryFullHistoryWalletAtGenesisNotJustTheActiveOne() async throws {
         let fixture = try LifecycleFixture()
         defer { fixture.close() }
@@ -74,30 +75,31 @@ final class SyncServiceRecoveryLifecycleTests: XCTestCase {
             derivationPath: "m/44'/309'/0'/0/0", mainnetAddress: wallet.mainnetAddress,
             testnetAddress: wallet.testnetAddress, mnemonicBackedUp: true, createdAt: 2)
         // A wallet that is not Full history: its own start is where it began, never genesis
-        // and never the tip.
+        // and never the tip. Its own lock, so it does not share the Full history wallets'
+        // light client cursor.
         let recent = WalletRecord(id: "third-wallet", name: "Third", type: WalletCreator.typeMnemonic,
             derivationPath: "m/44'/309'/0'/0/0", mainnetAddress: wallet.mainnetAddress,
-            testnetAddress: wallet.testnetAddress, mnemonicBackedUp: true, createdAt: 3)
+            testnetAddress: "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqw6vjzy9kahx3lyvlgap8dp8ewd8g80pcgcexzrj",
+            mnemonicBackedUp: true, createdAt: 3)
         for record in [wallet, other] {
             fixture.preferences.setSyncMode(mode: .fullHistory, network: .testnet, walletId: record.id)
         }
         fixture.preferences.setSyncMode(mode: .recent, network: .testnet, walletId: recent.id)
         let probe = RecoveryLifecycleDatabase(directory: fixture.directory)
-        try await probe.seedProgress(walletId: wallet.id, block: 450_000)
-        try await probe.seedProgress(walletId: other.id, block: 450_000)
-        try await probe.seedProgress(walletId: recent.id, block: 300_000)
+        try await probe.seedStart(walletId: wallet.id, block: 450_000)
+        try await probe.seedStart(walletId: other.id, block: 450_000)
+        try await probe.seedStart(walletId: recent.id, block: 300_000)
         // No `verified-chain-generation` marker: the first read is a real handoff.
         let service = fixture.service()
         service.activate(list: WalletList(records: [wallet, other, recent], activeWalletId: wallet.id))
         try await service.ensureVerifiedCache()
         for record in [wallet, other] {
-            let row = try await probe.progress(walletId: record.id)
-            XCTAssertNotEqual(row?.localSavedBlockNumber, 450_000, "\(record.id) must not be rebased to its saved block")
-            XCTAssertLessThanOrEqual(row?.lightStartBlockNumber ?? 0, 1, "\(record.id) keeps its Full history start")
+            let row = try await probe.start(walletId: record.id)
+            XCTAssertNotNil(row, "\(record.id) keeps its row")
+            XCTAssertLessThanOrEqual(row?.startBlock ?? 0, 1, "\(record.id) is lowered to its Full history start")
         }
-        let own = try await probe.progress(walletId: recent.id)
-        XCTAssertEqual(own?.lightStartBlockNumber, 300_000, "a non-Full wallet keeps its own start")
-        XCTAssertEqual(own?.localSavedBlockNumber, 300_000, "and is rebased to it: not genesis, not the tip (500,000)")
+        let own = try await probe.start(walletId: recent.id)
+        XCTAssertEqual(own?.startBlock, 300_000, "a non-Full wallet keeps its own start: not genesis, not the tip (500,000)")
         probe.close()
         await service.shutdown()
     }
@@ -327,11 +329,11 @@ private final class RecoveryLifecycleDatabase: @unchecked Sendable {
     func prepare() async throws {
         try await database.historyRecovery().recordEpoch(network: "TESTNET", generation: RecoveryLifecycleApi.generation)
     }
-    func progress(walletId: String) async throws -> SyncProgressRow? {
-        try await database.syncProgress().get(walletId: walletId, network: "TESTNET")
+    func start(walletId: String) async throws -> SyncStartRow? {
+        try await database.syncStart().get(walletId: walletId, network: "TESTNET")
     }
-    func seedProgress(walletId: String, block: Int64) async throws {
-        try await database.historyRecovery().seedProgress(walletId: walletId, network: "TESTNET", start: block, now: 1)
+    func seedStart(walletId: String, block: Int64) async throws {
+        try await database.historyRecovery().seedStart(walletId: walletId, network: "TESTNET", start: block, now: 1)
     }
     func epoch() async throws -> String? {
         try await database.historyRecovery().generation(network: "TESTNET")

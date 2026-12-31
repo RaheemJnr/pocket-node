@@ -15,6 +15,7 @@ final class DebugAddWalletUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -24,6 +25,7 @@ final class DebugAddWalletUITests: XCTestCase {
 
     func testTheDebugRowAddsANonActiveSecondWallet() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_ALLOW_ADD_WALLET"] = "1"
@@ -50,12 +52,12 @@ final class DebugAddWalletUITests: XCTestCase {
         XCTAssertTrue(app.buttons["root.settings"].waitForExistence(timeout: 20))
 
         app.buttons["root.settings"].firstMatch.tap()
-        app.swipeUp()
         let add = app.buttons["settings.debugAddWallet"]
+        M3UITest.scrollUp(to: add, in: app)
         XCTAssertTrue(add.waitForExistence(timeout: 10))
         add.tap()
         let result = app.staticTexts["settings.debugAddWalletResult"]
-        XCTAssertTrue(result.waitForExistence(timeout: 30))
+        XCTAssertTrue(M3UITest.waitForRowBelow(result, in: app))
         XCTAssertEqual(result.label, "Added Test wallet 2 (not active)")
         capture(app, named: "82-debug-add-wallet-added")
 

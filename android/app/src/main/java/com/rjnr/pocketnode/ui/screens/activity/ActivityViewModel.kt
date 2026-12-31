@@ -78,9 +78,9 @@ class ActivityViewModel @Inject constructor(
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     val recovery = activeScope.flatMapLatest { (network, walletId) ->
-        repository.historyRecovery.observePresentation(walletId, network.name)
-            .onStart { emit(com.rjnr.pocketnode.data.history.RecoveryPresentation()) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), com.rjnr.pocketnode.data.history.RecoveryPresentation())
+        repository.historyRecovery.observeRecords(walletId, network.name)
+            .onStart { emit(com.rjnr.pocketnode.data.history.RecoveryRecords()) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000, replayExpirationMillis = 0), com.rjnr.pocketnode.data.history.RecoveryRecords())
 
     // -- CSV export (#562) --
 

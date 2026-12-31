@@ -38,8 +38,8 @@ android {
         applicationId = "com.rjnr.pocketnode"
         minSdk = 26
         targetSdk = 36
-        versionCode = 33
-        versionName = "1.8.10"
+        versionCode = 37
+        versionName = "1.8.14"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -249,6 +249,15 @@ android {
                     "Release signing requires env vars: ${missingVars.joinToString(", ")}"
                 )
             }
+        }
+    }
+
+    // The Settings language option (#704) can pick a language the phone does not
+    // list. Google Play installs only the phone's languages from a bundle with
+    // language splits, so every language ships in the base install.
+    bundle {
+        language {
+            enableSplit = false
         }
     }
 

@@ -150,11 +150,15 @@ Sync time: several hours minimum on mainnet. Plan for an overnight sync.
 
 ### Changing sync mode later
 
-Go to **Settings → Sync mode** to switch modes after the first sync. Switching will re-sync from the new start point and may take time. A confirmation prompt explains the impact before any change takes effect.
+Go to **Settings → Sync Options** to switch modes after the first sync. Switching will re-sync from the new start point and may take time. A confirmation prompt explains the impact before any change takes effect.
 
 ### When sync stalls
 
-If sync stops advancing for 5 minutes or more, the app shows a warning banner on the home screen with a one-tap **Use Recent** option. This is the typical recovery for older wallets where a long history scan is the cause. Tapping it switches the wallet to Recent activity mode and rebases the scan.
+If sync stops advancing for 5 minutes or more, the app shows a warning banner on the home screen. Your balance and funds are safe. A long history scan can be slow, so the first thing to try is keeping the app open.
+
+The banner has a **Sync options** button that opens the sync mode choice, where you can pick a later start point for the scan. A later start point is faster, but activity from before it will not be found, so pick one that is still before your wallet's first activity.
+
+If the app is not connected to any peers, the banner says so and asks you to check your internet connection. Sync continues by itself once peers connect.
 
 ## Send CKB
 
@@ -324,13 +328,15 @@ Once the Play Store listing is live, users installed via Play Store will receive
 
 ### Sync is stuck at 0%
 
-After about 5 minutes of no progress, the app shows a warning banner offering **Use Recent**, which switches the wallet to Recent activity mode and re-syncs from a much closer start point. This is the fastest fix for the most common stall cause (a wallet with old history and a slow scan).
+After about 5 minutes of no progress, the app shows a warning banner with a **Sync options** button. The most common cause is a wallet with old history and a slow scan: keep the app open, or tap **Sync options** and pick a later start point. Activity from before the start point you pick will not be found, so stay before your wallet's first activity.
 
 If the banner does not appear and sync is genuinely stuck:
 
 1. Check your internet connection.
 2. Open **Settings → Node status**. Peer count should be at least 3. If it is 0 or 1, the light client is having trouble finding peers; force-close the app and reopen to trigger a fresh peer discovery.
-3. If the peer count is healthy but sync is still flat, try **Settings → Sync mode → Use Recent**.
+3. If the peer count is healthy but sync is still flat, open **Settings → Sync Options**.
+   - If your wallet's first activity was within the last 30 days, pick **Recent activity**.
+   - Otherwise, pick a specific block that is before your wallet's first activity.
 
 ### Balance is wrong or missing
 

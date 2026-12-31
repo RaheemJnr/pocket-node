@@ -13,6 +13,7 @@ use crate::{
         prelude::*,
         utils::{MockChain, MockNetworkContext},
     },
+    utils::scans::Match,
 };
 
 #[tokio::test]
@@ -57,6 +58,14 @@ async fn test_sync_add_block() {
     let peers = {
         let peers = chain.create_peers();
         peers.add_peer(peer_index);
+        peers.unscoped_matches.write().unwrap().insert(
+            start_number,
+            vec![Match {
+                hash: proved_block_hash.clone(),
+                number: start_number,
+                source: crate::protocols::trust::Trust::default().source(peer_index),
+            }],
+        );
         {
             let mut matched_blocks = peers.matched_blocks().write().await;
             peers.add_matched_blocks(&mut matched_blocks, vec![(proved_block_hash, true)]);
@@ -268,10 +277,10 @@ async fn scoped_live_body_settles_while_historical_proof_is_missing() {
         .epoch(EpochNumberWithFraction::new(0, 0, 1000).full_value())
         .transaction(tx.clone())
         .build();
-    storage
+    let old_range = storage
         .begin_scan_range(&old_id, [7; 16], 11, 20, [9; 32], vec![[1; 32]])
         .unwrap();
-    storage
+    let live_range = storage
         .begin_scan_range(
             &live_id,
             [7; 16],
@@ -284,6 +293,16 @@ async fn scoped_live_body_settles_while_historical_proof_is_missing() {
     let peer = PeerIndex::new(3);
     let peers = chain.create_peers();
     peers.add_peer(peer);
+    for (range, hash, number) in [
+        (old_range, packed::Byte32::new([1; 32]), 15),
+        (live_range, block.hash(), 101),
+    ] {
+        peers
+            .scoped_matches
+            .write()
+            .unwrap()
+            .insert(range.id, vec![Match { hash, number, source: crate::protocols::trust::Trust::default().source(peer) }]);
+    }
     {
         let mut pending = peers.matched_blocks().write().await;
         peers.add_matched_blocks(

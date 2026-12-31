@@ -52,6 +52,35 @@ class HistoryRecoveryPresentationTest {
         assertEquals(retained, reader.observePresentation("w", "MAINNET").first().transactions.single())
     }
 
+    @Test fun `records and text read the same rows, and a verified transaction leaves both`() = runTest {
+        db.openHelper.writableDatabase.execSQL("INSERT INTO history_archive VALUES ('w','MAINNET','hash','0x7b',1735689600000,'0x1dcd6500','in',NULL)")
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','open','0',1,NULL,3,'DEPOSITED')")
+        val reader = HistoryRecoveryReader(db.historyRecovery())
+        val records = reader.observeRecords("w", "MAINNET").first()
+        val record = records.transactions.single()
+        assertEquals("hash", record.txHash)
+        assertEquals(com.rjnr.pocketnode.data.history.RecoveryDirection.RECEIVED, record.direction)
+        assertEquals(500_000_000L, record.amountShannons)
+        assertEquals(123L, record.block)
+        assertNull(record.feeShannons)
+        assertEquals("open:0", records.daoDeposits.single().identity)
+        assertEquals(
+            reader.observePresentation("w", "MAINNET").first().transactions.map { it.identity },
+            records.transactions.map { it.txHash },
+        )
+        db.transactionDao().insert(TransactionEntity("hash", "0x7b", "", 1, "0x1dcd6500", "in", "0x0", 5, null, "MAINNET", "CONFIRMED", false, 1, "w"))
+        assertTrue(reader.observeRecords("w", "MAINNET").first().transactions.isEmpty())
+    }
+
+    @Test fun `records drop DAO deposits once the wallet's verification is done`() = runTest {
+        db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','open','0',1,NULL,3,'DEPOSITED')")
+        var done = false
+        val reader = HistoryRecoveryReader(db.historyRecovery()) { _, _ -> done }
+        assertEquals(1, reader.observeRecords("w", "MAINNET").first().daoDeposits.size)
+        done = true
+        assertTrue(reader.observeRecords("w", "MAINNET").first().daoDeposits.isEmpty())
+    }
+
     // Round 9 (N2): a finished deposit never returns to dao_cells after a handoff.
     @Test fun `completed DAO hints are not shown`() = runTest {
         db.openHelper.writableDatabase.execSQL("INSERT INTO dao_history_archive VALUES ('w','MAINNET','done','0',1,2,3,'COMPLETED')")

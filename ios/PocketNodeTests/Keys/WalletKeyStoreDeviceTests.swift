@@ -75,7 +75,7 @@ final class WalletKeyStoreDeviceTests: XCTestCase {
         let report = await store.diagnostics(for: TestWallet.id)
         print(report)
         XCTAssertTrue(report.contains("hardwareBacked: true"))
-        XCTAssertTrue(report.contains("envelope present: true"))
+        XCTAssertTrue(report.contains("E ids: [\(TestWallet.id.rawValue)]"))
 
         let loaded = try await store.load(for: TestWallet.id, reason: "Unlock your Pocket Node wallet")
         XCTAssertEqual(loaded, bundle)

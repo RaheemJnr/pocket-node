@@ -22123,6 +22123,64 @@
         }
       }
     },
+    "settings.language" : {
+      "comment" : "Settings row that opens the app's page in the iOS Settings app, where the app language is chosen. Its value is the language in use, written in that language",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Language"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Idioma"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Язык"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "语言"
+          }
+        }
+      }
+    },
+    "settings.language.hint" : {
+      "comment" : "Shown under the Language row in Settings when the phone has only one preferred language, because iOS then offers no per-app language choice",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To choose a language for Pocket Node, first add a second language in the Settings app, under General, Language & Region."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Para elegir un idioma para Pocket Node, primero añade un segundo idioma en la app Ajustes, en General, Idioma y región."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы выбрать язык для Pocket Node, сначала добавьте второй язык в приложении «Настройки»: «Основные», «Язык и регион»."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要为 Pocket Node 选择语言，请先在“设置”App 的“通用”>“语言与地区”中添加第二种语言。"
+          }
+        }
+      }
+    },
     "settings.open_source" : {
       "comment" : "Settings row that opens the app's source code",
       "localizations" : {

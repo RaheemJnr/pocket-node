@@ -4,8 +4,11 @@ import XCTest
 ///
 /// The four suites below it (`SyncModeUITests`, `ActivityUITests`,
 /// `SendUITests`, `ScannerUITests`) are all offline: the light client starts
-/// because the wallet shell starts it, finds no peers on a simulator, and
-/// nothing here ever waits on a sync, a balance or a chain read. What they
+/// because the wallet shell starts it, `POCKETNODE_UITEST_OFFLINE` gives it no
+/// peers and an empty data folder, and nothing here ever waits on a sync, a
+/// balance or a chain read. Without that flag a simulator with a network does
+/// find peers, and the seeded wallet's public testnet address has real
+/// payments, so a balance and history would show up in a later test. What they
 /// cover is the part the view-model tests cannot, that the screens are
 /// reachable and that the words on them are the ones the shared core produced.
 /// `@MainActor` because `XCUIApplication` and `XCUIElement` are main-actor
@@ -22,6 +25,25 @@ enum M3UITest {
     static let mainnetAddress =
         "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqgedakp7g0hm0cdlq298xuyqpvl4ja0cfqhp5jft"
 
+    /// Scrolls up until `element` can be tapped. One swipe is not enough on
+    /// every phone: on a taller list the row stays below the screen edge, and a
+    /// lazy list has not loaded a row that far down, so it does not exist yet.
+    static func scrollUp(to element: XCUIElement, in app: XCUIApplication, maxSwipes: Int = 8) {
+        var swipes = 0
+        while !(element.exists && element.isHittable) && swipes < maxSwipes {
+            app.swipeUp()
+            swipes += 1
+        }
+    }
+
+    /// Waits for a row that appears under the one just tapped. When that row
+    /// lands below the screen edge the list never loads it, so nudge the list up.
+    static func waitForRowBelow(_ element: XCUIElement, in app: XCUIApplication, timeout: TimeInterval = 30) -> Bool {
+        if element.waitForExistence(timeout: 3) { return true }
+        app.swipeUp()
+        return element.waitForExistence(timeout: timeout)
+    }
+
     /// Answers the notifications step that follows PIN setup with "Not now", so a
     /// flow that is about something else reaches Home without the system prompt.
     @MainActor
@@ -36,9 +58,11 @@ enum M3UITest {
     /// wallet record and the install marker before anything else in
     /// `AppContainer.init` runs, so each test starts from the same device;
     /// `POCKETNODE_SKIP_ONBOARDING` then writes the throwaway metadata record
-    /// that opens the wallet gate. The two `POCKETNODE_UITEST_*` flags let the
-    /// privacy shield through XCUITest's screen recording and expose the words
-    /// SwiftUI would otherwise mark privacy-sensitive.
+    /// that opens the wallet gate. `POCKETNODE_UITEST_OFFLINE` keeps the node
+    /// without peers, on a data folder the reset empties. The other two
+    /// `POCKETNODE_UITEST_*` flags let the privacy shield through XCUITest's
+    /// screen recording and expose the words SwiftUI would otherwise mark
+    /// privacy-sensitive.
     ///
     /// - Parameter route: a `POCKETNODE_START_ROUTE` value for a test that does
     ///   not care how the screen was reached. Left nil by the tests whose point
@@ -56,6 +80,7 @@ enum M3UITest {
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_SKIP_ONBOARDING"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_EXPOSE_WORDS"] = "1"
         if let route {

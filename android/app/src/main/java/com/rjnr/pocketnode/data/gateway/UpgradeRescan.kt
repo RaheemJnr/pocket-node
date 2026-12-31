@@ -23,7 +23,7 @@ import kotlin.coroutines.CoroutineContext
 
 /**
  * 1.8.7.1 hotfix: the 1.8.6 -> 1.8.7 upgrade wiped the native scan data and,
- * through [VerificationCacheGate.reconcile], every wallet's `sync_progress`.
+ * through [VerificationCacheGate.reconcile], every wallet's saved sync point.
  * Registration then fell back to the mode-derived start (the tip for
  * NEW_WALLET), so funds older than that start never came back.
  *
@@ -41,7 +41,10 @@ import kotlin.coroutines.CoroutineContext
 /** Blocks kept below the earliest known block when seeding a wallet's own start. */
 internal const val OWN_START_MARGIN_BLOCKS = 1_000L
 
-/** How close to the tip the saved progress must be to count as synced. */
+/** How long "Not now" on the upgrade-scan banner hides it before it is offered again. */
+internal const val UPGRADE_SNOOZE_MS = 7L * 24 * 60 * 60 * 1000
+
+/** How close to the tip the sync position must be to count as synced. */
 internal const val SYNCED_TOLERANCE_BLOCKS = 100L
 
 /**
@@ -78,9 +81,9 @@ internal fun upgradeOwnStart(
 }
 
 /**
- * The value written to `sync_progress` for an own start. Registration reads a
- * saved block of 0 as "no progress" and falls back to the mode start (the tip
- * for NEW_WALLET), so a genesis start outside FULL_HISTORY is stored as 1.
+ * The start choice written for an own start. Outside FULL_HISTORY a start of
+ * 0 reads as "nothing known" and would fall back to the mode start (the tip
+ * for NEW_WALLET), so a genesis start there is stored as 1.
  */
 internal fun ownStartSavedBlock(ownStart: Long, syncMode: SyncMode): Long =
     if (ownStart == 0L && syncMode != SyncMode.FULL_HISTORY) 1L else ownStart
@@ -100,9 +103,9 @@ internal fun optimisticBlockAt(tipNumber: Long, tipTimestampMs: Long, timeMs: Lo
 /**
  * Whether a leftover UNVERIFIED row lies below the wallet's current start.
  *
- * Neither `sync_progress.lightStartBlockNumber` nor the light client's
- * registered scripts hold the start: every registration rewrites the first
- * to the resume block, and the second reports the scan cursor. The start in
+ * Neither the start choice (`sync_start`) nor the light client's
+ * registered scripts hold the start in force: the first keeps the lowest
+ * start registered, and the second reports the scan cursor. The start in
  * force is the one the last applied sync setting produced, and a resync that
  * lands writes that setting:
  *  - FULL_HISTORY starts at 0, so nothing lies below it.
@@ -313,6 +316,7 @@ class UpgradeRescanFlags(context: Context) {
             .remove(attemptsKey(walletId, network))
             .remove(fullKey(walletId, network))
             .remove(sharedKey(walletId, network))
+            .remove(snoozeKey(walletId, network))
             .commit()
     }
 
@@ -366,12 +370,24 @@ class UpgradeRescanFlags(context: Context) {
         prefs.edit().putBoolean(sharedKey(walletId, network), involved).apply()
     }
 
+    /** "Not now": the wall-clock time the offer stays hidden until; 0 when it was never put off. */
+    fun snoozedUntil(walletId: String, network: String): Long = prefs.getLong(snoozeKey(walletId, network), 0L)
+
+    fun snoozeUntil(walletId: String, network: String, untilMs: Long) {
+        prefs.edit().putLong(snoozeKey(walletId, network), untilMs).apply()
+    }
+
+    fun clearSnooze(walletId: String, network: String) {
+        prefs.edit().remove(snoozeKey(walletId, network)).apply()
+    }
+
     private fun doneKey(walletId: String, network: String) = "done_${network}_$walletId"
     private fun plannedKey(walletId: String, network: String) = "planned_${network}_$walletId"
     private fun proofKey(walletId: String, network: String) = "proof_seed_${network}_$walletId"
     private fun attemptsKey(walletId: String, network: String) = "proof_attempts_${network}_$walletId"
     private fun fullKey(walletId: String, network: String) = "full_only_${network}_$walletId"
     private fun sharedKey(walletId: String, network: String) = "shared_${network}_$walletId"
+    private fun snoozeKey(walletId: String, network: String) = "snoozed_until_${network}_$walletId"
 
     companion object {
         const val PREFS = "upgrade_rescan_1871"
@@ -383,8 +399,9 @@ class UpgradeRescanFlags(context: Context) {
  * banner for a wallet, and records what the user did about it.
  *
  * A wallet is affected when all of these hold:
- *  - no done flag for this wallet and network, and not dismissed this launch;
- *  - its saved progress is within [SYNCED_TOLERANCE_BLOCKS] of the tip, so
+ *  - no done flag for this wallet and network, and "Not now" was not tapped in
+ *    the last [UPGRADE_SNOOZE_MS];
+ *  - its sync position is within [SYNCED_TOLERANCE_BLOCKS] of the tip, so
  *    the registered range has been fully scanned;
  *  - it still has non-local UNVERIFIED transactions (the 1.8.7 reconcile left
  *    every cached row UNVERIFIED; the scan re-confirms the ones it reaches);
@@ -420,13 +437,13 @@ class UpgradeRescanAdvisor @Inject constructor(
     private val syncPreferences: SyncPreferences,
     private val lightClient: LightClientApi,
     private val json: Json,
-    // The one resume rule (record, cursor, legacy saved point), read fresh:
+    // The one resume rule (record, then cursor), read fresh:
     // a cached record can be higher than the truth after a reorg lowering or
     // a rescan the user asked for.
     private val syncPositions: SyncPositions,
 ) {
     private val flags = UpgradeRescanFlags(context)
-    private val dismissed = mutableSetOf<Pair<String, String>>()
+    private val snoozeLock = Any()
     // Background checks already run this launch, per wallet and network.
     private val checkedThisLaunch = mutableSetOf<Pair<String, String>>()
 
@@ -434,12 +451,13 @@ class UpgradeRescanAdvisor @Inject constructor(
     internal var lookupContext: CoroutineContext = Dispatchers.IO
     internal var lookupBudgetMs: Long = UPGRADE_LOOKUP_BUDGET_MS
     internal var lookupPollMs: Long = UPGRADE_LOOKUP_POLL_MS
+    internal var nowMs: () -> Long = { System.currentTimeMillis() }
 
     /** True when Home should offer the full-history scan for this wallet. */
     suspend fun shouldOffer(walletId: String, network: NetworkType, tipNumber: Long, tipTimestampMs: Long): Boolean {
         if (walletId.isEmpty() || tipNumber <= 0L) return false
         val net = network.name
-        if (flags.isDone(walletId, net) || synchronized(dismissed) { (walletId to net) in dismissed }) return false
+        if (flags.isDone(walletId, net) || isSnoozed(walletId, net)) return false
         // Part B: the proof is still owed; it decides.
         if (flags.proofSeed(walletId, net) != null) return false
         val mode = syncPreferences.getSyncMode(network, walletId)
@@ -492,8 +510,7 @@ class UpgradeRescanAdvisor @Inject constructor(
      * True when the wallet's scan is within [SYNCED_TOLERANCE_BLOCKS] of the
      * tip, by the resume rule's sync position ([SyncPositions.syncPosition]):
      * the proven record (the lower of synced_to and the cursor), else the
-     * cursor, else the legacy saved block. None of them known (or no
-     * decodable lock): not synced.
+     * cursor. Neither known (or no decodable lock): not synced.
      */
     private suspend fun isSyncedNearTip(walletId: String, network: NetworkType, tipNumber: Long): Boolean {
         val lock = walletLock(walletId) ?: return false
@@ -582,9 +599,29 @@ class UpgradeRescanAdvisor @Inject constructor(
         if (involved != null) flags.recordSharedInvolvement(walletId, net, involved)
     }
 
-    /** "Not now": hidden until the next launch. */
-    fun dismissForLaunch(walletId: String, network: NetworkType) {
-        synchronized(dismissed) { dismissed += walletId to network.name }
+    /**
+     * "Not now": hidden for [UPGRADE_SNOOZE_MS], across launches, then offered again. Never for
+     * good: the offer is how a user learns that older transactions are not shown. Wall-clock
+     * time, so it holds across launches and reboots.
+     */
+    fun snooze(walletId: String, network: NetworkType) = synchronized(snoozeLock) {
+        flags.snoozeUntil(walletId, network.name, nowMs() + UPGRADE_SNOOZE_MS)
+    }
+
+    /**
+     * Inside the window "Not now" opened. A saved end further away than one whole window means
+     * the clock was set back since: the pause is over. So from any reading of the clock the offer
+     * stays hidden for at most [UPGRADE_SNOOZE_MS] more; a smaller set-back only delays its return
+     * by that much. A pause that is over is removed, so a later clock change cannot bring it back
+     * without a new tap. The lock keeps that removal from taking a "Not now" tapped meanwhile.
+     */
+    private fun isSnoozed(walletId: String, net: String): Boolean = synchronized(snoozeLock) {
+        val until = flags.snoozedUntil(walletId, net)
+        if (until == 0L) return false
+        val now = nowMs()
+        if (now < until && until - now <= UPGRADE_SNOOZE_MS) return true
+        flags.clearSnooze(walletId, net)
+        false
     }
 
     /**

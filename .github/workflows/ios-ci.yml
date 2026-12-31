@@ -23,9 +23,17 @@ on:
   # UI tests (about 25 minutes) run on pushes to main, nightly and on demand,
   # not on pull requests. To run them on a branch before merging:
   #   gh workflow run ios-ci.yml --ref <branch>
+  # When the branch has an open pull request, its run already does the shared
+  # tests; add -f screen_tests_only=true so the two runs ask for one Mac less:
+  #   gh workflow run ios-ci.yml --ref <branch> -f screen_tests_only=true
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
+    inputs:
+      screen_tests_only:
+        description: 'Skip the shared tests job (the pull request run already does it)'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -35,6 +43,8 @@ jobs:
   # Runs beside `ios` so the two longest steps overlap. Two macOS jobs per run
   # at most: the free plan allows five at once.
   shared-ios-tests:
+    # An on-demand run can leave this job to the pull request's own run.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.screen_tests_only) }}
     # The same Xcode as local development (27.2), so code that builds and
     # passes locally also builds and passes here. The xcode-27 image carries
     # several Xcode 27 releases; DEVELOPER_DIR pins the one in use.
@@ -422,8 +432,13 @@ jobs:
           path: android/shared/build/xcode-frameworks
           key: ${{ steps.core.outputs.cache-primary-key }}
 
-      # Cold builds can leave less than ten minutes of the job budget. Bound
-      # each test to two minutes and retain its structured diagnostics on failure.
+      # Bound each test to four minutes by default, so a stalled test becomes a
+      # named failure instead of a job timeout, and retain its structured
+      # diagnostics on failure. Two minutes was too tight: the runner's speed
+      # varies, and screen tests that normally take one minute have run past
+      # two while making progress (one swipe took 63 seconds). A test that
+      # needs longer asks for it with `executionTimeAllowance`, up to the five
+      # minute maximum.
       - name: Test PocketNode (iOS Simulator)
         working-directory: ios
         env:
@@ -460,16 +475,16 @@ jobs:
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
               -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
-              -maximum-test-execution-time-allowance 120 \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
+              -maximum-test-execution-time-allowance 300 \
               $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building 2>&1 | tee "$log" | xcbeautify
             status=${PIPESTATUS[0]}
           else
             xcodebuild -project PocketNode.xcodeproj -scheme PocketNode \
               -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" -configuration Debug \
               CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= \
-              -test-timeouts-enabled YES -default-test-execution-time-allowance 120 \
-              -maximum-test-execution-time-allowance 120 \
+              -test-timeouts-enabled YES -default-test-execution-time-allowance 240 \
+              -maximum-test-execution-time-allowance 300 \
               $SKIP_UI -resultBundlePath build/logs/PocketNodeTests.xcresult test-without-building > "$log" 2>&1
             status=$?
           fi

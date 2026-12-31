@@ -10,7 +10,7 @@ class DiscoveredProgressTest {
     /** The reviewer's probe: registered at 100k, cursor 120k, parent saved at 299k. */
     @Test
     fun `a candidate still scanning below the parent starts at its own cursor not the parents height`() {
-        val start = DiscoveredProgress.childStart(parentSaved = 299_000, cursor = 120_000, registeredFromBlock = 100_000)
+        val start = DiscoveredProgress.childStart(parentPosition = 299_000, cursor = 120_000, registeredFromBlock = 100_000)
         assertEquals(120_000L, start)
     }
 

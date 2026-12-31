@@ -14,6 +14,7 @@ final class DaoUITests: XCTestCase {
 
     private func launch(route: String? = nil, checking: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_SKIP_ONBOARDING"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"

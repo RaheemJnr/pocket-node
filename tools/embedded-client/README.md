@@ -19,6 +19,9 @@ Mobile compatibility patches retain:
   overlay; it also includes compatible advisory fixes beyond the upstream pin.
 * Source-based tests using temporary SQLite files. No regression test uses a
   wallet, sends a transaction, or needs a public peer.
+* Back-port of upstream `b916c25` (#305): block-proof requests keep their owner
+  and retry after a late or invalid reply. The transaction-proof half is
+  intentionally not taken (mobile keeps its own lifecycle), nor are its tests.
 
 Desktop executable, standalone WASM packages, upstream release workflows, and
 upstream development-only documentation are omitted explicitly in the manifest.

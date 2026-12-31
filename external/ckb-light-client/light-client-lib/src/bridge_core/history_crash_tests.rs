@@ -589,6 +589,17 @@ async fn synchronizer_drops_stale_bodies_and_reloads_only_current_earliest_debt(
             .data();
         storage.add_matched_blocks(5000, 1, vec![(later.calc_header_hash(), true)]);
         let peers = Arc::new(Peers::new(1, 2000, storage.get_last_check_point(), 0));
+        peers.unscoped_matches.write().unwrap().insert(
+            10,
+            f.blocks
+                .iter()
+                .map(|block| crate::utils::scans::Match {
+                    hash: block.calc_header_hash(),
+                    number: block.header().raw().number().unpack(),
+                    source: crate::protocols::trust::Trust::default().source(PeerIndex::new(1)),
+                })
+                .collect(),
+        );
         {
             let mut map = peers.matched_blocks().write().await;
             peers.add_matched_blocks(&mut map, vec![(later.calc_header_hash(), true)]);
@@ -700,6 +711,11 @@ async fn nonzero_registration_reopen_cannot_advance_past_rolled_back_spend() {
                         .build(),
                 )
                 .build();
+            protocol
+                .requested_filters
+                .write()
+                .unwrap()
+                .insert((peer, 100));
             protocol
                 .received(nc.context(), peer, message.as_bytes())
                 .await;

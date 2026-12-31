@@ -360,7 +360,17 @@ final class LightClientService {
             throw LightClientError.Config(reason: "\(network).toml missing from the app bundle")
         }
         let destination = dataDir.appendingPathComponent("\(network).toml")
-        try Data(contentsOf: source).write(to: destination, options: .atomic)
+        var config = try Data(contentsOf: source)
+        #if DEBUG
+        if AppDirectories.isOfflineForTesting {
+            config = Data(
+                String(decoding: config, as: UTF8.self)
+                    .replacing(/bootnodes = \[[^\]]*\]/, with: "bootnodes = []")
+                    .utf8
+            )
+        }
+        #endif
+        try config.write(to: destination, options: .atomic)
         return destination
     }
 }

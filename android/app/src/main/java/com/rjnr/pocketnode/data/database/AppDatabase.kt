@@ -11,7 +11,7 @@ import com.rjnr.pocketnode.data.database.dao.KeyMaterialDao
 import com.rjnr.pocketnode.data.database.dao.PendingBroadcastDao
 import com.rjnr.pocketnode.data.database.dao.PendingDaoUnlockDao
 import com.rjnr.pocketnode.data.database.dao.PendingDaoWithdrawDao
-import com.rjnr.pocketnode.data.database.dao.SyncProgressDao
+import com.rjnr.pocketnode.data.database.dao.SyncStartDao
 import com.rjnr.pocketnode.data.database.dao.TransactionDao
 import com.rjnr.pocketnode.data.database.dao.WalletVaultDao
 import com.rjnr.pocketnode.data.database.dao.WalletDao
@@ -26,7 +26,6 @@ import com.rjnr.pocketnode.data.database.entity.HeaderCacheEntity
 import com.rjnr.pocketnode.data.database.entity.KeyMaterialEntity
 import com.rjnr.pocketnode.data.database.entity.PendingBroadcastEntity
 import com.rjnr.pocketnode.data.database.entity.PendingDaoUnlockEntity
-import com.rjnr.pocketnode.data.database.entity.SyncProgressEntity
 import com.rjnr.pocketnode.data.database.entity.TransactionEntity
 import com.rjnr.pocketnode.data.database.entity.WalletVaultEntity
 import com.rjnr.pocketnode.data.database.entity.WalletVaultLegacyEntity
@@ -52,7 +51,7 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
         com.rjnr.pocketnode.data.database.entity.DaoRecoveryRetryEntity::class,
         WalletEntity::class,
         KeyMaterialEntity::class,
-        SyncProgressEntity::class,
+        com.rjnr.pocketnode.data.storage.SyncStartRow::class,
         PendingBroadcastEntity::class,
         ContactEntity::class,
         PendingDaoWithdrawEntity::class,
@@ -112,7 +111,10 @@ import com.rjnr.pocketnode.data.database.entity.WalletEntity
     // Version 21 (public 1.8.10) adds the history archive tables. Version 22 adds `event_watch` and `event_claims`, the background event detector wallet
     // list, scan watermarks and at-most-once claims. MIGRATION_21_22 is two CREATE TABLEs and
     // one CREATE INDEX; no existing table changes.
-    version = 22,
+    // Version 23 (sync diet step 4, K4) replaces `sync_progress` with `sync_start`, the
+    // wallets' start choices. MIGRATION_22_23 copies each start across (lowered to the old
+    // saved point when that is known) and drops `sync_progress`.
+    version = 23,
     // Schema export re-enabled (#149). It was OFF because Room 2.8.4's
     // bundled kotlinx-serialization-core crashed KSP with an AbstractMethodError
     // against the project's kotlinx-serialization-json:1.8.0. Verified clean
@@ -143,7 +145,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun daoCellDao(): DaoCellDao
     abstract fun walletDao(): WalletDao
     abstract fun keyMaterialDao(): KeyMaterialDao
-    abstract fun syncProgressDao(): SyncProgressDao
+    abstract fun syncStartDao(): SyncStartDao
     abstract fun pendingBroadcastDao(): PendingBroadcastDao
     abstract fun contactDao(): ContactDao
     abstract fun pendingDaoWithdrawDao(): PendingDaoWithdrawDao

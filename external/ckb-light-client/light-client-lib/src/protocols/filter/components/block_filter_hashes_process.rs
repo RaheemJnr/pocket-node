@@ -1,10 +1,11 @@
 use ckb_network::{BoxedCKBProtocolContext, PeerIndex};
 use ckb_types::{core::BlockNumber, packed, prelude::*};
 use log::{debug, trace};
-use rand::seq::SliceRandom as _;
 
+use crate::protocols::filter::block_filter::SuppliedRange;
 use crate::protocols::{FilterProtocol, Status, StatusCode};
 use crate::storage::LightClientStorage;
+use crate::{read_lock, write_lock};
 
 pub struct BlockFilterHashesProcess<'a> {
     message: packed::BlockFilterHashesReader<'a>,
@@ -30,6 +31,10 @@ impl<'a> BlockFilterHashesProcess<'a> {
 
     pub async fn execute(self) -> Status {
         debug!("process BlockFilterHashes message");
+        let start_number: BlockNumber = self.message.start_number().unpack();
+        if !write_lock!(self.protocol.requested_hashes).remove(&(self.peer_index, start_number)) {
+            return StatusCode::Ignore.with_context("unsolicited block filter hashes");
+        }
         let peer_state = if let Some(peer_state) = self.protocol.peers.get_state(&self.peer_index) {
             peer_state
         } else {
@@ -44,7 +49,6 @@ impl<'a> BlockFilterHashesProcess<'a> {
             return StatusCode::Ignore.with_context(errmsg);
         };
 
-        let start_number: BlockNumber = self.message.start_number().unpack();
         let parent_block_filter_hash = self.message.parent_block_filter_hash().to_entity();
         let block_filter_hashes = self
             .message
@@ -145,6 +149,26 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         cached_hash,
                         parent_block_filter_hash
                     );
+                    // A partial list that others cannot extend would stall the window.
+                    if (cached_hashes.len() as BlockNumber)
+                        < next_cached_check_point_number - cached_check_point_number
+                    {
+                        let mut said = vec![parent_block_filter_hash];
+                        said.extend(block_filter_hashes);
+                        said.truncate(
+                            (next_cached_check_point_number - start_number + 2) as usize,
+                        );
+                        self.protocol
+                            .restart_window_hashes(
+                                cached_check_point_index,
+                                &cached_hashes,
+                                self.peer_index,
+                                start_number - 1,
+                                &said,
+                            )
+                            .await;
+                        self.protocol.try_send_get_block_filter_hashes(self.nc).await;
+                    }
                     return StatusCode::Ignore.with_context(errmsg);
                 }
             };
@@ -201,6 +225,24 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         "cached hash for block {} is {:#x} but new is {:#}",
                         number, old_hash, new_hash
                     );
+                    if (cached_hashes.len() as BlockNumber)
+                        < next_cached_check_point_number - cached_check_point_number
+                    {
+                        let mut said = block_filter_hashes;
+                        said.truncate(
+                            (next_cached_check_point_number - start_number + 1) as usize,
+                        );
+                        self.protocol
+                            .restart_window_hashes(
+                                cached_check_point_index,
+                                &cached_hashes,
+                                self.peer_index,
+                                start_number,
+                                &said,
+                            )
+                            .await;
+                        self.protocol.try_send_get_block_filter_hashes(self.nc).await;
+                    }
                     return StatusCode::Ignore.with_context(errmsg);
                 }
             }
@@ -208,6 +250,7 @@ impl<'a> BlockFilterHashesProcess<'a> {
             // A shorter matching response confirms a prefix without replacing
             // the longer cache. Append only new hashes through the checkpoint.
             let start_index = cached_hashes[index_offset..].len();
+            let was_empty = cached_hashes.is_empty();
             let mut new_cached_hashes = cached_hashes;
             let end_index = if end_number > next_cached_check_point_number {
                 let excess_size = (end_number - next_cached_check_point_number) as usize;
@@ -217,6 +260,21 @@ impl<'a> BlockFilterHashesProcess<'a> {
             };
             if start_index < end_index {
                 new_cached_hashes.extend_from_slice(&block_filter_hashes[start_index..end_index]);
+                let mut suppliers = write_lock!(self.protocol.hash_suppliers);
+                let window = suppliers.entry(cached_check_point_index).or_default();
+                if was_empty {
+                    window.clear();
+                }
+                write_lock!(self.protocol.requested_hashes).forget_start(start_number);
+                let source = read_lock!(self.protocol.peers.trust).source(self.peer_index);
+                window.push(SuppliedRange {
+                    source,
+                    from: new_cached_hashes.len() - (end_index - start_index),
+                    to: new_cached_hashes.len(),
+                });
+            } else {
+                // Nothing new: ask others first.
+                write_lock!(self.protocol.peers.trust).distrust(self.peer_index);
             }
             let covered_number = (cached_check_point_number
                 + new_cached_hashes.len() as BlockNumber)
@@ -242,9 +300,9 @@ impl<'a> BlockFilterHashesProcess<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                let best_peer = best_peers
-                    .choose(&mut rand::thread_rng())
-                    .cloned()
+                let best_peer = self
+                    .protocol
+                    .preferred_hash_peer(best_peers)
                     .unwrap_or(self.peer_index);
                 self.protocol
                     .send_get_block_filter_hashes(self.nc, best_peer, covered_number + 1);

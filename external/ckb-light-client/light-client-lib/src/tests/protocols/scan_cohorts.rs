@@ -423,7 +423,8 @@ async fn per_script_match_equals_single_hash_match() {
                     n >= *first
                 })
                 .collect();
-            assert_eq!(got, &expected, "round {round}");
+            let got: Vec<_> = got.iter().map(|(_, hash)| hash.clone()).collect();
+            assert_eq!(got, expected, "round {round}");
         }
     }
 }
@@ -552,5 +553,100 @@ async fn live_script_is_requested_when_lagging_lead_has_no_window() {
     assert!(
         cursors.contains(&lagging),
         "lagging script waits: {cursors:?}"
+    );
+}
+
+#[tokio::test]
+async fn cohort_shares_a_checkpoint_window_received_in_parts() {
+    use crate::protocols::CHECK_POINT_INTERVAL;
+    let end = CHECK_POINT_INTERVAL;
+    // Block 200 matches B below B's start; C joins in the second part.
+    let mut cohort = Cohort::new(
+        "cohort-held-window",
+        &[10, 300, 1500],
+        end + 10,
+        |n| match n {
+            200 => vec![1],
+            600 => vec![0, 1],
+            1600 => vec![0, 2],
+            _ => vec![],
+        },
+    );
+    let genesis = cohort.storage().get_last_check_point().1;
+    let mut parent = genesis.clone();
+    let hashes: Vec<packed::Byte32> = cohort.filters[..end as usize]
+        .iter()
+        .map(|data| {
+            parent = ckb_types::utilities::calc_filter_hash(&parent, data).pack();
+            parent.clone()
+        })
+        .collect();
+    cohort
+        .storage()
+        .update_check_points(1, std::slice::from_ref(&parent));
+    cohort.storage().update_max_check_point_index(1);
+    let count = hashes.len();
+    cohort.protocol.windows.write().unwrap().insert(
+        [7; 16],
+        0,
+        genesis,
+        parent.clone(),
+        hashes,
+        count,
+    );
+
+    // C leaves for now and registers again between the two parts.
+    let c = cohort.scripts.pop().unwrap();
+    let status = || ScriptStatus {
+        script: c.clone(),
+        script_type: ScriptType::Lock,
+        block_number: 1500,
+    };
+    cohort
+        .storage()
+        .update_filter_scripts(vec![status()], SetScriptsCommand::Delete);
+
+    cohort.notify().await;
+    let requests = cohort.take_requests();
+    assert_eq!(requests.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
+    cohort.reply(requests[0].0, 11, 1000).await;
+    cohort
+        .storage()
+        .update_filter_scripts(vec![status()], SetScriptsCommand::Partial);
+    cohort.scripts.push(c);
+    assert!(
+        cohort.states().iter().all(|s| s.pending.is_none()),
+        "nothing is saved before the window verifies"
+    );
+    assert_eq!(
+        cohort
+            .states()
+            .iter()
+            .map(|s| s.settled)
+            .collect::<Vec<_>>(),
+        vec![10, 300, 1500]
+    );
+    let next = cohort.take_requests();
+    assert_eq!(
+        next.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![1011],
+        "members of the held window ask for nothing themselves"
+    );
+    cohort.reply(next[0].0, 1011, 1000).await;
+    let states = cohort.states();
+    let ranges: Vec<_> = states
+        .iter()
+        .map(|s| {
+            let pending = s.pending.as_ref().expect("matched");
+            (pending.start, pending.end, pending.matches.clone())
+        })
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![
+            (11, end, vec![hash32(600), hash32(1600)]),
+            (301, end, vec![hash32(600)]),
+            (1501, end, vec![hash32(1600)]),
+        ]
     );
 }
