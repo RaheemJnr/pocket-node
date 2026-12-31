@@ -29,7 +29,7 @@ SDK-verified signer with the expected SHA-256 fingerprint. Published assets are:
   evidence, workflow run URL, and limitations)
 
 Only a release published by this workflow carries all four files. Releases
-v1.8.7 to v1.8.13 were uploaded by hand with the APK and `SHA256SUMS` only, and
+v1.8.7 to v1.8.14 were uploaded by hand with the APK and `SHA256SUMS` only, and
 these files do not retroactively verify or alter any published release.
 
 Download all assets, then run `sha256sum -c SHA256SUMS`. Verify the APK signature

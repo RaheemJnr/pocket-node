@@ -77,7 +77,7 @@ Direct P2P is not anonymity: peers can observe connection metadata and protocol 
 
 ## Builds, release verification and limits
 
-Releases v1.8.7 to v1.8.13 were published with the APK and `SHA256SUMS` only. They carry no certificate file and no build provenance, so the digest shows that a download is intact, not who built it or from which source.
+Releases v1.8.7 to v1.8.14 were published with the APK and `SHA256SUMS` only. They carry no certificate file and no build provenance, so the digest shows that a download is intact, not who built it or from which source.
 
 The current release workflow has not published a release yet. It builds without private signing credentials, signs/verifies in a separate job that executes no release-tag/downloaded helper code, and confines repository release-write permission to a separate publishing job. When it is used to publish, a release carries the APK, `SHA256SUMS`, `SIGNING-CERTIFICATE-SHA256.txt`, and `release-provenance.json`. None of this attests a release published without it.
 
