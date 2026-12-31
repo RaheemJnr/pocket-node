@@ -16,6 +16,7 @@ final class WalletsScreenUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -150,6 +151,7 @@ final class WalletsScreenUITests: XCTestCase {
     /// PIN set, on Home.
     private func launchWithFirstWallet() -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
         app.launchEnvironment["POCKETNODE_ALLOW_ADD_WALLET"] = "1"

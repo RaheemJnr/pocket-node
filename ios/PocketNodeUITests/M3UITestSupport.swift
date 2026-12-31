@@ -4,8 +4,11 @@ import XCTest
 ///
 /// The four suites below it (`SyncModeUITests`, `ActivityUITests`,
 /// `SendUITests`, `ScannerUITests`) are all offline: the light client starts
-/// because the wallet shell starts it, finds no peers on a simulator, and
-/// nothing here ever waits on a sync, a balance or a chain read. What they
+/// because the wallet shell starts it, `POCKETNODE_UITEST_OFFLINE` gives it no
+/// peers and an empty data folder, and nothing here ever waits on a sync, a
+/// balance or a chain read. Without that flag a simulator with a network does
+/// find peers, and the seeded wallet's public testnet address has real
+/// payments, so a balance and history would show up in a later test. What they
 /// cover is the part the view-model tests cannot, that the screens are
 /// reachable and that the words on them are the ones the shared core produced.
 /// `@MainActor` because `XCUIApplication` and `XCUIElement` are main-actor
@@ -55,9 +58,11 @@ enum M3UITest {
     /// wallet record and the install marker before anything else in
     /// `AppContainer.init` runs, so each test starts from the same device;
     /// `POCKETNODE_SKIP_ONBOARDING` then writes the throwaway metadata record
-    /// that opens the wallet gate. The two `POCKETNODE_UITEST_*` flags let the
-    /// privacy shield through XCUITest's screen recording and expose the words
-    /// SwiftUI would otherwise mark privacy-sensitive.
+    /// that opens the wallet gate. `POCKETNODE_UITEST_OFFLINE` keeps the node
+    /// without peers, on a data folder the reset empties. The other two
+    /// `POCKETNODE_UITEST_*` flags let the privacy shield through XCUITest's
+    /// screen recording and expose the words SwiftUI would otherwise mark
+    /// privacy-sensitive.
     ///
     /// - Parameter route: a `POCKETNODE_START_ROUTE` value for a test that does
     ///   not care how the screen was reached. Left nil by the tests whose point
@@ -75,6 +80,7 @@ enum M3UITest {
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_SKIP_ONBOARDING"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_EXPOSE_WORDS"] = "1"
         if let route {
