@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.decodeFromJsonElement
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -1286,6 +1287,16 @@ class GatewayRepository @Inject constructor(
             syncProgress = progress.coerceIn(0.0, 1.0),
             isSynced = isSynced
         )
+    }
+
+    /** Whether the light client has any peer, or null when it could not be asked. */
+    suspend fun hasPeers(): Boolean? = try {
+        lightClient.getPeers()?.let { json.parseToJsonElement(it).jsonArray.isNotEmpty() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logger.w(TAG, "Peer read failed", e)
+        null
     }
 
     suspend fun getCells(address: String? = null, limit: Int = 100, cursor: String? = null): Result<CellsResponse> = runCatching {

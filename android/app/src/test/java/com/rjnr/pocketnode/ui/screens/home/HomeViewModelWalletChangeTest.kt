@@ -1427,4 +1427,31 @@ class HomeViewModelWalletChangeTest {
 
         assertEquals(3, vm.uiState.value.peerCount)
     }
+
+    /**
+     * #657: with no peers the tip stops moving, so the sync flow emits nothing more. The timer
+     * still has to notice, or Home keeps saying "Synced" for the whole outage.
+     */
+    @Test
+    fun `losing every peer after the tip stops moving marks Home offline`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+        assertFalse("no reading yet is not offline", vm.uiState.value.isOffline)
+
+        peersJson = "[{}]"
+        scheduler.advanceTimeBy(16_000L)
+        settle { vm.uiState.value.peerCount == 1 }
+        assertFalse(vm.uiState.value.isOffline)
+
+        peersJson = "[]" // no syncPoll: nothing new to emit
+        scheduler.advanceTimeBy(16_000L)
+        settle { vm.uiState.value.isOffline }
+        assertTrue(vm.uiState.value.isOffline)
+
+        peersJson = "[{},{}]"
+        scheduler.advanceTimeBy(16_000L)
+        settle { !vm.uiState.value.isOffline }
+        assertFalse(vm.uiState.value.isOffline)
+    }
 }
