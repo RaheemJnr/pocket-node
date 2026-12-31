@@ -14,6 +14,9 @@ final class AmountFieldSyncTests: XCTestCase {
     /// Enough to catch a key lost in one try of twelve about 98 times in 100,
     /// and short enough for CI. Raise it to 30 when the fields change.
     private static let rounds = 6
+    /// A key that stays costs the full wait each time. Stopping here keeps a
+    /// real failure, and its details, inside the CI time limit.
+    private static let maxFailures = 3
 
     private var window: UIWindow!
 
@@ -32,7 +35,7 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "12.5") { model.amount }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
         XCTAssertEqual(model.amountShannons, 1_250_000_000, "what the total is made from")
     }
 
@@ -45,23 +48,30 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "102.5") { service.depositDraft }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
     }
 
     /// A ninth decimal and a letter leave the field again at any speed, with
-    /// the reason still under it.
-    func testARefusedKeyLeavesTheSendAmountField() throws {
+    /// the reason still under it. One test each: on a slow machine the two
+    /// together could pass the CI time limit.
+    func testARefusedNinthDecimalLeavesTheSendAmountField() throws {
+        try checkThatTheSendAmountFieldDrops("9")
+    }
+
+    func testARefusedLetterLeavesTheSendAmountField() throws {
+        try checkThatTheSendAmountFieldDrops("x")
+    }
+
+    private func checkThatTheSendAmountFieldDrops(_ refused: String) throws {
         let model = SendViewModel(service: FakeSendService(), amountLocale: .enUS)
         let field = try host(
             SendView(model: model, theme: .light, makeScanner: { _ in fatalError() }, onFinished: {})
         )
 
-        for refused in ["9", "x"] {
-            let failures = typeRepeatedly(into: field, text: "1.12345678", then: refused) { model.amount }
+        let failures = typeRepeatedly(into: field, text: "1.12345678", then: refused) { model.amount }
 
-            XCTAssertEqual(failures, [], "\(failures.count) differed after \(refused)")
-            XCTAssertNotNil(model.amountErrorText)
-        }
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
+        XCTAssertNotNil(model.amountErrorText)
     }
 
     func testARefusedKeyLeavesTheDepositAmountField() throws {
@@ -73,7 +83,7 @@ final class AmountFieldSyncTests: XCTestCase {
 
         let failures = typeRepeatedly(into: field, text: "102.12345678", then: "9") { service.depositDraft }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
         XCTAssertNotNil(model.depositInputErrorText)
     }
 
@@ -84,7 +94,7 @@ final class AmountFieldSyncTests: XCTestCase {
             SendView(model: model, theme: .light, makeScanner: { _ in fatalError() }, onFinished: {})
         )
         var failures: [String] = []
-        for round in 0..<Self.rounds {
+        search: for round in 0..<Self.rounds {
             for pause in Self.pauses {
                 while field.hasText { field.deleteBackward() }
                 spin(100)
@@ -98,11 +108,12 @@ final class AmountFieldSyncTests: XCTestCase {
                 let shown = field.text ?? ""
                 if shown != "100" || model.amount != "100" {
                     failures.append("round \(round), \(pause) ms: field \(shown), model \(model.amount)")
+                    if failures.count == Self.maxFailures { break search }
                 }
             }
         }
 
-        XCTAssertEqual(failures, [], "\(failures.count) of \(Self.rounds * Self.pauses.count) differed")
+        XCTAssertEqual(failures, [], "\(failures.count) differed, stops at \(Self.maxFailures)")
     }
 
     /// An amount set without a key, and cleared again, reaches the field.
@@ -116,12 +127,12 @@ final class AmountFieldSyncTests: XCTestCase {
         )
 
         await model.setMaxAmount()
-        spin(200)
+        settle(200) { field.text == model.amount }
         XCTAssertFalse(model.amount.isEmpty)
         XCTAssertEqual(field.text, model.amount)
 
         model.applyPrefill(SendFixtures.testnetAddress)
-        spin(200)
+        settle(200) { field.text == "" }
         XCTAssertEqual(field.text, "")
     }
 
@@ -153,6 +164,15 @@ final class AmountFieldSyncTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(milliseconds / 1000))
     }
 
+    /// Waits for a redraw of the field, which on a loaded Mac can take longer
+    /// than 100 ms. Only for what the field shows: the amount the app holds
+    /// changes with the key itself, so it is never given this time.
+    private func settle(_ atLeast: Double, _ isDone: () -> Bool) {
+        spin(atLeast)
+        let deadline = Date().addingTimeInterval(3)
+        while !isDone(), Date() < deadline { spin(20) }
+    }
+
     /// One line for each round that ended with the field, the model and the
     /// typed text not all the same.
     private func typeRepeatedly(
@@ -168,10 +188,13 @@ final class AmountFieldSyncTests: XCTestCase {
                     if pause > 0 { spin(pause) }
                 }
                 spin(100)
-                let shown = field.text ?? ""
                 let kept = held()
+                // A refused key leaves the field one redraw later.
+                if !refused.isEmpty { settle(0) { field.text == text } }
+                let shown = field.text ?? ""
                 if shown != text || kept != text {
                     failures.append("round \(round), \(pause) ms: field \(shown), model \(kept)")
+                    if failures.count == Self.maxFailures { return failures }
                 }
             }
         }
