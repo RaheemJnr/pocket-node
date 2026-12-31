@@ -68,13 +68,13 @@ class TransactionBuilder(
         const val DEFAULT_FEE = 100_000L // initial selection allowance; large outputs are repriced
         const val FEE_RATE = 1000L       // shannons per KB (standard minimum relay fee)
         const val MIN_FEE = 1_000L       // floor: 0.00001 CKB
-        // Wallet policy, NOT a consensus per-transaction limit. Pinned CKB 1.0.0
-        // mainnet/testnet allow 597000 block bytes. Reserve 27000 for block
-        // framing/header, cellbase, proposals (1500 * 10), up to two uncles
-        // (228 each), and extension/headroom. Miner-selected cellbase/extension
-        // sizes and other transactions still determine actual inclusion.
+        // CKB's transaction pool limit, not a consensus one: every node refuses a
+        // larger transaction with ExceededTransactionSizeLimit
+        // (TRANSACTION_SIZE_LIMIT in ckb util/types/src/core/tx_pool.rs, checked in
+        // tx-pool/src/util.rs). The embedded light client has no such check, so a
+        // larger one would look sent here and never be accepted (#606).
         // Count the transaction's 4-byte in-block offset, as CKB does.
-        private const val MAX_TX_SIZE = 570_000
+        private const val MAX_TX_SIZE = 512_000
 
         // SECP256K1 cell deps for different networks
         // Testnet (Pudge)
