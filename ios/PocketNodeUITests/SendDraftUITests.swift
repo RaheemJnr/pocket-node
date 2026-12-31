@@ -17,6 +17,7 @@ final class SendDraftUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -133,6 +134,7 @@ final class SendDraftUITests: XCTestCase {
 
     private func launch(extraEnvironment: [String: String] = [:]) -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         for (key, value) in extraEnvironment { app.launchEnvironment[key] = value }
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_NETWORK"] = "testnet"

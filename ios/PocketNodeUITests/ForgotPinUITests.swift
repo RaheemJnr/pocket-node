@@ -23,6 +23,7 @@ final class ForgotPinUITests: XCTestCase {
     override func tearDownWithError() throws {
         MainActor.assumeIsolated {
             let cleanup = XCUIApplication()
+            cleanup.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
             cleanup.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
             cleanup.launch()
             cleanup.terminate()
@@ -32,6 +33,7 @@ final class ForgotPinUITests: XCTestCase {
 
     func testForgotPinErasesTheWalletAndLandsOnWelcome() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_RESET_STATE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         app.launch()
@@ -86,6 +88,7 @@ final class ForgotPinUITests: XCTestCase {
 
     private func launch(ownerCheckPasses: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         if ownerCheckPasses {
             app.launchEnvironment["POCKETNODE_UITEST_OWNER_CHECK"] = "pass"

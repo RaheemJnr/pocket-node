@@ -15,6 +15,7 @@ final class HomeSyncEtaUITests: XCTestCase {
 
     func testTheEstimateIsWordedFromTheSecondsNotTheKotlinEnglish() throws {
         let app = XCUIApplication()
+        app.launchEnvironment["POCKETNODE_UITEST_OFFLINE"] = "1"
         app.launchEnvironment["POCKETNODE_SKIP_ONBOARDING"] = "1"
         app.launchEnvironment["POCKETNODE_UITEST_ALLOW_CAPTURE"] = "1"
         app.launchEnvironment["POCKETNODE_SYNC_FIXTURE"] = "1"
