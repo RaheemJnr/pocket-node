@@ -183,6 +183,8 @@ data class SendUiState(
     val confirmations: Int = 0,
     val statusMessage: UiMessage? = null,
     val burnWarning: UiMessage? = null,
+    /** The light client has no peers, so a send cannot reach the network yet (#657). Informs, never blocks. */
+    val isOffline: Boolean = false,
     val requiresAuth: Boolean = false,
     val authMethod: AuthMethod? = null,
     val otherWallets: List<WalletEntity> = emptyList(),
@@ -330,6 +332,12 @@ class SendViewModel @Inject constructor(
         // Install ownership before an immediate result can schedule its successor.
         bulkCellCountJob = job
         job.start()
+    }
+
+    /** Read by the screen every few seconds while it is visible. A failed read keeps the last answer. */
+    suspend fun refreshConnection() {
+        val connected = repository.hasPeers() ?: return
+        _uiState.update { it.copy(isOffline = !connected) }
     }
 
     private fun invalidateDraft() {

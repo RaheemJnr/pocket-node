@@ -597,6 +597,9 @@
     <string name="home_finish_syncing_before_making_transactions">Termina la sincronización antes de hacer transacciones</string>
     <string name="home_see_all">Ver todo</string>
     <string name="home_synced">✓ Sincronizado</string>
+    <string name="home_offline">Sin conexión</string>
+    <string name="home_balance_last_known_label">Último saldo conocido, hasta el bloque %1$s</string>
+    <string name="send_no_peers_notice">No hay pares conectados. Una transacción enviada ahora no llegará a la red hasta que tu teléfono vuelva a conectarse.</string>
     <string name="home_no_transactions_yet">Aún no hay transacciones</string>
     <string name="home_your_transaction_history_will_appear">Tu historial de transacciones aparecerá aquí</string>
     <string name="home_transaction_details">Detalles de la transacción</string>

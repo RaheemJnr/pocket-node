@@ -80,6 +80,10 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import com.composables.icons.lucide.BookUser
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronLeft
@@ -138,6 +142,17 @@ fun SendScreen(
     // user's later edits. Shannon-exact, in the device locale's separator.
     LaunchedEffect(prefillRecipient, prefillAmountShannons) {
         viewModel.applyRetryPrefill(prefillRecipient, prefillAmountShannons)
+    }
+
+    // While the screen is visible: say so when a send could not reach the network (#657).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                viewModel.refreshConnection()
+                delay(5_000)
+            }
+        }
     }
 
     val context = LocalContext.current
@@ -765,6 +780,21 @@ internal fun SendScreenUI(
                 )
             }
             Spacer(modifier = Modifier.height(12.dp))
+
+            if (uiState.isOffline) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).testTag("send-no-peers"),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.send_no_peers_notice),
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
 
             // Burn Warning
             if (uiState.burnWarning != null) {

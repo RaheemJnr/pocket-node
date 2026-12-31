@@ -79,6 +79,8 @@ fun WalletBalanceCard(
     isFiatEnabled: Boolean = true,
     address: String,
     peerCount: Int,
+    /** Set while there are no peers: the formatted block the balance was last checked at (#657). */
+    lastKnownAtBlock: String? = null,
     isBalanceHidden: Boolean = false,
     onToggleVisibility: () -> Unit = {},
     onCopyAddress: () -> Unit,
@@ -121,12 +123,20 @@ fun WalletBalanceCard(
                 fontSize = 32.sp,
                 fontWeight = FontWeight.Bold
             )
-            if (hasBalance && isBalanceUpdating) {
+            if (hasBalance && isBalanceUpdating && lastKnownAtBlock == null) {
                 Text(
                     text = stringResource(R.string.home_balance_updating_label),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.uaTestTag("home-balance-updating")
+                )
+            }
+            if (hasBalance && lastKnownAtBlock != null) {
+                Text(
+                    text = stringResource(R.string.home_balance_last_known_label, lastKnownAtBlock),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.uaTestTag("home-balance-last-known")
                 )
             }
             if (isFiatEnabled && hasBalance) {
