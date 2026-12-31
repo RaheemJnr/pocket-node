@@ -1289,9 +1289,14 @@ class GatewayRepository @Inject constructor(
         )
     }
 
-    /** Whether the light client has any peer, or null when it could not be asked. */
-    suspend fun hasPeers(): Boolean? = try {
-        lightClient.getPeers()?.let { json.parseToJsonElement(it).jsonArray.isNotEmpty() }
+    internal val peerOutage = PeerOutage()
+
+    /** Whether this peer count means the phone is offline; see [PeerOutage]. */
+    fun isOffline(peerCount: Int): Boolean = peerOutage.isOffline(peerCount)
+
+    /** Reads the peers and answers whether the phone is offline, or null when they could not be read. */
+    suspend fun readOffline(): Boolean? = try {
+        lightClient.getPeers()?.let { isOffline(json.parseToJsonElement(it).jsonArray.size) }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {

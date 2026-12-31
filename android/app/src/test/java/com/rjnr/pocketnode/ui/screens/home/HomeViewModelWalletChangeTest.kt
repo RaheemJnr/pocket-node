@@ -1454,4 +1454,36 @@ class HomeViewModelWalletChangeTest {
         settle { !vm.uiState.value.isOffline }
         assertFalse(vm.uiState.value.isOffline)
     }
+
+    /** #657: the light client starts with no peers, which must not flash "Offline" on a cold start. */
+    @Test
+    fun `no peers yet at startup is offline only after the grace period`() {
+        gateway.peerOutage.elapsedRealtime = { fakeNow }
+        peersJson = "[]"
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+        settle()
+        assertFalse("the first empty read is not offline", vm.uiState.value.isOffline)
+        assertTrue("but it is not synced either", vm.uiState.value.isFindingPeers)
+
+        fakeNow += com.rjnr.pocketnode.data.gateway.PeerOutage.STARTUP_GRACE_MS
+        scheduler.advanceTimeBy(16_000L)
+        settle { vm.uiState.value.isOffline }
+        assertTrue(vm.uiState.value.isOffline)
+        assertFalse(vm.uiState.value.isFindingPeers)
+    }
+
+    /** #657: the label names the block the balance was read at, not how far the sync has got. */
+    @Test
+    fun `the balance keeps its own block when the sync position is ahead`() {
+        val vm = newViewModel()
+        vm.started()
+        saveAndPaintBalance() // read at block 0x10
+        syncPoll(block = 500L)
+        settle { vm.uiState.value.balanceAsOfBlock != null }
+
+        assertEquals("500", vm.uiState.value.syncedToBlock)
+        assertEquals(16L, vm.uiState.value.balanceAsOfBlock)
+    }
 }

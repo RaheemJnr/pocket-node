@@ -79,7 +79,7 @@ fun WalletBalanceCard(
     isFiatEnabled: Boolean = true,
     address: String,
     peerCount: Int,
-    /** Set while there are no peers: the formatted block the balance was last checked at (#657). */
+    /** Set while there are no peers: the formatted block the balance on screen was read at (#657). */
     lastKnownAtBlock: String? = null,
     isBalanceHidden: Boolean = false,
     onToggleVisibility: () -> Unit = {},

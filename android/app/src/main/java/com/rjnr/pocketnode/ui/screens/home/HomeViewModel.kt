@@ -327,6 +327,7 @@ class HomeViewModel @Inject constructor(
                     current.copy(
                         balanceShannons = shannons,
                         hasBalance = balance != null,
+                        balanceAsOfBlock = balance?.asOfBlock?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0 },
                         fiatCents = fiat ?: current.fiatCents
                     )
                 }
@@ -668,7 +669,10 @@ class HomeViewModel @Inject constructor(
             val peersJson = lightClient.getPeers()
             if (peersJson != null) {
                 val count = Json.parseToJsonElement(peersJson).jsonArray.size
-                _uiState.update { it.copy(peerCount = count, isPeerCountKnown = true) }
+                val offline = repository.isOffline(count)
+                _uiState.update {
+                    it.copy(peerCount = count, isOffline = offline, isFindingPeers = count == 0 && !offline)
+                }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -1104,6 +1108,7 @@ class HomeViewModel @Inject constructor(
                 it.copy(
                     balanceShannons = 0L,
                     hasBalance = false,
+                    balanceAsOfBlock = null,
                     fiatCents = null,
                     ckbUsdPrice = null,
                     transactions = emptyList(),
@@ -1111,7 +1116,8 @@ class HomeViewModel @Inject constructor(
                     syncedToBlock = null,
                     tipBlockNumber = "",
                     peerCount = 0,
-                    isPeerCountKnown = false,
+                    isOffline = false,
+                    isFindingPeers = false,
                     isSyncing = true,
                     error = null,
                     showSyncStallBanner = false,
@@ -1616,6 +1622,8 @@ data class HomeUiState(
     // The user chose "Don't show here" on the older records card for that wallet and network.
     val olderRecordsHiddenOnHome: Boolean = false,
     val hasBalance: Boolean = false,
+    /** The block the balance on screen was read at. The sync position can be ahead of it. */
+    val balanceAsOfBlock: Long? = null,
     // False while Home shows the saved balance before a live read lands.
     val isBalanceLive: Boolean = false,
     val isLoading: Boolean = false,
@@ -1636,8 +1644,10 @@ data class HomeUiState(
     // to a placeholder.
     val isPriceServiceEnabled: Boolean = true,
     val peerCount: Int = 0,
-    /** False until the first successful peer read, so "not read yet" is not taken for "no peers". */
-    val isPeerCountKnown: Boolean = false,
+    /** No peers: the balance is the last known one and a send cannot reach the network (#657). */
+    val isOffline: Boolean = false,
+    /** Just started and no peer yet, too early to call it offline: the chip must not say "Synced" either. */
+    val isFindingPeers: Boolean = false,
     val transactions: List<TransactionRecord> = emptyList(),
     /**
      * Broadcast state per tx hash for the active wallet+network (#432), so a
@@ -1690,9 +1700,6 @@ data class HomeUiState(
     // One-time wallet notifications offer (see HomeViewModel.refreshEventNotificationsCard)
     val eventNotificationsCardEligible: Boolean = false,
 ) {
-    /** No peers: the balance is the last known one and a send cannot reach the network (#657). */
-    val isOffline: Boolean get() = isPeerCountKnown && peerCount == 0
-
     // One clear action: while the Scan banner is up, the older records card waits.
     val showRecoveryPanel: Boolean get() = recovery.isVisible && !showUpgradeRescanBanner && !olderRecordsHiddenOnHome
 

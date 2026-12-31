@@ -336,8 +336,8 @@ class SendViewModel @Inject constructor(
 
     /** Read by the screen every few seconds while it is visible. A failed read keeps the last answer. */
     suspend fun refreshConnection() {
-        val connected = repository.hasPeers() ?: return
-        _uiState.update { it.copy(isOffline = !connected) }
+        val offline = repository.readOffline() ?: return
+        _uiState.update { it.copy(isOffline = offline) }
     }
 
     private fun invalidateDraft() {

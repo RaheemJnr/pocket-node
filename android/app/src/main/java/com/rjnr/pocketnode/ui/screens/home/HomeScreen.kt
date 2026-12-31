@@ -450,7 +450,7 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    if (uiState.isSyncing) {
+                    if (uiState.isSyncing || uiState.isFindingPeers) {
                         SyncingChip()
                     } else if (uiState.isOffline) {
                         OfflineChip()
@@ -693,8 +693,8 @@ fun HomeScreenUI(
                     isFiatEnabled = uiState.isFiatShown,
                     address = uiState.address,
                     peerCount = uiState.peerCount,
-                    lastKnownAtBlock = uiState.syncedToBlock?.toLongOrNull()
-                        ?.takeIf { uiState.isOffline && it > 0 }?.let(::formatBlockNumber),
+                    lastKnownAtBlock = uiState.balanceAsOfBlock
+                        ?.takeIf { uiState.isOffline }?.let(::formatBlockNumber),
                     isBalanceHidden = uiState.isBalanceHidden,
                     onToggleVisibility = onToggleBalanceVisibility,
                     onPeersClick = onNavigateToNodeStatus,
