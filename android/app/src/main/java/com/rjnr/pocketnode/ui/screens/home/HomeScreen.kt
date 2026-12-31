@@ -450,12 +450,10 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    if (uiState.isSyncing || uiState.isFindingPeers) {
-                        SyncingChip()
-                    } else if (uiState.isOffline) {
-                        OfflineChip()
-                    } else {
-                        SyncedChip()
+                    when (homeSyncChip(uiState)) {
+                        HomeSyncChip.OFFLINE -> OfflineChip()
+                        HomeSyncChip.SYNCING -> SyncingChip()
+                        HomeSyncChip.SYNCED -> SyncedChip()
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(

@@ -1612,6 +1612,18 @@ class HomeViewModel @Inject constructor(
     }
 }
 
+internal enum class HomeSyncChip { OFFLINE, SYNCING, SYNCED }
+
+/**
+ * Offline comes first: [HomeUiState.isSyncing] is read from block progress, so it stays true when
+ * the peers are lost in the middle of a scan, and nothing is syncing then (#657).
+ */
+internal fun homeSyncChip(state: HomeUiState): HomeSyncChip = when {
+    state.isOffline -> HomeSyncChip.OFFLINE
+    state.isSyncing || state.isFindingPeers -> HomeSyncChip.SYNCING
+    else -> HomeSyncChip.SYNCED
+}
+
 data class HomeUiState(
     // The light client set its unreadable store aside and started fresh; shown once.
     val lightClientReset: Boolean = false,
