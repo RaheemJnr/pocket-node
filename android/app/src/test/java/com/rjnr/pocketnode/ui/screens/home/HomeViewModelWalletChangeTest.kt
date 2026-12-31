@@ -1455,6 +1455,31 @@ class HomeViewModelWalletChangeTest {
         assertFalse(vm.uiState.value.isOffline)
     }
 
+    /** #657: a refresh can sit in the history for a long time, and the peers can go away meanwhile. */
+    @Test
+    fun `losing every peer during a slow refresh marks Home offline`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+        peersJson = "[{}]"
+        val walks = historyWalks.get()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        try {
+            vm.refresh()
+            settle { vm.uiState.value.peerCount == 1 && historyWalks.get() > walks }
+
+            peersJson = "[]"
+            scheduler.advanceTimeBy(16_000L)
+            settle { vm.uiState.value.isOffline }
+            assertTrue("the refresh is still running", vm.uiState.value.isRefreshing)
+        } finally {
+            gate.countDown()
+            historyWalkGate = null
+        }
+        settle()
+    }
+
     /** #657: the light client starts with no peers, which must not flash "Offline" on a cold start. */
     @Test
     fun `no peers yet at startup is offline only after the grace period`() {

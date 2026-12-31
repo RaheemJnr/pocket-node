@@ -693,9 +693,12 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** No second poll read while one runs, foreground only, and not while a refresh (which reads it too) runs. */
+    /**
+     * No second poll read while one runs, and foreground only. A refresh does not hold it back: that
+     * can spend a long time on the history, and the peers can go away meanwhile (#657).
+     */
     private fun refreshPeerCountIfIdle() {
-        if (peerReadInFlight || refreshRunning.get() || !repository.appForeground.value) return
+        if (peerReadInFlight || !repository.appForeground.value) return
         peerReadInFlight = true
         viewModelScope.launch {
             try { readPeerCount() } finally { peerReadInFlight = false }

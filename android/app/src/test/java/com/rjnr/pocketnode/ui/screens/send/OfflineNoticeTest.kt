@@ -6,14 +6,17 @@ import androidx.activity.ComponentActivity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import com.rjnr.pocketnode.ui.screens.home.OfflineChip
 import com.rjnr.pocketnode.ui.screens.home.WalletBalanceCard
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -38,38 +41,41 @@ class OfflineNoticeTest {
         }
     }).around(compose)
 
-    private fun send(offline: Boolean) = compose.setContent {
+    private fun send(state: SendUiState, onSend: () -> Unit = {}) = compose.setContent {
         MaterialTheme {
             SendScreenUI(
                 onNavigateBack = {},
-                uiState = SendUiState(isOffline = offline),
+                uiState = state,
                 onNavigateToScanner = {},
                 updateSendMode = {},
                 updateRecipient = {},
                 updateBulkRecipients = {},
                 updateAmount = {},
                 setMaxAmount = {},
-                sendTransaction = {},
+                sendTransaction = onSend,
             )
         }
     }
 
     @Test
     fun `send explains there are no peers`() {
-        send(offline = true)
+        send(SendUiState(isOffline = true))
         compose.onNodeWithTag("send-no-peers").assertExists()
     }
 
     @Test
     @Config(qualifiers = "en-rUS-w320dp-h480dp")
     fun `the send button can be reached on a short screen with the notice up`() {
-        send(offline = true)
-        compose.onNodeWithTag("send-submit").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(56.dp)
+        var sends = 0
+        send(SendUiState(isOffline = true, isBalanceLive = true, recipientAddress = "ckt1", amountCkb = "100")) { sends++ }
+        compose.onNodeWithTag("send-submit").performScrollTo().assertIsDisplayed()
+            .assertHeightIsAtLeast(56.dp).assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, sends) }
     }
 
     @Test
     fun `send shows no notice while connected`() {
-        send(offline = false)
+        send(SendUiState(isOffline = false))
         compose.onNodeWithTag("send-no-peers").assertDoesNotExist()
     }
 
