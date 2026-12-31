@@ -97,7 +97,7 @@ const features = [
   {
     title: 'Sync Stall Detector',
     description:
-      'If the light client stops advancing for 5 minutes while away from tip, the home screen shows a one-tap Use Recent recovery banner. No silent stalls.',
+      'If the light client stops advancing for 5 minutes while away from tip, the home screen shows a banner that says so and opens Sync options in one tap. No silent stalls.',
     icon: <IconAlert />,
   },
   {
