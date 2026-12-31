@@ -715,6 +715,7 @@ class GatewayRepository @Inject constructor(
         // never the tip.
         val unseededCursor = syncCoordinator.unseededScripts()[info.script]
         val firstTimeBlock = syncMode.toFromBlock(customBlockHeight, tipHeight, currentNetwork)
+        var resumePlan: com.rjnr.pocketnode.data.sync.state.ResumePlan? = null
         val blockNum: String = if (forceResync) {
             // If force resync requested, recalculate from sync mode
             logger.d(TAG, "Force resync requested, recalculating from sync mode")
@@ -732,6 +733,8 @@ class GatewayRepository @Inject constructor(
                 // is "not listed" here (and a transient genesis reading).
                 cursor = unseededCursor ?: getExistingScriptBlock().takeIf { it > 0L },
                 unseeded = unseededCursor != null,
+                modeStartKind = modeStartKind(syncMode, customBlockHeight, tipHeight),
+                onPlan = { resumePlan = it },
             )
             if (resume.reason == SyncPositions.REASON_MODE) {
                 logger.d(TAG, "First time sync, calculating from mode: $syncMode")
@@ -802,6 +805,7 @@ class GatewayRepository @Inject constructor(
                 // An explicit resync is the user's new sync start: the one
                 // case its light start may move up (sync diet step 3a).
                 exactStartWalletIds = if (forceResync) setOf(walletId) else emptySet(),
+                resumePlans = resumePlan?.let { mapOf(walletId to it) }.orEmpty(),
                 // The moment the light client took the set (non-suspending,
                 // before any bookkeeping write that may throw or be
                 // cancelled): the prefs must describe what it now runs (#539).

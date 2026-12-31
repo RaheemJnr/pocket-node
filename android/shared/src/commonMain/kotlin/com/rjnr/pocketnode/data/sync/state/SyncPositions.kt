@@ -26,6 +26,29 @@ import kotlin.coroutines.CoroutineContext
 data class ResumeStart(val block: Long, val reason: String)
 
 /**
+ * How a mode start was arrived at, which decides whether it may go below the
+ * start a wallet has recorded.
+ */
+enum class ModeStartKind {
+    /** Full history or a chosen height: the lower of it and the recorded start wins. */
+    CHOSEN,
+
+    /** Counted back from the tip (Recent, New): used only when no start is recorded. */
+    FROM_TIP,
+
+    /** [FROM_TIP] before any tip is known, so only a stand-in (0 on testnet): used only when nothing else is. */
+    NO_TIP,
+}
+
+/**
+ * What a resume decision means for the wallet's recorded start. [seed] is the
+ * start to record for a wallet that has none (null: record nothing). Unless
+ * [genesisAllowed] (Full history, or a chosen height of 0) a resume from 0 or 1
+ * never lowers a recorded start.
+ */
+data class ResumePlan(val seed: Long?, val genesisAllowed: Boolean)
+
+/**
  * The one rule for where a wallet resumes syncing (sync diet step 4, K2).
  * Every registration path, the BALANCED filter, the upgrade rescan check and
  * the sub-account adopt use it, in this order:
@@ -36,16 +59,26 @@ data class ResumeStart(val block: Long, val reason: String)
  *  2. the cursor, when there is no proven record;
  *  3. the wallet's own start: the lowest of its start choice
  *     ([SyncStartStore]), its earliest archived or cached transaction and its
- *     earliest archived DAO deposit (each minus a margin), and its mode start;
+ *     earliest archived DAO deposit (each minus a margin), and its mode start
+ *     when that start was chosen ([ModeStartKind]);
  *  4. the mode start, when nothing above is known.
+ *
+ * A mode start counted back from the tip is left out of step 3 once a start is
+ * recorded: the recorded start wins, so a wallet synced near the tip does not
+ * rescan the whole window. Transaction and deposit hints still lower it. Before
+ * any tip is known it is only a stand-in and is used in step 4 alone.
  *
  * There is no saved sync point any more (sync diet step 4, K4): the migration
  * that dropped it folded it into the start choice, so its coverage is kept as
  * a start, never as a resume position.
  *
- * Each step falls LOWER than real coverage, never higher: too low only costs a
- * slower rescan, too high hides funds. Nothing here takes the higher of two
- * sources. The record is read fresh at decision time (one `get_sync_state`
+ * Too low only costs a slower rescan, too high hides funds. The record, the
+ * cursor, the history hints and a chosen mode start can only lower a start.
+ * The one exception to "lowest wins" is a mode start counted from the tip: a
+ * recorded start above it wins, because that start is what the wallet was
+ * really registered from.
+ *
+ * The record is read fresh at decision time (one `get_sync_state`
  * call), never from [SyncStateCache], which can be higher than the truth after
  * a reorg lowering or a rescan the user asked for. A read that fails or is
  * unproven falls through to the next step and is never retried.
@@ -76,20 +109,30 @@ class SyncPositions(
     /**
      * Where [walletId], whose lock script is [script], resumes on [network].
      * Reads the script's cursor and its sync record now. [modeStart] is the
-     * start its sync mode gives (0 for Full history). Logs the decision once.
+     * start its sync mode gives (0 for Full history) and [modeStartKind] how it
+     * was arrived at. Logs the decision once.
      */
     @Throws(Throwable::class)
-    suspend fun resumeStart(walletId: String, network: NetworkType, script: Script, modeStart: Long): ResumeStart =
+    suspend fun resumeStart(
+        walletId: String,
+        network: NetworkType,
+        script: Script,
+        modeStart: Long,
+        modeStartKind: ModeStartKind = ModeStartKind.CHOSEN,
+    ): ResumeStart =
         when (val registration = readRegistration(script)) {
-            RegistrationRead.Failed -> resumeStartWithoutScripts(walletId, network, script, modeStart)
+            RegistrationRead.Failed ->
+                resumeStartWithoutScripts(walletId, network, script, modeStart, modeStartKind)
             RegistrationRead.NotRegistered -> resumeStartFrom(
                 walletId, network, script, modeStart, freshRead = null, cursor = null, unseeded = false,
+                modeStartKind = modeStartKind,
             )
             is RegistrationRead.Registered -> resumeStartFrom(
                 walletId, network, script, modeStart,
                 freshRead = null,
                 cursor = registration.cursor,
                 unseeded = registration.unseeded,
+                modeStartKind = modeStartKind,
             )
         }
 
@@ -103,13 +146,17 @@ class SyncPositions(
         network: NetworkType,
         script: Script,
         modeStart: Long,
+        modeStartKind: ModeStartKind,
     ): ResumeStart {
         val syncedTo = provenSyncedTo(walletId, script.args, reader.readLock(script.args))
         val chosen = if (syncedTo != null) {
             // A genesis record: same rule as in [resumeStartFrom].
-            ResumeStart(if (syncedTo == 0L && modeStart != 0L) 1L else syncedTo, REASON_RECORD)
+            ResumeStart(
+                if (syncedTo == 0L && !genesisAllowed(modeStart, modeStartKind)) 1L else syncedTo,
+                REASON_RECORD,
+            )
         } else {
-            ownStart(walletId, network, modeStart, cap = null)
+            ownStart(walletId, network, modeStart, modeStartKind, cap = null)
         }
         logger.i(TAG, "resume start wallet=$walletId reason=${chosen.reason} block=${chosen.block} get_scripts=failed")
         return chosen
@@ -132,18 +179,43 @@ class SyncPositions(
         freshRead: SyncStateResult?,
         cursor: Long?,
         unseeded: Boolean,
+        modeStartKind: ModeStartKind = ModeStartKind.CHOSEN,
+        onPlan: (ResumePlan) -> Unit = {},
     ): ResumeStart {
-        val position = if (unseeded) null else position(walletId, script.args, freshRead ?: reader.readLock(script.args), cursor)
+        val read = if (unseeded) null else freshRead ?: reader.readLock(script.args)
+        val position = if (unseeded) null else position(walletId, script.args, read, cursor)
+        val genesisAllowed = genesisAllowed(modeStart, modeStartKind)
         val chosen = if (position != null) {
-            // A proven record at genesis (Full history, nothing scanned yet):
+            // A proven record at genesis (nothing scanned yet):
             // a 0 is "no progress" to every caller, which would resolve it to
             // the mode start. Any other mode resumes from block 1 instead.
-            if (position.block == 0L && modeStart != 0L) position.copy(block = 1L) else position
+            if (position.block == 0L && !genesisAllowed) position.copy(block = 1L) else position
         } else {
-            ownStart(walletId, network, modeStart, cap = if (unseeded) cursor else null)
+            ownStart(walletId, network, modeStart, modeStartKind, cap = if (unseeded) cursor else null)
         }
         logger.i(TAG, "resume start wallet=$walletId reason=${chosen.reason} block=${chosen.block}")
+        val floor = (read as? SyncStateResult.Ok)?.state?.lockRecord(script.args)?.floor
+        onPlan(ResumePlan(seedStart(floor, modeStart, modeStartKind, chosen.block), genesisAllowed))
         return chosen
+    }
+
+    private fun genesisAllowed(modeStart: Long, modeStartKind: ModeStartKind): Boolean =
+        modeStartKind == ModeStartKind.CHOSEN && modeStart == 0L
+
+    /**
+     * The start to record for a wallet with none: where its coverage begins,
+     * never where it resumes. That is the record's [floor], else the mode
+     * start once known. Never above [resume] (a New wallet's mode start is the
+     * tip), except that a resume from 0 or 1 is no evidence against the mode
+     * start.
+     */
+    private fun seedStart(floor: Long?, modeStart: Long, modeStartKind: ModeStartKind, resume: Long): Long? {
+        val start = when {
+            floor != null -> minOf(floor, resume)
+            modeStartKind == ModeStartKind.NO_TIP -> return null
+            else -> minOf(modeStart, if (resume > 1L) resume else modeStart)
+        }
+        return if (start == 0L && !genesisAllowed(modeStart, modeStartKind)) 1L else start
     }
 
     /**
@@ -187,20 +259,33 @@ class SyncPositions(
      * Step 3, then 4: the lowest of the start choice, the archived and cached
      * transaction hints, the archived DAO deposit hint and [modeStart], never
      * above [cap]. 0 only for Full history; any other genesis start is 1.
+     * A [modeStart] counted from the tip stays out once a start is recorded, or
+     * while there is no tip; it is then used only when nothing else counts.
      */
-    private suspend fun ownStart(walletId: String, network: NetworkType, modeStart: Long, cap: Long?): ResumeStart {
+    private suspend fun ownStart(
+        walletId: String,
+        network: NetworkType,
+        modeStart: Long,
+        modeStartKind: ModeStartKind,
+        cap: Long?,
+    ): ResumeStart {
         val intent = syncStartStore.get(walletId, network.name)
         val txHints = historyRecovery?.archiveBlockHints(network.name).orEmpty().filter { it.walletId == walletId } +
             listOfNotNull(earliestCachedTxBlock(walletId, network.name)?.let { WalletBlockHint(walletId, "0x" + it.toString(16)) })
         val daoHint = historyRecovery?.daoDepositHints(network.name).orEmpty().firstOrNull { it.walletId == walletId }
+        val competes = when (modeStartKind) {
+            ModeStartKind.CHOSEN -> true
+            ModeStartKind.FROM_TIP -> intent == null
+            ModeStartKind.NO_TIP -> false
+        }
         val own = walletOwnStarts(
             recordedStarts = intent?.let { mapOf(walletId to it) }.orEmpty(),
             archiveHints = txHints,
             daoHints = daoHint?.let { mapOf(walletId to it.height) }.orEmpty(),
-            modeStarts = mapOf(walletId to modeStart),
-        )[walletId] ?: 0L
+            modeStarts = if (competes) mapOf(walletId to modeStart) else emptyMap(),
+        )[walletId] ?: if (competes) 0L else modeStart
         val capped = if (cap != null) minOf(own, cap) else own
-        val block = if (capped == 0L && modeStart != 0L) 1L else capped
+        val block = if (capped == 0L && !genesisAllowed(modeStart, modeStartKind)) 1L else capped
         // REASON_MODE means exactly the mode start: a block the cursor cap or
         // the genesis rule moved off it is never labelled mode, so no caller
         // can swap it back for the (higher) mode start.
