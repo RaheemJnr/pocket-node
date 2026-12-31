@@ -111,12 +111,36 @@ class SyncPositionsTest {
     }
 
     @Test
-    fun `the start choice takes the lowest of the intent and the cached history and the mode start`() = runTest {
+    fun `the start choice takes the lowest of the intent and the cached history and a chosen mode start`() = runTest {
         noRecord()
         row(intent = 5_000)
         txBlocks = listOf("0x" + 3_000L.toString(16))
 
         assertEquals(ResumeStart(2_000, REASON_START_CHOICE), resume())
+    }
+
+    @Test
+    fun `a mode start counted from the tip does not lower a recorded start`() = runTest {
+        noRecord()
+        row(intent = modeStart + 50_000)
+
+        assertEquals(
+            ResumeStart(modeStart + 50_000, REASON_START_CHOICE),
+            positions.resumeStart("A", network, script, modeStart, ModeStartKind.FROM_TIP),
+        )
+        assertEquals(ResumeStart(modeStart, REASON_MODE), resume(), "a chosen start still lowers it")
+    }
+
+    @Test
+    fun `cached history still lowers a recorded start under a mode start counted from the tip`() = runTest {
+        noRecord()
+        row(intent = modeStart + 50_000)
+        txBlocks = listOf("0x" + 3_000L.toString(16))
+
+        assertEquals(
+            ResumeStart(2_000, REASON_START_CHOICE),
+            positions.resumeStart("A", network, script, modeStart, ModeStartKind.FROM_TIP),
+        )
     }
 
     @Test
