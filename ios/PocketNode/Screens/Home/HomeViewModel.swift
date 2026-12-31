@@ -235,7 +235,8 @@ final class HomeViewModel {
 
     /// What the card says once there is no scan progress to show: "Synced"
     /// only when the peer reads do not say otherwise (#657).
-    var connection: PeerOutage.Connection { lightClient?.connection ?? .unknown }
+    /// Without a light client (tests, previews) there is nothing to doubt.
+    var connection: PeerOutage.Connection { lightClient?.connection ?? .connected }
 
     var isOffline: Bool { connection == .offline }
 

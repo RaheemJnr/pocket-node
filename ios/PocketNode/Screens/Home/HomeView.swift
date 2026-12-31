@@ -391,7 +391,7 @@ struct HomeView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("home.syncOffline")
-        case .findingPeers:
+        case .findingPeers, .unknown:
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
@@ -400,7 +400,7 @@ struct HomeView: View {
                     .foregroundStyle(.secondary)
             }
             .accessibilityIdentifier("home.syncFindingPeers")
-        case .connected, .unknown:
+        case .connected:
             syncedChip
         }
     }
