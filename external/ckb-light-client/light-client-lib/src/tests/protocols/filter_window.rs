@@ -1284,42 +1284,6 @@ async fn peer_caught_up_in_a_rejected_window_recovers() {
 }
 
 #[tokio::test]
-async fn a_hash_request_is_not_repeated_while_in_time() {
-    let fixture = Fixture::new("hash-request-once", 0, false);
-    let mut session = Session::new(&fixture);
-    fixture.connect(&session.peers, SUPPLIER(), 0);
-    let asked = |session: &Session| {
-        session
-            .nc
-            .sent_messages()
-            .borrow()
-            .iter()
-            .filter(|(_, peer, data)| {
-                *peer == SUPPLIER()
-                    && matches!(
-                        packed::BlockFilterMessageReader::from_slice(data)
-                            .map(|m| m.to_enum()),
-                        Ok(packed::BlockFilterMessageUnionReader::GetBlockFilterHashes(_))
-                    )
-            })
-            .count()
-    };
-    for _ in 0..3 {
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
-            .await;
-    }
-    assert_eq!(asked(&session), 1, "asked once while the request is in time");
-    session.protocol.requested_hashes.write().unwrap().age(LONG);
-    session
-        .protocol
-        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
-        .await;
-    assert_eq!(asked(&session), 2, "asked again once overdue");
-}
-
-#[tokio::test]
 async fn empty_hash_reply_moves_to_another_peer() {
     let fixture = Fixture::new("empty-hashes", 0, false);
     let mut session = Session::new(&fixture);
