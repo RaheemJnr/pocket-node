@@ -5,8 +5,8 @@ import Foundation
 /// hosts asked (`PricePolicy`), and only while the fiat price switch is on.
 ///
 /// The session keeps nothing (no cookies, cache or credentials) and the
-/// headers that would name the app and the phone's language are replaced with
-/// fixed ones.
+/// headers that would name the phone's system versions and its language are
+/// replaced with fixed, plain ones.
 ///
 /// `get` blocks, as the shared contract asks. `PriceService` calls it off the
 /// main thread; it must never be called from the main actor.
@@ -24,7 +24,7 @@ final class URLSessionPriceHttp: NSObject, PriceHttp, @unchecked Sendable {
         configuration.urlCredentialStorage = nil
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.httpAdditionalHeaders = ["User-Agent": "Mozilla/5.0", "Accept-Language": "en"]
+        configuration.httpAdditionalHeaders = ["User-Agent": "PocketNode", "Accept-Language": "en"]
         return configuration
     }
 

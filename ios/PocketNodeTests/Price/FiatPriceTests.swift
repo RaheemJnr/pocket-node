@@ -86,13 +86,40 @@ final class FiatPriceTests: XCTestCase {
     }
 
     func testTheCacheKeepsThePriceAndItsTime() throws {
-        XCTAssertNil(cache.read_())
+        XCTAssertNil(cache.read())
 
         cache.write(price: 0.005, fetchedAtMs: 42)
 
-        let stored = try XCTUnwrap(cache.read_())
+        let stored = try XCTUnwrap(cache.read())
         XCTAssertEqual(stored.price, 0.005)
         XCTAssertEqual(stored.fetchedAtMs, 42)
+    }
+
+    func testATestLaunchNeverReachesAProvider() throws {
+        // The unit test host and every screen test's launch environment.
+        for environment in [
+            ["XCTestConfigurationFilePath": "/tmp/tests"],
+            ["POCKETNODE_UITEST_OFFLINE": "1"],
+            ["POCKETNODE_NETWORK": "testnet"],
+            ["POCKETNODE_SKIP_ONBOARDING": "1"],
+        ] {
+            XCTAssertTrue(AppContainer.priceHttp(environment: environment) is TestLaunchPrice.Http)
+            XCTAssertTrue(AppContainer.priceCache(environment: environment) is TestLaunchPrice.Cache)
+        }
+        XCTAssertTrue(AppContainer.priceHttp() is TestLaunchPrice.Http)
+    }
+
+    func testANormalLaunchAsksTheRealProviders() {
+        let environment = ["HOME": "/var/mobile"]
+
+        XCTAssertTrue(AppContainer.priceHttp(environment: environment) is URLSessionPriceHttp)
+        XCTAssertTrue(AppContainer.priceCache(environment: environment) is UserDefaultsPriceCache)
+    }
+
+    func testTheRequestHeadersNameNoDeviceAndPretendToBeNoBrowser() {
+        let headers = URLSessionPriceHttp.configuration().httpAdditionalHeaders as? [String: String]
+
+        XCTAssertEqual(headers, ["User-Agent": "PocketNode", "Accept-Language": "en"])
     }
 
     func testALivePriceIsShown() async {

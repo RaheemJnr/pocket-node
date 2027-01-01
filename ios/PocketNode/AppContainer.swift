@@ -473,11 +473,12 @@ final class AppContainer {
     }
 
     /// The one place the shared `PriceService` is wired. Building it makes no
-    /// request.
+    /// request. A test launch gets a made-up price (``TestLaunchPrice``), so
+    /// no test ever asks a provider.
     static func makeFiatPriceModel(
         preferences: UserDefaultsPreferences,
-        http: any PriceHttp = URLSessionPriceHttp(),
-        cache: any PriceCache = UserDefaultsPriceCache(),
+        http: any PriceHttp = AppContainer.priceHttp(),
+        cache: any PriceCache = AppContainer.priceCache(),
         network: @escaping @MainActor () -> NetworkType,
         nowMs: @escaping @MainActor () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     ) -> FiatPriceModel {
@@ -491,6 +492,24 @@ final class AppContainer {
             httpContext: SharedRuntime.shared.defaultContext
         )
         return FiatPriceModel(service: service, preferences: preferences, network: network, nowMs: nowMs)
+    }
+
+    static func priceHttp(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> any PriceHttp {
+        #if DEBUG
+        if TestLaunchPrice.applies(to: environment) { return TestLaunchPrice.Http() }
+        #endif
+        return URLSessionPriceHttp()
+    }
+
+    static func priceCache(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> any PriceCache {
+        #if DEBUG
+        if TestLaunchPrice.applies(to: environment) { return TestLaunchPrice.Cache() }
+        #endif
+        return UserDefaultsPriceCache()
     }
 
     /// The Settings Notifications section's model, one per launch so the
