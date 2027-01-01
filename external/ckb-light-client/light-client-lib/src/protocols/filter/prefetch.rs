@@ -1,0 +1,805 @@
+//! Checkpoint windows at or below the last stored checkpoint ("the line").
+//!
+//! A window is the blocks `k * interval + 1 ..= (k + 1) * interval`. Its
+//! filter hashes must chain from checkpoint `k` to checkpoint `k + 1`, so one
+//! window downloaded whole can be verified on its own, without a hash list.
+//! One peer serves one window, both halves at once. Nothing a window held is
+//! read until it verified; then it is handed over to be saved, per script, in
+//! block order. Everything here is held in memory only, and nothing here does
+//! network or storage work.
+use super::scheduler::REQUEST_TIMEOUT_MS;
+use crate::protocols::trust::Source;
+use crate::storage::scan::{ScanIdentity, ScanState};
+use crate::utils::scans::{repeated, Match};
+use ckb_network::PeerIndex;
+use ckb_types::{packed, prelude::*};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The longest a part is waited for, however often its window was retried.
+const MAX_TIMEOUT_MS: u64 = 30_000;
+/// A peer that let a part time out gets no new window for this long, as long
+/// as another peer can take it.
+const COOL_DOWN_MS: u64 = 30_000;
+/// Windows a script waiting on its proofs has fetched ahead.
+const PENDING_LOOKAHEAD: u32 = 2;
+/// Earlier peers of a window whose late reply is still taken.
+const MAX_ASKED: usize = 8;
+/// Most doublings of the part timeout carried over to other windows.
+const MAX_STRETCH: u32 = 3;
+
+/// How much is fetched at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanLimits {
+    /// Windows being downloaded.
+    pub windows_in_flight: u32,
+    /// Windows asked of one peer.
+    pub windows_per_peer: u32,
+    /// Windows downloading or verified and not yet saved.
+    pub jobs_in_memory: u32,
+    /// Windows fetched ahead of one group of scripts.
+    pub lookahead: u32,
+    /// Requests for one window before it moves to another peer.
+    pub requests_per_job: u32,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            windows_in_flight: 1,
+            windows_per_peer: 1,
+            jobs_in_memory: 1,
+            lookahead: 1,
+            requests_per_job: 8,
+        }
+    }
+}
+
+/// A proved peer a window can be asked of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peer {
+    pub id: PeerIndex,
+    /// Its proved tip.
+    pub tip: u64,
+    pub distrust: u32,
+}
+
+/// What one planning pass looks at.
+pub(crate) struct View<'a> {
+    pub states: &'a [ScanState],
+    /// Number of whole windows below the line.
+    pub windows: u32,
+    pub interval: u64,
+    pub peers: &'a [Peer],
+    pub limits: ScanLimits,
+}
+
+/// One script a window is matched against, with what matched so far.
+#[derive(Clone, Debug)]
+pub(crate) struct Member {
+    pub identity: ScanIdentity,
+    pub script_hash: packed::Byte32,
+    matches: Vec<Match>,
+}
+
+/// One half of a window.
+#[derive(Debug)]
+struct Part {
+    first: u64,
+    end: u64,
+    /// Data hash of each filter received, from `first` on.
+    data: Vec<[u8; 32]>,
+    /// When the outstanding request, for `next()`, was sent.
+    sent: Option<u64>,
+}
+
+impl Part {
+    fn next(&self) -> u64 {
+        self.first + self.data.len() as u64
+    }
+    fn complete(&self) -> bool {
+        self.next() > self.end
+    }
+}
+
+#[derive(Debug)]
+struct Job {
+    epoch: [u8; 16],
+    parent: packed::Byte32,
+    end: packed::Byte32,
+    members: Vec<Member>,
+    parts: Vec<Part>,
+    peer: Option<PeerIndex>,
+    /// Earlier peers, whose late reply is taken while nothing else arrived.
+    asked: Vec<PeerIndex>,
+    /// Peers asked only when no other can be.
+    avoid: Vec<PeerIndex>,
+    /// Peers whose copy of this window did not verify.
+    excluded: Vec<PeerIndex>,
+    attempts: u32,
+    requests: u32,
+    /// Block hash of the serving peer's proved tip.
+    proved: packed::Byte32,
+    verified: bool,
+}
+
+impl Job {
+    fn empty(&self) -> bool {
+        self.parts.iter().all(|p| p.data.is_empty())
+    }
+
+    fn clear_received(&mut self) {
+        for part in &mut self.parts {
+            if !part.data.is_empty() {
+                part.data.clear();
+                part.sent = None;
+            }
+        }
+        for member in &mut self.members {
+            member.matches.clear();
+        }
+    }
+
+    /// Give the window up on its peer. What that peer sent is dropped, so a
+    /// window always comes whole from one peer.
+    fn release(&mut self) {
+        self.clear_received();
+        for part in &mut self.parts {
+            part.sent = None;
+        }
+        self.requests = 0;
+        if let Some(peer) = self.peer.take() {
+            self.asked.retain(|p| *p != peer);
+            self.asked.push(peer);
+            if self.asked.len() > MAX_ASKED {
+                self.asked.remove(0);
+            }
+        }
+    }
+
+    fn move_away(&mut self) {
+        if let Some(peer) = self.peer {
+            if !self.avoid.contains(&peer) {
+                self.avoid.push(peer);
+            }
+        }
+        self.release();
+        self.attempts = self.attempts.saturating_add(1);
+    }
+}
+
+/// What one reply to a window request did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Intake {
+    /// Nothing waits for it.
+    Stale,
+    /// No filter at all: the window goes to another peer.
+    Empty,
+    Partial,
+    Verified,
+    /// The whole window is wrong. It is discarded and its peer not asked for
+    /// it again.
+    Failed(&'static str),
+}
+
+/// A received slice of filters: data hash of each, and for each member the
+/// matched positions with their block hashes.
+pub(crate) struct Slice {
+    pub data: Vec<[u8; 32]>,
+    pub matches: Vec<Vec<(usize, packed::Byte32)>>,
+}
+
+/// Who sent a reply, noted while it is connected.
+pub(crate) struct Sender {
+    pub source: Source,
+    pub proved: packed::Byte32,
+}
+
+/// One script's share of a verified window: its next block and its matches
+/// from that block on.
+pub(crate) struct SettleItem {
+    pub identity: ScanIdentity,
+    pub start: u64,
+    pub matches: Vec<Match>,
+}
+
+pub(crate) struct Settle {
+    pub epoch: [u8; 16],
+    /// Last block of the window.
+    pub end: u64,
+    pub proved: packed::Byte32,
+    pub items: Vec<SettleItem>,
+    /// Nothing else will need the window.
+    pub done: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Plan {
+    /// `GetBlockFilters` to send, as `(peer, start number)`.
+    pub requests: Vec<(PeerIndex, u64)>,
+    /// Peers that let a part time out.
+    pub silent: Vec<PeerIndex>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stats {
+    pub verified: u64,
+    pub discarded: u64,
+    pub timeouts: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct WindowFetcher {
+    jobs: BTreeMap<u32, Job>,
+    cooling: HashMap<PeerIndex, u64>,
+    /// When each peer last answered a window request.
+    heard: HashMap<PeerIndex, u64>,
+    /// Doublings of the part timeout after recent timeouts, so a slow link is
+    /// not asked again and again for every new window.
+    stretch: u32,
+    pub stats: Stats,
+}
+
+/// First block `state` still has to fetch.
+fn next_fetch(state: &ScanState) -> u64 {
+    state
+        .pending
+        .as_ref()
+        .map_or(state.settled, |range| range.end)
+        .saturating_add(1)
+}
+
+fn member(state: &ScanState) -> Option<Member> {
+    let suffix = &state.identity.suffix;
+    let script = packed::Script::from_slice(suffix.get(..suffix.len().checked_sub(1)?)?).ok()?;
+    Some(Member {
+        identity: state.identity.clone(),
+        script_hash: script.calc_script_hash(),
+        matches: Vec::new(),
+    })
+}
+
+/// Windows wanted, most wanted first: the lowest window of each group of
+/// scripts before any group's second, groups furthest ahead first and those
+/// waiting on proofs last. Also returns the next window of each group that can
+/// advance.
+fn wanted(view: &View) -> (Vec<u32>, HashSet<u32>) {
+    let line = u64::from(view.windows) * view.interval;
+    // First window of a group, and whether one of its scripts is idle.
+    let mut fronts = BTreeMap::<u32, bool>::new();
+    for state in view.states {
+        let next = next_fetch(state);
+        if next > line {
+            continue;
+        }
+        let first = ((next - 1) / view.interval) as u32;
+        *fronts.entry(first).or_default() |= state.pending.is_none();
+    }
+    let lookahead = view.limits.lookahead.max(1);
+    let mut order: Vec<(u32, bool)> = fronts.into_iter().collect();
+    order.sort_by_key(|(first, idle)| (!idle, std::cmp::Reverse(*first)));
+    let heads = order.iter().filter(|f| f.1).map(|f| f.0).collect();
+    let mut seen = HashSet::new();
+    let mut wanted = Vec::new();
+    for depth in 0..lookahead {
+        for (first, idle) in &order {
+            if !idle && depth >= PENDING_LOOKAHEAD {
+                continue;
+            }
+            let index = first.saturating_add(depth);
+            if index < view.windows && seen.insert(index) {
+                wanted.push(index);
+            }
+        }
+    }
+    (wanted, heads)
+}
+
+impl WindowFetcher {
+    pub fn plan(
+        &mut self,
+        view: &View,
+        checkpoints: impl Fn(u32) -> Option<(packed::Byte32, packed::Byte32)>,
+        now: u64,
+    ) -> Plan {
+        let mut plan = Plan::default();
+        let interval = view.interval;
+        let epoch = view.states.first().map(|s| s.epoch);
+        // Work of another epoch or against other checkpoints is dropped
+        // without blaming anyone.
+        self.jobs.retain(|index, job| {
+            Some(job.epoch) == epoch
+                && *index < view.windows
+                && checkpoints(*index).is_some_and(|(a, b)| a == job.parent && b == job.end)
+        });
+        self.cooling.retain(|_, until| *until > now);
+        self.expire(now, &mut plan);
+        // A window behind every script's next block is of no further use.
+        let lowest = view.states.iter().map(next_fetch).min().unwrap_or(u64::MAX);
+        self.jobs
+            .retain(|index, _| lowest <= (u64::from(*index) + 1) * interval);
+        self.refresh_members(view);
+
+        let (wanted, heads) = wanted(view);
+        let capacity = view.limits.jobs_in_memory.max(1) as usize;
+        for index in wanted.iter().copied().take(capacity) {
+            if self.jobs.contains_key(&index) {
+                continue;
+            }
+            // A group's next window takes the room of one fetched ahead. A
+            // window being downloaded is never dropped for it.
+            while self.jobs.len() >= capacity && heads.contains(&index) {
+                let spare = self
+                    .jobs
+                    .iter()
+                    .filter(|(i, j)| (j.verified || j.peer.is_none()) && !heads.contains(i))
+                    .map(|(i, _)| *i)
+                    .max_by_key(|i| {
+                        wanted
+                            .iter()
+                            .position(|w| w == i)
+                            .map_or(usize::MAX, |at| at)
+                    });
+                match spare {
+                    Some(spare) => self.jobs.remove(&spare),
+                    None => break,
+                };
+            }
+            if self.jobs.len() >= capacity {
+                continue;
+            }
+            let (Some((parent, end)), Some(epoch)) = (checkpoints(index), epoch) else {
+                continue;
+            };
+            let first = u64::from(index) * interval + 1;
+            let last = (u64::from(index) + 1) * interval;
+            let middle = first + interval.div_ceil(2) - 1;
+            let parts = [(first, middle), (middle + 1, last)]
+                .into_iter()
+                .filter(|(a, b)| a <= b)
+                .map(|(first, end)| Part {
+                    first,
+                    end,
+                    data: Vec::new(),
+                    sent: None,
+                })
+                .collect();
+            let members = view
+                .states
+                .iter()
+                .filter(|s| next_fetch(s) <= last)
+                .filter_map(member)
+                .collect();
+            self.jobs.insert(
+                index,
+                Job {
+                    epoch,
+                    parent,
+                    end,
+                    members,
+                    parts,
+                    peer: None,
+                    asked: Vec::new(),
+                    avoid: Vec::new(),
+                    excluded: Vec::new(),
+                    attempts: 0,
+                    requests: 0,
+                    proved: Default::default(),
+                    verified: false,
+                },
+            );
+        }
+        self.assign(view, &wanted, now);
+        self.send(view, now, &mut plan);
+        plan
+    }
+
+    fn timeout(&self, attempts: u32) -> u64 {
+        let doublings = attempts.max(self.stretch).min(16);
+        (REQUEST_TIMEOUT_MS << doublings).min(MAX_TIMEOUT_MS.max(REQUEST_TIMEOUT_MS))
+    }
+
+    /// Move the windows whose peer stopped answering.
+    fn expire(&mut self, now: u64, plan: &mut Plan) {
+        let mut late = Vec::new();
+        for (index, job) in &self.jobs {
+            let Some(peer) = job.peer.filter(|_| !job.verified) else {
+                continue;
+            };
+            let timeout = self.timeout(job.attempts);
+            let heard = self.heard.get(&peer).copied().unwrap_or(0);
+            // Other replies from the peer show it is still sending, which
+            // delays the deadline, but not without end.
+            let overdue = job.parts.iter().filter_map(|p| p.sent).any(|sent| {
+                now.saturating_sub(sent.max(heard)) >= timeout
+                    || now.saturating_sub(sent) >= timeout * 4
+            });
+            if overdue {
+                late.push((*index, peer));
+            }
+        }
+        for (index, peer) in late {
+            if let Some(job) = self.jobs.get_mut(&index) {
+                job.move_away();
+                self.cooling.insert(peer, now + COOL_DOWN_MS);
+                self.stats.timeouts += 1;
+                self.stretch = (self.stretch + 1).min(MAX_STRETCH);
+                if !plan.silent.contains(&peer) {
+                    plan.silent.push(peer);
+                }
+            }
+        }
+    }
+
+    /// A window being downloaded starts over when a script whose next block is
+    /// inside it was not among those it is matched against.
+    fn refresh_members(&mut self, view: &View) {
+        let interval = view.interval;
+        for (index, job) in &mut self.jobs {
+            if job.verified {
+                continue;
+            }
+            let first = u64::from(*index) * interval + 1;
+            let last = first + interval - 1;
+            let missing = view.states.iter().any(|s| {
+                let next = next_fetch(s);
+                next >= first
+                    && next <= last
+                    && !job.members.iter().any(|m| m.identity == s.identity)
+            });
+            if missing {
+                job.clear_received();
+                job.members = view
+                    .states
+                    .iter()
+                    .filter(|s| next_fetch(s) <= last)
+                    .filter_map(member)
+                    .collect();
+            }
+        }
+    }
+
+    fn assign(&mut self, view: &View, wanted: &[u32], now: u64) {
+        let mut load = HashMap::<PeerIndex, u32>::new();
+        let mut in_flight = 0;
+        for job in self.jobs.values_mut() {
+            if job.verified {
+                continue;
+            }
+            if job
+                .peer
+                .is_some_and(|peer| !view.peers.iter().any(|p| p.id == peer))
+            {
+                job.release();
+            }
+            if let Some(peer) = job.peer {
+                *load.entry(peer).or_default() += 1;
+                in_flight += 1;
+            }
+        }
+        let rest = self.jobs.keys().copied().filter(|i| !wanted.contains(i));
+        let order: Vec<u32> = wanted.iter().copied().chain(rest).collect();
+        for index in order {
+            if in_flight >= view.limits.windows_in_flight.max(1) {
+                break;
+            }
+            let last = (u64::from(index) + 1) * view.interval;
+            let Some(job) = self.jobs.get_mut(&index) else {
+                continue;
+            };
+            if job.verified || job.peer.is_some() {
+                continue;
+            }
+            let mut pool: Vec<&Peer> = view
+                .peers
+                .iter()
+                .filter(|p| p.tip >= last && !job.excluded.contains(&p.id))
+                .collect();
+            if pool.iter().any(|p| !job.avoid.contains(&p.id)) {
+                pool.retain(|p| !job.avoid.contains(&p.id));
+            }
+            let cooling = &self.cooling;
+            let cool = |p: &Peer| cooling.get(&p.id).is_some_and(|until| *until > now);
+            if pool.iter().any(|p| !cool(p)) {
+                pool.retain(|p| !cool(p));
+            }
+            let loaded = |p: &Peer| load.get(&p.id).copied().unwrap_or(0);
+            // Stable, so equals keep the best-difficulty order.
+            let chosen = pool
+                .into_iter()
+                .filter(|p| loaded(p) < view.limits.windows_per_peer.max(1))
+                .min_by_key(|p| (p.distrust, loaded(p)))
+                .map(|p| p.id);
+            if let Some(peer) = chosen {
+                job.peer = Some(peer);
+                *load.entry(peer).or_default() += 1;
+                in_flight += 1;
+            }
+        }
+    }
+
+    fn send(&mut self, view: &View, now: u64, plan: &mut Plan) {
+        for job in self.jobs.values_mut() {
+            let Some(peer) = job.peer.filter(|_| !job.verified) else {
+                continue;
+            };
+            // Doubled with each move, so a window of large filters, whose
+            // replies are all cut short, still completes in the end.
+            let cap = view
+                .limits
+                .requests_per_job
+                .max(2)
+                .saturating_mul(1 << job.attempts.min(16));
+            for at in 0..job.parts.len() {
+                if job.parts[at].complete() || job.parts[at].sent.is_some() {
+                    continue;
+                }
+                if job.requests >= cap {
+                    job.move_away();
+                    break;
+                }
+                job.parts[at].sent = Some(now);
+                job.requests += 1;
+                plan.requests.push((peer, job.parts[at].next()));
+            }
+        }
+    }
+
+    /// The window a reply from `peer` starting at `start` answers, and whether
+    /// it is a late reply of an earlier peer.
+    fn find(&self, peer: PeerIndex, start: u64) -> Option<(u32, bool)> {
+        let open = || self.jobs.iter().filter(|(_, job)| !job.verified);
+        open()
+            .find(|(_, job)| {
+                job.peer == Some(peer)
+                    && job
+                        .parts
+                        .iter()
+                        .any(|p| p.sent.is_some() && p.next() == start)
+            })
+            .map(|(index, _)| (*index, false))
+            .or_else(|| {
+                // Taking it over is safe only while the window holds nothing.
+                open()
+                    .find(|(_, job)| {
+                        job.peer != Some(peer)
+                            && job.empty()
+                            && job.asked.contains(&peer)
+                            && !job.excluded.contains(&peer)
+                            && job.parts.iter().any(|p| p.first == start)
+                    })
+                    .map(|(index, _)| (*index, true))
+            })
+    }
+
+    pub fn expects(&self, peer: PeerIndex, start: u64) -> bool {
+        self.find(peer, start).is_some()
+    }
+
+    /// Give up the window a reply answers: the reply could not be used.
+    pub fn reject(&mut self, peer: PeerIndex, start: u64) {
+        if let Some((index, false)) = self.find(peer, start) {
+            if let Some(job) = self.jobs.get_mut(&index) {
+                job.move_away();
+                self.stats.discarded += 1;
+            }
+        }
+    }
+
+    /// Take `count` filters from `start`. `matcher` is given the scripts to
+    /// match and how many of the filters belong to the window.
+    pub fn intake<E>(
+        &mut self,
+        peer: PeerIndex,
+        start: u64,
+        count: usize,
+        now: u64,
+        sender: Sender,
+        matcher: impl FnOnce(&[Member], usize) -> Result<Slice, E>,
+    ) -> Result<Intake, E> {
+        let Some((index, late)) = self.find(peer, start) else {
+            return Ok(Intake::Stale);
+        };
+        let job = self.jobs.get_mut(&index).expect("found");
+        if count == 0 {
+            if !late {
+                job.move_away();
+            }
+            return Ok(Intake::Empty);
+        }
+        if late {
+            job.release();
+            job.peer = Some(peer);
+            job.requests = job.parts.len() as u32;
+            for part in &mut job.parts {
+                part.sent = Some(now);
+            }
+        }
+        let at = job
+            .parts
+            .iter()
+            .position(|p| p.sent.is_some() && p.next() == start)
+            .expect("found");
+        let take = count.min((job.parts[at].end - start + 1) as usize);
+        let slice = match matcher(&job.members, take) {
+            Ok(slice) => slice,
+            Err(error) => {
+                job.move_away();
+                self.stats.discarded += 1;
+                return Err(error);
+            }
+        };
+        self.heard.insert(peer, now);
+        job.proved = sender.proved;
+        job.parts[at].data.extend(slice.data.into_iter().take(take));
+        job.parts[at].sent = None;
+        for (member, matched) in job.members.iter_mut().zip(slice.matches) {
+            member
+                .matches
+                .extend(matched.into_iter().map(|(at, hash)| Match {
+                    hash,
+                    number: start + at as u64,
+                    source: sender.source.clone(),
+                }));
+        }
+        if !job.parts.iter().all(Part::complete) {
+            return Ok(Intake::Partial);
+        }
+        Ok(self.verify(index, peer))
+    }
+
+    fn verify(&mut self, index: u32, peer: PeerIndex) -> Intake {
+        let job = self.jobs.get_mut(&index).expect("verifying");
+        let mut hash = job.parent.clone();
+        for data in job.parts.iter().flat_map(|p| &p.data) {
+            hash = ckb_hash::blake2b_256([hash.as_slice(), data].concat()).pack();
+        }
+        let mut named: Vec<Match> = job
+            .members
+            .iter()
+            .flat_map(|m| m.matches.iter().cloned())
+            .collect();
+        named.sort_by(|a, b| (a.number, a.hash.as_slice()).cmp(&(b.number, b.hash.as_slice())));
+        named.dedup_by(|a, b| a.number == b.number && a.hash == b.hash);
+        let failure = if hash != job.end {
+            Some("filters do not reach the stored checkpoint")
+        } else if repeated(&named).is_some() {
+            Some("one block named for two filters")
+        } else {
+            None
+        };
+        if let Some(failure) = failure {
+            job.excluded.push(peer);
+            job.move_away();
+            job.asked.retain(|p| *p != peer);
+            self.stats.discarded += 1;
+            return Intake::Failed(failure);
+        }
+        job.verified = true;
+        for part in &mut job.parts {
+            // Only the matches are needed from here on.
+            part.data = Vec::new();
+        }
+        for member in &mut job.members {
+            member.matches.sort_by_key(|m| m.number);
+        }
+        if job.attempts == 0 {
+            self.stretch = self.stretch.saturating_sub(1);
+        }
+        self.stats.verified += 1;
+        Intake::Verified
+    }
+
+    /// Verified windows, lowest first.
+    pub fn verified(&self) -> Vec<u32> {
+        self.jobs
+            .iter()
+            .filter(|(_, job)| job.verified)
+            .map(|(index, _)| *index)
+            .collect()
+    }
+
+    /// What verified window `index` saves now. Only a verified window has
+    /// anything to save.
+    pub fn settle(
+        &self,
+        index: u32,
+        states: &[ScanState],
+        interval: u64,
+        checkpoints: impl Fn(u32) -> Option<(packed::Byte32, packed::Byte32)>,
+    ) -> Option<Settle> {
+        let job = self.jobs.get(&index).filter(|job| job.verified)?;
+        if !checkpoints(index).is_some_and(|(a, b)| a == job.parent && b == job.end) {
+            return None;
+        }
+        let first = u64::from(index) * interval + 1;
+        let end = first + interval - 1;
+        let mut items = Vec::new();
+        let mut missing = false;
+        let mut later = false;
+        for state in states.iter().filter(|s| s.epoch == job.epoch) {
+            let next = next_fetch(state);
+            if next > end {
+                continue;
+            }
+            if state.pending.is_some() || next < first {
+                later = true;
+                continue;
+            }
+            match job.members.iter().find(|m| m.identity == state.identity) {
+                Some(member) => items.push(SettleItem {
+                    identity: state.identity.clone(),
+                    start: next,
+                    matches: member
+                        .matches
+                        .iter()
+                        .filter(|m| m.number >= next)
+                        .cloned()
+                        .collect(),
+                }),
+                // Fetched again for it.
+                None => missing = true,
+            }
+        }
+        Some(Settle {
+            epoch: job.epoch,
+            end,
+            proved: job.proved.clone(),
+            items,
+            done: missing || !later,
+        })
+    }
+
+    pub fn remove(&mut self, index: u32) {
+        self.jobs.remove(&index);
+    }
+
+    pub fn peer_gone(&mut self, peer: PeerIndex) {
+        for job in self.jobs.values_mut() {
+            if job.peer == Some(peer) && !job.verified {
+                job.release();
+            }
+            job.asked.retain(|p| *p != peer);
+        }
+        self.cooling.remove(&peer);
+        self.heard.remove(&peer);
+    }
+
+    /// Windows being downloaded.
+    pub fn in_flight(&self) -> usize {
+        self.jobs
+            .values()
+            .filter(|j| j.peer.is_some() && !j.verified)
+            .count()
+    }
+
+    /// Windows held in memory.
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Requests awaiting a reply, per peer.
+    pub fn outstanding(&self) -> BTreeMap<PeerIndex, usize> {
+        let mut outstanding = BTreeMap::new();
+        for job in self.jobs.values() {
+            if let Some(peer) = job.peer.filter(|_| !job.verified) {
+                *outstanding.entry(peer).or_default() +=
+                    job.parts.iter().filter(|p| p.sent.is_some()).count();
+            }
+        }
+        outstanding
+    }
+
+    /// Let every outstanding request reach its deadline, without a clock.
+    #[cfg(test)]
+    pub fn age(&mut self) {
+        let age = MAX_TIMEOUT_MS * 8;
+        for job in self.jobs.values_mut() {
+            for part in &mut job.parts {
+                part.sent = part.sent.map(|at| at.saturating_sub(age));
+            }
+        }
+        for at in self.heard.values_mut() {
+            *at = at.saturating_sub(age);
+        }
+    }
+}

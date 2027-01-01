@@ -1,10 +1,9 @@
 //! Bounded fair selection of independently settled script scans.
-use super::windows::WindowProgress;
 use crate::storage::scan::{ScanIdentity, ScanState};
 use ckb_network::PeerIndex;
 use std::collections::VecDeque;
 
-const REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub(super) const REQUEST_TIMEOUT_MS: u64 = 15_000;
 const MAX_OUTSTANDING: usize = 32;
 /// Blocks one GetBlockFilters reply is cut to; every script whose next block
 /// falls in [start, start + BATCH) shares the request.
@@ -16,67 +15,35 @@ const MAX_ASKED: usize = 8;
 pub(crate) struct ScanRequest {
     pub identity: ScanIdentity,
     pub epoch: [u8; 16],
-    /// First unsettled block of the script.
-    pub base: u64,
-    /// First block asked for; above `base` while a window is partly received.
+    /// First unsettled block of the script, and the first block asked for.
     pub start: u64,
-    pub window: Option<std::sync::Arc<super::windows::Window>>,
 }
 struct InFlight {
     request: ScanRequest,
     peer: PeerIndex,
     sent_ms: u64,
-    timed_out: bool,
 }
 #[derive(Default)]
 pub(crate) struct ScanScheduler {
     queue: VecDeque<ScanIdentity>,
     in_flight: Vec<InFlight>,
-    partial: Vec<(ScanIdentity, [u8; 16], WindowProgress)>,
-    /// Peers that let a request for the rest of a window time out.
-    silent: Vec<PeerIndex>,
 }
 impl ScanScheduler {
     /// No storage/network waits occur here. Reconcile membership each selection;
     /// replacements and reorgs invalidate local outstanding request bindings.
-    #[cfg(test)]
-    pub fn select(&mut self, states: &[ScanState], tip: u64, now_ms: u64) -> Option<ScanRequest> {
-        self.select_with_fallback(states, tip, now_ms)
-            .map(|(request, _)| request)
-    }
-    /// The group request, plus the script whose turn it is as its own lead
-    /// when that differs. The caller sends the fallback if the group's lead
-    /// cannot be requested yet (no checkpoint window), so a lagging script
-    /// below never holds back the one whose turn it is.
-    pub fn select_with_fallback(
+    /// Only scripts past `line` are selected: what is at or below it is fetched
+    /// as whole checkpoint windows.
+    pub fn select(
         &mut self,
         states: &[ScanState],
         tip: u64,
+        line: u64,
         now_ms: u64,
-    ) -> Option<(ScanRequest, Option<ScanRequest>)> {
+    ) -> Option<ScanRequest> {
         self.queue
             .retain(|id| states.iter().any(|s| s.identity == *id));
         self.in_flight
             .retain(|f| states.iter().any(|s| Self::current(&f.request, s)));
-        // A request past the retry time stays answerable, but stops holding its
-        // window: a late reply takes it from the cache again.
-        for flight in &mut self.in_flight {
-            if now_ms.saturating_sub(flight.sent_ms) >= REQUEST_TIMEOUT_MS {
-                flight.request.window = None;
-                if !flight.timed_out && flight.request.start > flight.request.base {
-                    self.silent.push(flight.peer);
-                }
-                flight.timed_out = true;
-            }
-        }
-        self.partial.retain(|(id, epoch, progress)| {
-            states.iter().any(|s| {
-                s.identity == *id
-                    && s.epoch == *epoch
-                    && s.pending.is_none()
-                    && s.settled.checked_add(1) == Some(progress.base)
-            })
-        });
         let mut new: Vec<_> = states
             .iter()
             .filter(|s| !self.queue.contains(&s.identity))
@@ -98,18 +65,18 @@ impl ScanScheduler {
             return None;
         }
         let live = |f: &&InFlight| now_ms.saturating_sub(f.sent_ms) < REQUEST_TIMEOUT_MS;
-        // Eligible: idle, behind the tip and not already inside a live
-        // request's range (that reply will carry it).
+        // Eligible: idle, past the line, behind the tip and not already inside a
+        // live request's range (that reply will carry it).
         let eligible: Vec<&ScanState> = states
             .iter()
             .filter(|s| {
                 s.pending.is_none()
                     && s.settled < tip
-                    && s.settled.checked_add(1).is_some()
-                    && !self.carried(s)
-                    && !self.in_flight.iter().filter(live).any(|f| {
-                        f.request.identity == s.identity
-                            || Self::covers(&f.request, self.next_block(s))
+                    && s.settled.checked_add(1).is_some_and(|next| {
+                        next > line
+                            && !self.in_flight.iter().filter(live).any(|f| {
+                                f.request.identity == s.identity || Self::covers(&f.request, next)
+                            })
                     })
             })
             .collect();
@@ -122,60 +89,24 @@ impl ScanScheduler {
             // The queue picks whose turn it is; the request starts at the
             // lowest eligible script whose batch still reaches that script,
             // so one download serves every script inside it.
-            let turn = self.next_block(state);
+            let turn = state.settled + 1;
             let lead = eligible
                 .iter()
-                .map(|s| (self.next_block(s), *s))
+                .map(|s| (s.settled + 1, *s))
                 .filter(|(from, _)| *from <= turn && turn - from < BATCH)
                 .min_by(|(a_from, a), (b_from, b)| {
                     a_from
                         .cmp(b_from)
-                        .then_with(|| self.partial(a).is_none().cmp(&self.partial(b).is_none()))
                         .then_with(|| a.identity.suffix.cmp(&b.identity.suffix))
                 })
                 .map_or(*state, |(_, s)| s);
-            let request = |s: &ScanState| ScanRequest {
-                identity: s.identity.clone(),
-                epoch: s.epoch,
-                base: s.settled + 1,
-                start: self.next_block(s),
-                window: None,
-            };
-            let fallback = (lead.identity != state.identity).then(|| request(state));
-            return Some((request(lead), fallback));
+            return Some(ScanRequest {
+                identity: lead.identity.clone(),
+                epoch: lead.epoch,
+                start: lead.settled + 1,
+            });
         }
         None
-    }
-    fn partial(&self, state: &ScanState) -> Option<&WindowProgress> {
-        self.partial
-            .iter()
-            .find(|(id, ..)| *id == state.identity)
-            .map(|(.., progress)| progress)
-    }
-    /// First block to ask for when `state` leads a request.
-    fn next_block(&self, state: &ScanState) -> u64 {
-        self.partial(state)
-            .map_or(state.settled + 1, |progress| progress.next)
-    }
-    /// Part of another script's partly received window, which that script's
-    /// requests will finish.
-    fn carried(&self, state: &ScanState) -> bool {
-        self.carried_elsewhere(state, &state.identity)
-    }
-    /// Part of a held window of a script other than itself and `lead`.
-    pub fn carried_elsewhere(&self, state: &ScanState, lead: &ScanIdentity) -> bool {
-        self.partial.iter().any(|(owner, epoch, progress)| {
-            *owner != state.identity
-                && owner != lead
-                && *epoch == state.epoch
-                && progress.members.iter().any(|m| {
-                    m.identity == state.identity && state.settled.checked_add(1) == Some(m.start)
-                })
-        })
-    }
-    /// Whether this script asks for the rest of a window itself.
-    pub fn holds_window(&self, identity: &ScanIdentity) -> bool {
-        self.partial.iter().any(|(id, ..)| id == identity)
     }
     /// The filter range one request can settle: a reply is cut at BATCH blocks.
     fn covers(request: &ScanRequest, next: u64) -> bool {
@@ -185,7 +116,7 @@ impl ScanScheduler {
         request.identity == state.identity
             && request.epoch == state.epoch
             && state.pending.is_none()
-            && state.settled.checked_add(1) == Some(request.base)
+            && state.settled.checked_add(1) == Some(request.start)
     }
     /// Prefer a peer other than the one this lead last used, then the least
     /// distrusted, then the one carrying the fewest requests, so groups spread
@@ -224,11 +155,7 @@ impl ScanScheduler {
             request: request.clone(),
             peer,
             sent_ms: now_ms,
-            timed_out: false,
         });
-    }
-    pub fn take_silent(&mut self) -> Vec<PeerIndex> {
-        std::mem::take(&mut self.silent)
     }
     pub fn accepts(
         &self,
@@ -266,26 +193,9 @@ impl ScanScheduler {
         self.in_flight
             .retain(|f| f.request.identity != request.identity);
     }
-    pub fn progress(&self, request: &ScanRequest) -> Option<WindowProgress> {
-        self.partial
-            .iter()
-            .find(|(id, epoch, progress)| {
-                *id == request.identity && *epoch == request.epoch && progress.base == request.base
-            })
-            .map(|(.., progress)| progress.clone())
-    }
-    pub fn set_progress(&mut self, request: &ScanRequest, progress: Option<WindowProgress>) {
-        self.partial.retain(|(id, ..)| *id != request.identity);
-        if let Some(progress) = progress {
-            self.partial
-                .push((request.identity.clone(), request.epoch, progress));
-        }
-    }
-    /// Drop everything received or asked for within one checkpoint window.
-    pub fn discard_window(&mut self, index: u32, interval: u64) {
-        let inside = |base: u64| base.saturating_sub(1) / interval == u64::from(index);
-        self.partial.retain(|(.., progress)| !inside(progress.base));
-        self.in_flight.retain(|f| !inside(f.request.base));
+    /// Requests awaiting a reply, per peer.
+    pub fn outstanding(&self) -> impl Iterator<Item = PeerIndex> + '_ {
+        self.in_flight.iter().map(|f| f.peer)
     }
 }
 
@@ -310,13 +220,15 @@ mod tests {
         let states = vec![state(1, 10)];
         let best = PeerIndex::new(3);
         let other = PeerIndex::new(4);
-        let request = scheduler.select(&states, 100, 0).unwrap();
+        let request = scheduler.select(&states, 100, 0, 0).unwrap();
         assert_eq!(
             scheduler.choose_peer(&request, &[best, other], |_| 0),
             Some(best)
         );
         scheduler.sent(&request, best, 0);
-        let retry = scheduler.select(&states, 100, REQUEST_TIMEOUT_MS).unwrap();
+        let retry = scheduler
+            .select(&states, 100, 0, REQUEST_TIMEOUT_MS)
+            .unwrap();
         assert_eq!(
             scheduler.choose_peer(&retry, &[best, other], |_| 0),
             Some(other)
@@ -324,7 +236,7 @@ mod tests {
         assert_eq!(scheduler.choose_peer(&retry, &[best], |_| 0), Some(best));
         scheduler.sent(&retry, other, REQUEST_TIMEOUT_MS);
         let again = scheduler
-            .select(&states, 100, REQUEST_TIMEOUT_MS * 2)
+            .select(&states, 100, 0, REQUEST_TIMEOUT_MS * 2)
             .unwrap();
         assert_eq!(
             scheduler.choose_peer(&again, &[best, other], |_| 0),
@@ -332,42 +244,42 @@ mod tests {
         );
     }
     #[test]
-    fn stale_requests_do_not_hold_windows() {
+    fn late_reply_still_binds() {
         let mut scheduler = ScanScheduler::default();
         let states = vec![state(1, 10)];
-        let window = std::sync::Arc::new(crate::protocols::filter::windows::Window {
-            epoch: [7; 16],
-            index: 0,
-            parent: Default::default(),
-            end: Default::default(),
-            hashes: Vec::new(),
-        });
-        let mut request = scheduler.select(&states, 100, 0).unwrap();
-        request.window = Some(window.clone());
+        let request = scheduler.select(&states, 100, 0, 0).unwrap();
         scheduler.sent(&request, PeerIndex::new(3), 0);
-        drop(request);
-        assert_eq!(std::sync::Arc::strong_count(&window), 2);
-        scheduler.select(&states, 100, REQUEST_TIMEOUT_MS);
-        assert_eq!(std::sync::Arc::strong_count(&window), 1);
+        scheduler.select(&states, 100, 0, REQUEST_TIMEOUT_MS);
         assert!(
             scheduler.binding(PeerIndex::new(3), 11, &states).is_some(),
             "a late reply still binds"
         );
     }
     #[test]
+    fn tail_only_selection() {
+        let mut scheduler = ScanScheduler::default();
+        // At or below the line nothing is selected; a script settled exactly
+        // at the line is past it.
+        let states = vec![state(1, 10), state(2, 2000), state(3, 1999)];
+        let request = scheduler.select(&states, 3000, 2000, 0).unwrap();
+        assert_eq!(request.start, 2001);
+        scheduler.sent(&request, PeerIndex::new(3), 0);
+        assert!(scheduler.select(&states, 3000, 2000, 1).is_none());
+    }
+    #[test]
     fn newest_first_then_round_robin_despite_timeout() {
         // More than one batch apart, so each script is its own group.
         let mut scheduler = ScanScheduler::default();
         let states = vec![state(1, 10), state(2, 2000)];
-        let live = scheduler.select(&states, 2001, 0).unwrap();
+        let live = scheduler.select(&states, 2001, 0, 0).unwrap();
         assert_eq!(live.identity, states[1].identity);
         scheduler.sent(&live, PeerIndex::new(3), 0);
-        let history = scheduler.select(&states, 2001, 1).unwrap();
+        let history = scheduler.select(&states, 2001, 0, 1).unwrap();
         assert_eq!(history.identity, states[0].identity);
         scheduler.sent(&history, PeerIndex::new(3), 1);
-        assert!(scheduler.select(&states, 2001, 2).is_none());
+        assert!(scheduler.select(&states, 2001, 0, 2).is_none());
         assert_eq!(
-            scheduler.select(&states, 2001, 15000).unwrap().identity,
+            scheduler.select(&states, 2001, 0, 15000).unwrap().identity,
             live.identity
         );
     }
@@ -375,7 +287,7 @@ mod tests {
     fn round(scheduler: &mut ScanScheduler, states: &[ScanState], tip: u64) -> Vec<u64> {
         let mut starts = Vec::new();
         for n in 0..states.len() {
-            let Some(request) = scheduler.select(states, tip, 0) else {
+            let Some(request) = scheduler.select(states, tip, 0, 0) else {
                 break;
             };
             scheduler.sent(&request, PeerIndex::new(n), 0);
@@ -398,16 +310,16 @@ mod tests {
     fn covered_script_not_reselected() {
         let mut scheduler = ScanScheduler::default();
         let states = vec![state(1, 10), state(2, 500)];
-        let request = scheduler.select(&states, 10_000, 0).unwrap();
+        let request = scheduler.select(&states, 10_000, 0, 0).unwrap();
         assert_eq!(request.start, 11);
         scheduler.sent(&request, PeerIndex::new(3), 0);
         assert!(
-            scheduler.select(&states, 10_000, 1).is_none(),
+            scheduler.select(&states, 10_000, 0, 1).is_none(),
             "script 2 rides on the request at 11"
         );
         // The covering request timed out: the group is offered again.
         let retry = scheduler
-            .select(&states, 10_000, REQUEST_TIMEOUT_MS)
+            .select(&states, 10_000, 0, REQUEST_TIMEOUT_MS)
             .unwrap();
         assert_eq!(retry.start, 11);
     }
@@ -435,7 +347,7 @@ mod tests {
         let states: Vec<_> = (0..40u8).map(|n| state(n, n as u64 * 2 * BATCH)).collect();
         let starts = round(&mut scheduler, &states, 100 * BATCH);
         assert_eq!(starts.len(), MAX_OUTSTANDING);
-        assert!(scheduler.select(&states, 100 * BATCH, 1).is_none());
+        assert!(scheduler.select(&states, 100 * BATCH, 0, 1).is_none());
     }
     #[test]
     fn pending_history_cannot_block_new_live_tip_and_stale_reply_is_rejected() {
@@ -448,7 +360,7 @@ mod tests {
             anchor: [9; 32],
             matches: vec![[1; 32]],
         });
-        let request = scheduler.select(&states, 101, 0).unwrap();
+        let request = scheduler.select(&states, 101, 0, 0).unwrap();
         scheduler.sent(&request, PeerIndex::new(3), 0);
         assert!(!scheduler.accepts(&request, PeerIndex::new(4), 101, &states));
         assert!(!scheduler.accepts(&request, PeerIndex::new(3), 102, &states));
@@ -460,6 +372,6 @@ mod tests {
         assert!(!scheduler.accepts(&request, PeerIndex::new(3), 101, &states));
         scheduler.completed(&request);
         states[1].settled = 101;
-        assert_eq!(scheduler.select(&states, 102, 1).unwrap().start, 102);
+        assert_eq!(scheduler.select(&states, 102, 0, 1).unwrap().start, 102);
     }
 }

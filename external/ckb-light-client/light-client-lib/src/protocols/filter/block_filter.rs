@@ -1,5 +1,6 @@
 use super::{
     components,
+    prefetch::{self, ScanLimits, WindowFetcher},
     windows::{Requests, WindowProgress},
     BAD_MESSAGE_BAN_TIME,
 };
@@ -14,7 +15,7 @@ use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
 use ckb_network::{
     async_trait, bytes::Bytes, BoxedCKBProtocolContext, CKBProtocolHandler, PeerIndex,
 };
-use ckb_types::{core::BlockNumber, packed, prelude::*};
+use ckb_types::{core::BlockNumber, packed, prelude::*, H256};
 use golomb_coded_set::{GCSFilterReader, SipHasher24Builder, M, P};
 use log::{debug, info, log_enabled, trace, warn, Level};
 use rand::seq::SliceRandom as _;
@@ -45,8 +46,8 @@ pub(crate) struct SuppliedRange {
 pub struct FilterProtocol {
     pub(crate) storage: Storage,
     pub(crate) peers: Arc<Peers>,
-    pub(crate) windows: RwLock<super::windows::FilterWindows>,
-    hash_downloads: RwLock<super::windows::HashDownloads>,
+    /// Checkpoint windows of scripts with their own scan states.
+    pub(crate) fetcher: RwLock<WindowFetcher>,
     /// Requests awaiting a reply, as `(peer, start number)`.
     pub(crate) requested_hashes: RwLock<Requests>,
     pub(crate) requested_filters: RwLock<Requests>,
@@ -64,8 +65,7 @@ impl FilterProtocol {
         Self {
             storage,
             peers,
-            windows: Default::default(),
-            hash_downloads: Default::default(),
+            fetcher: Default::default(),
             requested_hashes: Default::default(),
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
@@ -108,8 +108,6 @@ impl FilterProtocol {
     /// Forget the hashes held for a window and who gave them, remembering what
     /// each supplier said until the window verifies. Returns the suppliers.
     async fn drop_hashes(&self, index: u32, hashes: &[packed::Byte32]) -> Vec<Source> {
-        write_lock!(self.windows).remove(index);
-        write_lock!(self.hash_downloads).forget(index);
         if self.peers.get_cached_block_filter_hashes().await.0 == index {
             self.peers
                 .update_cached_block_filter_hashes(Vec::new())
@@ -139,7 +137,6 @@ impl FilterProtocol {
         hashes: &[packed::Byte32],
     ) {
         let interval = self.peers.calc_check_point_number(1);
-        write_lock!(self.scheduler).discard_window(index, interval);
         {
             let mut unscoped = write_lock!(self.unscoped_window);
             if unscoped.as_ref().is_some_and(|(_, progress)| {
@@ -352,14 +349,14 @@ impl FilterProtocol {
                 };
                 let states =
                     crate::utils::scans::retry_missing(&self.storage, &self.peers, states)?;
-                crate::utils::scans::settle_ready(
+                let states = crate::utils::scans::settle_ready(
                     &self.storage,
                     &self.peers,
                     &mut matched,
                     &mut wrong,
                     states,
-                )
-                .map(Some)
+                )?;
+                self.settle_windows(&mut matched, states).map(Some)
             });
             if let Ok(Some(states)) = &result {
                 crate::utils::scans::service_proofs(
@@ -391,40 +388,20 @@ impl FilterProtocol {
                 let tip = proof.get_last_header().header().number();
                 let now = ckb_systemtime::unix_time_as_millis();
                 let (checkpoint, _) = self.storage.get_last_check_point();
+                let line = self.peers.calc_check_point_number(checkpoint);
+                self.request_windows(&states, &proved, checkpoint, now, &nc);
                 for _ in 0..states.len() {
-                    let selected =
-                        write_lock!(self.scheduler).select_with_fallback(&states, tip, now);
-                    let silent = write_lock!(self.scheduler).take_silent();
-                    {
-                        let mut trust = write_lock!(self.peers.trust);
-                        let silent: Vec<_> = silent.into_iter().map(|p| trust.source(p)).collect();
-                        trust.distrust_all(silent);
-                    }
-                    let Some((group, fallback)) = selected else {
+                    let selected = write_lock!(self.scheduler).select(&states, tip, line, now);
+                    let Some(request) = selected else {
                         break;
                     };
-                    // The group's lead may wait on a checkpoint window; then
-                    // the script whose turn it is leads its own request.
-                    let mut ready_request = None;
-                    for mut request in std::iter::once(group).chain(fallback) {
-                        let ready = if request.start
-                            <= self.peers.calc_check_point_number(checkpoint)
-                        {
-                            request.window = self.scoped_window(request.start, request.epoch).await;
-                            request.window.is_some()
-                        } else {
-                            self.peers
-                                .could_request_more_block_filters(checkpoint, request.start - 1)
-                                .await
-                        };
-                        if ready {
-                            ready_request = Some(request);
-                            break;
-                        }
+                    if !self
+                        .peers
+                        .could_request_more_block_filters(checkpoint, request.start - 1)
+                        .await
+                    {
+                        break;
                     }
-                    let Some(request) = ready_request else {
-                        continue;
-                    };
                     let mut eligible: Vec<_> = proved
                         .iter()
                         .filter(|(_, state)| {
@@ -450,7 +427,7 @@ impl FilterProtocol {
                     write_lock!(self.scheduler).sent(&request, peer, now);
                     self.send_get_block_filters(Arc::clone(&nc), peer, request.start);
                 }
-                self.request_scoped_hashes(&states, nc).await;
+                self.request_tail_hashes(&states, nc);
                 return;
             }
             Err(error) => {
@@ -587,30 +564,118 @@ impl FilterProtocol {
         }
     }
 
-    pub(crate) async fn scoped_window(
+    fn checkpoints(&self, index: u32) -> Option<(packed::Byte32, packed::Byte32)> {
+        match self.storage.get_check_points(index, 2).as_slice() {
+            [start, end] => Some((start.clone(), end.clone())),
+            _ => None,
+        }
+    }
+
+    /// Ask for the checkpoint windows scripts at or below the line need next.
+    fn request_windows(
         &self,
-        start: u64,
-        epoch: [u8; 16],
-    ) -> Option<Arc<super::windows::Window>> {
+        states: &[ScanState],
+        proved: &[(PeerIndex, crate::protocols::ProveState)],
+        windows: u32,
+        now: u64,
+        nc: &BoxedCKBProtocolContext,
+    ) {
+        let peers: Vec<_> = {
+            let trust = read_lock!(self.peers.trust);
+            proved
+                .iter()
+                .map(|(peer, state)| prefetch::Peer {
+                    id: *peer,
+                    tip: state.get_last_header().header().number(),
+                    distrust: trust.count(*peer),
+                })
+                .collect()
+        };
+        let view = prefetch::View {
+            states,
+            windows,
+            interval: self.peers.calc_check_point_number(1),
+            peers: &peers,
+            limits: ScanLimits::default(),
+        };
+        let plan = write_lock!(self.fetcher).plan(&view, |index| self.checkpoints(index), now);
+        self.distrust_overdue(plan.silent);
+        for (peer, start) in plan.requests {
+            self.send_get_block_filters(Arc::clone(nc), peer, start);
+        }
+    }
+
+    /// Save every verified window that scripts are ready for, lowest first, one
+    /// write per window. The caller holds the matched-work guard, which
+    /// registration also takes.
+    fn settle_windows(
+        &self,
+        matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
+        mut states: Vec<ScanState>,
+    ) -> crate::error::Result<Vec<ScanState>> {
+        let verified = read_lock!(self.fetcher).verified();
         let interval = self.peers.calc_check_point_number(1);
-        let wanted = u32::try_from(start.checked_sub(1)? / interval).ok()?;
-        let (active, hashes) = self.peers.get_cached_block_filter_hashes().await;
-        let anchors = self.storage.get_check_points(active, 2);
-        if anchors.len() == 2 {
-            write_lock!(self.windows).insert(
-                epoch,
-                active,
-                anchors[0].clone(),
-                anchors[1].clone(),
-                hashes,
-                interval as usize,
-            );
+        for index in verified {
+            let settle = read_lock!(self.fetcher)
+                .settle(index, &states, interval, |index| self.checkpoints(index));
+            let Some(settle) = settle else {
+                continue;
+            };
+            let mut done = settle.done;
+            if !settle.items.is_empty() {
+                let tip_header = self.storage.get_tip_header();
+                let items = settle
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let hashes = item
+                            .matches
+                            .iter()
+                            .map(|m| m.hash.as_slice().try_into().expect("hash length"))
+                            .collect();
+                        (item.identity.clone(), item.start, hashes)
+                    })
+                    .collect();
+                match self.storage.begin_scan_ranges(
+                    settle.epoch,
+                    settle.end,
+                    tip_header
+                        .calc_header_hash()
+                        .as_slice()
+                        .try_into()
+                        .expect("hash length"),
+                    items,
+                ) {
+                    Ok(ranges) => {
+                        let mut recorded = write_lock!(self.peers.scoped_matches);
+                        for (range, item) in ranges.into_iter().zip(settle.items) {
+                            // Keep already validated bodies when different scan
+                            // ranges share a hash.
+                            for m in &item.matches {
+                                matched
+                                    .entry(m.hash.unpack())
+                                    .or_insert((m.hash == settle.proved, None));
+                            }
+                            if !item.matches.is_empty() {
+                                recorded.insert(range.id, item.matches);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        warn!("could not save a verified window: {}", error);
+                        done = true;
+                    }
+                }
+                states = self
+                    .storage
+                    .scan_states()?
+                    .expect("scan epoch cannot disappear under work guard");
+            }
+            if done {
+                write_lock!(self.fetcher).remove(index);
+            }
         }
-        let anchors = self.storage.get_check_points(wanted, 2);
-        if anchors.len() != 2 {
-            return None;
-        }
-        read_lock!(self.windows).get(epoch, wanted, &anchors[0], &anchors[1])
+        Ok(states)
     }
 
     fn distrust_overdue(&self, peers: Vec<PeerIndex>) {
@@ -623,89 +688,13 @@ impl FilterProtocol {
         self.distrust_overdue(overdue);
     }
 
-    async fn request_scoped_hashes(&self, states: &[ScanState], nc: BoxedCKBProtocolContext) {
+    /// Hashes above the last checkpoint, which the tail is checked against.
+    fn request_tail_hashes(&self, states: &[ScanState], nc: BoxedCKBProtocolContext) {
         self.expire_hash_requests();
-        let Some(first) = states.first() else {
+        if states.is_empty() {
             return;
-        };
+        }
         let finalized = self.storage.get_last_check_point().0;
-        let finalized_number = self.peers.calc_check_point_number(finalized);
-        let (active, hashes) = self.peers.get_cached_block_filter_hashes().await;
-        let now = ckb_systemtime::unix_time_as_millis();
-        let interval = self.peers.calc_check_point_number(1);
-        let anchors = self.storage.get_check_points(active, 2);
-        if anchors.len() == 2 {
-            write_lock!(self.hash_downloads).remember(super::windows::Window {
-                epoch: first.epoch,
-                index: active,
-                parent: anchors[0].clone(),
-                end: anchors[1].clone(),
-                hashes: hashes.clone(),
-            });
-        }
-        let mut missing = Vec::new();
-        let mut needed = Vec::new();
-        // Many scripts share a checkpoint window: look each index up once.
-        let mut seen = std::collections::HashMap::<u32, bool>::new();
-        for state in states.iter().filter(|s| s.settled < finalized_number) {
-            let Ok(index) = u32::try_from(state.settled / interval) else {
-                continue;
-            };
-            let idle = state.pending.is_none();
-            match seen.get(&index) {
-                Some(&checked) if checked || !idle => continue,
-                Some(_) => {}
-                None => {
-                    let anchors = self.storage.get_check_points(index, 2);
-                    if anchors.len() == 2 {
-                        needed.push((index, anchors[0].clone(), anchors[1].clone()));
-                    }
-                }
-            }
-            seen.insert(index, idle);
-            if idle
-                && self
-                    .scoped_window(state.settled + 1, first.epoch)
-                    .await
-                    .is_none()
-            {
-                missing.push(index);
-            }
-        }
-        write_lock!(self.hash_downloads).retain(first.epoch, &needed);
-        let next = write_lock!(self.hash_downloads).next(active, hashes.len(), &missing, now);
-        if let Some(next) = next {
-            let anchors = self.storage.get_check_points(next, 2);
-            if anchors.len() == 2 {
-                let hashes = write_lock!(self.hash_downloads).restore(
-                    first.epoch,
-                    next,
-                    &anchors[0],
-                    &anchors[1],
-                    now,
-                );
-                self.peers
-                    .update_min_filtered_block_number(self.peers.calc_check_point_number(next))
-                    .await;
-                self.peers.update_cached_block_filter_hashes(hashes).await;
-            }
-        }
-        if let Some(start) = self
-            .peers
-            .if_cached_block_filter_hashes_require_update(finalized)
-            .await
-        {
-            let peers = self
-                .peers
-                .get_all_proved_check_points()
-                .into_iter()
-                .filter(|(_, (index, _))| *index >= finalized)
-                .map(|(peer, _)| peer)
-                .collect();
-            if let Some(peer) = self.preferred_hash_peer(peers) {
-                self.send_get_block_filter_hashes(Arc::clone(&nc), peer, start);
-            }
-        }
         for (peer, start) in self
             .peers
             .get_peers_which_require_more_latest_block_filter_hashes(finalized)
@@ -718,7 +707,7 @@ impl FilterProtocol {
         self.expire_hash_requests();
         match self.storage.scan_states() {
             Ok(Some(states)) => {
-                self.request_scoped_hashes(&states, nc).await;
+                self.request_tail_hashes(&states, nc);
                 return;
             }
             Err(error) => {
@@ -901,6 +890,7 @@ impl CKBProtocolHandler for FilterProtocol {
         debug!("FilterProtocol.disconnected peer={}", peer);
         write_lock!(self.requested_hashes).forget_peer(peer);
         write_lock!(self.requested_filters).forget_peer(peer);
+        write_lock!(self.fetcher).peer_gone(peer);
         write_lock!(self.peers.trust).disconnected(peer);
     }
 
