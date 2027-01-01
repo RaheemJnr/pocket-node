@@ -3,7 +3,10 @@ use crate::storage::scan::{ScanIdentity, ScanState};
 use ckb_network::PeerIndex;
 use std::collections::VecDeque;
 
-pub(super) const REQUEST_TIMEOUT_MS: u64 = 6_000;
+/// Longer than a window part waits: an overdue request stays on the wire
+/// while its script is asked for again, so asking sooner would add copies on a
+/// slow link.
+const REQUEST_TIMEOUT_MS: u64 = 15_000;
 const MAX_OUTSTANDING: usize = 32;
 /// Blocks one GetBlockFilters reply is cut to; every script whose next block
 /// falls in [start, start + BATCH) shares the request.

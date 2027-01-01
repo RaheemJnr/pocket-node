@@ -174,6 +174,7 @@ impl<'a> BlockFiltersProcess<'a> {
                         .window_reply(block_filters, prove_state_block_hash)
                         .await;
                 }
+                write_lock!(self.filter.fetcher).arrived(self.peer, start_number);
                 let Some(request) =
                     read_lock!(self.filter.scheduler).binding(self.peer, start_number, &states)
                 else {

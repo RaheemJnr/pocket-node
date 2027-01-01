@@ -195,10 +195,14 @@ fn window_failing_checkpoint_chain_is_discarded_and_its_peer_named() {
     let again = h.plan().requests;
     assert!(again.iter().all(|(p, _)| *p != first), "{again:?}");
     assert_eq!(again.len(), 2);
-    // Not even when it is the only peer left.
+    // Not even when it is the only peer left, until the exclusion runs out.
     h.peers.retain(|p| p.id == first);
-    h.now += 100_000;
+    h.now += EXCLUDE_MS - 200_000;
     assert!(h.plan().requests.is_empty());
+    h.now += 200_000;
+    assert_eq!(h.plan().requests, vec![(first, 1), (first, 6)]);
+    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
+    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
 }
 
 #[test]
@@ -206,16 +210,16 @@ fn part_timeout_moves_the_window_and_doubles_the_wait() {
     let mut h = Harness::new(vec![state(1, 0)], 3);
     h.limits.lookahead = 1;
     let first = h.plan().requests[0].0;
-    h.now += REQUEST_TIMEOUT_MS - 1;
+    h.now += PART_TIMEOUT_MS - 1;
     assert!(h.plan().requests.is_empty());
     h.now += 1;
     let moved = h.plan();
     assert_eq!(moved.silent, vec![first]);
     let second = moved.requests[0].0;
     assert_ne!(second, first);
-    h.now += REQUEST_TIMEOUT_MS;
+    h.now += PART_TIMEOUT_MS;
     assert!(h.plan().silent.is_empty(), "waits twice as long");
-    h.now += MAX_TIMEOUT_MS.min(REQUEST_TIMEOUT_MS * 2) - REQUEST_TIMEOUT_MS;
+    h.now += MAX_TIMEOUT_MS.min(PART_TIMEOUT_MS * 2) - PART_TIMEOUT_MS;
     assert_eq!(h.plan().silent, vec![second]);
 }
 
@@ -224,11 +228,11 @@ fn a_peer_still_answering_is_given_more_time_but_not_without_end() {
     let mut h = Harness::new(vec![state(1, 0)], 2);
     h.limits.lookahead = 1;
     let first = h.plan().requests[0].0;
-    h.now += REQUEST_TIMEOUT_MS - 1;
+    h.now += PART_TIMEOUT_MS - 1;
     assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
-    h.now += REQUEST_TIMEOUT_MS - 1;
+    h.now += PART_TIMEOUT_MS - 1;
     assert!(h.plan().silent.is_empty());
-    h.now += REQUEST_TIMEOUT_MS * 4;
+    h.now += PART_TIMEOUT_MS * 4;
     assert_eq!(h.plan().silent, vec![first]);
 }
 
@@ -237,7 +241,7 @@ fn late_reply_is_taken_only_while_the_window_holds_nothing() {
     let mut h = Harness::new(vec![state(1, 0)], 2);
     h.limits.lookahead = 1;
     let first = h.plan().requests[0].0;
-    h.now += REQUEST_TIMEOUT_MS;
+    h.now += PART_TIMEOUT_MS;
     let second = h.plan().requests[0].0;
     assert_eq!(h.answer(second, 1, 5, None), Intake::Partial);
     assert_eq!(h.answer(first, 6, 5, None), Intake::Stale);
@@ -245,7 +249,7 @@ fn late_reply_is_taken_only_while_the_window_holds_nothing() {
     let mut h = Harness::new(vec![state(1, 0)], 2);
     h.limits.lookahead = 1;
     let first = h.plan().requests[0].0;
-    h.now += REQUEST_TIMEOUT_MS;
+    h.now += PART_TIMEOUT_MS;
     h.plan();
     assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
     assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
@@ -419,7 +423,7 @@ fn lowered_limits_keep_what_is_in_flight_and_start_nothing_new() {
         let settle = h.fetcher.settle(index, &h.states, W, checkpoints).unwrap();
         assert_eq!(settle.items.len(), 1);
         h.states[0].settled = settle.end;
-        h.fetcher.remove(index);
+        h.fetcher.remove(index, settle.serial);
     }
     assert!(h.plan().requests.len() <= 2, "one window at a time now");
     assert_eq!(h.fetcher.in_flight(), 1);
@@ -435,4 +439,153 @@ fn a_lowered_request_limit_spares_windows_already_in_flight() {
         assert_eq!(h.answer(first, start, 1, None), Intake::Partial);
         assert_eq!(h.plan().requests, vec![(first, start + 1)]);
     }
+}
+
+#[test]
+fn replies_for_requests_never_sent_are_ignored() {
+    let mut h = Harness::new(vec![state(1, 0)], 3);
+    h.limits.lookahead = 2;
+    h.limits.windows_per_peer = 1;
+    assert_eq!(
+        h.plan().requests,
+        vec![(peer(1), 1), (peer(1), 6), (peer(2), 11), (peer(2), 16)]
+    );
+    // Peers that were asked for something else, or for nothing.
+    for (from, start) in [(3, 1), (3, 6), (2, 1), (1, 11)] {
+        assert_eq!(h.answer(peer(from), start, 5, None), Intake::Stale);
+    }
+    assert!(h.fetcher.jobs.values().all(Job::empty));
+    assert_eq!(h.fetcher.jobs[&0].peer, Some(peer(1)));
+}
+
+#[test]
+fn unasked_replies_cannot_keep_a_window_from_another_peer() {
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let quiet = h.plan().requests[0].0;
+    let honest = peer(3 - quiet.value());
+    let mut asked = Vec::new();
+    let mut taken = 0;
+    for _ in 0..50 {
+        h.now += PART_TIMEOUT_MS;
+        asked.extend(h.plan().requests.into_iter().filter(|r| r.0 == honest));
+        // One filter at a time, at both halves, whenever it likes.
+        for start in [1, 6] {
+            if h.answer(quiet, start, 1, None) != Intake::Stale {
+                taken += 1;
+            }
+        }
+        asked.extend(h.plan().requests.into_iter().filter(|r| r.0 == honest));
+        for (from, start) in asked.drain(..) {
+            h.answer(from, start, 5, None);
+        }
+        if !h.fetcher.verified().is_empty() {
+            assert!(taken <= 2, "one takeover, of at most two halves: {taken}");
+            return;
+        }
+    }
+    panic!("the window never verified");
+}
+
+#[test]
+fn a_peer_takes_a_window_over_only_once() {
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    h.now += PART_TIMEOUT_MS;
+    h.plan();
+    assert_eq!(h.answer(first, 1, 1, None), Intake::Partial);
+    h.now += MAX_TIMEOUT_MS;
+    h.plan();
+    assert_ne!(h.fetcher.jobs[&0].peer, Some(first));
+    assert_eq!(h.answer(first, 6, 1, None), Intake::Stale);
+}
+
+#[test]
+fn a_takeover_asks_again_only_for_what_the_peer_does_not_owe() {
+    // Both halves still owed: nothing is asked twice.
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    h.now += PART_TIMEOUT_MS;
+    h.plan();
+    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
+    assert!(h.plan().requests.is_empty());
+    assert_eq!(h.fetcher.jobs[&0].requests, 2);
+    // The other half was received and then thrown away.
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    assert_eq!(h.answer(first, 6, 5, None), Intake::Partial);
+    h.now += PART_TIMEOUT_MS;
+    h.plan();
+    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
+    assert_eq!(h.plan().requests, vec![(first, 6)]);
+    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
+}
+
+#[test]
+fn requests_left_unanswered_stay_within_the_wire_bound() {
+    let mut h = Harness::new(vec![state(1, 0)], 1);
+    h.windows = 100;
+    let bound = h.limits.wire_per_peer();
+    let mut sent = Vec::new();
+    for _ in 0..600 {
+        for _ in h.plan().requests {
+            sent.push(h.now);
+        }
+        let recent = sent.iter().filter(|at| h.now - **at < MAX_TIMEOUT_MS);
+        assert!(recent.count() <= bound);
+        h.now += 500;
+    }
+    assert!(sent.len() > bound, "asking resumes once requests are old");
+}
+
+#[test]
+fn new_scripts_restart_a_window_at_most_once_per_timeout() {
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    h.answer(first, 1, 5, None);
+    h.states.push(state(2, 1));
+    assert_eq!(h.plan().requests, vec![(first, 1)]);
+    h.answer(first, 1, 5, None);
+    h.states.push(state(3, 2));
+    assert!(h.plan().requests.is_empty(), "held back");
+    h.now += PART_TIMEOUT_MS;
+    let later = h.plan();
+    assert!(
+        later.requests.iter().any(|(_, start)| *start == 1),
+        "{:?}",
+        later.requests
+    );
+}
+
+#[test]
+fn a_script_that_cannot_be_read_holds_nothing_up() {
+    let mut broken = state(2, 3);
+    broken.identity.suffix = vec![1, 2, 3];
+    let mut h = Harness::new(vec![state(1, 0), broken], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
+    assert!(h.plan().requests.is_empty(), "not started over");
+    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
+    let settle = h.fetcher.settle(0, &h.states, W, checkpoints).unwrap();
+    assert_eq!(settle.items.len(), 1);
+    assert!(settle.done);
+}
+
+#[test]
+fn remove_leaves_a_newer_window_of_the_same_index() {
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    h.answer(first, 1, 5, None);
+    h.answer(first, 6, 5, None);
+    let old = h.fetcher.settle(0, &h.states, W, checkpoints).unwrap();
+    h.states[0].epoch = [8; 16];
+    h.plan();
+    h.fetcher.remove(0, old.serial);
+    assert_eq!(h.held(), vec![0]);
 }

@@ -239,18 +239,39 @@ impl Scan {
     }
 
     fn states(&self) -> Vec<ScanState> {
-        let order: Vec<_> = self
-            .scripts
-            .iter()
-            .map(|s| {
-                ScanIdentity::registered(self.storage(), s, ScriptType::Lock)
-                    .unwrap()
-                    .suffix
-            })
-            .collect();
         let mut states = self.storage().scan_states().unwrap().unwrap();
-        states.sort_by_key(|s| order.iter().position(|o| *o == s.identity.suffix));
+        states.sort_by_key(|s| self.index_of(s));
         states
+    }
+
+    fn index_of(&self, state: &ScanState) -> usize {
+        self.scripts
+            .iter()
+            .position(|s| state.identity.suffix.starts_with(s.as_slice()))
+            .expect("a known script")
+    }
+
+    /// No script has passed a block that matches it without naming it, and
+    /// every saved range names exactly its matches.
+    fn check_saved(&mut self, expected: &[BTreeSet<u64>], positions: &[u64], case: &str) {
+        for state in self.states() {
+            let at = self.index_of(&state);
+            if let Some(range) = &state.pending {
+                let named: BTreeSet<_> = range.matches.clone().into_iter().collect();
+                let wanted: BTreeSet<[u8; 32]> = expected[at]
+                    .range(range.start..=range.end)
+                    .map(|n| self.hash_of(*n).as_slice().try_into().unwrap())
+                    .collect();
+                assert_eq!(named, wanted, "{case}: {}..={}", range.start, range.end);
+                self.found[at].extend(expected[at].range(range.start..=range.end));
+            }
+            let passed = expected[at]
+                .iter()
+                .filter(|n| **n > positions[at] && **n <= state.settled);
+            for number in passed {
+                assert!(self.found[at].contains(number), "{case}: passed {number}");
+            }
+        }
     }
 
     fn settled(&self) -> Vec<u64> {
@@ -693,6 +714,138 @@ async fn randomized_equivalence() {
             }
         }
         assert_eq!(scan.found, scan.expected(&positions), "seed {seed}");
+    }
+}
+
+#[tokio::test]
+async fn unasked_replies_cannot_stall_a_window() {
+    let mut scan = Scan::new("windows-unasked", &[0], W, 1, 2, no_hits);
+    scan.tick().await;
+    let quiet = scan.take()[0].0;
+    for _ in 0..40 {
+        scan.protocol.fetcher.write().unwrap().age();
+        scan.tick().await;
+        let honest: Vec<_> = scan.take().into_iter().filter(|r| r.0 != quiet).collect();
+        // The other peer never answers what it is asked, but keeps sending.
+        scan.reply(quiet, 1, 1).await;
+        scan.reply(quiet, W / 2 + 1, 1).await;
+        for (peer, start) in honest {
+            scan.reply(peer, start, 1000).await;
+        }
+        if scan.done() {
+            return;
+        }
+    }
+    panic!("the window never settled: {:?}", scan.settled());
+}
+
+/// Random runs against a peer that never answers, one that serves filters
+/// with the matches left out, replies that are lost or late or were never
+/// asked for, a script registered part way and checkpoints that move up.
+#[tokio::test]
+async fn randomized_equivalence_with_unreliable_peers() {
+    for seed in 0..32u64 {
+        let case = format!("seed {seed}");
+        let mut rng = StdRng::seed_from_u64(1_000 + seed);
+        let tip = 4 * W + 300;
+        let positions: Vec<u64> = (0..4).map(|_| rng.gen_range(0..2 * W)).collect();
+        let hits: HashMap<u64, Vec<usize>> = (0..60)
+            .map(|_| {
+                let scripts = (0..positions.len()).filter(|_| rng.gen_bool(0.3)).collect();
+                (rng.gen_range(1..=tip), scripts)
+            })
+            .collect();
+        let mut scan = Scan::new(
+            &format!("windows-unreliable-{seed}"),
+            &positions,
+            tip,
+            2,
+            4,
+            |n| hits.get(&n).cloned().unwrap_or_default(),
+        );
+        let expected = scan.expected(&positions);
+        let forged = vec![filter_with(&[]); tip as usize];
+        let (silent, liar) = (PeerIndex::new(3), PeerIndex::new(4));
+        let late_one = || ScriptStatus {
+            script: script(3),
+            script_type: ScriptType::Lock,
+            block_number: positions[3],
+        };
+        scan.storage()
+            .update_filter_scripts(vec![late_one()], SetScriptsCommand::Delete);
+        let register_at = rng.gen_range(1..60);
+        let line_moves_at = rng.gen_range(1..60);
+        let mut waiting = Vec::new();
+        let mut old = Vec::new();
+        let mut step = 0;
+        while step <= register_at || step <= line_moves_at || !scan.done() {
+            step += 1;
+            assert!(step < 5_000, "{case}: {:?}", scan.settled());
+            if step == register_at {
+                scan.storage()
+                    .update_filter_scripts(vec![late_one()], SetScriptsCommand::Partial);
+            }
+            if step == line_moves_at {
+                scan.move_line(4);
+                for peer in 3..7 {
+                    scan.tail_hashes(PeerIndex::new(peer));
+                }
+            }
+            if waiting.is_empty() || rng.gen_bool(0.1) {
+                scan.tick().await;
+                scan.check_saved(&expected, &positions, &case);
+            }
+            waiting.extend(scan.take());
+            if waiting.is_empty() || rng.gen_bool(0.08) {
+                // Time passes: what is outstanding is now overdue.
+                scan.protocol.fetcher.write().unwrap().age();
+                scan.protocol.scheduler.write().unwrap().expire();
+                scan.protocol
+                    .requested_hashes
+                    .write()
+                    .unwrap()
+                    .age(crate::types::Duration::from_secs(60));
+            }
+            let reply = if !old.is_empty() && rng.gen_bool(0.1) {
+                // Lost, or late.
+                Some(old.swap_remove(rng.gen_range(0..old.len())))
+            } else if rng.gen_bool(0.1) {
+                // Never asked for.
+                let peer = PeerIndex::new(rng.gen_range(3..7));
+                Some((peer, rng.gen_range(0..8) * (W / 2) + 1))
+            } else if !waiting.is_empty() {
+                let next = waiting.swap_remove(rng.gen_range(0..waiting.len()));
+                if next.0 == silent || rng.gen_bool(0.1) {
+                    old.push(next);
+                    None
+                } else {
+                    Some(next)
+                }
+            } else {
+                None
+            };
+            if let Some((peer, start)) = reply.filter(|(peer, _)| *peer != silent) {
+                let count = if rng.gen_bool(0.3) {
+                    rng.gen_range(100..1000)
+                } else {
+                    1000
+                };
+                if peer == liar {
+                    scan.reply_filters(peer, start, count, &forged).await;
+                } else {
+                    scan.reply(peer, start, count).await;
+                }
+                scan.check_saved(&expected, &positions, &case);
+            }
+            if rng.gen_bool(0.3) || waiting.is_empty() {
+                scan.deliver().await;
+                scan.tick().await;
+                scan.check_saved(&expected, &positions, &case);
+            }
+        }
+        assert_eq!(scan.found, expected, "{case}");
+        assert!(scan.nc.not_banned(PeerIndex::new(5)), "{case}");
+        assert!(scan.nc.not_banned(PeerIndex::new(6)), "{case}");
     }
 }
 

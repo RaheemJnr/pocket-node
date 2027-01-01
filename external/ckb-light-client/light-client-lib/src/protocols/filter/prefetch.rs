@@ -7,14 +7,16 @@
 //! read until it verified; then it is handed over to be saved, per script, in
 //! block order. Everything here is held in memory only, and nothing here does
 //! network or storage work.
-use super::scheduler::REQUEST_TIMEOUT_MS;
 use crate::protocols::trust::Source;
 use crate::storage::scan::{ScanIdentity, ScanState};
 use crate::utils::scans::{repeated, Match};
 use ckb_network::PeerIndex;
 use ckb_types::{packed, prelude::*};
+use log::warn;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// How long a part is first waited for.
+const PART_TIMEOUT_MS: u64 = 6_000;
 /// The longest a part is waited for, however often its window was retried.
 const MAX_TIMEOUT_MS: u64 = 30_000;
 /// A peer that let a part time out gets no new window for this long, as long
@@ -22,21 +24,28 @@ const MAX_TIMEOUT_MS: u64 = 30_000;
 const COOL_DOWN_MS: u64 = 30_000;
 /// Windows a script waiting on its proofs has fetched ahead.
 const PENDING_LOOKAHEAD: u32 = 2;
-/// Earlier peers of a window whose late reply is still taken.
-const MAX_ASKED: usize = 8;
+/// How long a sent request is remembered, so that its late reply can be taken.
+const LATE_REPLY_MS: u64 = MAX_TIMEOUT_MS * 4;
+/// Most requests remembered, whatever was sent.
+const MAX_REMEMBERED: usize = 256;
+/// How long a peer whose copy of a window did not verify is not asked for it.
+const EXCLUDE_MS: u64 = 10 * 60_000;
 /// Most doublings of the part timeout carried over to other windows.
 const MAX_STRETCH: u32 = 3;
 
 /// How much is fetched at once. The defaults are the normal profile; the
 /// upper bounds hold whatever a caller asks.
 ///
-/// Memory: a window request is answered by at most about 1.8 MB, and a window
-/// in flight has at most two outstanding. The default six windows are 12
-/// replies, about 22 MB if all were full and waiting at once; the bound of 16
-/// windows is 32 replies, about 58 MB, the same as the 32 requests the tail
-/// above the line is already allowed. Typical testnet replies are near 100 KB.
-/// A window held in memory keeps 64 KB of data hashes, its script list and its
-/// matches, so 40 of them stay within a few MB.
+/// Memory: a window request is answered by at most about 1.8 MB. A request
+/// counts as on the wire from when it is sent until its reply arrives, its
+/// peer disconnects or 30 seconds pass, also after its window was given up or
+/// rebuilt. No request is sent past `2 * windows_per_peer + 2` on the wire for
+/// one peer, or `2 * windows_in_flight + 8` for all peers: 20 replies (about
+/// 36 MB) by default and 40 (about 72 MB) at the upper bounds. A reply later
+/// than 30 seconds can come on top of that. The tail above the line has its
+/// own limit of 32 requests. Typical testnet replies are near 100 KB. A window
+/// held in memory keeps 64 KB of data hashes, its script list and its matches,
+/// so 40 of them stay within a few MB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanLimits {
     /// Windows being downloaded.
@@ -60,6 +69,17 @@ impl Default for ScanLimits {
             lookahead: 8,
             requests_per_job: 8,
         }
+    }
+}
+
+impl ScanLimits {
+    /// Most requests on the wire for one peer.
+    fn wire_per_peer(&self) -> usize {
+        2 * self.windows_per_peer.max(1) as usize + 2
+    }
+    /// Most requests on the wire for all peers.
+    fn wire_total(&self) -> usize {
+        2 * self.windows_in_flight.max(1) as usize + 8
     }
 }
 
@@ -151,20 +171,44 @@ impl Part {
     }
 }
 
+/// A request that was sent and has not been answered.
+#[derive(Clone, Copy, Debug)]
+struct Sent {
+    peer: PeerIndex,
+    start: u64,
+    at: u64,
+}
+
+impl Sent {
+    fn on_wire(&self, now: u64) -> bool {
+        now.saturating_sub(self.at) < MAX_TIMEOUT_MS
+    }
+}
+
 #[derive(Debug)]
 struct Job {
+    /// Tells this window from a later one of the same index.
+    serial: u64,
     epoch: [u8; 16],
     parent: packed::Byte32,
     end: packed::Byte32,
     members: Vec<Member>,
     parts: Vec<Part>,
     peer: Option<PeerIndex>,
-    /// Earlier peers, whose late reply is taken while nothing else arrived.
-    asked: Vec<PeerIndex>,
+    /// Peers whose late reply already took the window over, which each may do
+    /// once.
+    took_over: Vec<PeerIndex>,
     /// Peers asked only when no other can be.
     avoid: Vec<PeerIndex>,
-    /// Peers whose copy of this window did not verify.
-    excluded: Vec<PeerIndex>,
+    /// Peers whose copy of this window did not verify, each with the time it
+    /// may be asked again.
+    excluded: Vec<(PeerIndex, u64)>,
+    /// When the window was last started over for a new script.
+    rebuilt: Option<u64>,
+    /// Nothing is requested before this.
+    not_before: u64,
+    /// Whether waiting only on excluded peers was logged.
+    waiting_logged: bool,
     attempts: u32,
     requests: u32,
     /// The request limit in force when the window got its peer, so lowering
@@ -192,6 +236,10 @@ impl Job {
         }
     }
 
+    fn excludes(&self, peer: PeerIndex) -> bool {
+        self.excluded.iter().any(|(p, _)| *p == peer)
+    }
+
     /// Give the window up on its peer. What that peer sent is dropped, so a
     /// window always comes whole from one peer.
     fn release(&mut self) {
@@ -200,13 +248,7 @@ impl Job {
             part.sent = None;
         }
         self.requests = 0;
-        if let Some(peer) = self.peer.take() {
-            self.asked.retain(|p| *p != peer);
-            self.asked.push(peer);
-            if self.asked.len() > MAX_ASKED {
-                self.asked.remove(0);
-            }
-        }
+        self.peer = None;
     }
 
     fn move_away(&mut self) {
@@ -257,6 +299,8 @@ pub(crate) struct SettleItem {
 
 pub(crate) struct Settle {
     pub epoch: [u8; 16],
+    /// The window this was read from, for [`WindowFetcher::remove`].
+    pub serial: u64,
     /// Last block of the window.
     pub end: u64,
     pub proved: packed::Byte32,
@@ -283,6 +327,10 @@ pub(crate) struct Stats {
 #[derive(Default)]
 pub(crate) struct WindowFetcher {
     jobs: BTreeMap<u32, Job>,
+    /// Requests not yet answered, oldest first. This outlives the windows they
+    /// were for.
+    sent: Vec<Sent>,
+    serial: u64,
     cooling: HashMap<PeerIndex, u64>,
     /// When each peer last answered a window request.
     heard: HashMap<PeerIndex, u64>,
@@ -301,6 +349,12 @@ fn next_fetch(state: &ScanState) -> u64 {
         .saturating_add(1)
 }
 
+/// Whether the stored script can be read. One that cannot is left out, so it
+/// does not hold up the windows of the others.
+fn readable(state: &ScanState) -> bool {
+    member(state).is_some()
+}
+
 fn member(state: &ScanState) -> Option<Member> {
     let suffix = &state.identity.suffix;
     let script = packed::Script::from_slice(suffix.get(..suffix.len().checked_sub(1)?)?).ok()?;
@@ -311,6 +365,11 @@ fn member(state: &ScanState) -> Option<Member> {
     })
 }
 
+fn timeout(attempts: u32, stretch: u32) -> u64 {
+    let doublings = attempts.max(stretch).min(16);
+    (PART_TIMEOUT_MS << doublings).min(MAX_TIMEOUT_MS)
+}
+
 /// Windows wanted, most wanted first: the lowest window of each group of
 /// scripts before any group's second, groups furthest ahead first and those
 /// waiting on proofs last. Also returns the next window of each group that can
@@ -319,7 +378,7 @@ fn wanted(view: &View) -> (Vec<u32>, HashSet<u32>) {
     let line = u64::from(view.windows) * view.interval;
     // First window of a group, and whether one of its scripts is idle.
     let mut fronts = BTreeMap::<u32, bool>::new();
-    for state in view.states {
+    for state in view.states.iter().filter(|s| readable(s)) {
         let next = next_fetch(state);
         if next > line {
             continue;
@@ -365,12 +424,23 @@ impl WindowFetcher {
                 && checkpoints(*index).is_some_and(|(a, b)| a == job.parent && b == job.end)
         });
         self.cooling.retain(|_, until| *until > now);
+        self.sent
+            .retain(|s| now.saturating_sub(s.at) < LATE_REPLY_MS);
+        for job in self.jobs.values_mut() {
+            job.excluded.retain(|(_, until)| *until > now);
+        }
         self.expire(now, &mut plan);
         // A window behind every script's next block is of no further use.
-        let lowest = view.states.iter().map(next_fetch).min().unwrap_or(u64::MAX);
+        let lowest = view
+            .states
+            .iter()
+            .filter(|s| readable(s))
+            .map(next_fetch)
+            .min()
+            .unwrap_or(u64::MAX);
         self.jobs
             .retain(|index, _| lowest <= (u64::from(*index) + 1) * interval);
-        self.refresh_members(view);
+        self.refresh_members(view, now);
 
         let (wanted, heads) = wanted(view);
         let capacity = view.limits.jobs_in_memory.max(1) as usize;
@@ -422,18 +492,23 @@ impl WindowFetcher {
                 .filter(|s| next_fetch(s) <= last)
                 .filter_map(member)
                 .collect();
+            self.serial += 1;
             self.jobs.insert(
                 index,
                 Job {
+                    serial: self.serial,
                     epoch,
                     parent,
                     end,
                     members,
                     parts,
                     peer: None,
-                    asked: Vec::new(),
+                    took_over: Vec::new(),
                     avoid: Vec::new(),
                     excluded: Vec::new(),
+                    rebuilt: None,
+                    not_before: 0,
+                    waiting_logged: false,
                     attempts: 0,
                     requests: 0,
                     request_limit: 0,
@@ -443,13 +518,8 @@ impl WindowFetcher {
             );
         }
         self.assign(view, &wanted, now);
-        self.send(now, &mut plan);
+        self.send(view, now, &mut plan);
         plan
-    }
-
-    fn timeout(&self, attempts: u32) -> u64 {
-        let doublings = attempts.max(self.stretch).min(16);
-        (REQUEST_TIMEOUT_MS << doublings).min(MAX_TIMEOUT_MS.max(REQUEST_TIMEOUT_MS))
     }
 
     /// Move the windows whose peer stopped answering.
@@ -459,7 +529,7 @@ impl WindowFetcher {
             let Some(peer) = job.peer.filter(|_| !job.verified) else {
                 continue;
             };
-            let timeout = self.timeout(job.attempts);
+            let timeout = timeout(job.attempts, self.stretch);
             let heard = self.heard.get(&peer).copied().unwrap_or(0);
             // Other replies from the peer show it is still sending, which
             // delays the deadline, but not without end.
@@ -485,9 +555,11 @@ impl WindowFetcher {
     }
 
     /// A window being downloaded starts over when a script whose next block is
-    /// inside it was not among those it is matched against.
-    fn refresh_members(&mut self, view: &View) {
+    /// inside it was not among those it is matched against. What it then has
+    /// to ask for again is asked at once, but only once per part timeout.
+    fn refresh_members(&mut self, view: &View, now: u64) {
         let interval = view.interval;
+        let stretch = self.stretch;
         for (index, job) in &mut self.jobs {
             if job.verified {
                 continue;
@@ -498,9 +570,17 @@ impl WindowFetcher {
                 let next = next_fetch(s);
                 next >= first
                     && next <= last
+                    && readable(s)
                     && !job.members.iter().any(|m| m.identity == s.identity)
             });
             if missing {
+                if !job.empty() {
+                    let wait = timeout(job.attempts, stretch);
+                    match job.rebuilt {
+                        Some(at) if now < at + wait => job.not_before = at + wait,
+                        _ => job.rebuilt = Some(now),
+                    }
+                }
                 job.clear_received();
                 job.members = view
                     .states
@@ -530,6 +610,10 @@ impl WindowFetcher {
                 in_flight += 1;
             }
         }
+        let mut wire = HashMap::<PeerIndex, usize>::new();
+        for sent in self.sent.iter().filter(|s| s.on_wire(now)) {
+            *wire.entry(sent.peer).or_default() += 1;
+        }
         let rest = self.jobs.keys().copied().filter(|i| !wanted.contains(i));
         let order: Vec<u32> = wanted.iter().copied().chain(rest).collect();
         for index in order {
@@ -543,11 +627,24 @@ impl WindowFetcher {
             if job.verified || job.peer.is_some() {
                 continue;
             }
-            let mut pool: Vec<&Peer> = view
-                .peers
-                .iter()
-                .filter(|p| p.tip >= last && !job.excluded.contains(&p.id))
-                .collect();
+            let mut pool: Vec<&Peer> = view.peers.iter().filter(|p| p.tip >= last).collect();
+            let reaching = pool.len();
+            pool.retain(|p| !job.excludes(p.id));
+            if reaching > 0 && pool.is_empty() {
+                if !job.waiting_logged {
+                    job.waiting_logged = true;
+                    let until = job.excluded.iter().map(|(_, until)| *until).min();
+                    warn!(
+                        "window {index} is waiting: no connected peer's copy of it verified, \
+                         asking them again in {} s",
+                        until.unwrap_or(now).saturating_sub(now) / 1000
+                    );
+                }
+                continue;
+            }
+            job.waiting_logged = false;
+            // A peer with its share of requests unanswered takes no window.
+            pool.retain(|p| wire.get(&p.id).copied().unwrap_or(0) < view.limits.wire_per_peer());
             if pool.iter().any(|p| !job.avoid.contains(&p.id)) {
                 pool.retain(|p| !job.avoid.contains(&p.id));
             }
@@ -572,11 +669,20 @@ impl WindowFetcher {
         }
     }
 
-    fn send(&mut self, now: u64, plan: &mut Plan) {
+    fn send(&mut self, view: &View, now: u64, plan: &mut Plan) {
+        let mut total = 0;
+        let mut wire = HashMap::<PeerIndex, usize>::new();
+        for sent in self.sent.iter().filter(|s| s.on_wire(now)) {
+            *wire.entry(sent.peer).or_default() += 1;
+            total += 1;
+        }
         for job in self.jobs.values_mut() {
             let Some(peer) = job.peer.filter(|_| !job.verified) else {
                 continue;
             };
+            if job.not_before > now {
+                continue;
+            }
             // Doubled with each move, so a window of large filters, whose
             // replies are all cut short, still completes in the end.
             let cap = job
@@ -591,11 +697,34 @@ impl WindowFetcher {
                     job.move_away();
                     break;
                 }
+                let loaded = wire.entry(peer).or_default();
+                if total >= view.limits.wire_total() || *loaded >= view.limits.wire_per_peer() {
+                    break;
+                }
+                *loaded += 1;
+                total += 1;
                 job.parts[at].sent = Some(now);
                 job.requests += 1;
-                plan.requests.push((peer, job.parts[at].next()));
+                let start = job.parts[at].next();
+                self.sent.push(Sent {
+                    peer,
+                    start,
+                    at: now,
+                });
+                plan.requests.push((peer, start));
             }
         }
+        let excess = self.sent.len().saturating_sub(MAX_REMEMBERED);
+        self.sent.drain(..excess);
+    }
+
+    fn remembers(&self, peer: PeerIndex, start: u64) -> bool {
+        self.sent.iter().any(|s| s.peer == peer && s.start == start)
+    }
+
+    /// A reply from `peer` starting at `start` arrived: it is off the wire.
+    pub fn arrived(&mut self, peer: PeerIndex, start: u64) {
+        self.sent.retain(|s| s.peer != peer || s.start != start);
     }
 
     /// The window a reply from `peer` starting at `start` answers, and whether
@@ -612,13 +741,17 @@ impl WindowFetcher {
             })
             .map(|(index, _)| (*index, false))
             .or_else(|| {
-                // Taking it over is safe only while the window holds nothing.
+                // Only for a request this peer was really sent, once, and
+                // only while the window holds nothing.
+                if !self.remembers(peer, start) {
+                    return None;
+                }
                 open()
                     .find(|(_, job)| {
                         job.peer != Some(peer)
                             && job.empty()
-                            && job.asked.contains(&peer)
-                            && !job.excluded.contains(&peer)
+                            && !job.took_over.contains(&peer)
+                            && !job.excludes(peer)
                             && job.parts.iter().any(|p| p.first == start)
                     })
                     .map(|(index, _)| (*index, true))
@@ -637,6 +770,7 @@ impl WindowFetcher {
                 self.stats.discarded += 1;
             }
         }
+        self.arrived(peer, start);
     }
 
     /// Take `count` filters from `start`. `matcher` is given the scripts to
@@ -651,8 +785,17 @@ impl WindowFetcher {
         matcher: impl FnOnce(&[Member], usize) -> Result<Slice, E>,
     ) -> Result<Intake, E> {
         let Some((index, late)) = self.find(peer, start) else {
+            self.arrived(peer, start);
             return Ok(Intake::Stale);
         };
+        // Halves this peer was asked for and still owes, besides this one.
+        let owed: Vec<u64> = self
+            .sent
+            .iter()
+            .filter(|s| s.peer == peer && s.start != start && s.on_wire(now))
+            .map(|s| s.start)
+            .collect();
+        self.arrived(peer, start);
         let job = self.jobs.get_mut(&index).expect("found");
         if count == 0 {
             if !late {
@@ -663,9 +806,13 @@ impl WindowFetcher {
         if late {
             job.release();
             job.peer = Some(peer);
-            job.requests = job.parts.len() as u32;
+            job.took_over.push(peer);
+            // A half it does not owe a reply for is asked for again.
             for part in &mut job.parts {
-                part.sent = Some(now);
+                if part.first == start || owed.contains(&part.first) {
+                    part.sent = Some(now);
+                    job.requests += 1;
+                }
             }
         }
         let at = job
@@ -698,10 +845,10 @@ impl WindowFetcher {
         if !job.parts.iter().all(Part::complete) {
             return Ok(Intake::Partial);
         }
-        Ok(self.verify(index, peer))
+        Ok(self.verify(index, peer, now))
     }
 
-    fn verify(&mut self, index: u32, peer: PeerIndex) -> Intake {
+    fn verify(&mut self, index: u32, peer: PeerIndex, now: u64) -> Intake {
         let job = self.jobs.get_mut(&index).expect("verifying");
         let mut hash = job.parent.clone();
         for data in job.parts.iter().flat_map(|p| &p.data) {
@@ -722,9 +869,8 @@ impl WindowFetcher {
             None
         };
         if let Some(failure) = failure {
-            job.excluded.push(peer);
+            job.excluded.push((peer, now + EXCLUDE_MS));
             job.move_away();
-            job.asked.retain(|p| *p != peer);
             self.stats.discarded += 1;
             return Intake::Failed(failure);
         }
@@ -770,7 +916,10 @@ impl WindowFetcher {
         let mut items = Vec::new();
         let mut missing = false;
         let mut later = false;
-        for state in states.iter().filter(|s| s.epoch == job.epoch) {
+        for state in states
+            .iter()
+            .filter(|s| s.epoch == job.epoch && readable(s))
+        {
             let next = next_fetch(state);
             if next > end {
                 continue;
@@ -795,6 +944,7 @@ impl WindowFetcher {
             }
         }
         Some(Settle {
+            serial: job.serial,
             epoch: job.epoch,
             end,
             proved: job.proved.clone(),
@@ -803,8 +953,11 @@ impl WindowFetcher {
         })
     }
 
-    pub fn remove(&mut self, index: u32) {
-        self.jobs.remove(&index);
+    /// Drop window `index`, if it is still the one `serial` was read from.
+    pub fn remove(&mut self, index: u32, serial: u64) {
+        if self.jobs.get(&index).is_some_and(|j| j.serial == serial) {
+            self.jobs.remove(&index);
+        }
     }
 
     pub fn peer_gone(&mut self, peer: PeerIndex) {
@@ -812,8 +965,8 @@ impl WindowFetcher {
             if job.peer == Some(peer) && !job.verified {
                 job.release();
             }
-            job.asked.retain(|p| *p != peer);
         }
+        self.sent.retain(|s| s.peer != peer);
         self.cooling.remove(&peer);
         self.heard.remove(&peer);
     }
@@ -848,9 +1001,14 @@ impl WindowFetcher {
     pub fn age(&mut self) {
         let age = MAX_TIMEOUT_MS * 8;
         for job in self.jobs.values_mut() {
+            job.not_before = 0;
             for part in &mut job.parts {
                 part.sent = part.sent.map(|at| at.saturating_sub(age));
             }
+        }
+        for sent in &mut self.sent {
+            // Still remembered, no longer counted as on the wire.
+            sent.at = sent.at.saturating_sub(MAX_TIMEOUT_MS);
         }
         for at in self.heard.values_mut() {
             *at = at.saturating_sub(age);

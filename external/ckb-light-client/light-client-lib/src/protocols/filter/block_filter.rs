@@ -684,7 +684,7 @@ impl FilterProtocol {
                     .expect("scan epoch cannot disappear under work guard");
             }
             if done {
-                write_lock!(self.fetcher).remove(index);
+                write_lock!(self.fetcher).remove(index, settle.serial);
             }
         }
         Ok(states)
