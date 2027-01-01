@@ -19011,7 +19011,7 @@ index 3e2e940680078ea42523f20e9896be8c766bbfb8..f5c0ac401d960ecb425cd65f9d26591d
 +#[cfg(all(feature = "uniffi-bridge", not(target_arch = "wasm32")))]
 +uniffi::setup_scaffolding!("CkbLightClient");
 diff --git a/light-client-lib/src/protocols/filter/block_filter.rs b/light-client-lib/src/protocols/filter/block_filter.rs
-index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f0a3005a9 100644
+index 2475f966ad55fab6a5c42f2d27523a824d5af70c..2d80e4c748d229e487a588fdb428f025bd3064ff 100644
 --- a/light-client-lib/src/protocols/filter/block_filter.rs
 +++ b/light-client-lib/src/protocols/filter/block_filter.rs
 @@ -1,5 +1,13 @@
@@ -19806,7 +19806,19 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilters, error: {:?}", err);
              info!("{}", error_message);
-@@ -366,6 +897,7 @@ impl FilterProtocol {
+@@ -360,12 +891,19 @@ impl FilterProtocol {
+             peer,
+             start_number
+         );
++        // The same question to the same peer is asked again only once the
++        // first one is overdue: every copy would be answered, and only the
++        // first answer is used.
++        if read_lock!(self.requested_hashes).in_time(&(peer, start_number)) {
++            return;
++        }
+         let content = packed::GetBlockFilterHashes::new_builder()
+             .start_number(start_number)
+             .build();
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19814,7 +19826,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilterHashes, error: {:?}", err);
              info!("{}", error_message);
-@@ -419,12 +951,22 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -419,12 +957,22 @@ impl CKBProtocolHandler for FilterProtocol {
          .expect("set_notify should be ok");
      }
  
@@ -19838,7 +19850,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f
      }
  
      async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {
-@@ -445,6 +987,9 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -445,6 +993,9 @@ impl CKBProtocolHandler for FilterProtocol {
          };
  
          let item_name = msg.item_name();
@@ -19848,7 +19860,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f
          let status = self.try_process(Arc::clone(&nc), peer, msg).await;
          status
              .process(nc, &self.peers, peer, "BlockFilter", item_name)
-@@ -454,7 +999,15 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -454,7 +1005,15 @@ impl CKBProtocolHandler for FilterProtocol {
      async fn notify(&mut self, nc: BoxedCKBProtocolContext, token: u64) {
          match token {
              GET_BLOCK_FILTERS_TOKEN => {
@@ -22772,10 +22784,10 @@ index 0000000000000000000000000000000000000000..d919ff2dd7640b2d9ee18d72c13473e3
 +}
 diff --git a/light-client-lib/src/protocols/filter/windows.rs b/light-client-lib/src/protocols/filter/windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..df4d2f46d986d3e0a20c060425eb813375b67084
+index 0000000000000000000000000000000000000000..965ce18db43998517b55aefd9ea13f1b0c6e8b8a
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/windows.rs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,97 @@
 +//! Request bookkeeping, and the partly received window of a store without
 +//! per-script scan states.
 +use crate::types::{Duration, Instant};
@@ -22818,6 +22830,10 @@ index 0000000000000000000000000000000000000000..df4d2f46d986d3e0a20c060425eb8133
 +            .entry(key)
 +            .or_default()
 +            .get_or_insert_with(Instant::now);
++    }
++    /// Whether `key` was asked and is still within its deadline.
++    pub fn in_time(&self, key: &(PeerIndex, u64)) -> bool {
++        matches!(self.0.get(key), Some(Some(_)))
 +    }
 +    pub fn remove(&mut self, key: &(PeerIndex, u64)) -> bool {
 +        self.0.remove(key).is_some()
@@ -33045,10 +33061,10 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..0401a8e3a5f084b2b2b90983804bfe20
 +}
 diff --git a/light-client-lib/src/tests/protocols/filter_window.rs b/light-client-lib/src/tests/protocols/filter_window.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..637a0246cf9e41e17a63490b95069c15185023c7
+index 0000000000000000000000000000000000000000..8a6d8d293e779172f1ed1587096a79ab64c3c23d
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/filter_window.rs
-@@ -0,0 +1,1371 @@
+@@ -0,0 +1,1407 @@
 +//! Filter progress below the last checkpoint is saved one whole window at a
 +//! time. Every message here answers a request the protocol actually sent.
 +//!
@@ -34332,6 +34348,42 @@ index 0000000000000000000000000000000000000000..637a0246cf9e41e17a63490b95069c15
 +    session.supply_filters(&fixture.genuine, 1001, 1000).await;
 +    assert!(matched(&fixture), "window verified");
 +    assert_eq!(session.distrust(SENDER()), 0);
++}
++
++#[tokio::test]
++async fn a_hash_request_is_not_repeated_while_in_time() {
++    let fixture = Fixture::new("hash-request-once", 0, false);
++    let mut session = Session::new(&fixture);
++    fixture.connect(&session.peers, SUPPLIER(), 0);
++    let asked = |session: &Session| {
++        session
++            .nc
++            .sent_messages()
++            .borrow()
++            .iter()
++            .filter(|(_, peer, data)| {
++                *peer == SUPPLIER()
++                    && matches!(
++                        packed::BlockFilterMessageReader::from_slice(data)
++                            .map(|m| m.to_enum()),
++                        Ok(packed::BlockFilterMessageUnionReader::GetBlockFilterHashes(_))
++                    )
++            })
++            .count()
++    };
++    for _ in 0..3 {
++        session
++            .protocol
++            .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
++            .await;
++    }
++    assert_eq!(asked(&session), 1, "asked once while the request is in time");
++    session.protocol.requested_hashes.write().unwrap().age(LONG);
++    session
++        .protocol
++        .notify(session.nc.context(), GET_BLOCK_FILTER_HASHES_TOKEN)
++        .await;
++    assert_eq!(asked(&session), 2, "asked again once overdue");
 +}
 +
 +#[tokio::test]

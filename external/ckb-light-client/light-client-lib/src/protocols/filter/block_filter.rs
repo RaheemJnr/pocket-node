@@ -891,6 +891,12 @@ impl FilterProtocol {
             peer,
             start_number
         );
+        // The same question to the same peer is asked again only once the
+        // first one is overdue: every copy would be answered, and only the
+        // first answer is used.
+        if read_lock!(self.requested_hashes).in_time(&(peer, start_number)) {
+            return;
+        }
         let content = packed::GetBlockFilterHashes::new_builder()
             .start_number(start_number)
             .build();

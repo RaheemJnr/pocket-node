@@ -41,6 +41,10 @@ impl Requests {
             .or_default()
             .get_or_insert_with(Instant::now);
     }
+    /// Whether `key` was asked and is still within its deadline.
+    pub fn in_time(&self, key: &(PeerIndex, u64)) -> bool {
+        matches!(self.0.get(key), Some(Some(_)))
+    }
     pub fn remove(&mut self, key: &(PeerIndex, u64)) -> bool {
         self.0.remove(key).is_some()
     }
