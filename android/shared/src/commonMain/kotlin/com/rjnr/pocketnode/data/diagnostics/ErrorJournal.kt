@@ -30,8 +30,9 @@ private typealias Problems = MutableList<Pair<String, Throwable>>
  *    suffix ([redactAddress]);
  *  - a standalone 20-byte hex value (`0x` + 40 hex, a blake160 lock args,
  *    which determines the address) keeps `0x` and 4 hex digits;
- *  - amounts (a number after need/have/amount/balance/capacity, quoted or not,
- *    or a number followed by CKB/shannon(s)) become `[amount]`.
+ *  - amounts (a number after need/have/amount/balance/capacity, quoted, in
+ *    parentheses or wrapped in `Some(...)` or not, or a number followed by
+ *    CKB/shannon(s)) become `[amount]`.
  * 32-byte transaction hashes and outpoints are public chain data and are the
  * diagnostic payload we need, so they are kept as is.
  *
@@ -178,10 +179,13 @@ class ErrorJournal(
 
         /**
          * A number after a word that names an amount: "Need 123", "have: 0x1f", "capacity 61",
-         * and the quoted forms a JSON body carries (`"capacity":"0x1f"`, `capacity '61'`).
+         * the quoted forms a JSON body carries (`"capacity":"0x1f"`, `capacity '61'`), and the
+         * forms CKB's own errors use: `capacity (0x1f)`, `capacity: Some(61)`, `Capacity(61)`.
+         * An underscore may come before the word (`occupied_capacity`).
          */
         private val AMOUNT_AFTER_WORD = Regex(
-            "\\b(need(?:\\s+at\\s+least)?|have|amount|balance|capacity)((?:\\\\?[\"'])?\\s*[:=]?\\s*(?:\\\\?[\"'])?)" +
+            "(?<![0-9A-Za-z])(need(?:\\s+at\\s+least)?|have|amount|balance|capacity)" +
+                "((?:\\\\?[\"'])?\\s*[:=]?\\s*(?:(?:some|capacity)?\\(\\s*)*(?:\\\\?[\"'])?)" +
                 "(0x[0-9a-f]+|\\d+(?:[,_]\\d+)*(?:\\.\\d+)?)(?![0-9a-z])",
             RegexOption.IGNORE_CASE,
         )

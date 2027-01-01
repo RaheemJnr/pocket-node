@@ -268,6 +268,33 @@ class ErrorJournalTest {
     }
 
     @Test
+    fun redactsAmountsInTheShapesOfCkbErrors() {
+        val cases = mapOf(
+            // ckb-types InsufficientCellCapacity and OutputsSumOverflow.
+            "InsufficientCellCapacity(Outputs[0]): expected occupied capacity (0x16b969d00) <= capacity (0x174876e800)" to
+                "InsufficientCellCapacity(Outputs[0]): expected occupied capacity ([amount]) <= capacity ([amount])",
+            "OutputsSumOverflow: expected outputs capacity (0x174876e801) <= inputs capacity (0x174876e800)" to
+                "OutputsSumOverflow: expected outputs capacity ([amount]) <= inputs capacity ([amount])",
+            "capacity (0x174876e800)" to "capacity ([amount])",
+            "occupied capacity (0x16b969d00)" to "occupied capacity ([amount])",
+            """"occupied_capacity":"0x1234"""" to """"occupied_capacity":"[amount]"""",
+            "capacity: Some(61)" to "capacity: Some([amount])",
+            "Capacity(6100000000)" to "Capacity([amount])",
+            "inputs_sum: Capacity(6100000000)" to "inputs_sum: Capacity([amount])",
+        )
+        for ((input, expected) in cases) {
+            assertEquals(expected, ErrorJournal.redact(input), input)
+        }
+    }
+
+    @Test
+    fun sentencesAboutCapacityWithNoNumberAreUntouched() {
+        val message = "Not enough capacity (see the cell): capacity: None, occupied_capacity unknown, " +
+            "InsufficientCellCapacity(Outputs[0]) at Capacity()"
+        assertEquals(message, ErrorJournal.redact(message))
+    }
+
+    @Test
     fun quotedOrdinaryTextIsNotRedacted() {
         val message = """the "balance" check failed at input '2'; field "capacity": "missing"; we have "no" cells, code '5'"""
         assertEquals(message, ErrorJournal.redact(message))
