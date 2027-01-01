@@ -15,8 +15,9 @@ import javax.inject.Singleton
 /**
  * The device's amount symbols for ViewModels, which cannot read `LocalConfiguration`.
  *
- * Read from `resources.configuration.locales[0]` (the app sets no per-app language)
- * and refreshed by [CkbWalletApp][com.rjnr.pocketnode.CkbWalletApp] from
+ * Read from the application's `resources.configuration.locales[0]`, which holds
+ * the app's own language when one is picked (the system's on Android 13+,
+ * [SavedAppLanguage] below that), and refreshed by [CkbWalletApp][com.rjnr.pocketnode.CkbWalletApp] from
  * `Application.onConfigurationChanged`, so a locale change reaches a ViewModel that
  * outlives the recreated Activity. Composables read [LocalAmountLocale] instead.
  */

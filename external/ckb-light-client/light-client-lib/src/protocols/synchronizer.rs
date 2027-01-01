@@ -127,12 +127,20 @@ impl CKBProtocolHandler for SyncProtocol {
                 };
                 self.peers.add_block(&mut matched_blocks, new_block);
                 let mut wrong = Vec::new();
-                let settled = crate::utils::scans::settle_ready(
-                    &self.storage,
-                    &self.peers,
-                    &mut matched_blocks,
-                    &mut wrong,
-                );
+                let settled = crate::storage::scan::ScanStorage::scan_states(&self.storage)
+                    .and_then(|states| {
+                        states
+                            .map(|states| {
+                                crate::utils::scans::settle_ready(
+                                    &self.storage,
+                                    &self.peers,
+                                    &mut matched_blocks,
+                                    &mut wrong,
+                                    states,
+                                )
+                            })
+                            .transpose()
+                    });
                 for sender in wrong {
                     penalise_wrong_number(&nc, &self.peers, sender).await;
                 }
@@ -149,8 +157,7 @@ impl CKBProtocolHandler for SyncProtocol {
                 {
                     let blocks = self.peers.clear_matched_blocks(&mut matched_blocks);
                     if let Some(debt) = self.storage.get_earliest_matched_blocks() {
-                        let expected: Vec<_> =
-                            debt.blocks.iter().map(|b| b.hash.clone()).collect();
+                        let expected: Vec<_> = debt.blocks.iter().map(|b| b.hash.clone()).collect();
                         if let Err(sender) = crate::utils::scans::check_unscoped(
                             &self.peers,
                             debt.start_number,

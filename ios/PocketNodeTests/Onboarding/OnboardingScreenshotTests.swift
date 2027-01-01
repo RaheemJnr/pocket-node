@@ -94,6 +94,35 @@ final class OnboardingScreenshotTests: XCTestCase {
         save(render(view), named: "515-onboarding-import-key")
     }
 
+    /// Writing Tools can send text off the phone, so no field that takes a
+    /// recovery word or a private key may offer them.
+    func testWritingToolsAreOffForRecoveryWordsAndThePrivateKey() throws {
+        guard #available(iOS 18, *) else { throw XCTSkip("Writing Tools need iOS 18") }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        for (mode, count) in [(ImportWalletView.Mode.phrase, 12), (.privateKey, 1)] {
+            model.beginImport()
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: ImportWalletView(model: model, initialMode: mode))
+            window.makeKeyAndVisible()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            defer { window.isHidden = true }
+
+            // The wallet name is the one other field, and it is no secret.
+            let fields = Self.textInputs(in: window).filter { $0.keyboardType == .asciiCapable }
+            XCTAssertGreaterThanOrEqual(fields.count, min(count, 4), "\(mode)")
+            for field in fields {
+                XCTAssertEqual(field.writingToolsBehavior, UIWritingToolsBehavior.none, "\(mode) \(type(of: field))")
+                XCTAssertEqual(field.autocorrectionType, .no, "\(mode)")
+            }
+        }
+    }
+
+    private static func textInputs(in view: UIView) -> [any UITextInputTraits & UIView] {
+        if let field = view as? UITextField { return [field] }
+        if let field = view as? UITextView { return [field] }
+        return view.subviews.flatMap(textInputs)
+    }
+
     func testBackupStepRenders() async {
         await model.createWallet(wordCount: 12, name: "Main")
         XCTAssertEqual(model.step, .backup)

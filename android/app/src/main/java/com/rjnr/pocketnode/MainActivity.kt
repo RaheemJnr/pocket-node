@@ -118,6 +118,12 @@ class MainActivity : FragmentActivity(), com.rjnr.pocketnode.ui.security.WalletS
     // Cached at startup — updated when wallet state changes
     private var cachedHasWallet = false
 
+    // Android 8 to 12: the language picked in Settings (#704) goes in front of
+    // the phone's languages for everything this Activity draws.
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(com.rjnr.pocketnode.core.locale.SavedAppLanguage.wrap(newBase))
+    }
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         intent = sanitizedEntryIntent(intent)

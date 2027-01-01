@@ -1,4 +1,5 @@
 //! Bounded checkpoint windows, bound to both canonical epoch and checkpoint values.
+use crate::storage::scan::ScanIdentity;
 use crate::types::{Duration, Instant};
 use crate::utils::scans::Match;
 use ckb_network::PeerIndex;
@@ -12,6 +13,14 @@ pub(crate) struct Window {
     pub end: packed::Byte32,
     pub hashes: Vec<packed::Byte32>,
 }
+/// One script sharing a partly received window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub identity: ScanIdentity,
+    /// The script's first unsettled block.
+    pub start: u64,
+    pub matches: Vec<Match>,
+}
 /// Filters of one checkpoint window received so far. Held in memory only:
 /// nothing is saved until the chain of filter hashes reaches the window end.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,7 +31,11 @@ pub(crate) struct WindowProgress {
     pub next: u64,
     /// Filter hash computed for block `next - 1`.
     pub hash: packed::Byte32,
+    /// Matches of a store without per-script scan states.
     pub matches: Vec<Match>,
+    /// Scripts sharing the window, the one asking for it included, each with
+    /// its own matches. Empty without per-script scan states.
+    pub members: Vec<Member>,
     /// Digest of the hash list the latest part was checked against, or `None`
     /// once parts were checked against different lists.
     pub list: Option<[u8; 32]>,
@@ -43,7 +56,10 @@ impl Requests {
                 self.0.remove(&oldest);
             }
         }
-        self.0.entry(key).or_default().get_or_insert_with(Instant::now);
+        self.0
+            .entry(key)
+            .or_default()
+            .get_or_insert_with(Instant::now);
     }
     pub fn remove(&mut self, key: &(PeerIndex, u64)) -> bool {
         self.0.remove(key).is_some()
@@ -135,7 +151,10 @@ mod tests {
         }
         assert_eq!(requests.0.len(), MAX_REQUESTS);
         requests.age(Duration::from_secs(60));
-        assert_eq!(requests.overdue(Duration::from_secs(60)).len(), MAX_REQUESTS);
+        assert_eq!(
+            requests.overdue(Duration::from_secs(60)).len(),
+            MAX_REQUESTS
+        );
         assert!(requests.overdue(Duration::from_secs(60)).is_empty());
         requests.forget_start(1);
         assert!(requests.0.is_empty());
