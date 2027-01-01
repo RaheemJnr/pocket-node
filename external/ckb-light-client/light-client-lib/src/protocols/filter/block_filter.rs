@@ -80,6 +80,14 @@ impl FilterProtocol {
         self.last_pass.store(0, Ordering::Relaxed);
     }
 
+    /// Record the last pass as `ahead_ms` in the future, as after the clock
+    /// moved backwards.
+    #[cfg(test)]
+    pub(crate) fn set_last_pass_ahead(&self, ahead_ms: u64) {
+        let now = ckb_systemtime::unix_time_as_millis();
+        self.last_pass.store(now + ahead_ms, Ordering::Relaxed);
+    }
+
     pub fn new(storage: Storage, peers: Arc<Peers>) -> Self {
         Self {
             storage,
@@ -992,8 +1000,10 @@ impl CKBProtocolHandler for FilterProtocol {
         match token {
             GET_BLOCK_FILTERS_TOKEN => {
                 let now = ckb_systemtime::unix_time_as_millis();
-                let since = now.saturating_sub(self.last_pass.load(Ordering::Relaxed));
-                if !self.idle.load(Ordering::Relaxed) || since >= IDLE_PASS_MS {
+                let last = self.last_pass.load(Ordering::Relaxed);
+                // A clock that moved backwards must not hold the idle pass back.
+                let due = now < last || now - last >= IDLE_PASS_MS;
+                if !self.idle.load(Ordering::Relaxed) || due {
                     self.last_pass.store(now, Ordering::Relaxed);
                     self.try_send_get_block_filters(nc, false).await;
                 }

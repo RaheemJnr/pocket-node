@@ -748,6 +748,27 @@ async fn a_wallet_at_the_tip_passes_less_often() {
 }
 
 #[tokio::test]
+async fn a_clock_moved_backwards_does_not_stop_the_idle_pass() {
+    let mut scan = Scan::new("windows-idle-clock", &[0], W, 1, 2, no_hits);
+    scan.run(1000).await;
+    scan.tick().await;
+    scan.take();
+    let status = ScriptStatus {
+        script: script(0),
+        script_type: ScriptType::Lock,
+        block_number: 0,
+    };
+    scan.storage()
+        .update_filter_scripts(vec![status], SetScriptsCommand::All);
+    // The last pass looks an hour ahead of the clock.
+    scan.protocol.set_last_pass_ahead(3_600_000);
+    scan.protocol
+        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+    assert!(!scan.take().is_empty(), "passes despite the clock going back");
+}
+
+#[tokio::test]
 async fn unasked_replies_cannot_stall_a_window() {
     let mut scan = Scan::new("windows-unasked", &[0], W, 1, 2, no_hits);
     scan.tick().await;

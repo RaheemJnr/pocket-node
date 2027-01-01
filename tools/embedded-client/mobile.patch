@@ -19011,7 +19011,7 @@ index 3e2e940680078ea42523f20e9896be8c766bbfb8..f5c0ac401d960ecb425cd65f9d26591d
 +#[cfg(all(feature = "uniffi-bridge", not(target_arch = "wasm32")))]
 +uniffi::setup_scaffolding!("CkbLightClient");
 diff --git a/light-client-lib/src/protocols/filter/block_filter.rs b/light-client-lib/src/protocols/filter/block_filter.rs
-index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1cb8ee1ab4 100644
+index 2475f966ad55fab6a5c42f2d27523a824d5af70c..f67b509bc158ecfeccc88b338514d43f0a3005a9 100644
 --- a/light-client-lib/src/protocols/filter/block_filter.rs
 +++ b/light-client-lib/src/protocols/filter/block_filter.rs
 @@ -1,5 +1,13 @@
@@ -19029,7 +19029,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
  use crate::storage::{LightClientStorage, Storage};
  use crate::types::{Duration, Instant, RwLock};
  use crate::utils::network::prove_or_download_matched_blocks;
-@@ -8,48 +16,240 @@ use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
+@@ -8,48 +16,248 @@ use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
  use ckb_network::{
      async_trait, bytes::Bytes, BoxedCKBProtocolContext, CKBProtocolHandler, PeerIndex,
  };
@@ -19097,6 +19097,14 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
 +    #[cfg(test)]
 +    pub(crate) fn wake(&self) {
 +        self.last_pass.store(0, Ordering::Relaxed);
++    }
++
++    /// Record the last pass as `ahead_ms` in the future, as after the clock
++    /// moved backwards.
++    #[cfg(test)]
++    pub(crate) fn set_last_pass_ahead(&self, ahead_ms: u64) {
++        let now = ckb_systemtime::unix_time_as_millis();
++        self.last_pass.store(now + ahead_ms, Ordering::Relaxed);
 +    }
 +
      pub fn new(storage: Storage, peers: Arc<Peers>) -> Self {
@@ -19273,7 +19281,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
          let mut matched = Vec::new();
          for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
              let mut input = Cursor::new(block_filter.raw_data());
-@@ -72,7 +272,7 @@ impl FilterProtocol {
+@@ -72,7 +280,7 @@ impl FilterProtocol {
                      }
                  };
                  info!("check_filters_data matched, block_hash: {:#x}", block_hash);
@@ -19282,7 +19290,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
              } else {
                  match block_filters.block_hashes().get(index) {
                      Some(h) => trace!("check_filters_data not matched, block_hash: {:#x}", h),
-@@ -90,6 +290,66 @@ impl FilterProtocol {
+@@ -90,6 +298,66 @@ impl FilterProtocol {
          Ok(matched)
      }
  
@@ -19349,7 +19357,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
      async fn should_ask(&self, immediately: bool) -> bool {
          let last_ask = read_lock!(self.last_ask_time);
          !self.storage.is_filter_scripts_empty()
-@@ -109,15 +369,120 @@ impl FilterProtocol {
+@@ -109,15 +377,120 @@ impl FilterProtocol {
          nc: BoxedCKBProtocolContext,
          immediately: bool,
      ) {
@@ -19475,7 +19483,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
              .await;
          if log_enabled!(Level::Trace) {
              let finalized_check_point_number = self
-@@ -146,13 +511,27 @@ impl FilterProtocol {
+@@ -146,13 +519,27 @@ impl FilterProtocol {
                  next_cached_check_point_number
              );
          }
@@ -19509,7 +19517,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
  
              let mut matched_blocks = self.peers.matched_blocks().write().await;
              if let Some(db_matched_blocks) = self.storage.get_earliest_matched_blocks() {
-@@ -163,65 +542,26 @@ impl FilterProtocol {
+@@ -163,65 +550,26 @@ impl FilterProtocol {
                      db_matched_blocks.blocks_count,
                      matched_blocks.len(),
                  );
@@ -19591,7 +19599,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
                      // recover matched blocks from storage (only non-missing ones)
                      self.peers
                          .add_matched_blocks(&mut matched_blocks, filtered_blocks);
-@@ -260,7 +600,189 @@ impl FilterProtocol {
+@@ -260,7 +608,189 @@ impl FilterProtocol {
          }
      }
  
@@ -19781,7 +19789,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
          let min_filtered_block_number = self.storage.get_min_filtered_block_number();
          self.peers
              .update_min_filtered_block_number(min_filtered_block_number)
-@@ -286,7 +808,7 @@ impl FilterProtocol {
+@@ -286,7 +816,7 @@ impl FilterProtocol {
                      }
                  })
                  .collect::<Vec<_>>();
@@ -19790,7 +19798,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
                  self.send_get_block_filter_hashes(Arc::clone(&nc), peer, start_number);
              }
          } else if cached_check_point_index >= finalized_check_point_index {
-@@ -343,6 +865,7 @@ impl FilterProtocol {
+@@ -343,6 +873,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19798,7 +19806,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilters, error: {:?}", err);
              info!("{}", error_message);
-@@ -366,6 +889,7 @@ impl FilterProtocol {
+@@ -366,6 +897,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19806,7 +19814,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilterHashes, error: {:?}", err);
              info!("{}", error_message);
-@@ -419,12 +943,22 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -419,12 +951,22 @@ impl CKBProtocolHandler for FilterProtocol {
          .expect("set_notify should be ok");
      }
  
@@ -19830,7 +19838,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
      }
  
      async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {
-@@ -445,6 +979,9 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -445,6 +987,9 @@ impl CKBProtocolHandler for FilterProtocol {
          };
  
          let item_name = msg.item_name();
@@ -19840,14 +19848,16 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1c
          let status = self.try_process(Arc::clone(&nc), peer, msg).await;
          status
              .process(nc, &self.peers, peer, "BlockFilter", item_name)
-@@ -454,7 +991,13 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -454,7 +999,15 @@ impl CKBProtocolHandler for FilterProtocol {
      async fn notify(&mut self, nc: BoxedCKBProtocolContext, token: u64) {
          match token {
              GET_BLOCK_FILTERS_TOKEN => {
 -                self.try_send_get_block_filters(nc, false).await;
 +                let now = ckb_systemtime::unix_time_as_millis();
-+                let since = now.saturating_sub(self.last_pass.load(Ordering::Relaxed));
-+                if !self.idle.load(Ordering::Relaxed) || since >= IDLE_PASS_MS {
++                let last = self.last_pass.load(Ordering::Relaxed);
++                // A clock that moved backwards must not hold the idle pass back.
++                let due = now < last || now - last >= IDLE_PASS_MS;
++                if !self.idle.load(Ordering::Relaxed) || due {
 +                    self.last_pass.store(now, Ordering::Relaxed);
 +                    self.try_send_get_block_filters(nc, false).await;
 +                }
@@ -36960,10 +36970,10 @@ index 0000000000000000000000000000000000000000..873dc4596cb7f0d3f044a54d2ebff320
 +}
 diff --git a/light-client-lib/src/tests/protocols/scan_windows.rs b/light-client-lib/src/tests/protocols/scan_windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4fda27bea1e16d3c40b2b525cdd327d54e344d0
+index 0000000000000000000000000000000000000000..bb346f31b625b92170d738482fac828bcd7f4dbd
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/scan_windows.rs
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,937 @@
 +//! Checkpoint windows: scripts at or below the last checkpoint are scanned one
 +//! whole window at a time, verified against the stored checkpoints, and saved
 +//! in block order.
@@ -37711,6 +37721,27 @@ index 0000000000000000000000000000000000000000..b4fda27bea1e16d3c40b2b525cdd327d
 +        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
 +        .await;
 +    assert!(!scan.take().is_empty());
++}
++
++#[tokio::test]
++async fn a_clock_moved_backwards_does_not_stop_the_idle_pass() {
++    let mut scan = Scan::new("windows-idle-clock", &[0], W, 1, 2, no_hits);
++    scan.run(1000).await;
++    scan.tick().await;
++    scan.take();
++    let status = ScriptStatus {
++        script: script(0),
++        script_type: ScriptType::Lock,
++        block_number: 0,
++    };
++    scan.storage()
++        .update_filter_scripts(vec![status], SetScriptsCommand::All);
++    // The last pass looks an hour ahead of the clock.
++    scan.protocol.set_last_pass_ahead(3_600_000);
++    scan.protocol
++        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++        .await;
++    assert!(!scan.take().is_empty(), "passes despite the clock going back");
 +}
 +
 +#[tokio::test]
