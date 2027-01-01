@@ -1,11 +1,11 @@
 //! Shared body cache consumption. The caller holds the matched-work write
 //! guard, also used by registration and canonical-chain transitions.
 use crate::error::Result;
+use crate::protocols::trust::Source;
 use crate::storage::{
     scan::{ScanState, ScanStorage},
     LightClientStorage, Storage,
 };
-use crate::protocols::trust::Source;
 use ckb_types::{packed, prelude::*, H256};
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +35,9 @@ fn number_of(block: &packed::Block) -> u64 {
 /// Forget block numbers of ranges without per-script state that are no longer
 /// queued, because they were indexed or removed.
 pub(crate) fn prune_unscoped(storage: &Storage, peers: &crate::protocols::Peers) {
-    let earliest = storage.get_earliest_matched_blocks().map(|d| d.start_number);
+    let earliest = storage
+        .get_earliest_matched_blocks()
+        .map(|d| d.start_number);
     crate::write_lock!(peers.unscoped_matches)
         .retain(|start, _| earliest.is_some_and(|earliest| *start >= earliest));
 }
@@ -61,7 +63,10 @@ pub(crate) fn check_unscoped(
         .get(&start_number)
         .cloned()
         .ok_or(None)?;
-    if !expected.iter().all(|h| recorded.iter().any(|m| m.hash == *h)) {
+    if !expected
+        .iter()
+        .all(|h| recorded.iter().any(|m| m.hash == *h))
+    {
         return Err(None);
     }
     match recorded
@@ -76,13 +81,16 @@ pub(crate) fn check_unscoped(
 /// Called under the same work guard as settlement and registration. Missing
 /// responses must lead to a new filter range, never cursor promotion or a global
 /// reset. Collect all affected scopes before resetting shared fetch flags.
-pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) -> Result<()> {
-    let Some(states) = storage.scan_states()? else {
-        return Ok(());
-    };
+/// Takes the caller's snapshot and returns it, re-read only if a range was
+/// invalidated.
+pub(crate) fn retry_missing(
+    storage: &Storage,
+    peers: &crate::protocols::Peers,
+    states: Vec<ScanState>,
+) -> Result<Vec<ScanState>> {
     let mut missing = Vec::new();
-    for state in states {
-        let Some(range) = state.pending else {
+    for state in &states {
+        let Some(range) = &state.pending else {
             continue;
         };
         let hashes: Vec<_> = range
@@ -103,23 +111,32 @@ pub(crate) fn retry_missing(storage: &Storage, peers: &crate::protocols::Peers) 
         }
     }
     peers.retry_missing_headers(&missing);
-    Ok(())
+    if missing.is_empty() {
+        return Ok(states);
+    }
+    reread(storage)
+}
+
+fn reread(storage: &Storage) -> Result<Vec<ScanState>> {
+    Ok(storage
+        .scan_states()?
+        .expect("scan epoch cannot disappear under work guard"))
 }
 
 /// Index every pending range whose bodies are here. A range that cannot be
 /// trusted or indexed is dropped for rescanning; it never holds up another
 /// script. Peers whose block numbers did not hold are added to `wrong`.
+/// Takes the caller's snapshot; re-reads only if a range changed.
 pub(crate) fn settle_ready(
     storage: &Storage,
     peers: &crate::protocols::Peers,
     matched: &mut HashMap<H256, (bool, Option<packed::Block>)>,
     wrong: &mut Vec<Source>,
-) -> Result<Option<Vec<ScanState>>> {
-    let Some(states) = storage.scan_states()? else {
-        return Ok(None);
-    };
-    for state in states {
-        let Some(range) = state.pending else {
+    states: Vec<ScanState>,
+) -> Result<Vec<ScanState>> {
+    let mut changed = false;
+    for state in &states {
+        let Some(range) = &state.pending else {
             continue;
         };
         let body = |hash: &H256| {
@@ -133,9 +150,9 @@ pub(crate) fn settle_ready(
             .get(&range.id)
             .cloned();
         let trusted = recorded.is_some_and(|recorded| {
-            let mismatch = recorded.iter().find(|m| {
-                body(&m.hash.unpack()).is_some_and(|block| number_of(block) != m.number)
-            });
+            let mismatch = recorded
+                .iter()
+                .find(|m| body(&m.hash.unpack()).is_some_and(|block| number_of(block) != m.number));
             wrong.extend(mismatch.map(|m| m.source.clone()));
             mismatch.is_none()
         });
@@ -148,18 +165,18 @@ pub(crate) fn settle_ready(
             let Some(bodies) = bodies else {
                 continue;
             };
+            changed = true;
             match storage.index_scan_range(&state.identity, state.epoch, range.id, bodies) {
                 Ok(()) => continue,
                 Err(error) => warn!("could not index scan range: {}", error),
             }
         }
+        changed = true;
         if let Err(error) = storage.invalidate_scan_range(&state.identity, state.epoch, range.id) {
             warn!("could not invalidate scan range: {}", error);
         }
     }
-    let states = storage
-        .scan_states()?
-        .expect("scan epoch cannot disappear under work guard");
+    let states = if changed { reread(storage)? } else { states };
     let required: HashSet<_> = states
         .iter()
         .filter_map(|s| s.pending.as_ref())
@@ -178,7 +195,7 @@ pub(crate) fn settle_ready(
     for hash in required {
         matched.entry(hash).or_insert((false, None));
     }
-    Ok(Some(states))
+    Ok(states)
 }
 
 /// Rotate only after actually issuing work; busy peers do not consume another

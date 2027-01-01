@@ -12,7 +12,8 @@ class TransactionBuilderSizeTest {
     private val lock = Script(Script.SECP256K1_CODE_HASH, "type", "0x" + "aa".repeat(20))
     private val from = AddressUtils.encode(lock, network)
     private val key = ByteArray(32) { 0x11 }
-    private val cap = 570_000
+    /** CKB's TRANSACTION_SIZE_LIMIT (512 * 1_000): nodes accept this many bytes and refuse one more. */
+    private val cap = 512_000
     private val ckb = 100_000_000L
     private fun cells() = listOf(Cell(OutPoint("0x" + "11".repeat(32), "0x0"),
         "0x${(2_000_000L * ckb).toString(16)}", "0x1", lock, data = "0x"))

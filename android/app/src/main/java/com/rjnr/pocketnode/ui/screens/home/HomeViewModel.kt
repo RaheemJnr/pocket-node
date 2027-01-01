@@ -52,6 +52,9 @@ private const val TAG = "HomeViewModel"
 //     bypass the timer and refresh immediately if the cached price is old.
 private const val PRICE_REFRESH_INTERVAL_MS: Long = PricePolicy.REFRESH_INTERVAL_MS
 private const val BALANCE_RETRY_TICK_MS: Long = 15_000L
+
+/** How often the peers are read until the first one is found or the phone counts as offline (#657). */
+private const val FIRST_PEER_TICK_MS: Long = 5_000L
 private const val PRICE_STALENESS_THRESHOLD_MS: Long = PricePolicy.STALENESS_THRESHOLD_MS
 
 @HiltViewModel
@@ -131,6 +134,8 @@ class HomeViewModel @Inject constructor(
             isPriceServiceEnabled = walletPreferences.isPriceServiceEnabled(),
             // Seeded so the first frame on testnet never shows the fiat placeholder.
             currentNetwork = repository.currentNetwork,
+            // Nothing is known about the peers yet, so the chip must not start at "Synced".
+            isFindingPeers = true,
         )
     )
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -263,6 +268,16 @@ class HomeViewModel @Inject constructor(
             while (true) {
                 kotlinx.coroutines.delay(BALANCE_RETRY_TICK_MS)
                 retryLiveBalanceIfNeeded()
+                // With no peers the tip stops moving, so the sync flow has nothing new
+                // to emit and would never report the peers going away (#657).
+                refreshPeerCountIfIdle()
+            }
+        }
+
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(FIRST_PEER_TICK_MS)
+                if (_uiState.value.isFindingPeers) refreshPeerCountIfIdle()
             }
         }
 
@@ -324,6 +339,7 @@ class HomeViewModel @Inject constructor(
                     current.copy(
                         balanceShannons = shannons,
                         hasBalance = balance != null,
+                        balanceAsOfBlock = balance?.asOfBlock?.removePrefix("0x")?.toLongOrNull(16)?.takeIf { it > 0 },
                         fiatCents = fiat ?: current.fiatCents
                     )
                 }
@@ -649,7 +665,7 @@ class HomeViewModel @Inject constructor(
                     if (historyBackoff.canAttempt()) syncingTxRefresh.trigger()
                     // No full refresh runs during a scan, so the count read at start
                     // (often 0, before any peer connected) stayed on screen for hours.
-                    refreshPeerCountWhileSyncing()
+                    refreshPeerCountIfIdle()
                 }
             }
         }
@@ -665,7 +681,10 @@ class HomeViewModel @Inject constructor(
             val peersJson = lightClient.getPeers()
             if (peersJson != null) {
                 val count = Json.parseToJsonElement(peersJson).jsonArray.size
-                _uiState.update { it.copy(peerCount = count) }
+                val offline = repository.isOffline(count)
+                _uiState.update {
+                    it.copy(peerCount = count, isOffline = offline, isFindingPeers = count == 0 && !offline)
+                }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -674,9 +693,12 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** No second poll read while one runs, foreground only, and not while a refresh (which reads it too) runs. */
-    private fun refreshPeerCountWhileSyncing() {
-        if (peerReadInFlight || refreshRunning.get() || !repository.appForeground.value) return
+    /**
+     * No second poll read while one runs, and foreground only. A refresh does not hold it back: that
+     * can spend a long time on the history, and the peers can go away meanwhile (#657).
+     */
+    private fun refreshPeerCountIfIdle() {
+        if (peerReadInFlight || !repository.appForeground.value) return
         peerReadInFlight = true
         viewModelScope.launch {
             try { readPeerCount() } finally { peerReadInFlight = false }
@@ -1101,6 +1123,7 @@ class HomeViewModel @Inject constructor(
                 it.copy(
                     balanceShannons = 0L,
                     hasBalance = false,
+                    balanceAsOfBlock = null,
                     fiatCents = null,
                     ckbUsdPrice = null,
                     transactions = emptyList(),
@@ -1108,6 +1131,8 @@ class HomeViewModel @Inject constructor(
                     syncedToBlock = null,
                     tipBlockNumber = "",
                     peerCount = 0,
+                    isOffline = false,
+                    isFindingPeers = true,
                     isSyncing = true,
                     error = null,
                     showSyncStallBanner = false,
@@ -1602,6 +1627,18 @@ class HomeViewModel @Inject constructor(
     }
 }
 
+internal enum class HomeSyncChip { OFFLINE, SYNCING, SYNCED }
+
+/**
+ * Offline comes first: [HomeUiState.isSyncing] is read from block progress, so it stays true when
+ * the peers are lost in the middle of a scan, and nothing is syncing then (#657).
+ */
+internal fun homeSyncChip(state: HomeUiState): HomeSyncChip = when {
+    state.isOffline -> HomeSyncChip.OFFLINE
+    state.isSyncing || state.isFindingPeers -> HomeSyncChip.SYNCING
+    else -> HomeSyncChip.SYNCED
+}
+
 data class HomeUiState(
     // The light client set its unreadable store aside and started fresh; shown once.
     val lightClientReset: Boolean = false,
@@ -1612,6 +1649,8 @@ data class HomeUiState(
     // The user chose "Don't show here" on the older records card for that wallet and network.
     val olderRecordsHiddenOnHome: Boolean = false,
     val hasBalance: Boolean = false,
+    /** The block the balance on screen was read at. The sync position can be ahead of it. */
+    val balanceAsOfBlock: Long? = null,
     // False while Home shows the saved balance before a live read lands.
     val isBalanceLive: Boolean = false,
     val isLoading: Boolean = false,
@@ -1632,6 +1671,10 @@ data class HomeUiState(
     // to a placeholder.
     val isPriceServiceEnabled: Boolean = true,
     val peerCount: Int = 0,
+    /** No peers: the balance is the last known one and a send cannot reach the network (#657). */
+    val isOffline: Boolean = false,
+    /** Just started and no peer yet, too early to call it offline: the chip must not say "Synced" either. */
+    val isFindingPeers: Boolean = false,
     val transactions: List<TransactionRecord> = emptyList(),
     /**
      * Broadcast state per tx hash for the active wallet+network (#432), so a
