@@ -1,19 +1,16 @@
 import Foundation
 @preconcurrency import PocketNodeCore
 
-/// The iPhone half of the shared `JournalStorage`: one UTF-8 file in the
+/// The iPhone half of the shared journal's storage: one UTF-8 file in the
 /// app's Application Support folder, beside `wallet.json`.
 ///
 /// Readable after the first unlock, so a failure that happens while the phone
 /// is locked can still be recorded, and excluded from backup like the rest of
 /// that folder. The shared `ErrorJournal` redacts the text before it gets here.
 ///
-/// The conformance is added at run time (``journalStorage``). The shared
-/// `read(): String?` is a throwing Objective-C requirement with an optional
-/// result, which Swift cannot declare: a `String?` witness is refused, and a
-/// `String` one crashes the compiler (Swift 6) or the app (Swift 5). So the
-/// three methods carry the protocol's selectors themselves.
-final class FileJournalStorage: NSObject, @unchecked Sendable {
+/// A failure is reported as nil or false; the shared `JournalFileStorage`
+/// turns it into the exception the journal catches and logs.
+final class FileJournalStorage: NSObject, JournalFile, @unchecked Sendable {
     static let fileName = "error_journal.log"
 
     private let url: URL
@@ -22,42 +19,47 @@ final class FileJournalStorage: NSObject, @unchecked Sendable {
         self.url = url
     }
 
-    /// This file as the protocol the shared journal takes.
-    var journalStorage: any JournalStorage {
-        _ = Self.conformance
-        // Succeeds once the protocol is added; the journal tests would trap.
-        return (self as AnyObject) as! any JournalStorage
+    /// This file as the storage the shared journal takes.
+    var journalStorage: JournalFileStorage { JournalFileStorage(file: self) }
+
+    func exists() -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
     }
 
-    private static let conformance: Bool = class_addProtocol(FileJournalStorage.self, JournalStorage.self as Protocol)
-
-    /// Nil with no error is "nothing stored"; nil with an error is a failure.
-    @objc(readAndReturnError:)
-    func read(error: NSErrorPointer) -> NSString? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    func readText() -> String? {
         do {
-            return try String(contentsOf: url, encoding: .utf8) as NSString
-        } catch let failure {
-            error?.pointee = failure as NSError
+            return try String(contentsOf: url, encoding: .utf8)
+        } catch {
+            NSLog("FileJournalStorage read: %@", String(describing: error))
             return nil
         }
     }
 
-    @objc(writeText:error:)
-    func write(text: String) throws {
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    func writeText(text: String) -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            NSLog("FileJournalStorage write: %@", String(describing: error))
+            return false
+        }
         // An atomic write replaces the file, so the flag is set every time.
         var file = url
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? file.setResourceValues(values)
+        return true
     }
 
-    @objc(deleteAndReturnError:)
-    func delete() throws {
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
+    func deleteFile() -> Bool {
+        guard exists() else { return true }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            NSLog("FileJournalStorage delete: %@", String(describing: error))
+            return false
+        }
     }
 }
 

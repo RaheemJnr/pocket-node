@@ -111,14 +111,26 @@ final class ErrorJournalWiringTests: XCTestCase {
     }
 
     func testAFileThatCannotBeReadOrWrittenIsNotACrash() throws {
-        // A folder where the file should be: every read and write throws, and
-        // the throw has to reach the shared journal as a Kotlin exception.
+        // A folder where the file should be: every read and write fails, and
+        // the failure has to reach the shared journal as a Kotlin exception.
         try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
 
         XCTAssertTrue(journal.entries().isEmpty)
         journal.record(tag: "send", message: "error")
 
         XCTAssertEqual(journal.entries().map(\.message), ["error"])
+    }
+
+    func testAFileThatCannotBeDeletedIsNotACrash() throws {
+        journal.record(tag: "send", message: "error")
+        let directory = fileURL.deletingLastPathComponent().path
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory) }
+
+        journal.clear()
+
+        XCTAssertTrue(journal.entries().isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
     }
 
     func testNothingStoredIsAnEmptyJournal() {
