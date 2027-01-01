@@ -860,7 +860,10 @@ async fn randomized_equivalence_with_unreliable_peers() {
                 } else {
                     1000
                 };
-                if peer == liar {
+                // Below the line only. Above it a forged reply gets its peer
+                // banned, and this mock network would keep it connected.
+                let line = u64::from(scan.storage().get_last_check_point().0) * W;
+                if peer == liar && start <= line {
                     scan.reply_filters(peer, start, count, &forged).await;
                 } else {
                     scan.reply(peer, start, count).await;
