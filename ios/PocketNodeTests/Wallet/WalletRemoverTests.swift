@@ -27,6 +27,7 @@ final class WalletRemoverTests: XCTestCase {
     private var daoFigures: [String: Int64] = [:]
     private var confirming: [String: Int] = [:]
     private var otherHoldings: OtherNetworkHoldings? = OtherNetworkHoldings()
+    private var runningUnreadable = false
     private var candidateResets: [String] = []
     private var lockHeldDuringReset: [Bool] = []
 
@@ -107,8 +108,12 @@ final class WalletRemoverTests: XCTestCase {
                 // A stand-in for the launch gate's settle: the tombstones are finished.
                 for entry in self.store.removedWallets() { try? self.store.dropRemoved(id: entry.id) }
             },
-            daoShannons: { [unowned self] id in self.daoFigures[id] ?? 0 },
-            confirmingCount: { [unowned self] id in self.confirming[id] ?? 0 },
+            runningNetworkHoldings: { [unowned self] id in
+                if self.runningUnreadable { return nil }
+                return OtherNetworkHoldings(
+                    daoShannons: self.daoFigures[id] ?? 0, confirmingTxCount: self.confirming[id] ?? 0
+                )
+            },
             otherNetworkHoldings: { [unowned self] _ in self.otherHoldings },
             resetParentCandidate: { [unowned self] parent, index in
                 self.candidateResets.append("\(parent)#\(index)")
@@ -125,6 +130,19 @@ final class WalletRemoverTests: XCTestCase {
     private func fileBytes() throws -> Data { try Data(contentsOf: store.fileURL) }
 
     // MARK: - Both networks
+
+    func testRecordsOfTheOpenNetworkThatCannotBeReadAreSaidSoAndNotReadAsChecked() async throws {
+        try seed(["A", "B"])
+        runningUnreadable = true
+        otherHoldings = OtherNetworkHoldings(daoShannons: 200, confirmingTxCount: 2)
+
+        let preview = await makeRemover().preview(id: "B")
+
+        XCTAssertEqual(preview?.runningNetworkChecked, false)
+        XCTAssertEqual(preview?.otherNetworkChecked, true)
+        XCTAssertEqual(preview?.otherDaoShannons, 200)
+        XCTAssertEqual(preview?.confirmingTxCount, 2)
+    }
 
     func testThePreviewWarnsAboutBothNetworks() async throws {
         try seed(["A", "B"])

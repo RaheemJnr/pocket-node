@@ -401,6 +401,26 @@ final class FiatPriceTests: XCTestCase {
         XCTAssertEqual(http.urls, [])
     }
 
+    /// The node runs on mainnet while testnet is saved, as after a launch that
+    /// could not read the saved choice.
+    func testTheLineFollowsTheRunningNetworkNotTheSavedOne() async {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.rjnr.pocketnode.tests.fiat-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        preferences.setSelectedNetwork(network: .mainnet)
+        let (_, sync) = AppContainer.makeNodeStack(
+            preferences: preferences, api: UniffiLightClientApi(), databaseDirectory: directory
+        )
+        preferences.setSelectedNetwork(network: .testnet)
+        http.body = coinGecko
+        let model = AppContainer.makeFiatPriceModel(sync: sync, preferences: preferences, http: http, cache: cache)
+
+        await model.refreshIfStale()
+
+        XCTAssertEqual(line(model), "≈ $500.00 USD")
+        await sync.shutdown()
+    }
+
     func testAPriceIsNotAskedForAgainWithinAMinute() async {
         http.body = coinGecko
         let model = makeModel()

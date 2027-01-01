@@ -329,7 +329,7 @@ enum WalletsCopy {
 
     static func removeOtherUnchecked(network: String) -> String {
         let networkName = NetworkNames.title(network)
-        return String(localized: "wallets.remove_other_unchecked", defaultValue: "Pocket Node could not check this wallet's Nervos DAO deposits and unconfirmed transactions on \(networkName).", comment: "Remove wallet sheet warning: the records of the network the app is not running could not be read. The argument is Mainnet or Testnet")
+        return String(localized: "wallets.remove_other_unchecked", defaultValue: "Pocket Node could not check this wallet's Nervos DAO deposits and unconfirmed transactions on \(networkName).", comment: "Remove wallet sheet warning: the records of one network could not be read. The argument is Mainnet or Testnet")
     }
 
     static func removeConfirming(_ count: Int) -> String {

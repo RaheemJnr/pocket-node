@@ -13141,7 +13141,7 @@
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Abre el selector de apps, desliza Pocket Node para cerrarla y vuelve a abrirla para continuar en CKB %@."
+            "value" : "Abre el selector de apps, desliza Pocket Node para cerrarlo y vuelve a abrirlo para continuar en CKB %@."
           }
         },
         "ru" : {
@@ -25912,7 +25912,7 @@
       }
     },
     "wallets.remove_other_unchecked" : {
-      "comment" : "Remove wallet sheet warning: the records of the network the app is not running could not be read. The argument is Mainnet or Testnet",
+      "comment" : "Remove wallet sheet warning: the records of one network could not be read. The argument is Mainnet or Testnet",
       "localizations" : {
         "en" : {
           "stringUnit" : {

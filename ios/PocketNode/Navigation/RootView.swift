@@ -354,8 +354,8 @@ struct RootView: View {
         // A sheet is presented over the root, so one that is up when the
         // restart screen appears (the switcher left open across a lock, say),
         // or that arrives later, would sit above it and stay usable.
-        .onChange(of: hasSheetOverRestartScreen, initial: true) { _, hasSheet in
-            if hasSheet { dismissSheetsForRestart() }
+        .onChange(of: sheetsOverRestartScreen, initial: true) { _, sheets in
+            if !sheets.isEmpty { dismissSheetsForRestart(sheets) }
         }
         // Last, so it covers everything drawn inside the root. A sheet is
         // presented outside the root's own hierarchy and so is not covered;
@@ -366,23 +366,52 @@ struct RootView: View {
         .environment(\.shieldStandsDownForOwnPrompt, auth.isEvaluatingBiometrics)
     }
 
-    private var hasSheetOverRestartScreen: Bool {
+    private var sheetsOverRestartScreen: Set<RootSheet> {
         let target = Self.restartScreenTarget(
             container.networkSwitch.restartTarget, isUndecided: phase == .undecided, isGated: auth.isGated
         )
-        guard target != nil else { return false }
-        return auth.challenge != nil || isShowingSwitcher || restoreSession != nil
-            || (forgotPin != nil && !isErasing)
+        return Self.sheetsToCloseForRestart(
+            isRestartScreenShown: target != nil,
+            isPinChallengeShown: auth.challenge != nil,
+            isWalletSwitcherShown: isShowingSwitcher,
+            isRestoreShown: restoreSession != nil,
+            isForgotPinShown: forgotPin != nil,
+            isErasing: isErasing
+        )
     }
 
-    /// Closes every sheet the root presents. A PIN prompt is answered no, so
-    /// its caller is not left waiting, and a running erase is left on screen.
-    private func dismissSheetsForRestart() {
-        if auth.challenge != nil { auth.resolveChallenge(granted: false) }
+    /// The sheets the root presents itself.
+    enum RootSheet: Hashable {
+        case pinChallenge, walletSwitcher, restore, forgotPin
+    }
+
+    /// The root sheets to close because the restart screen is up. A running
+    /// erase is never closed.
+    static func sheetsToCloseForRestart(
+        isRestartScreenShown: Bool,
+        isPinChallengeShown: Bool,
+        isWalletSwitcherShown: Bool,
+        isRestoreShown: Bool,
+        isForgotPinShown: Bool,
+        isErasing: Bool
+    ) -> Set<RootSheet> {
+        guard isRestartScreenShown else { return [] }
+        var sheets: Set<RootSheet> = []
+        if isPinChallengeShown { sheets.insert(.pinChallenge) }
+        if isWalletSwitcherShown { sheets.insert(.walletSwitcher) }
+        if isRestoreShown { sheets.insert(.restore) }
+        if isForgotPinShown && !isErasing { sheets.insert(.forgotPin) }
+        return sheets
+    }
+
+    /// Closes `sheets`. A PIN prompt is answered no, so its caller is not left
+    /// waiting.
+    private func dismissSheetsForRestart(_ sheets: Set<RootSheet>) {
+        if sheets.contains(.pinChallenge) { auth.resolveChallenge(granted: false) }
         walletsModel?.deferredRestore = nil
-        isShowingSwitcher = false
-        restoreSession = nil
-        if !isErasing { forgotPin = nil }
+        if sheets.contains(.walletSwitcher) { isShowingSwitcher = false }
+        if sheets.contains(.restore) { restoreSession = nil }
+        if sheets.contains(.forgotPin) { forgotPin = nil }
     }
 
     /// The network the restart screen names, or nil when it is not shown: not

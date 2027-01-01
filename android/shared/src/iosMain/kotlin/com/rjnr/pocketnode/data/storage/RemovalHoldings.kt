@@ -21,13 +21,21 @@ suspend fun readRemovalHoldings(
 ): RemovalHoldings {
     val database = createIosPocketNodeCoreDatabase(path, queryContext)
     try {
-        return RemovalHoldings(
-            daoShannons = RoomKmpDaoCellStore(database.daoCells())
-                .getActiveByWalletAndNetwork(walletId, network).sumOf { it.capacity },
-            confirmingCount = RoomKmpPendingBroadcastStore(database.pendingBroadcasts())
-                .getActive(walletId, network).size,
-        )
+        return readRemovalHoldings(database, walletId, network)
     } finally {
         database.close()
     }
 }
+
+/** [readRemovalHoldings] over an already open database, which stays open. */
+@Throws(Exception::class)
+suspend fun readRemovalHoldings(
+    database: PocketNodeCoreDatabase,
+    walletId: String,
+    network: String,
+): RemovalHoldings = RemovalHoldings(
+    daoShannons = RoomKmpDaoCellStore(database.daoCells())
+        .getActiveByWalletAndNetwork(walletId, network).sumOf { it.capacity },
+    confirmingCount = RoomKmpPendingBroadcastStore(database.pendingBroadcasts())
+        .getActive(walletId, network).size,
+)

@@ -206,6 +206,36 @@ final class NetworkSwitchTests: XCTestCase {
         XCTAssertNil(RootView.restartScreenTarget(nil, isUndecided: false, isGated: false))
     }
 
+    func testEveryRootSheetThatIsUpIsClosedForTheRestartScreen() {
+        XCTAssertEqual(
+            Self.sheets(shown: true, erasing: false),
+            [.pinChallenge, .walletSwitcher, .restore, .forgotPin]
+        )
+    }
+
+    func testARunningEraseIsNeverClosed() {
+        XCTAssertEqual(Self.sheets(shown: true, erasing: true), [.pinChallenge, .walletSwitcher, .restore])
+    }
+
+    func testNothingIsClosedWithoutTheRestartScreenOrASheet() {
+        XCTAssertEqual(Self.sheets(shown: false, erasing: false), [])
+        XCTAssertEqual(
+            RootView.sheetsToCloseForRestart(
+                isRestartScreenShown: true, isPinChallengeShown: false, isWalletSwitcherShown: false,
+                isRestoreShown: false, isForgotPinShown: false, isErasing: false
+            ),
+            []
+        )
+    }
+
+    /// With every sheet up.
+    private static func sheets(shown: Bool, erasing: Bool) -> Set<RootView.RootSheet> {
+        RootView.sheetsToCloseForRestart(
+            isRestartScreenShown: shown, isPinChallengeShown: true, isWalletSwitcherShown: true,
+            isRestoreShown: true, isForgotPinShown: true, isErasing: erasing
+        )
+    }
+
     func testStayClearsThePendingChoice() async {
         let model = makeModel()
         _ = await model.confirm()
@@ -346,6 +376,31 @@ final class NetworkSwitchTests: XCTestCase {
         let after = await model.check()
         XCTAssertEqual(after, .allowed(hasUnfinishedWork: true), file: file, line: line)
         await sync.shutdown()
+    }
+
+    /// The app's own reads over a file that is no database: the error reaches
+    /// Swift, and the switch is refused.
+    func testADatabaseThatCannotBeReadRefuses() async throws {
+        let path = directory.appendingPathComponent("broken.db").path
+        try Data(repeating: 0x5a, count: 4096).write(to: URL(fileURLWithPath: path))
+        let database = createIosPocketNodeCoreDatabase(path: path, queryContext: SharedRuntime.shared.defaultContext)
+        defer { database.close() }
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: preferences, activityGuard: activity,
+            walletIds: { ["A"] },
+            hasUnfinishedWork: { id, network in
+                try await readUnfinishedWork(database: database, walletId: id, network: network.name).isWaiting
+            }
+        )
+
+        let refusal = await model.confirm()
+
+        XCTAssertEqual(refusal, .unreadable)
+        XCTAssertNil(preferences.getPendingNetwork())
+        do {
+            _ = try await readRemovalHoldings(database: database, walletId: "A", network: "TESTNET")
+            XCTFail("the removal's read answered for a broken database")
+        } catch {}
     }
 
     func testUnfinishedWorkOfAnyListedWalletWarnsAndStillSwitches() async {

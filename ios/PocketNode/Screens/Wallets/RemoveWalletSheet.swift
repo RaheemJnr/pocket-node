@@ -95,6 +95,10 @@ struct RemoveWalletSheet: View {
                         Text(Self.daoWarning(preview.daoShannons, network: network, amountLocale: amountLocale))
                             .accessibilityIdentifier("removeWallet.dao")
                     }
+                    if !preview.runningNetworkChecked {
+                        Text(WalletsCopy.removeOtherUnchecked(network: network))
+                            .accessibilityIdentifier("removeWallet.unchecked")
+                    }
                     if preview.otherDaoShannons > 0 {
                         Text(Self.daoWarning(preview.otherDaoShannons, network: otherNetwork, amountLocale: amountLocale))
                             .accessibilityIdentifier("removeWallet.daoOtherNetwork")

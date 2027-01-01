@@ -35,7 +35,8 @@ enum RemovalBlocker: Equatable {
     case noUsableNext
 }
 
-/// A wallet's holdings on the network the app is not running.
+/// A wallet's holdings on one network. Named for its first use, the network
+/// the app is not running.
 struct OtherNetworkHoldings: Equatable, Sendable {
     var daoShannons: Int64 = 0
     var confirmingTxCount = 0
@@ -52,6 +53,8 @@ struct RemovalPreview: Equatable {
     let notBackedUp: Bool
     /// Nervos DAO capacity held by this wallet on the open network.
     let daoShannons: Int64
+    /// False when the open network's records could not be read.
+    let runningNetworkChecked: Bool
     /// The same on the other network.
     let otherDaoShannons: Int64
     /// False when the other network's records could not be read.
@@ -126,8 +129,7 @@ final class WalletRemover {
     /// The marks of removals whose write landed, until their cleanup runs. A
     /// removal that did not get that far has already ended its own mark.
     private var landedMarks: [String: RemovalsInFlight.Token] = [:]
-    private let daoShannons: @MainActor (String) async -> Int64
-    private let confirmingCount: @MainActor (String) async -> Int
+    private let runningNetworkHoldings: @MainActor (String) async -> OtherNetworkHoldings?
     private let otherNetworkHoldings: @MainActor (String) async -> OtherNetworkHoldings?
     /// Runs when a sub-account is removed: resets its parent's discovery
     /// candidate at that account index to pending, on both networks, so the
@@ -158,8 +160,7 @@ final class WalletRemover {
         inFlight: RemovalsInFlight = RemovalsInFlight(),
         applyMembership: @escaping @MainActor (WalletList) async -> Bool,
         settle: @escaping @MainActor (_ purging: Bool) async -> Void,
-        daoShannons: @escaping @MainActor (String) async -> Int64 = { _ in 0 },
-        confirmingCount: @escaping @MainActor (String) async -> Int = { _ in 0 },
+        runningNetworkHoldings: @escaping @MainActor (String) async -> OtherNetworkHoldings? = { _ in OtherNetworkHoldings() },
         otherNetworkHoldings: @escaping @MainActor (String) async -> OtherNetworkHoldings? = { _ in OtherNetworkHoldings() },
         resetParentCandidate: @escaping @MainActor (_ parentId: String, _ accountIndex: Int) async -> Void = { _, _ in },
         retireEventWatch: @escaping @MainActor (_ walletId: String) async -> Void = { _ in },
@@ -179,8 +180,7 @@ final class WalletRemover {
         self.applyMembership = applyMembership
         self.settle = settle
         self.inFlight = inFlight
-        self.daoShannons = daoShannons
-        self.confirmingCount = confirmingCount
+        self.runningNetworkHoldings = runningNetworkHoldings
         self.otherNetworkHoldings = otherNetworkHoldings
         self.resetParentCandidate = resetParentCandidate
         self.retireEventWatch = retireEventWatch
@@ -221,6 +221,7 @@ final class WalletRemover {
         } else if isActive, next == nil {
             blocker = .noUsableNext
         }
+        let running = await runningNetworkHoldings(id)
         let other = await otherNetworkHoldings(id)
         return RemovalPreview(
             identity: WalletIdentity(record),
@@ -228,10 +229,11 @@ final class WalletRemover {
             isActive: isActive,
             nextActiveName: next.flatMap { id in list.records.first { $0.id == id }?.name },
             notBackedUp: record.hasOwnPhrase && !record.mnemonicBackedUp,
-            daoShannons: await daoShannons(id),
+            daoShannons: running?.daoShannons ?? 0,
+            runningNetworkChecked: running != nil,
             otherDaoShannons: other?.daoShannons ?? 0,
             otherNetworkChecked: other != nil,
-            confirmingTxCount: await confirmingCount(id) + (other?.confirmingTxCount ?? 0),
+            confirmingTxCount: (running?.confirmingTxCount ?? 0) + (other?.confirmingTxCount ?? 0),
             subAccountCount: children,
             blocker: blocker
         )

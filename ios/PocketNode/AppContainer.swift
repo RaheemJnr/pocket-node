@@ -171,13 +171,7 @@ final class AppContainer {
         let api = UniffiLightClientApi()
         self.lightClientApi = api
         (self.lightClient, self.sync) = Self.makeNodeStack(preferences: self.preferences, api: api)
-        // The network the node runs on, not the saved one, which can differ
-        // until the restart screen's close and reopen.
-        let runningNetwork = self.sync.network
-        self.fiatPrice = Self.makeFiatPriceModel(
-            preferences: self.preferences,
-            network: { runningNetwork }
-        )
+        self.fiatPrice = Self.makeFiatPriceModel(sync: self.sync, preferences: self.preferences)
         self.contacts = Self.makeContactBook(sync: self.sync, walletStore: self.walletStore)
         Self.resetContactsForTestingIfRequested(sync: self.sync)
         // Wallet event notifications. Built here, started by nothing: every
@@ -392,14 +386,8 @@ final class AppContainer {
                 await syncForRemoval.applyMembershipChange(list, timeout: .seconds(30))
             },
             settle: { [launchGate] purging in await launchGate.settleRemovedWallets(purging: purging) },
-            daoShannons: { id in
-                let network = prefsForRemoval.getSelectedNetwork().name
-                let rows = (try? await syncForRemoval.daoCells.getActiveByWalletAndNetwork(walletId: id, network: network)) ?? []
-                return rows.reduce(Int64(0)) { $0 + $1.capacity }
-            },
-            confirmingCount: { id in
-                let network = prefsForRemoval.getSelectedNetwork().name
-                return ((try? await syncForRemoval.pendingBroadcasts.getActive(walletId: id, network: network)) ?? []).count
+            runningNetworkHoldings: { id in
+                await syncForRemoval.runningNetworkHoldings(id)
             },
             otherNetworkHoldings: { id in
                 await syncForRemoval.otherNetworkHoldings(id)
@@ -495,6 +483,18 @@ final class AppContainer {
         )
     }
 
+    /// The app's fiat line, priced for the network the node runs on, not the
+    /// saved one, which can differ until the restart screen's close and reopen.
+    static func makeFiatPriceModel(
+        sync: SyncService,
+        preferences: UserDefaultsPreferences,
+        http: any PriceHttp = AppContainer.priceHttp(),
+        cache: any PriceCache = AppContainer.priceCache()
+    ) -> FiatPriceModel {
+        let running = sync.network
+        return makeFiatPriceModel(preferences: preferences, http: http, cache: cache, network: { running })
+    }
+
     /// The one place the shared `PriceService` is wired. Building it makes no
     /// request. A test launch gets a made-up price (``TestLaunchPrice``), so
     /// no test ever asks a provider.
@@ -588,8 +588,8 @@ final class AppContainer {
             clearMemory: { [weak self] in
                 self?.restoreHintHandoff.clear()
                 self?.dropRestoreHintExport()
-                self?.networkSwitch.refresh()
             },
+            networkChoiceCleared: { [weak self] in self?.networkSwitch.refresh() },
             // Queued launches and every shown or pending wallet notification.
             cancelBackground: { [weak self] in
                 self?.backgroundRefresh.cancel()
@@ -795,12 +795,9 @@ final class AppContainer {
             isSendBusy: isSendBusy,
             isDaoBusy: isDaoBusy,
             walletIds: walletIds,
-            hasUnfinishedWork: { id, network in
-                let name = network.name
-                if try await !sync.pendingBroadcasts.getActive(walletId: id, network: name).isEmpty { return true }
-                if try await !sync.pendingDaoWithdraws.getByWalletAndNetwork(walletId: id, network: name).isEmpty { return true }
-                return try await !sync.pendingDaoUnlocks.getByWalletAndNetwork(walletId: id, network: name).isEmpty
-            }
+            // The model asks about the running network, which is the one the
+            // sync layer's database holds.
+            hasUnfinishedWork: { id, _ in try await sync.hasUnfinishedWork(walletId: id) }
         )
     }
 
