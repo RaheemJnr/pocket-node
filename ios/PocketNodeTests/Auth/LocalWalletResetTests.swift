@@ -54,6 +54,7 @@ final class LocalWalletResetTests: XCTestCase {
     private var data: FakeWalletDataEraser!
     private var memoryClears = 0
     private var backgroundCancels = 0
+    private var journal: ErrorJournal?
 
     override func setUp() async throws {
         let token = UUID().uuidString.prefix(8)
@@ -123,6 +124,7 @@ final class LocalWalletResetTests: XCTestCase {
             protectedDataAvailable: { protectedData },
             clearMemory: { [weak self] in self?.memoryClears += 1 },
             cancelBackground: { [weak self] in self?.backgroundCancels += 1 },
+            clearJournal: { [weak self] in self?.journal?.clear() },
             lockTimeout: lockTimeout
         )
     }
@@ -191,6 +193,27 @@ final class LocalWalletResetTests: XCTestCase {
         // And the launch lands on Welcome.
         let destination = await makeGate().launchDestination
         XCTAssertEqual(destination, .onboarding(.welcome))
+    }
+
+    /// The journal's entries are about the erased wallets. A run refused
+    /// before it touched anything keeps them.
+    func testTheEraseClearsTheAppErrorJournal() async throws {
+        try await makeTwoWallets()
+        let file = directory.appendingPathComponent("journal-under-test.log")
+        let journal = ErrorJournal(
+            storage: FileJournalStorage(url: file).journalStorage, clock: SystemClock.shared,
+            logger: NSLogLogger(), timeZone: DeviceTimeZoneOffset()
+        )
+        self.journal = journal
+        journal.record(tag: "send", message: "before the erase")
+
+        try? await makeReset(protectedData: false).eraseEverything()
+        XCTAssertEqual(journal.entries().count, 1)
+
+        try await makeReset().eraseEverything()
+
+        XCTAssertTrue(journal.entries().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     /// Android's factory reset puts wallet notifications back to "never asked" and clears the

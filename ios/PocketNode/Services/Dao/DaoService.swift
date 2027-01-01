@@ -324,29 +324,22 @@ final class DaoService: DaoServicing {
     // MARK: - Operations
 
     func deposit(amount: Int64, keepBack: Int64, from screen: DaoScreenContext) async -> DaoOpResult {
-        journaled(await perform(kind: .deposit(amount), position: nil, screen: screen, keepBack: keepBack))
+        await perform(kind: .deposit(amount), position: nil, screen: screen, keepBack: keepBack)
     }
 
     func withdraw(_ position: DaoPosition, from screen: DaoScreenContext) async -> DaoOpResult {
-        journaled(await perform(kind: .withdraw, position: position, screen: screen, keepBack: 0))
+        await perform(kind: .withdraw, position: position, screen: screen, keepBack: 0)
     }
 
     func unlock(_ position: DaoPosition, from screen: DaoScreenContext) async -> DaoOpResult {
-        journaled(await perform(kind: .unlock, position: position, screen: screen, keepBack: 0))
+        await perform(kind: .unlock, position: position, screen: screen, keepBack: 0)
     }
 
-    /// Notes a refusal or a failure on the way back to the screen: the raw
-    /// reason where there is one, since that is what a bug report needs.
-    private func journaled(_ result: DaoOpResult) -> DaoOpResult {
-        switch result {
-        case .refused(let message, let source):
-            journal?.record(tag: "dao", message: source?.raw ?? message)
-        case .failed(let alert):
-            journal?.record(tag: "dao", message: alert.detail ?? alert.message)
-        case .sent, .cancelled:
-            break
-        }
-        return result
+    /// A refusal: `reason` (the raw, untranslated one, for a bug report) goes
+    /// to the journal, `message` to the screen.
+    private func refused(_ reason: String, _ message: String, source: DaoRefusalSource? = nil) -> DaoOpResult {
+        journal?.record(tag: "dao", message: reason)
+        return .refused(message, source: source)
     }
 
     /// Whether a deposit of `amount` still keeps `keepBack` plus its fee in
@@ -359,6 +352,8 @@ final class DaoService: DaoServicing {
 
     func rescan() async -> Result<Int64, DaoAlert> {
         guard let w = wallet() else {
+            // i18n-allow: a raw reason for the error journal, not shown on screen
+            journal?.record(tag: "dao", message: "rescan: no active wallet")
             return .failure(DaoAlert(walletId: "", message: DaoCopy.noActiveWallet, detail: nil))
         }
         let feed = self.feed
@@ -385,12 +380,12 @@ final class DaoService: DaoServicing {
         screen: DaoScreenContext,
         keepBack: Int64
     ) async -> DaoOpResult {
-        if claims.inFlight != nil { return .refused(DaoCopy.busy) }
-        guard let w = wallet() else { return .refused(DaoCopy.noActiveWallet) }
+        if claims.inFlight != nil { return refused("another DAO operation is being prepared", DaoCopy.busy) }
+        guard let w = wallet() else { return refused("no active wallet", DaoCopy.noActiveWallet) }
         guard w.walletId == sync.activeWalletId, w.walletId == screen.walletId else {
-            return .refused(DaoCopy.walletChanged)
+            return refused("the screen's wallet is not the active one", DaoCopy.walletChanged)
         }
-        guard screen.phase == .live else { return .refused(DaoCopy.notLive) }
+        guard screen.phase == .live else { return refused("the DAO list is not live", DaoCopy.notLive) }
         if let position {
             let allowed = DaoActionRules.canAct(
                 position,
@@ -400,15 +395,17 @@ final class DaoService: DaoServicing {
                 phase: screen.phase
             )
             let expected: DaoPositionStatus = kind == .unlock ? .unlockable : .deposited
-            guard allowed, position.status == expected else { return .refused(DaoCopy.staleRow) }
+            guard allowed, position.status == expected else {
+                return refused("the row may not be acted on", DaoCopy.staleRow)
+            }
         }
         if case .deposit(let amount) = kind, !keepsReserve(amount, keepBack: keepBack) {
-            return .refused(DaoCopy.keepReserve)
+            return refused("the deposit would not keep the reserve", DaoCopy.keepReserve)
         }
         // The activity hold, taken with the claim and released with it. A
         // wallet change in progress refuses the operation outright.
         guard let hold = activityGuard.tryBegin(.dao(walletId: w.walletId)) else {
-            return .refused(DaoCopy.walletChanging)
+            return refused("a wallet change is in progress", DaoCopy.walletChanging)
         }
         let claim = DaoClaim(
             token: UUID(),
@@ -440,9 +437,9 @@ final class DaoService: DaoServicing {
             // change would fall below one cell is refused here, not after
             // Face ID. A dry run that fails or does not answer in time
             // refuses too, and releases the claim so nothing stays blocked.
-            if case .refused(let message, let source) = await timedDepositPreflight(w, amount: amount) {
+            if case .refused(let message, let source, let reason) = await timedDepositPreflight(w, amount: amount) {
                 finish(claim)
-                return .refused(message, source: source)
+                return refused(reason, message, source: source)
             }
         }
         if let outPoint {
@@ -452,15 +449,16 @@ final class DaoService: DaoServicing {
                 } catch {
                     finish(claim)
                     let raw = Self.raw(error)
-                    return .refused(
+                    return refused(
+                        raw,
                         DaoCopy.message(for: raw, op: op, locale: messageLocale()),
                         source: DaoCopy.amountSource(for: raw, op: op)
                     )
                 }
             }
-            if let refusal = await conflictRefusal(w, outPoint) {
+            if let conflict = await conflictRefusal(w, outPoint) {
                 finish(claim)
-                return .refused(refusal)
+                return refused(conflict.reason, conflict.message)
             }
         }
 
@@ -474,10 +472,12 @@ final class DaoService: DaoServicing {
             return .cancelled
         case .interrupted:
             finish(claim)
-            return fail(claim, message: AuthCopy.interrupted, detail: nil)
+            // i18n-allow: a raw reason for the error journal, not shown on screen
+            return fail(claim, message: AuthCopy.interrupted, detail: nil, reason: "authentication interrupted")
         case .failed:
             finish(claim)
-            return fail(claim, message: AuthCopy.verificationFailed, detail: nil)
+            // i18n-allow: a raw reason for the error journal, not shown on screen
+            return fail(claim, message: AuthCopy.verificationFailed, detail: nil, reason: "authentication failed")
         }
         defer { authContext?.invalidate() }
         var decoded: [UInt8]?
@@ -486,7 +486,8 @@ final class DaoService: DaoServicing {
             decoded = WalletCreator.decodePrivateKey(bundle.privateKeyHex)
         } catch WalletKeyStoreError.authenticationInterrupted {
             finish(claim)
-            return fail(claim, message: AuthCopy.interrupted, detail: nil)
+            // i18n-allow: a raw reason for the error journal, not shown on screen
+            return fail(claim, message: AuthCopy.interrupted, detail: nil, reason: "key authentication interrupted")
         } catch WalletKeyStoreError.authenticationCancelled {
             // The user's own Cancel on the Secure Enclave sheet: quiet.
             finish(claim)
@@ -515,16 +516,16 @@ final class DaoService: DaoServicing {
               current?.network == w.network
         else {
             finish(claim)
-            return .refused(DaoCopy.walletChanged)
+            return refused("the wallet changed during authentication", DaoCopy.walletChanged)
         }
-        if let outPoint, let refusal = await conflictRefusal(w, outPoint) {
+        if let outPoint, let conflict = await conflictRefusal(w, outPoint) {
             finish(claim)
-            return .refused(refusal)
+            return refused(conflict.reason, conflict.message)
         }
         // The balance can have moved while the prompt was up.
         if case .deposit(let amount) = claim.kind, !keepsReserve(amount, keepBack: keepBack) {
             finish(claim)
-            return .refused(DaoCopy.keepReserve)
+            return refused("the balance no longer keeps the reserve", DaoCopy.keepReserve)
         }
 
         // Step 6. Every prompt is answered, the key is loaded and the snapshot
@@ -576,7 +577,7 @@ final class DaoService: DaoServicing {
     enum PreflightAnswer: Equatable, Sendable {
         /// The builder would take it; the fee its plan pays.
         case planned(fee: Int64)
-        case refused(String, source: DaoRefusalSource? = nil)
+        case refused(String, source: DaoRefusalSource? = nil, reason: String)
     }
 
     /// The fee the deposit's plan pays right now, for the review sheet, or
@@ -606,7 +607,8 @@ final class DaoService: DaoServicing {
                 let isDust = classifySendError(raw: raw).key == SendErrorKey.dustChange
                 continuation.yield(.refused(
                     DaoCopy.depositPreflightMessage(for: raw, locale: locale),
-                    source: isDust ? nil : DaoCopy.amountSource(for: raw, op: .deposit)
+                    source: isDust ? nil : DaoCopy.amountSource(for: raw, op: .deposit),
+                    reason: raw
                 ))
             }
             continuation.finish()
@@ -614,10 +616,12 @@ final class DaoService: DaoServicing {
         let timer = Task { @MainActor in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
-            continuation.yield(.refused(DaoCopy.lightClientNoAnswer))
+            // i18n-allow: a raw reason for the error journal, not shown on screen
+            continuation.yield(.refused(DaoCopy.lightClientNoAnswer, reason: "deposit dry run timed out"))
             continuation.finish()
         }
-        var answer = PreflightAnswer.refused(DaoCopy.lightClientNoAnswer)
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        var answer = PreflightAnswer.refused(DaoCopy.lightClientNoAnswer, reason: "deposit dry run gave no answer")
         for await first in answers {
             answer = first
             break
@@ -629,11 +633,13 @@ final class DaoService: DaoServicing {
 
     /// The conflict check's refusal, or nil. A check that cannot answer
     /// refuses: nothing is signed on a guess.
-    private func conflictRefusal(_ w: DaoWalletSnapshot, _ outPoint: DaoOutPoint) async -> String? {
+    private func conflictRefusal(
+        _ w: DaoWalletSnapshot, _ outPoint: DaoOutPoint
+    ) async -> (reason: String, message: String)? {
         do {
-            return try await feed.conflict(w, outPoint).map { DaoCopy.gatewayRefusal($0) ?? $0 }
+            return try await feed.conflict(w, outPoint).map { ($0, DaoCopy.gatewayRefusal($0) ?? $0) }
         } catch {
-            return DaoCopy.conflictCheckFailed
+            return (Self.raw(error), DaoCopy.conflictCheckFailed)
         }
     }
 
@@ -648,7 +654,10 @@ final class DaoService: DaoServicing {
         if let hold = holds.removeValue(forKey: claim.token) { activityGuard.end(hold) }
     }
 
-    private func fail(_ claim: DaoClaim, message: String, detail: String?, source: DaoRefusalSource? = nil) -> DaoOpResult {
+    private func fail(
+        _ claim: DaoClaim, message: String, detail: String?, reason: String? = nil, source: DaoRefusalSource? = nil
+    ) -> DaoOpResult {
+        journal?.record(tag: "dao", message: reason ?? detail ?? message)
         let alert = DaoAlert(walletId: claim.walletId, message: message, detail: detail, source: source)
         self.alert = alert
         return .failed(alert)

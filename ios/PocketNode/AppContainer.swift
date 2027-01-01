@@ -580,7 +580,8 @@ final class AppContainer {
             cancelBackground: { [weak self] in
                 self?.backgroundRefresh.cancel()
                 self?.notificationPoster.removeAll()
-            }
+            },
+            clearJournal: { [errorJournal] in errorJournal.clear() }
         )
         #if DEBUG
         // UI tests only: the iOS 27 simulator fails the owner check at once

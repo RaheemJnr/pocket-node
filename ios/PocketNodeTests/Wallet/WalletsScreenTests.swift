@@ -668,7 +668,7 @@ final class WalletsScreenTests: XCTestCase {
         let reset = LocalWalletReset(
             walletStore: walletStore, walletKeyStore: keyStore, keyKeychain: keyKeychain, pinKeychain: pinKeychain,
             preferences: prefs, auth: gate.auth, data: FakeWalletDataEraser(keychain: keyKeychain), writeLock: lock,
-            protectedDataAvailable: { true }, clearMemory: {}
+            protectedDataAvailable: { true }, clearMemory: {}, clearJournal: {}
         )
 
         let summary = await reset.summary()
