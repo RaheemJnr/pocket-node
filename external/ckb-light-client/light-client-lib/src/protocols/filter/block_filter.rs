@@ -22,6 +22,7 @@ use log::{debug, info, log_enabled, trace, warn, Level};
 use rand::seq::SliceRandom as _;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub(crate) const GET_BLOCK_FILTERS_TOKEN: u64 = 0;
@@ -31,6 +32,10 @@ pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_TOKEN: u64 = 2;
 pub(crate) const GET_BLOCK_FILTERS_DURATION: Duration = Duration::from_secs(1);
 pub(crate) const GET_BLOCK_FILTER_HASHES_DURATION: Duration = Duration::from_secs(10);
 pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_DURATION: Duration = Duration::from_secs(30);
+
+/// A tick does a full pass this soon after the last one only while there is
+/// scanning to do. A wallet at the tip passes every third second.
+const IDLE_PASS_MS: u64 = 2_500;
 
 const GET_BLOCK_FILTERS_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -52,6 +57,10 @@ pub struct FilterProtocol {
     /// Read on every planning pass.
     pub(crate) limits: SharedScanLimits,
     rate: RwLock<ScanRate>,
+    /// Whether the last pass found nothing left to scan.
+    idle: AtomicBool,
+    /// When a tick last did a full pass.
+    last_pass: AtomicU64,
     /// Requests awaiting a reply, as `(peer, start number)`.
     pub(crate) requested_hashes: RwLock<Requests>,
     pub(crate) requested_filters: RwLock<Requests>,
@@ -65,6 +74,12 @@ pub struct FilterProtocol {
 }
 
 impl FilterProtocol {
+    /// Let the next tick pass, without a clock.
+    #[cfg(test)]
+    pub(crate) fn wake(&self) {
+        self.last_pass.store(0, Ordering::Relaxed);
+    }
+
     pub fn new(storage: Storage, peers: Arc<Peers>) -> Self {
         Self {
             storage,
@@ -72,6 +87,8 @@ impl FilterProtocol {
             fetcher: Default::default(),
             limits: Default::default(),
             rate: Default::default(),
+            idle: Default::default(),
+            last_pass: Default::default(),
             requested_hashes: Default::default(),
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
@@ -395,6 +412,7 @@ impl FilterProtocol {
                     std::cmp::Reverse(state.get_last_header().total_difficulty())
                 });
                 let Some((_, proof)) = proved.first() else {
+                    self.idle.store(true, Ordering::Relaxed);
                     return;
                 };
                 let tip = proof.get_last_header().header().number();
@@ -439,6 +457,11 @@ impl FilterProtocol {
                     write_lock!(self.scheduler).sent(&request, peer, now);
                     self.send_get_block_filters(Arc::clone(&nc), peer, request.start);
                 }
+                let synced = states
+                    .iter()
+                    .all(|s| s.pending.is_none() && s.settled >= tip);
+                let idle = synced && read_lock!(self.fetcher).len() == 0;
+                self.idle.store(idle, Ordering::Relaxed);
                 self.request_tail_hashes(&states, nc);
                 return;
             }
@@ -449,7 +472,8 @@ impl FilterProtocol {
                 );
                 return;
             }
-            Ok(None) => {}
+            // No windows here, so the slower cadence is enough.
+            Ok(None) => self.idle.store(true, Ordering::Relaxed),
         }
         let min_filtered_block_number = self.storage.get_min_filtered_block_number();
         let start_number = self
@@ -967,7 +991,12 @@ impl CKBProtocolHandler for FilterProtocol {
     async fn notify(&mut self, nc: BoxedCKBProtocolContext, token: u64) {
         match token {
             GET_BLOCK_FILTERS_TOKEN => {
-                self.try_send_get_block_filters(nc, false).await;
+                let now = ckb_systemtime::unix_time_as_millis();
+                let since = now.saturating_sub(self.last_pass.load(Ordering::Relaxed));
+                if !self.idle.load(Ordering::Relaxed) || since >= IDLE_PASS_MS {
+                    self.last_pass.store(now, Ordering::Relaxed);
+                    self.try_send_get_block_filters(nc, false).await;
+                }
                 self.log_scan_rate();
             }
             GET_BLOCK_FILTER_HASHES_TOKEN => {

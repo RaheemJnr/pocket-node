@@ -252,7 +252,9 @@ impl Session {
             .collect()
     }
 
+    /// One timer tick, as long after the last as a quiet scan waits.
     async fn tick(&mut self) {
+        self.protocol.wake();
         self.protocol
             .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
             .await;
@@ -1166,10 +1168,7 @@ async fn rewound_script_discards_the_partial_window() {
         if storage.get_earliest_matched_blocks().is_some() {
             break;
         }
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
+        session.tick().await;
         let (peer, start) = session.last_request(false);
         let count = 1000.min(CHECK_POINT_INTERVAL + 1 - start);
         session.reply(peer, &fixture.genuine, start, count).await;
@@ -1251,10 +1250,7 @@ async fn retried_filter_request_has_its_own_deadline() {
     fixture.connect(&session.peers, PeerIndex::new(3), 4000);
     let mut asked = Vec::new();
     for _ in 0..3 {
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
+        session.tick().await;
         asked.push(session.last_request(false).0);
         session
             .protocol

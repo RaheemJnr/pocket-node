@@ -284,7 +284,9 @@ impl Scan {
             .map_or_else(|| synthetic(number), |b| b.header().calc_header_hash())
     }
 
+    /// One timer tick, as long after the last as a quiet scan waits.
     async fn tick(&mut self) {
+        self.protocol.wake();
         self.protocol
             .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
             .await;
@@ -715,6 +717,34 @@ async fn randomized_equivalence() {
         }
         assert_eq!(scan.found, scan.expected(&positions), "seed {seed}");
     }
+}
+
+#[tokio::test]
+async fn a_wallet_at_the_tip_passes_less_often() {
+    let mut scan = Scan::new("windows-idle", &[0], W, 1, 2, no_hits);
+    scan.run(1000).await;
+    scan.tick().await;
+    scan.take();
+    // Something to do again, right after a pass that found nothing.
+    let status = ScriptStatus {
+        script: script(0),
+        script_type: ScriptType::Lock,
+        block_number: 0,
+    };
+    scan.storage()
+        .update_filter_scripts(vec![status], SetScriptsCommand::All);
+    scan.protocol
+        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+    assert_eq!(scan.take(), vec![], "waits for the slower cadence");
+    scan.tick().await;
+    assert!(!scan.take().is_empty());
+    // With windows outstanding every tick passes.
+    scan.protocol.fetcher.write().unwrap().age();
+    scan.protocol
+        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
+        .await;
+    assert!(!scan.take().is_empty());
 }
 
 #[tokio::test]
