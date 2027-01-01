@@ -62,6 +62,9 @@ final class AppContainer {
     /// the sync stack, the key store and the auth gate.
     let send: SendService
 
+    /// The network switch: the Settings row and the restart screen.
+    let networkSwitch: NetworkSwitchModel
+
     /// The typed Send form, kept in memory across an app lock. Never persisted.
     let sendDrafts = SendDraftStore()
 
@@ -152,12 +155,17 @@ final class AppContainer {
         ProtectedDataMonitor.shared.refresh()
         let keyStore = walletKeyStore
         Task { _ = await keyStore.isInstallCleared }
+        // A launch that could not read the defaults missed a pending choice.
+        networkSwitch.refresh()
     }
 
     init() {
         Self.resetStateForTestingIfRequested()
 
         self.preferences = UserDefaultsPreferences()
+        // Before anything reads the network: the light client, the sync layer
+        // and every database are fixed to it for the life of the process.
+        preferences.promotePendingNetwork()
         Self.applyNetworkOverrideForTestingIfPresent(preferences: preferences)
         self.walletStore = WalletStore()
         let pricePreferences = self.preferences
@@ -178,6 +186,12 @@ final class AppContainer {
         )
         self.contacts = Self.makeContactBook(sync: self.sync, walletStore: self.walletStore)
         Self.resetContactsForTestingIfRequested(sync: self.sync)
+        self.networkSwitch = Self.makeNetworkSwitchModel(
+            sync: self.sync,
+            preferences: self.preferences,
+            walletStore: self.walletStore,
+            activityGuard: activityGuard
+        )
 
         // Wallet event notifications. Built here, started by nothing: every
         // piece stays idle while the preference is off (the default).
@@ -727,6 +741,31 @@ final class AppContainer {
         )
     }
 
+    /// The one place the network switch is wired. Unfinished work is read
+    /// from the running network's database, for every listed wallet.
+    static func makeNetworkSwitchModel(
+        sync: SyncService,
+        preferences: UserDefaultsPreferences,
+        walletStore: WalletStore,
+        activityGuard: WalletActivityGuard
+    ) -> NetworkSwitchModel {
+        NetworkSwitchModel(
+            running: sync.network,
+            preferences: preferences,
+            activityGuard: activityGuard,
+            walletIds: {
+                guard case .loaded(let list, _) = walletStore.loadState() else { return nil }
+                return list.records.map(\.id)
+            },
+            hasUnfinishedWork: { id, network in
+                let name = network.name
+                if try await !sync.pendingBroadcasts.getActive(walletId: id, network: name).isEmpty { return true }
+                if try await !sync.pendingDaoWithdraws.getByWalletAndNetwork(walletId: id, network: name).isEmpty { return true }
+                return try await !sync.pendingDaoUnlocks.getByWalletAndNetwork(walletId: id, network: name).isEmpty
+            }
+        )
+    }
+
     /// Backs Node Status's App errors section.
     func makeAppErrorsModel() -> AppErrorsModel {
         AppErrorsModel(journal: errorJournal)
@@ -1147,6 +1186,7 @@ final class AppContainer {
         InstallMarker().clearForTesting()
         // A fresh device has not been asked about wallet notifications.
         UserDefaultsPreferences().resetEventNotifications()
+        UserDefaultsPreferences().clearPendingNetwork()
         AppDirectories.removeOfflineDataForTesting()
         #endif
     }

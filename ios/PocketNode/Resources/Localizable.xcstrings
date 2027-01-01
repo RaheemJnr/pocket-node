@@ -12926,6 +12926,267 @@
         }
       }
     },
+    "network_switch.confirm_body" : {
+      "comment" : "Network switch dialog body. The argument is the current network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node needs to close and open again to switch. Your wallets and your %@ data stay on this iPhone, and you can switch back at any time."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node necesita cerrarse y volver a abrirse para cambiar. Tus billeteras y tus datos de %@ se quedan en este iPhone, y puedes volver cuando quieras."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы переключиться, Pocket Node нужно закрыть и открыть снова. Ваши кошельки и данные %@ останутся на этом iPhone, и вы сможете вернуться в любой момент."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node 需要关闭后重新打开才能切换。您的钱包和 %@ 数据会保留在此 iPhone 上，您可以随时切换回来。"
+          }
+        }
+      }
+    },
+    "network_switch.confirm_button" : {
+      "comment" : "Network switch dialog button that saves the choice",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cambiar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переключить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换"
+          }
+        }
+      }
+    },
+    "network_switch.confirm_title" : {
+      "comment" : "Network switch dialog title. The argument is Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Switch to CKB %@?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Cambiar a CKB %@?"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Переключиться на CKB %@?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "切换到 CKB %@？"
+          }
+        }
+      }
+    },
+    "network_switch.refused_title" : {
+      "comment" : "Title of the dialog that refuses a network switch",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Can't switch network yet"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aún no se puede cambiar de red"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пока нельзя переключить сеть"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "暂时无法切换网络"
+          }
+        }
+      }
+    },
+    "network_switch.refused_unfinished" : {
+      "comment" : "Network switch refused. The argument is the current network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A payment or Nervos DAO step on %@ is still waiting. You can switch after it is confirmed. Check Activity or Nervos DAO."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un pago o un paso de Nervos DAO en %@ sigue pendiente. Podrás cambiar cuando se confirme. Revisa Actividad o Nervos DAO."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Платёж или операция Nervos DAO в %@ ещё ожидает. Переключиться можно после подтверждения. Проверьте «Активность» или Nervos DAO."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 上有一笔付款或 Nervos DAO 操作仍在等待。确认后即可切换。请查看“动态”或 Nervos DAO。"
+          }
+        }
+      }
+    },
+    "network_switch.refused_unreadable" : {
+      "comment" : "Network switch refused: the wallet's records could not be read",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node could not check for unfinished payments. Try again in a moment."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node no pudo comprobar si hay pagos pendientes. Inténtalo de nuevo en un momento."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node не удалось проверить незавершённые платежи. Повторите попытку чуть позже."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node 无法检查未完成的付款。请稍后再试。"
+          }
+        }
+      }
+    },
+    "network_switch.restart_instruction" : {
+      "comment" : "How to close and reopen the app. The argument is the chosen network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open the app switcher, swipe Pocket Node away, then open it again to continue on CKB %@."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abre el selector de apps, desliza Pocket Node para cerrarla y vuelve a abrirla para continuar en CKB %@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Откройте переключатель приложений, смахните Pocket Node и откройте снова, чтобы продолжить в CKB %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开 App 切换器，上滑关闭 Pocket Node，然后重新打开，即可在 CKB %@ 上继续。"
+          }
+        }
+      }
+    },
+    "network_switch.restart_title" : {
+      "comment" : "Title of the screen shown after choosing another network",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart to finish"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reinicia para terminar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перезапустите, чтобы завершить"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重新启动以完成"
+          }
+        }
+      }
+    },
+    "network_switch.stay" : {
+      "comment" : "Button that cancels a network switch. The argument is the current network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stay on %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seguir en %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Остаться в %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "继续使用 %@"
+          }
+        }
+      }
+    },
     "node.app_errors_clear" : {
       "comment" : "Node status button that deletes the recorded app errors",
       "localizations" : {

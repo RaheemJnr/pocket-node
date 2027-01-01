@@ -1,3 +1,4 @@
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// Routes mirror the Android `NavGraph.kt` names so the two apps stay readable
@@ -112,6 +113,19 @@ struct RootView: View {
 
     var body: some View {
         Group {
+            if let target = Self.restartScreenTarget(
+                container.networkSwitch.restartTarget,
+                isUndecided: phase == .undecided,
+                isGated: auth.isGated
+            ) {
+                // In place of everything else, so no payment, DAO step,
+                // address or wallet change is reachable. The node runs on.
+                NetworkRestartView(
+                    target: target,
+                    running: container.networkSwitch.running,
+                    onStay: { container.networkSwitch.stay() }
+                )
+            } else {
             switch phase {
             case .undecided:
                 Color(uiColor: .systemBackground)
@@ -214,6 +228,7 @@ struct RootView: View {
                 } else {
                     wallet
                 }
+            }
             }
         }
         // Decided once per launch, from what is stored rather than from how
@@ -341,6 +356,12 @@ struct RootView: View {
         // Outermost, so the root shield and any nested one (the recovery
         // phrase screens) both stand down for the app's own Face ID prompt.
         .environment(\.shieldStandsDownForOwnPrompt, auth.isEvaluatingBiometrics)
+    }
+
+    /// The network the restart screen names, or nil when it is not shown: not
+    /// before the launch is routed, and never in front of the lock screen.
+    static func restartScreenTarget(_ target: NetworkType?, isUndecided: Bool, isGated: Bool) -> NetworkType? {
+        isUndecided || isGated ? nil : target
     }
 
     /// Carries out a ``LaunchGate/RestoreRoute``. Returns true when there is
@@ -893,6 +914,7 @@ struct RootView: View {
             }
             view.syncModeLabel = home.syncMode.map(SyncCopy.title(for:))
         }
+        view.networkSwitch = container.networkSwitch
         view.onNodeStatus = { path.append(Route.nodeStatus) }
         view.onFaq = { path.append(Route.faq(nil)) }
         #if DEBUG

@@ -30,6 +30,7 @@ struct SettingsLayout {
         case addressBook
         case restoreHint
         case syncOptions
+        case network
         case nodeStatus
         case fiatPrice
         case notifications
@@ -52,6 +53,7 @@ struct SettingsLayout {
         var hasWallets = false
         var hasAddressBook = false
         var hasSyncOptions = false
+        var hasNetworkSwitch = false
         var hasNodeStatus = false
         var hasFiatPrice = false
         var hasNotifications = false
@@ -81,6 +83,7 @@ struct SettingsLayout {
         ].compactMap { $0 }))
         all.append((.syncNetwork, [
             input.hasSyncOptions ? .syncOptions : nil,
+            input.hasNetworkSwitch ? .network : nil,
             input.hasNodeStatus ? .nodeStatus : nil,
         ].compactMap { $0 }))
         all.append((.privacyServices, input.hasFiatPrice ? [.fiatPrice] : []))

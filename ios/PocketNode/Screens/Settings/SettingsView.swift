@@ -1,3 +1,4 @@
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// The settings list, in Android's order (`SettingsLayout`): Security (reach
@@ -58,6 +59,10 @@ struct SettingsView: View {
     var onSyncOptions: (() -> Void)?
     /// The chosen sync mode's name, shown as the Sync options row's value.
     var syncModeLabel: String?
+    /// The network switch's model. Nil hides the Network row.
+    var networkSwitch: NetworkSwitchModel?
+    /// The network switch's confirmation or refusal, while it is up.
+    @State private var networkAlert: NetworkSwitchAlert?
     /// Opens Node Status. Nil hides the row.
     var onNodeStatus: (() -> Void)?
     /// Opens the FAQ. Nil hides the row.
@@ -75,6 +80,7 @@ struct SettingsView: View {
             hasWallets: onWallets != nil,
             hasAddressBook: onAddressBook != nil,
             hasSyncOptions: onSyncOptions != nil,
+            hasNetworkSwitch: networkSwitch != nil,
             hasNodeStatus: onNodeStatus != nil,
             hasFiatPrice: fiatPrice != nil,
             hasNotifications: notifications != nil,
@@ -171,6 +177,27 @@ struct SettingsView: View {
         .onAppear { restoreHint.screenAppeared() }
         .task { await notifications?.refresh() }
         .onAppear { biometricsOn = auth.isBiometricEnabled }
+        .alert(
+            networkAlert?.title ?? "",
+            isPresented: Binding(get: { networkAlert != nil }, set: { if !$0 { networkAlert = nil } }),
+            presenting: networkAlert
+        ) { alert in
+            switch alert {
+            case .confirm:
+                Button(NetworkSwitchCopy.confirmButton) {
+                    Task {
+                        guard let networkSwitch, let refusal = await networkSwitch.confirm() else { return }
+                        networkAlert = .refused(refusal, running: networkSwitch.running)
+                    }
+                }
+                .accessibilityIdentifier("networkSwitch.confirm")
+                Button(CommonCopy.cancel, role: .cancel) {}
+            case .refused:
+                Button(CommonCopy.ok, role: .cancel) {}
+            }
+        } message: { alert in
+            Text(alert.message)
+        }
         .sheet(item: $openPage) { page in
             SafariView(url: page.url)
                 .ignoresSafeArea()
@@ -376,6 +403,23 @@ struct SettingsView: View {
                     action: onSyncOptions
                 )
                 .accessibilityIdentifier("settings.syncOptions")
+            }
+        case .network:
+            if let networkSwitch {
+                navigationRow(
+                    NodeStatusCopy.rowNetwork,
+                    value: NetworkNames.title(networkSwitch.running.name),
+                    systemImage: "network"
+                ) {
+                    Task {
+                        if let refusal = await networkSwitch.refusal() {
+                            networkAlert = .refused(refusal, running: networkSwitch.running)
+                        } else {
+                            networkAlert = .confirm(running: networkSwitch.running, target: networkSwitch.other)
+                        }
+                    }
+                }
+                .accessibilityIdentifier("settings.network")
             }
         case .nodeStatus:
             if let onNodeStatus {

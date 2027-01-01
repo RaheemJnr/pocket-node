@@ -17,6 +17,7 @@ final class SettingsLayoutTests: XCTestCase {
             hasWallets: true,
             hasAddressBook: true,
             hasSyncOptions: true,
+            hasNetworkSwitch: true,
             hasNodeStatus: true,
             hasFiatPrice: true,
             hasNotifications: true,
@@ -29,7 +30,7 @@ final class SettingsLayoutTests: XCTestCase {
         XCTAssertEqual(layout.sectionOrder, [.security, .wallet, .syncNetwork, .privacyServices, .notifications, .helpAbout])
         XCTAssertEqual(layout.rows(in: .security), [.securityChecklist, .changePin, .backUp, .biometrics])
         XCTAssertEqual(layout.rows(in: .wallet), [.wallets, .addressBook, .restoreHint])
-        XCTAssertEqual(layout.rows(in: .syncNetwork), [.syncOptions, .nodeStatus])
+        XCTAssertEqual(layout.rows(in: .syncNetwork), [.syncOptions, .network, .nodeStatus])
         XCTAssertEqual(layout.rows(in: .privacyServices), [.fiatPrice])
         XCTAssertEqual(layout.rows(in: .notifications), [.notifications])
         XCTAssertEqual(layout.rows(in: .helpAbout), [.helpFaq, .language, .version, .openSource, .privacyPolicy])
