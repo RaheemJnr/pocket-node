@@ -601,6 +601,9 @@
     <string name="home_finish_syncing_before_making_transactions">Дождитесь окончания синхронизации перед транзакциями</string>
     <string name="home_see_all">Показать все</string>
     <string name="home_synced">✓ Синхронизировано</string>
+    <string name="home_offline">Нет сети</string>
+    <string name="home_balance_last_known_label">Последний известный баланс на блоке %1$s</string>
+    <string name="send_no_peers_notice">Нет подключённых пиров. Отправленная сейчас транзакция не попадёт в сеть, пока телефон снова не подключится.</string>
     <string name="home_no_transactions_yet">Транзакций пока нет</string>
     <string name="home_your_transaction_history_will_appear">Здесь появится история транзакций</string>
     <string name="home_transaction_details">Детали транзакции</string>

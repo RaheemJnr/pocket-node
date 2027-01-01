@@ -1427,4 +1427,90 @@ class HomeViewModelWalletChangeTest {
 
         assertEquals(3, vm.uiState.value.peerCount)
     }
+
+    /**
+     * #657: with no peers the tip stops moving, so the sync flow emits nothing more. The timer
+     * still has to notice, or Home keeps saying "Synced" for the whole outage.
+     */
+    @Test
+    fun `losing every peer after the tip stops moving marks Home offline`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+        assertFalse("no reading yet is not offline", vm.uiState.value.isOffline)
+
+        peersJson = "[{}]"
+        scheduler.advanceTimeBy(16_000L)
+        settle { vm.uiState.value.peerCount == 1 }
+        assertFalse(vm.uiState.value.isOffline)
+
+        peersJson = "[]" // no syncPoll: nothing new to emit
+        scheduler.advanceTimeBy(16_000L)
+        settle { vm.uiState.value.isOffline }
+        assertTrue(vm.uiState.value.isOffline)
+
+        peersJson = "[{},{}]"
+        scheduler.advanceTimeBy(16_000L)
+        settle { !vm.uiState.value.isOffline }
+        assertFalse(vm.uiState.value.isOffline)
+    }
+
+    /** #657: a refresh can sit in the history for a long time, and the peers can go away meanwhile. */
+    @Test
+    fun `losing every peer during a slow refresh marks Home offline`() {
+        val vm = newViewModel()
+        vm.started()
+        recoveryLifetime.onStarted()
+        peersJson = "[{}]"
+        val walks = historyWalks.get()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        historyWalkGate = gate
+        try {
+            vm.refresh()
+            settle { vm.uiState.value.peerCount == 1 && historyWalks.get() > walks }
+
+            peersJson = "[]"
+            scheduler.advanceTimeBy(16_000L)
+            settle { vm.uiState.value.isOffline }
+            assertTrue("the refresh is still running", vm.uiState.value.isRefreshing)
+        } finally {
+            gate.countDown()
+            historyWalkGate = null
+        }
+        settle()
+    }
+
+    /** #657: the light client starts with no peers, which must not flash "Offline" on a cold start. */
+    @Test
+    fun `no peers yet at startup is offline only after the grace period`() {
+        gateway.peerOutage.elapsedRealtime = { fakeNow }
+        peersJson = "[]"
+        val vm = newViewModel()
+        assertTrue("nothing is known before the first read", vm.uiState.value.isFindingPeers)
+        vm.started()
+        recoveryLifetime.onStarted()
+        settle()
+        assertFalse("the first empty read is not offline", vm.uiState.value.isOffline)
+        assertTrue("but it is not synced either", vm.uiState.value.isFindingPeers)
+
+        fakeNow += com.rjnr.pocketnode.data.gateway.PeerOutage.STARTUP_GRACE_MS
+        // Read again within one short tick, not at the next 15 second balance retry.
+        scheduler.advanceTimeBy(6_000L)
+        settle { vm.uiState.value.isOffline }
+        assertTrue(vm.uiState.value.isOffline)
+        assertFalse(vm.uiState.value.isFindingPeers)
+    }
+
+    /** #657: the label names the block the balance was read at, not how far the sync has got. */
+    @Test
+    fun `the balance keeps its own block when the sync position is ahead`() {
+        val vm = newViewModel()
+        vm.started()
+        saveAndPaintBalance() // read at block 0x10
+        syncPoll(block = 500L)
+        settle { vm.uiState.value.balanceAsOfBlock != null }
+
+        assertEquals("500", vm.uiState.value.syncedToBlock)
+        assertEquals(16L, vm.uiState.value.balanceAsOfBlock)
+    }
 }

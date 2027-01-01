@@ -1196,3 +1196,75 @@ async fn empty_hash_reply_moves_to_another_peer() {
         .await;
     assert_eq!(session.window_hash_request(), (honest, 1));
 }
+
+
+/// Two members share one verified window. The sender names A's matched
+/// position with a real block of A at another height. Only A is rescanned;
+/// B settles; A later finds its real block.
+#[tokio::test]
+async fn wrong_block_number_for_one_member_rescans_only_it() {
+    let labelled = Labelled::new("label-shared-one-member", &[A, B], true);
+    let mut session = labelled.session().await;
+    let elsewhere = block(1200, wallet(A));
+    session.named.insert(SECOND, hash_of(&elsewhere));
+    for _ in 0..2 {
+        session
+            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+            .await;
+    }
+    let states = labelled
+        .fixture
+        .chain
+        .client_storage()
+        .scan_states()
+        .unwrap()
+        .unwrap();
+    deliver(&mut session, &[elsewhere.clone(), labelled.mine[1].clone()]).await;
+    let settled = labelled.settled();
+    assert!(
+        !found(&labelled.fixture, &elsewhere),
+        "wrong-height block indexed"
+    );
+    assert!(found(&labelled.fixture, &labelled.mine[1]));
+    assert!(settled.contains(&1000) && settled.contains(&2000));
+    assert!(session.nc.has_banned(SENDER()).is_some());
+
+    session.named.insert(SECOND, hash_of(&labelled.mine[0]));
+    session.peers.remove_peer(SENDER()).await;
+    labelled
+        .fixture
+        .connect(&session.peers, PeerIndex::new(3), 4000);
+    session.expire();
+    session
+        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+        .await;
+    deliver(&mut session, &labelled.mine).await;
+    assert_eq!(labelled.settled(), vec![2000, 2000]);
+    assert!(found(&labelled.fixture, &labelled.mine[0]));
+}
+
+/// The sender names A's position with B's block (one hash at two positions,
+/// matched by different members). Nothing is saved for either.
+#[tokio::test]
+async fn one_hash_named_for_two_members_saves_neither() {
+    let labelled = Labelled::new("label-shared-dup", &[A, B], true);
+    let mut session = labelled.session().await;
+    session.named.insert(SECOND, hash_of(&labelled.mine[1]));
+    session
+        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
+        .await;
+    let states = labelled
+        .fixture
+        .chain
+        .client_storage()
+        .scan_states()
+        .unwrap()
+        .unwrap();
+    assert!(
+        states
+            .iter()
+            .all(|s| s.pending.is_none() && s.settled == 1000),
+        "{states:?}"
+    );
+    assert_eq!(labelled.settled(), vec![1000, 1000]);
+}

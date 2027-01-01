@@ -589,6 +589,9 @@
     <string name="home_finish_syncing_before_making_transactions">请先完成同步再进行交易</string>
     <string name="home_see_all">查看全部</string>
     <string name="home_synced">✓ 已同步</string>
+    <string name="home_offline">离线</string>
+    <string name="home_balance_last_known_label">上次已知余额，截至区块 %1$s</string>
+    <string name="send_no_peers_notice">未连接任何节点。现在发送的交易要等手机重新连接后才能到达网络。</string>
     <string name="home_no_transactions_yet">暂无交易</string>
     <string name="home_your_transaction_history_will_appear">您的交易记录将显示在这里</string>
     <string name="home_transaction_details">交易详情</string>
