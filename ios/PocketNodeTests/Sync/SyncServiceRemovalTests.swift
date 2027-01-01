@@ -155,6 +155,52 @@ final class SyncServiceRemovalTests: XCTestCase {
         XCTAssertEqual(count("sync_start", at: testnet), 1)
     }
 
+    // MARK: - otherNetworkHoldings
+
+    /// The running network is testnet here, so the other one is mainnet.
+    func testTheOtherNetworksHoldingsAreReadAndLeftAsTheyWere() async throws {
+        let mainnet = path(.mainnet)
+        try await createDatabase(at: mainnet)
+        execute("INSERT INTO pending_broadcasts (txHash, walletId, network, signedTxJson, reservedInputs, state, submittedAtTipBlock, nullCount, createdAt, lastCheckedAt) VALUES ('0xt', 'A', 'MAINNET', '{}', '[]', 'BROADCAST', 1, 0, 1, 1)", at: mainnet)
+        let db = createIosPocketNodeCoreDatabase(path: mainnet, queryContext: SharedRuntime.shared.defaultContext)
+        try await RoomKmpDaoCellStore(dao: db.daoCells()).upsert(row: DaoCellRow(
+            txHash: "0xd", index: "0x0", capacity: 12_345, status: "DEPOSITED", depositBlockNumber: 1,
+            depositBlockHash: "0xh", depositEpochHex: nil, withdrawBlockNumber: nil, withdrawBlockHash: nil,
+            withdrawEpochHex: nil, compensation: 0, unlockEpochHex: nil, depositTimestamp: 0,
+            network: "MAINNET", lastUpdatedAt: 0, walletId: "A"
+        ))
+        db.close()
+        let sync = makeSync()
+
+        let held = await sync.otherNetworkHoldings("A")
+        let none = await sync.otherNetworkHoldings("B")
+
+        XCTAssertEqual(held, OtherNetworkHoldings(daoShannons: 12_345, confirmingTxCount: 1))
+        XCTAssertEqual(none, OtherNetworkHoldings())
+        XCTAssertEqual(count("dao_cells", at: mainnet), 1)
+        XCTAssertEqual(count("pending_broadcasts", at: mainnet), 1)
+    }
+
+    func testAMissingOtherNetworkDatabaseHoldsNothingAndIsNotCreated() async {
+        let sync = makeSync()
+
+        let held = await sync.otherNetworkHoldings("A")
+
+        XCTAssertEqual(held, OtherNetworkHoldings())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path(.mainnet)))
+    }
+
+    func testAnUnreadableOtherNetworkDatabaseIsReportedAndLeftAlone() async throws {
+        let bytes = Data(repeating: 0x5a, count: 4096)
+        let sync = makeSync()
+        try bytes.write(to: URL(fileURLWithPath: path(.mainnet)))
+
+        let held = await sync.otherNetworkHoldings("A")
+
+        XCTAssertNil(held)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path(.mainnet))), bytes)
+    }
+
     // MARK: - applyMembershipChange
 
     private func record(_ id: String, address: String) -> WalletRecord {

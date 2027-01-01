@@ -36,6 +36,13 @@ enum NetworkSwitchCopy {
         let name = NetworkNames.title(target.name)
         return String(localized: "network_switch.restart_instruction", defaultValue: "Open the app switcher, swipe Pocket Node away, then open it again to continue on CKB \(name).", comment: "How to close and reopen the app. The argument is the chosen network, Mainnet or Testnet")
     }
+    static var reopenTitle: String {
+        String(localized: "network_switch.reopen_title", defaultValue: "Restart needed", comment: "Title of the screen shown when the saved network differs from the one the app is running on")
+    }
+    static func reopenInstruction(_ target: NetworkType) -> String {
+        let name = NetworkNames.title(target.name)
+        return String(localized: "network_switch.reopen_instruction", defaultValue: "Pocket Node needs to be closed and opened again to continue on CKB \(name). Open the app switcher, swipe Pocket Node away, then open it again.", comment: "Shown when the saved network differs from the one the app is running on. The argument is the saved network, Mainnet or Testnet")
+    }
     static func stay(_ running: NetworkType) -> String {
         let name = NetworkNames.title(running.name)
         return String(localized: "network_switch.stay", defaultValue: "Stay on \(name)", comment: "Button that cancels a network switch. The argument is the current network, Mainnet or Testnet")

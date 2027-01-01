@@ -67,6 +67,13 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         defaults.synchronize()
     }
 
+    /// The network saved as selected, or nil when none is saved or the
+    /// defaults cannot be read. Unlike ``getSelectedNetwork()`` it never
+    /// answers the default network instead.
+    func storedSelectedNetwork() -> NetworkType? {
+        defaults.string(forKey: Keys.selectedNetwork).flatMap { Self.networkType(named: $0) }
+    }
+
     /// Makes a pending choice the selected network. For the start of a launch
     /// only, before anything reads the network. Does nothing without a valid
     /// pending name, which is also what unreadable defaults (a launch before

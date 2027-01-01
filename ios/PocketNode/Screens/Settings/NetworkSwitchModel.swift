@@ -24,12 +24,30 @@ final class NetworkSwitchModel {
         case allowed(hasUnfinishedWork: Bool)
     }
 
+    /// Why the restart screen is up.
+    struct Restart: Equatable {
+        /// What the next launch will run on.
+        let target: NetworkType
+        /// True for a choice that can still be dropped. False when the saved
+        /// network already differs from the running node's: only closing the
+        /// app puts the two right.
+        let canStay: Bool
+    }
+
     /// The network the node was started on.
     let running: NetworkType
     private(set) var pending: NetworkType?
+    /// The saved selected network, as last read. It differs from ``running``
+    /// after a launch that could not read the defaults (before the phone's
+    /// first unlock) and started the node on the default network.
+    private(set) var selected: NetworkType?
+    /// A tap on the Network row is being checked.
+    private(set) var isChecking = false
 
     @ObservationIgnored private let preferences: UserDefaultsPreferences
     @ObservationIgnored private let activityGuard: WalletActivityGuard
+    @ObservationIgnored private let isSendBusy: @MainActor () -> Bool
+    @ObservationIgnored private let isDaoBusy: @MainActor () -> Bool
     @ObservationIgnored private let walletIds: @MainActor () -> [String]?
     @ObservationIgnored private let hasUnfinishedWork: @MainActor (String, NetworkType) async throws -> Bool
 
@@ -37,29 +55,48 @@ final class NetworkSwitchModel {
         running: NetworkType,
         preferences: UserDefaultsPreferences,
         activityGuard: WalletActivityGuard,
+        isSendBusy: @escaping @MainActor () -> Bool = { false },
+        isDaoBusy: @escaping @MainActor () -> Bool = { false },
         walletIds: @escaping @MainActor () -> [String]?,
         hasUnfinishedWork: @escaping @MainActor (String, NetworkType) async throws -> Bool
     ) {
         self.running = running
         self.preferences = preferences
         self.activityGuard = activityGuard
+        self.isSendBusy = isSendBusy
+        self.isDaoBusy = isDaoBusy
         self.walletIds = walletIds
         self.hasUnfinishedWork = hasUnfinishedWork
         self.pending = preferences.getPendingNetwork()
+        self.selected = preferences.storedSelectedNetwork()
     }
 
     var other: NetworkType { running == NetworkType.mainnet ? NetworkType.testnet : NetworkType.mainnet }
 
-    /// The network waiting for a restart, when it is not the running one.
-    var restartTarget: NetworkType? {
+    var restart: Restart? {
+        if let selected, selected != running {
+            // A pending choice wins at the next launch, whatever is saved.
+            return Restart(target: pending ?? selected, canStay: false)
+        }
         guard let pending, pending != running else { return nil }
-        return pending
+        return Restart(target: pending, canStay: true)
+    }
+
+    /// The network waiting for a restart.
+    var restartTarget: NetworkType? { restart?.target }
+
+    /// What holds a switch off. The two busy flags cover a payment and a DAO
+    /// operation past signing, when their activity hold is already released.
+    private var busyReason: BusyReason? {
+        if let reason = activityGuard.blockingReason { return reason }
+        if isSendBusy() { return .send }
+        return isDaoBusy() ? .dao : nil
     }
 
     /// Whether a switch can be made now. Refused only while something is
     /// running, or when the records cannot be read.
     func check() async -> Check {
-        if let reason = activityGuard.blockingReason { return .refused(.busy(reason)) }
+        if let reason = busyReason { return .refused(.busy(reason)) }
         guard let ids = walletIds() else { return .refused(.unreadable) }
         var unfinished = false
         do {
@@ -70,8 +107,22 @@ final class NetworkSwitchModel {
             return .refused(.unreadable)
         }
         // Something may have started during the reads.
-        if let reason = activityGuard.blockingReason { return .refused(.busy(reason)) }
+        if let reason = busyReason { return .refused(.busy(reason)) }
         return .allowed(hasUnfinishedWork: unfinished)
+    }
+
+    /// What a tap on the Network row puts up, or nil when an earlier tap is
+    /// still being checked.
+    func tapped() async -> NetworkSwitchAlert? {
+        guard !isChecking else { return nil }
+        isChecking = true
+        defer { isChecking = false }
+        switch await check() {
+        case .refused(let refusal):
+            return .refused(refusal, running: running)
+        case .allowed(let hasUnfinishedWork):
+            return .confirm(running: running, target: other, hasUnfinishedWork: hasUnfinishedWork)
+        }
     }
 
     /// Saves the choice, after asking again: the dialog may have been up for
@@ -91,5 +142,6 @@ final class NetworkSwitchModel {
 
     func refresh() {
         pending = preferences.getPendingNetwork()
+        selected = preferences.storedSelectedNetwork()
     }
 }

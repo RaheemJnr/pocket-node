@@ -195,6 +195,18 @@ final class LocalWalletResetTests: XCTestCase {
         XCTAssertEqual(destination, .onboarding(.welcome))
     }
 
+    func testTheEraseDropsAPendingNetworkSwitch() async throws {
+        try await makeTwoWallets()
+        preferences.setPendingNetwork(.mainnet)
+
+        try? await makeReset(protectedData: false).eraseEverything()
+        XCTAssertEqual(preferences.getPendingNetwork(), NetworkType.mainnet)
+
+        try await makeReset().eraseEverything()
+
+        XCTAssertNil(preferences.getPendingNetwork())
+    }
+
     /// The journal's entries are about the erased wallets. A run refused
     /// before it touched anything keeps them.
     func testTheEraseClearsTheAppErrorJournal() async throws {

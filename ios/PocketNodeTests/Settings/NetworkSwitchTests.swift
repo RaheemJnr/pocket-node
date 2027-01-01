@@ -15,6 +15,9 @@ final class NetworkSwitchTests: XCTestCase {
     private var ids: [String]? = ["A", "B"]
     private var unfinished: Set<String> = []
     private var readFails = false
+    private var sendBusy = false
+    private var daoBusy = false
+    private var directory: URL!
 
     private struct ReadFailure: Error {}
 
@@ -27,10 +30,16 @@ final class NetworkSwitchTests: XCTestCase {
         ids = ["A", "B"]
         unfinished = []
         readFails = false
+        sendBusy = false
+        daoBusy = false
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.rjnr.pocketnode.tests.network-switch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
     override func tearDown() async throws {
         UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
     }
 
     private func makeModel() -> NetworkSwitchModel {
@@ -38,6 +47,8 @@ final class NetworkSwitchTests: XCTestCase {
             running: .testnet,
             preferences: preferences,
             activityGuard: activity,
+            isSendBusy: { [unowned self] in self.sendBusy },
+            isDaoBusy: { [unowned self] in self.daoBusy },
             walletIds: { [unowned self] in self.ids },
             hasUnfinishedWork: { [unowned self] id, network in
                 XCTAssertEqual(network, NetworkType.testnet, "the running network's work")
@@ -95,13 +106,76 @@ final class NetworkSwitchTests: XCTestCase {
         XCTAssertEqual(preferences.backgroundNetworkMarker, NetworkType.testnet)
     }
 
-    /// Promotion comes before the first read of the network at launch.
-    func testTheContainerPromotesBeforeReadingTheNetwork() throws {
-        let source = try String(contentsOf: SourceFiles.app("AppContainer.swift"), encoding: .utf8)
-        let promotion = try XCTUnwrap(source.range(of: "preferences.promotePendingNetwork()"))
-        let initStart = try XCTUnwrap(source.range(of: "    init() {"))
-        let firstRead = try XCTUnwrap(source.range(of: "getSelectedNetwork()", range: initStart.upperBound..<source.endIndex))
-        XCTAssertLessThan(promotion.lowerBound, firstRead.lowerBound)
+    /// The pending choice is applied before the light client and the sync
+    /// layer are built, through the code the app's own launch runs.
+    func testTheLaunchBuildsTheNodeOnThePromotedNetwork() async {
+        preferences.setPendingNetwork(.mainnet)
+
+        let (lightClient, sync) = AppContainer.makeNodeStack(
+            preferences: preferences, api: UniffiLightClientApi(), databaseDirectory: directory
+        )
+
+        XCTAssertEqual(lightClient.network, NetworkType.mainnet)
+        XCTAssertEqual(sync.network, NetworkType.mainnet)
+        XCTAssertNil(preferences.getPendingNetwork())
+        await sync.shutdown()
+    }
+
+    func testAResetForTestingForgetsPerWalletSyncModes() {
+        for network in [NetworkType.testnet, .mainnet] {
+            preferences.setSyncMode(mode: .recent, network: network, walletId: AppContainer.seededTestWalletId)
+        }
+        preferences.setPendingNetwork(.mainnet)
+
+        AppContainer.resetPreferencesForTesting(preferences)
+
+        for network in [NetworkType.testnet, .mainnet] {
+            XCTAssertNil(preferences.getSyncModeOrNull(network: network, walletId: AppContainer.seededTestWalletId))
+        }
+        XCTAssertNil(preferences.getPendingNetwork())
+    }
+
+    // MARK: - A node that runs on another network than the saved one
+
+    /// A launch before the first unlock reads nothing and starts on testnet,
+    /// while the saved choice reads mainnet a moment later.
+    func testASavedNetworkThatDiffersNeedsARestartWithNoStay() {
+        preferences.setSelectedNetwork(network: .mainnet)
+
+        let model = makeModel()
+
+        XCTAssertEqual(model.restart, NetworkSwitchModel.Restart(target: .mainnet, canStay: false))
+    }
+
+    /// The next launch applies the pending choice, so that is what is named,
+    /// even when it is the network now running.
+    func testAPendingChoiceEqualToTheRunningNetworkWithAnotherSelectionNeedsARestart() {
+        preferences.setSelectedNetwork(network: .mainnet)
+        preferences.setPendingNetwork(.testnet)
+
+        XCTAssertEqual(makeModel().restart, NetworkSwitchModel.Restart(target: .testnet, canStay: false))
+    }
+
+    func testAChoiceStillOpenCanBeDropped() async {
+        let model = makeModel()
+        _ = await model.confirm()
+
+        XCTAssertEqual(model.restart, NetworkSwitchModel.Restart(target: .mainnet, canStay: true))
+    }
+
+    func testRefreshPicksUpASelectionThatCouldNotBeReadAtLaunch() throws {
+        preferences.setSelectedNetwork(network: .mainnet)
+        let locked = try XCTUnwrap(UnreadableDefaults(suiteName: suiteName))
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: UserDefaultsPreferences(defaults: locked), activityGuard: activity,
+            walletIds: { [] }, hasUnfinishedWork: { _, _ in false }
+        )
+        XCTAssertNil(model.restart)
+
+        locked.isLocked = false
+        model.refresh()
+
+        XCTAssertEqual(model.restart, NetworkSwitchModel.Restart(target: .mainnet, canStay: false))
     }
 
     // MARK: - Restart screen
@@ -156,6 +230,122 @@ final class NetworkSwitchTests: XCTestCase {
         activity.end(hold)
         let after = await model.confirm()
         XCTAssertNil(after)
+    }
+
+    /// The activity hold goes at signing; the busy flags cover the broadcast.
+    func testASendOrDaoStillBroadcastingRefuses() async {
+        let model = makeModel()
+        sendBusy = true
+        let send = await model.confirm()
+        XCTAssertEqual(send, .busy(.send))
+
+        sendBusy = false
+        daoBusy = true
+        let dao = await model.confirm()
+        XCTAssertEqual(dao, .busy(.dao))
+        XCTAssertNil(preferences.getPendingNetwork())
+    }
+
+    func testADaoThatBecomesBusyDuringTheReadsRefuses() async {
+        var busy = false
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: preferences, activityGuard: activity,
+            isDaoBusy: { busy },
+            walletIds: { ["A"] },
+            hasUnfinishedWork: { _, _ in
+                busy = true
+                return false
+            }
+        )
+
+        let refusal = await model.confirm()
+
+        XCTAssertEqual(refusal, .busy(.dao))
+    }
+
+    func testASecondTapWhileTheFirstIsBeingCheckedIsIgnored() async {
+        let gate = Gate()
+        var reads = 0
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: preferences, activityGuard: activity,
+            walletIds: { ["A"] },
+            hasUnfinishedWork: { _, _ in
+                reads += 1
+                await gate.wait()
+                return false
+            }
+        )
+        let first = Task { await model.tapped() }
+        for _ in 0..<1000 where !model.isChecking { await Task.yield() }
+
+        let second = await model.tapped()
+        gate.open()
+        let shown = await first.value
+
+        XCTAssertNil(second)
+        XCTAssertEqual(shown, .confirm(running: .testnet, target: .mainnet, hasUnfinishedWork: false))
+        XCTAssertEqual(reads, 1)
+        XCTAssertFalse(model.isChecking)
+    }
+
+    // MARK: - The app's wiring over a real database
+
+    func testTheWiredModelSeesAPendingBroadcast() async throws {
+        try await assertTheWiredModelWarns { sync in
+            try await sync.pendingBroadcasts.insert(record: Self.broadcast(walletId: "A", network: "TESTNET"))
+        }
+    }
+
+    func testTheWiredModelSeesAPendingDaoWithdraw() async throws {
+        try await assertTheWiredModelWarns { sync in
+            try await sync.pendingDaoWithdraws.upsert(row: PendingDaoWithdrawRow(
+                depositTxHash: "0xd1", depositIndex: "0x0", withdrawTxHash: "0xw1",
+                walletId: "A", network: "TESTNET", createdAt: 0
+            ))
+        }
+    }
+
+    func testTheWiredModelSeesAPendingDaoUnlock() async throws {
+        try await assertTheWiredModelWarns { sync in
+            try await sync.pendingDaoUnlocks.upsert(row: PendingDaoUnlockRow(
+                withdrawingTxHash: "0xw1", withdrawingIndex: "0x0", unlockTxHash: "0xu1",
+                walletId: "A", network: "TESTNET", createdAt: 0
+            ))
+        }
+    }
+
+    static func broadcast(walletId: String, network: String) -> PendingBroadcastRecord {
+        PendingBroadcastRecord(
+            txHash: "0x" + String(repeating: "ab", count: 32), state: "BROADCAST", reservedInputs: "[]",
+            signedTxJson: "{}", walletId: walletId, network: network, submittedAtTipBlock: 1,
+            nullCount: 0, createdAt: 0, lastCheckedAt: 0
+        )
+    }
+
+    private func assertTheWiredModelWarns(
+        file: StaticString = #filePath, line: UInt = #line,
+        seed: (SyncService) async throws -> Void
+    ) async throws {
+        let (_, sync) = AppContainer.makeNodeStack(
+            preferences: preferences, api: UniffiLightClientApi(), databaseDirectory: directory
+        )
+        let store = WalletStore(directory: directory)
+        try store.save(WalletRecord(
+            id: "A", name: "A", type: WalletCreator.typeMnemonic, derivationPath: WalletCreator.derivationPath,
+            mainnetAddress: "", testnetAddress: SendFixtures.testnetAddress, createdAt: 0
+        ))
+        let model = AppContainer.makeNetworkSwitchModel(
+            sync: sync, preferences: preferences, walletStore: store, activityGuard: activity,
+            isSendBusy: { false }, isDaoBusy: { false }
+        )
+        let before = await model.check()
+        XCTAssertEqual(before, .allowed(hasUnfinishedWork: false), file: file, line: line)
+
+        try await seed(sync)
+
+        let after = await model.check()
+        XCTAssertEqual(after, .allowed(hasUnfinishedWork: true), file: file, line: line)
+        await sync.shutdown()
     }
 
     func testUnfinishedWorkOfAnyListedWalletWarnsAndStillSwitches() async {
@@ -257,11 +447,15 @@ final class NetworkSwitchTests: XCTestCase {
     }
 }
 
-/// Answers every string read as a launch before the first unlock does.
+/// Answers every string read as a launch before the first unlock does, while
+/// ``isLocked``.
 private final class UnreadableDefaults: UserDefaults {
+    var isLocked = true
     private(set) var writes: [String] = []
 
-    override func string(forKey defaultName: String) -> String? { nil }
+    override func string(forKey defaultName: String) -> String? {
+        isLocked ? nil : super.string(forKey: defaultName)
+    }
     override func set(_ value: Any?, forKey defaultName: String) { writes.append(defaultName) }
     override func removeObject(forKey defaultName: String) { writes.append(defaultName) }
 }

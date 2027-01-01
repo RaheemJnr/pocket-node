@@ -17,7 +17,8 @@ protocol LocalWalletDataErasing: AnyObject {
 /// Erased: every wallet record and pending add, every key envelope and the
 /// Secure Enclave keys, the wallets' local database rows, their per-wallet
 /// sync settings, the app error journal, the PIN with its lockout counters,
-/// and the biometric opt-in. Kept: the reinstall marker (``InstallMarker``, hazard 9), the
+/// the biometric opt-in, and a network switch still waiting for a restart.
+/// Kept: the reinstall marker (``InstallMarker``, hazard 9), the
 /// light client's chain data, and contacts.
 ///
 /// ## Order
@@ -190,6 +191,7 @@ final class LocalWalletReset {
         // return.
         await data.eraseLocalData()
         clearJournal()
+        preferences.clearPendingNetwork()
 
         // 4. The PIN, last, and only once it provably guards nothing.
         if KeychainPinStore.pinPresence(keychain: pinKeychain) != .absent {

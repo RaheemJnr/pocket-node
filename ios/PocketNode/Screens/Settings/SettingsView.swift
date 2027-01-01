@@ -63,6 +63,9 @@ struct SettingsView: View {
     var networkSwitch: NetworkSwitchModel?
     /// The network switch's confirmation or refusal, while it is up.
     @State private var networkAlert: NetworkSwitchAlert?
+    /// A refusal that came after the confirmation. Its own alert: one set on
+    /// ``networkAlert`` while that dialog is going away is lost with it.
+    @State private var networkRefusal: NetworkSwitchAlert?
     /// Opens Node Status. Nil hides the row.
     var onNodeStatus: (() -> Void)?
     /// Opens the FAQ. Nil hides the row.
@@ -187,7 +190,7 @@ struct SettingsView: View {
                 Button(NetworkSwitchCopy.confirmButton) {
                     Task {
                         guard let networkSwitch, let refusal = await networkSwitch.confirm() else { return }
-                        networkAlert = .refused(refusal, running: networkSwitch.running)
+                        networkRefusal = .refused(refusal, running: networkSwitch.running)
                     }
                 }
                 .accessibilityIdentifier("networkSwitch.confirm")
@@ -197,6 +200,17 @@ struct SettingsView: View {
             }
         } message: { alert in
             Text(alert.message)
+        }
+        .background {
+            Color.clear.alert(
+                networkRefusal?.title ?? "",
+                isPresented: Binding(get: { networkRefusal != nil }, set: { if !$0 { networkRefusal = nil } }),
+                presenting: networkRefusal
+            ) { _ in
+                Button(CommonCopy.ok, role: .cancel) {}
+            } message: { alert in
+                Text(alert.message)
+            }
         }
         .sheet(item: $openPage) { page in
             SafariView(url: page.url)
@@ -412,15 +426,7 @@ struct SettingsView: View {
                     systemImage: "network"
                 ) {
                     Task {
-                        switch await networkSwitch.check() {
-                        case .refused(let refusal):
-                            networkAlert = .refused(refusal, running: networkSwitch.running)
-                        case .allowed(let hasUnfinishedWork):
-                            networkAlert = .confirm(
-                                running: networkSwitch.running, target: networkSwitch.other,
-                                hasUnfinishedWork: hasUnfinishedWork
-                            )
-                        }
+                        if let alert = await networkSwitch.tapped() { networkAlert = alert }
                     }
                 }
                 .accessibilityIdentifier("settings.network")

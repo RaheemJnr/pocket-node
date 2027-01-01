@@ -2,11 +2,14 @@
 import SwiftUI
 
 /// Shown while a network switch waits for the app to be closed and opened
-/// again. The app never quits itself, and the running node is left alone.
+/// again, or for the saved network to match the running node's again. The app
+/// never quits itself, and the running node is left alone.
 struct NetworkRestartView: View {
     let target: NetworkType
     let running: NetworkType
-    let onStay: () -> Void
+    /// Drops the pending choice. Nil when there is none to drop, which also
+    /// changes the words: nothing here was just chosen.
+    let onStay: (() -> Void)?
 
     var body: some View {
         ScrollView {
@@ -15,15 +18,19 @@ struct NetworkRestartView: View {
                     .font(.largeTitle)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Text(NetworkSwitchCopy.restartTitle)
+                Text(onStay == nil ? NetworkSwitchCopy.reopenTitle : NetworkSwitchCopy.restartTitle)
                     .font(.title2.weight(.semibold))
                 Text(NodeStatusCopy.network(target))
                     .font(.headline)
-                Text(NetworkSwitchCopy.restartInstruction(target))
+                Text(onStay == nil
+                    ? NetworkSwitchCopy.reopenInstruction(target)
+                    : NetworkSwitchCopy.restartInstruction(target))
                     .foregroundStyle(.secondary)
-                Button(NetworkSwitchCopy.stay(running), action: onStay)
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("networkSwitch.stay")
+                if let onStay {
+                    Button(NetworkSwitchCopy.stay(running), action: onStay)
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("networkSwitch.stay")
+                }
             }
             .multilineTextAlignment(.center)
             .padding(32)

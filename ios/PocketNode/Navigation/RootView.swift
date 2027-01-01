@@ -123,7 +123,9 @@ struct RootView: View {
                 NetworkRestartView(
                     target: target,
                     running: container.networkSwitch.running,
-                    onStay: { container.networkSwitch.stay() }
+                    onStay: container.networkSwitch.restart?.canStay == true
+                        ? { container.networkSwitch.stay() }
+                        : nil
                 )
             } else {
                 switch phase {
@@ -349,6 +351,12 @@ struct RootView: View {
                 forgotPin = nil
             }
         }
+        // A sheet is presented over the root, so one that is up when the
+        // restart screen appears (the switcher left open across a lock, say),
+        // or that arrives later, would sit above it and stay usable.
+        .onChange(of: hasSheetOverRestartScreen, initial: true) { _, hasSheet in
+            if hasSheet { dismissSheetsForRestart() }
+        }
         // Last, so it covers everything drawn inside the root. A sheet is
         // presented outside the root's own hierarchy and so is not covered;
         // the only one today is the PIN challenge above, which shows dots.
@@ -356,6 +364,25 @@ struct RootView: View {
         // Outermost, so the root shield and any nested one (the recovery
         // phrase screens) both stand down for the app's own Face ID prompt.
         .environment(\.shieldStandsDownForOwnPrompt, auth.isEvaluatingBiometrics)
+    }
+
+    private var hasSheetOverRestartScreen: Bool {
+        let target = Self.restartScreenTarget(
+            container.networkSwitch.restartTarget, isUndecided: phase == .undecided, isGated: auth.isGated
+        )
+        guard target != nil else { return false }
+        return auth.challenge != nil || isShowingSwitcher || restoreSession != nil
+            || (forgotPin != nil && !isErasing)
+    }
+
+    /// Closes every sheet the root presents. A PIN prompt is answered no, so
+    /// its caller is not left waiting, and a running erase is left on screen.
+    private func dismissSheetsForRestart() {
+        if auth.challenge != nil { auth.resolveChallenge(granted: false) }
+        walletsModel?.deferredRestore = nil
+        isShowingSwitcher = false
+        restoreSession = nil
+        if !isErasing { forgotPin = nil }
     }
 
     /// The network the restart screen names, or nil when it is not shown: not

@@ -13071,6 +13071,64 @@
         }
       }
     },
+    "network_switch.reopen_instruction" : {
+      "comment" : "Shown when the saved network differs from the one the app is running on. The argument is the saved network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node needs to be closed and opened again to continue on CKB %@. Open the app switcher, swipe Pocket Node away, then open it again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hay que cerrar Pocket Node y volver a abrirlo para continuar en CKB %@. Abre el selector de apps, desliza Pocket Node para cerrarlo y ábrelo de nuevo."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы продолжить в CKB %@, закройте Pocket Node и откройте снова. Откройте переключатель приложений, смахните Pocket Node и запустите его ещё раз."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要关闭并重新打开 Pocket Node 才能继续使用 CKB %@。打开 App 切换器，将 Pocket Node 上滑关闭，然后重新打开。"
+          }
+        }
+      }
+    },
+    "network_switch.reopen_title" : {
+      "comment" : "Title of the screen shown when the saved network differs from the one the app is running on",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart needed"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es necesario reiniciar"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нужен перезапуск"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要重启"
+          }
+        }
+      }
+    },
     "network_switch.restart_instruction" : {
       "comment" : "How to close and reopen the app. The argument is the chosen network, Mainnet or Testnet",
       "localizations" : {
@@ -25849,6 +25907,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "您尚未备份此钱包的助记词。如果现在移除，它将无法恢复，其中的所有 CKB 都将丢失。"
+          }
+        }
+      }
+    },
+    "wallets.remove_other_unchecked" : {
+      "comment" : "Remove wallet sheet warning: the records of the network the app is not running could not be read. The argument is Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node could not check this wallet's Nervos DAO deposits and unconfirmed transactions on %@."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node no pudo comprobar los depósitos en Nervos DAO ni las transacciones sin confirmar de esta billetera en %@."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node не смог проверить депозиты Nervos DAO и неподтверждённые транзакции этого кошелька в %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pocket Node 无法检查此钱包在 %@ 上的 Nervos DAO 存款和未确认交易。"
           }
         }
       }

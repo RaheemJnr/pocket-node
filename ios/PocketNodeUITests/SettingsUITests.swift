@@ -156,6 +156,69 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 10))
     }
 
+    /// Taps the Network row and confirms the switch to `network`.
+    private func confirmSwitch(to network: String, in app: XCUIApplication) {
+        let row = app.buttons["settings.network"]
+        reveal(row, in: app)
+        row.tap()
+        let alert = app.alerts["Switch to CKB \(network)?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        // `firstMatch`: an alert button can show up twice in the tree.
+        let confirm = alert.buttons["networkSwitch.confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10), app.debugDescription)
+        confirm.tap()
+    }
+
+    /// A refusal that comes after the confirmation is put up once the
+    /// confirmation has gone, and nothing is switched.
+    func testARefusalAfterTheConfirmationIsShown() throws {
+        let app = M3UITest.launch(extraEnvironment: ["POCKETNODE_NETWORK_SWITCH_REFUSE_ON_CONFIRM": "1"])
+        openSettings(app)
+
+        confirmSwitch(to: "Mainnet", in: app)
+
+        let refused = app.alerts["Can't switch network yet"]
+        XCTAssertTrue(refused.waitForExistence(timeout: 10), app.debugDescription)
+        capture(app, named: "network-switch-refused")
+        refused.buttons["OK"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["settings.network"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["Restart to finish"].exists)
+    }
+
+    private func assertNodeStatusNames(_ network: String, in app: XCUIApplication) {
+        let row = app.buttons["settings.nodeStatus"]
+        reveal(row, in: app)
+        row.tap()
+        let label = app.staticTexts["nodeStatus.network"]
+        XCTAssertTrue(label.waitForExistence(timeout: 10))
+        XCTAssertTrue(label.label.contains(network), label.label)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.buttons["settings.network"].waitForExistence(timeout: 10) || app.buttons["settings.nodeStatus"].exists)
+    }
+
+    /// Switch, close, open, and back again. The reopen keeps the saved state:
+    /// no reset, and no network override to stand in for the saved choice.
+    func testTheChosenNetworkIsTheOneTheNextLaunchRuns() throws {
+        let app = M3UITest.launch()
+        openSettings(app)
+        confirmSwitch(to: "Mainnet", in: app)
+        XCTAssertTrue(app.staticTexts["Restart to finish"].waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchEnvironment["POCKETNODE_RESET_STATE"] = nil
+        app.launchEnvironment["POCKETNODE_NETWORK"] = nil
+        app.launch()
+
+        openSettings(app)
+        assertNodeStatusNames("Mainnet", in: app)
+        confirmSwitch(to: "Testnet", in: app)
+        XCTAssertTrue(app.staticTexts["Restart to finish"].waitForExistence(timeout: 10))
+        app.terminate()
+        app.launch()
+
+        openSettings(app)
+        assertNodeStatusNames("Testnet", in: app)
+    }
+
     /// The row used to read "CKB Testnet" whatever the network.
     func testNodeStatusNamesMainnetOnAMainnetLaunch() throws {
         let app = M3UITest.launch(extraEnvironment: ["POCKETNODE_NETWORK": "mainnet"])

@@ -26,6 +26,7 @@ final class WalletRemoverTests: XCTestCase {
     private var inFlight = RemovalsInFlight()
     private var daoFigures: [String: Int64] = [:]
     private var confirming: [String: Int] = [:]
+    private var otherHoldings: OtherNetworkHoldings? = OtherNetworkHoldings()
     private var candidateResets: [String] = []
     private var lockHeldDuringReset: [Bool] = []
 
@@ -108,6 +109,7 @@ final class WalletRemoverTests: XCTestCase {
             },
             daoShannons: { [unowned self] id in self.daoFigures[id] ?? 0 },
             confirmingCount: { [unowned self] id in self.confirming[id] ?? 0 },
+            otherNetworkHoldings: { [unowned self] _ in self.otherHoldings },
             resetParentCandidate: { [unowned self] parent, index in
                 self.candidateResets.append("\(parent)#\(index)")
                 self.lockHeldDuringReset.append(self.lock.isHeld)
@@ -121,6 +123,35 @@ final class WalletRemoverTests: XCTestCase {
 
     private var active: String? { store.load()?.id }
     private func fileBytes() throws -> Data { try Data(contentsOf: store.fileURL) }
+
+    // MARK: - Both networks
+
+    func testThePreviewWarnsAboutBothNetworks() async throws {
+        try seed(["A", "B"])
+        daoFigures["B"] = 100
+        confirming["B"] = 1
+        otherHoldings = OtherNetworkHoldings(daoShannons: 200, confirmingTxCount: 2)
+
+        let preview = await makeRemover().preview(id: "B")
+
+        XCTAssertEqual(preview?.daoShannons, 100)
+        XCTAssertEqual(preview?.otherDaoShannons, 200)
+        XCTAssertEqual(preview?.confirmingTxCount, 3)
+        XCTAssertEqual(preview?.otherNetworkChecked, true)
+    }
+
+    func testThePreviewSaysWhenTheOtherNetworkCouldNotBeRead() async throws {
+        try seed(["A", "B"])
+        daoFigures["B"] = 100
+        confirming["B"] = 1
+        otherHoldings = nil
+
+        let preview = await makeRemover().preview(id: "B")
+
+        XCTAssertEqual(preview?.otherNetworkChecked, false)
+        XCTAssertEqual(preview?.daoShannons, 100)
+        XCTAssertEqual(preview?.confirmingTxCount, 1)
+    }
 
     // MARK: - Auth first
 
