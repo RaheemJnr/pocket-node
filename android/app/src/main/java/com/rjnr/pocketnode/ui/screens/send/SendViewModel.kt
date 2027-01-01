@@ -88,6 +88,8 @@ data class SendReview(
     val recipientAddress: String,
     /** Address-book name for [recipientAddress], when the address is saved. */
     val recipientName: String?,
+    /** Bulk mode: address-book names by address, for the saved recipients only. */
+    val bulkRecipientNames: Map<String, String> = emptyMap(),
     val recipientCount: Int,
     /** Total capacity leaving the wallet, excluding the fee. */
     val amountShannons: Long,
@@ -839,6 +841,8 @@ class SendViewModel @Inject constructor(
         try {
             val fees = if (state.sendMode == SendMode.BULK) repository.previewBatches(from, batches)
                 else listOf(repository.previewTransfer(from, recipients).feeShannons)
+            val bulkNames = if (state.sendMode == SendMode.BULK) contactNames(recipients.map { it.address })
+                else emptyMap()
             if (!current()) return
             require(fees.size == batches.size)
             val transfers = batches.zip(fees).map { (batch, fee) ->
@@ -850,6 +854,7 @@ class SendViewModel @Inject constructor(
                 isBulk = state.sendMode == SendMode.BULK, transfers = transfers,
                 recipientAddress = if (state.sendMode == SendMode.SINGLE) recipients.single().address else "",
                 recipientName = state.matchedContact?.takeIf { it.address == state.recipientAddress }?.name,
+                bulkRecipientNames = bulkNames,
                 recipientCount = recipients.size, amountShannons = totalAmount, feeShannons = totalFee,
                 totalShannons = Math.addExact(totalAmount, totalFee)), it.balanceForMath()),
                 estimatedFee = totalFee, error = null) }
@@ -859,6 +864,23 @@ class SendViewModel @Inject constructor(
         } finally {
             if (current()) _uiState.update { it.copy(isLoading = false, statusMessage = null) }
         }
+    }
+
+    /**
+     * Address-book names for [addresses], keyed by address. A name is a
+     * convenience: an address book that cannot be read leaves the review
+     * showing addresses alone and never stops the send (#590).
+     */
+    private suspend fun contactNames(addresses: List<String>): Map<String, String> = try {
+        buildMap {
+            addresses.forEach { address ->
+                contactRepository.getByAddress(address)?.let { put(address, it.name) }
+            }
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        emptyMap()
     }
 
     /**

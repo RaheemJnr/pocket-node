@@ -725,6 +725,13 @@ final class SendViewModel {
         contacts.map(ContactPickerModel.init)
     }
 
+    /// The saved name for `address`, for the review sheet. Nil when it is not
+    /// saved or the book cannot be read.
+    func contactName(for address: String) async -> String? {
+        guard let contacts else { return nil }
+        return (try? await contacts.contact(address: address))?.name
+    }
+
     /// A contact chosen in the picker fills the recipient, exactly as a
     /// pasted or scanned address would.
     func pickContact(_ contact: Contact) {
