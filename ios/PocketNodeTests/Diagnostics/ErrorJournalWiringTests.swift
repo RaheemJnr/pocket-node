@@ -69,6 +69,39 @@ final class ErrorJournalWiringTests: XCTestCase {
         XCTAssertTrue(stored.contains("rejected for ckt1"))
     }
 
+    func testAnErrorWithNoDetailRecordsAFixedReasonNotTheSentenceOnScreen() async {
+        let cases: [(SendError, String)] = [
+            (.interrupted, "authentication interrupted"),
+            (.verificationFailed, "authentication failed"),
+            (.changedWhileSending, "wallet, network or draft changed while sending"),
+            (.walletUnreadable, "wallet file could not be read"),
+            (.walletChanging, "a wallet change is under way"),
+            (.switchBack, "retry for a wallet that is not active"),
+            (.notInitialized, "wallet not initialized"),
+            (.invalidPayment, "invalid payment"),
+            (SendError(message: "Could not send"), "send failed with no detail"),
+        ]
+        for (error, _) in cases {
+            await sendAndConfirm(.failure(error))
+        }
+
+        XCTAssertEqual(journal.entries().map(\.message), cases.map(\.1))
+    }
+
+    func testOneBadByteDoesNotStopTheJournalBeingReadOrSaved() throws {
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        var data = Data("1\tsend\told ".utf8)
+        data.append(0xFF)
+        try data.write(to: fileURL)
+
+        journal.record(tag: "send", message: "new")
+
+        let messages = makeJournal().entries().map(\.message)
+        XCTAssertEqual(messages, ["old \u{FFFD}", "new"])
+    }
+
     func testCopyAllIsNewestFirstOneLinePerEntry() {
         journal.record(tag: "send", message: "first")
         journal.record(tag: "dao", message: "second\nline")

@@ -28,7 +28,9 @@ final class FileJournalStorage: NSObject, JournalFile, @unchecked Sendable {
 
     func readText() -> String? {
         do {
-            return try String(contentsOf: url, encoding: .utf8)
+            // Tolerant: one bad byte must not make the file unreadable for
+            // good, which would stop anything being saved again.
+            return String(decoding: try Data(contentsOf: url), as: UTF8.self)
         } catch {
             NSLog("FileJournalStorage read: %@", String(describing: error))
             return nil
