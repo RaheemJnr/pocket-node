@@ -50,8 +50,9 @@ sealed interface PriceResult {
  * [httpContext] is where the blocking [PriceHttp.get] runs: Android passes `Dispatchers.IO`,
  * iOS passes its I/O context.
  *
- * The user's switch is read again before the fallback request and before every cache write,
- * since a request can be slow: once it is off, nothing more is asked or stored.
+ * The user's switch is read again before the fallback request, before every cache write and
+ * before a cached price is served, since a request can be slow: once it is off, nothing more
+ * is asked, stored or returned.
  */
 class PriceService(
     private val http: PriceHttp,
@@ -85,6 +86,7 @@ class PriceService(
         }
         logger.w(TAG, "Binance fetch failed: ${fallback.exceptionOrNull()?.message}; checking cache")
 
+        if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
         cachedPriceIfFresh()?.let { cached ->
             logger.d(TAG, "Using cached CKB/USD price: ${cached.price}")
             return PriceResult.Cached(cached.price, cached.fetchedAtMs)

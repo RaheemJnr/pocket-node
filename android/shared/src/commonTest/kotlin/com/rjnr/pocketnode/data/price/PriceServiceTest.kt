@@ -301,6 +301,20 @@ class PriceServiceTest {
         }
     }
 
+    @Test
+    fun switchedOffDuringAFailingFallbackServesNoCachedPrice() = runTest {
+        val prefs = FakePrefs()
+        var calls = 0
+        val http = FakeHttp(onGet = { if (++calls == 2) prefs.enabled = false })
+        val cache = FakeCache(CachedPrice(0.004, clock.now))
+
+        val result = service(http, cache, prefs).fetchCkbUsd()
+
+        assertEquals(PriceResult.Disabled, result)
+        assertEquals(listOf(PricePolicy.COINGECKO_URL, PricePolicy.BINANCE_URL), http.requested)
+        assertEquals(0, cache.writes)
+    }
+
     // --- Cancellation ---
 
     @Test
