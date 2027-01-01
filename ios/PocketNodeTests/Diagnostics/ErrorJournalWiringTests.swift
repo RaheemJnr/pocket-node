@@ -25,7 +25,7 @@ final class ErrorJournalWiringTests: XCTestCase {
 
     private func makeJournal() -> ErrorJournal {
         ErrorJournal(
-            storage: FileJournalStorage(url: fileURL),
+            storage: FileJournalStorage(url: fileURL).journalStorage,
             clock: SystemClock.shared,
             logger: NSLogLogger(),
             timeZone: DeviceTimeZoneOffset()
@@ -73,7 +73,9 @@ final class ErrorJournalWiringTests: XCTestCase {
         journal.record(tag: "send", message: "first")
         journal.record(tag: "dao", message: "second\nline")
         var copied: [String] = []
-        let model = AppErrorsModel(journal: journal, copy: { copied.append($0) })
+        // From the file: the shared journal flattens a message's line breaks
+        // when it stores it, not in the copy it holds in memory.
+        let model = AppErrorsModel(journal: makeJournal(), copy: { copied.append($0) })
 
         model.copyAll()
 
@@ -105,6 +107,22 @@ final class ErrorJournalWiringTests: XCTestCase {
         model.clear()
 
         XCTAssertTrue(model.entries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    func testAFileThatCannotBeReadOrWrittenIsNotACrash() throws {
+        // A folder where the file should be: every read and write throws, and
+        // the throw has to reach the shared journal as a Kotlin exception.
+        try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+
+        XCTAssertTrue(journal.entries().isEmpty)
+        journal.record(tag: "send", message: "error")
+
+        XCTAssertEqual(journal.entries().map(\.message), ["error"])
+    }
+
+    func testNothingStoredIsAnEmptyJournal() {
+        XCTAssertTrue(journal.entries().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
     }
 

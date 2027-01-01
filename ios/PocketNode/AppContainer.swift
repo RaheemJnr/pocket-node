@@ -73,7 +73,7 @@ final class AppContainer {
     /// App failures Node Status shows and copies. Redacted by the shared
     /// journal, kept in a file that survives a relaunch.
     let errorJournal = ErrorJournal(
-        storage: FileJournalStorage(),
+        storage: FileJournalStorage().journalStorage,
         clock: SystemClock.shared,
         logger: NSLogLogger(),
         timeZone: DeviceTimeZoneOffset()

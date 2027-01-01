@@ -138,7 +138,7 @@ final class DaoServiceTests: XCTestCase {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         let journal = ErrorJournal(
-            storage: FileJournalStorage(url: file), clock: SystemClock.shared,
+            storage: FileJournalStorage(url: file).journalStorage, clock: SystemClock.shared,
             logger: NSLogLogger(), timeZone: DeviceTimeZoneOffset()
         )
         service.journal = journal
