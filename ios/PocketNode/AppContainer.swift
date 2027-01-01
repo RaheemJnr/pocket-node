@@ -489,7 +489,10 @@ final class AppContainer {
             clock: SystemClock.shared,
             json: SharedRuntime.shared.json,
             logger: NSLogLogger(),
-            httpContext: SharedRuntime.shared.defaultContext
+            // `get` blocks its thread until the provider answers, up to 10 s
+            // each, so it runs on the I/O context, not on the shared default
+            // one that Room and coroutine resumption need.
+            httpContext: IosRuntime.shared.ioContext
         )
         return FiatPriceModel(service: service, preferences: preferences, network: network, nowMs: nowMs)
     }
