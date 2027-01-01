@@ -43,14 +43,15 @@ class SettingsNavigationTest {
                 onToggleBackgroundSync = { calls += "background:$it" }, showSyncStrategyDialog = { calls += "strategy" },
                 onCheckForUpdate = { calls += "check" },
                 onVersionTap = { calls += "version" }, onScanOtherAddresses = { calls += "scan" },
-                onExportRestoreHint = { calls += "hint" })
+                onExportRestoreHint = { calls += "hint" }, onToggleFasterSync = { calls += "faster:$it" })
         }
         click("security_settings_title"); click("wallet_manager_title"); click("settings_address_book")
         click("settings_sync_network")
         click("settings_sync_options"); click("settings_current_network"); click("settings_sync_strategy_title")
         click("settings_scan_other_addresses"); click("restore_hint_export_title")
-        // Background Sync is the first switch; the Notifications switch follows it (or stands alone on Play).
-        if (BuildConfig.BG_FGS_ENABLED) compose.onAllNodes(isToggleable())[0].performScrollTo().performClick()
+        // Faster sync is the first switch, then Background Sync (absent on Play), then Notifications.
+        compose.onAllNodes(isToggleable())[0].performScrollTo().performClick()
+        if (BuildConfig.BG_FGS_ENABLED) compose.onAllNodes(isToggleable())[1].performScrollTo().performClick()
         else compose.onNodeWithText("settings_background_sync").assertDoesNotExist()
         compose.onNodeWithText("event_notifications_switch").performScrollTo().assertExists()
         click("settings_node_status_logs")
@@ -68,7 +69,7 @@ class SettingsNavigationTest {
         compose.onNodeWithText("settings_privacy_policy").performScrollTo().assertExists()
         if (BuildConfig.UPDATER_ENABLED) click("settings_check_for_updates")
         else compose.onNodeWithText("settings_check_for_updates").assertDoesNotExist()
-        val expected = mutableListOf("protection", "wallets", "contacts", "sync", "network", "strategy", "scan", "hint")
+        val expected = mutableListOf("protection", "wallets", "contacts", "sync", "network", "strategy", "scan", "hint", "faster:true")
         if (BuildConfig.BG_FGS_ENABLED) expected += "background:false"
         expected += listOf("node", "price:false", "updates:false", "theme", "faq", "version")
         if (BuildConfig.UPDATER_ENABLED) expected += "check"

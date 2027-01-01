@@ -92,6 +92,8 @@ class SettingsViewModel @Inject constructor(
         val currentNetwork: NetworkType = NetworkType.MAINNET,
         val themeMode: ThemeMode = ThemeMode.SYSTEM,
         val isBackgroundSyncEnabled: Boolean = true,
+        val isFasterSyncEnabled: Boolean = false,
+        val showFasterSyncDialog: Boolean = false,
         // Wallet event notifications: the user's switch, and what (if anything) keeps
         // the system from showing them, so the row can point at Android settings.
         val eventNotificationsEnabled: Boolean = false,
@@ -174,6 +176,7 @@ class SettingsViewModel @Inject constructor(
                 currentNetwork = repository.currentNetwork,
                 themeMode = walletPrefs.getThemeMode(),
                 isBackgroundSyncEnabled = walletPrefs.isBackgroundSyncEnabled(),
+                isFasterSyncEnabled = walletPrefs.isFasterSyncEnabled(),
                 eventNotificationsEnabled = walletPrefs.isEventNotificationsEnabled(),
                 eventNotificationsSystemBlock = if (walletPrefs.isEventNotificationsEnabled()) {
                     eventNotifier.systemBlock()
@@ -426,6 +429,27 @@ class SettingsViewModel @Inject constructor(
         } else {
             repository.stopBackgroundSync()
         }
+    }
+
+    /** The "Faster sync" switch. On asks first ([confirmFasterSync]); off takes effect at once. */
+    fun onFasterSyncSwitch(on: Boolean) {
+        if (on) {
+            _uiState.update { it.copy(showFasterSyncDialog = true) }
+        } else {
+            setFasterSync(false)
+        }
+    }
+
+    fun confirmFasterSync() = setFasterSync(true)
+
+    fun cancelFasterSync() {
+        _uiState.update { it.copy(showFasterSyncDialog = false) }
+    }
+
+    private fun setFasterSync(enabled: Boolean) {
+        walletPrefs.setFasterSyncEnabled(enabled)
+        _uiState.update { it.copy(isFasterSyncEnabled = enabled, showFasterSyncDialog = false) }
+        viewModelScope.launch { repository.applyScanSpeed() }
     }
 
     /**

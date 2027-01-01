@@ -483,3 +483,28 @@ pub extern "C" fn Java_com_nervosnetwork_ckblightclient_LightClientNative_native
         }
     })
 }
+
+/// Replace the chain scan limits while the node runs. Zero (or a negative
+/// value) keeps a default. Returns what is now in force, as JSON.
+#[no_mangle]
+pub extern "C" fn Java_com_nervosnetwork_ckblightclient_LightClientNative_nativeSetScanLimits(
+    mut env: JNIEnv,
+    _class: JClass,
+    windows_in_flight: jni::sys::jint,
+    windows_per_peer: jni::sys::jint,
+    jobs_in_memory: jni::sys::jint,
+    lookahead: jni::sys::jint,
+    requests_per_job: jni::sys::jint,
+) -> jstring {
+    guard_jni(std::ptr::null_mut(), move || {
+        let asked = |value: jni::sys::jint| u32::try_from(value).unwrap_or(0);
+        let json = crate::bridge_core::scan_limits::set_scan_limits(
+            asked(windows_in_flight),
+            asked(windows_per_peer),
+            asked(jobs_in_memory),
+            asked(lookahead),
+            asked(requests_per_job),
+        );
+        json_to_jstring(&mut env, &json)
+    })
+}

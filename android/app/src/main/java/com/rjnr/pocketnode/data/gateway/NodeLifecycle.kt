@@ -47,6 +47,7 @@ class NodeLifecycle @Inject constructor(
     private val daoSyncManager: DaoSyncManager,
     private val logger: Logger,
     private val verificationCacheGate: VerificationCacheGate,
+    private val scanSpeed: ScanSpeed,
 ) {
 
     private val _nodeStatus = MutableStateFlow("Stopped")
@@ -230,6 +231,9 @@ class NodeLifecycle @Inject constructor(
                     logger.d(TAG, "Node started successfully on ${targetNetwork.name} (attempt $attempt)")
                     _nodeReady.value = true
 
+                    // After the ready flag: a toggle that saw the node not
+                    // ready has already saved, so this read picks it up.
+                    scanSpeed.applySaved()
                     onStarted()
                     return
                 }
@@ -246,6 +250,11 @@ class NodeLifecycle @Inject constructor(
             logger.e(TAG, "Setup error during node initialization", e)
             _nodeReady.value = false
         }
+    }
+
+    /** The "Faster sync" choice changed. Applies it now if the node runs; otherwise the next start does. */
+    suspend fun applyScanSpeed() {
+        if (isNodeReady) scanSpeed.applySaved()
     }
 
     /**

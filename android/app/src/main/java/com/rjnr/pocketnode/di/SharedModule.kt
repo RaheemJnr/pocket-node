@@ -22,6 +22,8 @@ import com.rjnr.pocketnode.data.gateway.DaoRecoveryView
 import com.rjnr.pocketnode.data.gateway.DaoHeaderResolver
 import com.rjnr.pocketnode.data.gateway.DaoSyncManager
 import com.rjnr.pocketnode.data.gateway.JniLightClient
+import com.rjnr.pocketnode.data.gateway.JniScanLimitsApplier
+import com.rjnr.pocketnode.data.gateway.ScanLimitsApplier
 import com.rjnr.pocketnode.data.gateway.LedgerReader
 import com.rjnr.pocketnode.data.gateway.LightClientApi
 import com.rjnr.pocketnode.data.gateway.LightClientReadOnly
@@ -117,6 +119,10 @@ object SharedModule {
     @Provides
     @Singleton
     fun provideNativeLightClient(impl: JniLightClient): NativeLightClient = impl
+
+    @Provides
+    @Singleton
+    fun provideScanLimitsApplier(impl: JniScanLimitsApplier): ScanLimitsApplier = impl
 
     /**
      * The shared sync engine: the poll loop, the progress tracker and

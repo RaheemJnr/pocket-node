@@ -282,7 +282,8 @@ pub fn init(
         Arc::clone(&peers),
         consensus.clone(),
     ));
-    let filter_protocol = FilterProtocol::new(storage.clone(), Arc::clone(&peers));
+    let filter_protocol = FilterProtocol::new(storage.clone(), Arc::clone(&peers))
+        .with_limits(super::scan_limits::shared());
 
     let protocols = vec![
         CKBProtocol::new_with_support_protocol(

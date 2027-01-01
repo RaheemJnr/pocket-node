@@ -1,5 +1,9 @@
 //! Filter progress below the last checkpoint is saved one whole window at a
 //! time. Every message here answers a request the protocol actually sent.
+//!
+//! A store with per-script scan states verifies each window against the stored
+//! checkpoints. A store without them still checks filters against a hash list,
+//! so the tests about who supplied the hashes use that store.
 use std::{collections::HashMap, sync::Arc};
 
 use ckb_network::{bytes::Bytes, CKBProtocolHandler, PeerIndex, SupportProtocols};
@@ -219,14 +223,54 @@ impl Session {
         peer
     }
 
-    /// Ask for filters and answer the request with `filters[start-1..][..count]`.
-    async fn supply_filters(&mut self, filters: &[packed::Bytes], start: u64, count: u64) {
+    /// The peer last asked for filters from `start`.
+    fn asked(&self, start: u64) -> PeerIndex {
+        self.window_requests()
+            .into_iter()
+            .rev()
+            .find(|(_, from)| *from == start)
+            .map(|(peer, _)| peer)
+            .expect("request sent")
+    }
+
+    fn window_requests(&self) -> Vec<(PeerIndex, u64)> {
+        self.nc
+            .sent_messages()
+            .borrow()
+            .iter()
+            .filter_map(|(_, peer, data)| {
+                match packed::BlockFilterMessageReader::from_slice(data)
+                    .ok()?
+                    .to_enum()
+                {
+                    packed::BlockFilterMessageUnionReader::GetBlockFilters(r) => {
+                        Some((*peer, r.start_number().unpack()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// One timer tick, as long after the last as a quiet scan waits.
+    async fn tick(&mut self) {
+        self.protocol.wake();
         self.protocol
             .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
             .await;
-        let (peer, requested) = self.last_request(false);
-        assert_eq!(requested, start);
+    }
+
+    /// Ask for filters and answer the request with `filters[start-1..][..count]`.
+    async fn supply_filters(&mut self, filters: &[packed::Bytes], start: u64, count: u64) {
+        self.tick().await;
+        let peer = self.asked(start);
         self.reply(peer, filters, start, count).await;
+    }
+
+    /// Both halves of the window.
+    async fn supply_window(&mut self, filters: &[packed::Bytes]) {
+        self.supply_filters(filters, 1, 1000).await;
+        self.supply_filters(filters, 1001, 1000).await;
     }
 
     async fn reply(&mut self, peer: PeerIndex, filters: &[packed::Bytes], start: u64, count: u64) {
@@ -236,12 +280,7 @@ impl Session {
             .block_hashes(
                 range
                     .clone()
-                    .map(|n| {
-                        self.named
-                            .get(&n)
-                            .cloned()
-                            .unwrap_or_else(|| block_hash(n))
-                    })
+                    .map(|n| self.named.get(&n).cloned().unwrap_or_else(|| block_hash(n)))
                     .collect::<Vec<_>>(),
             )
             .filters(
@@ -257,6 +296,25 @@ impl Session {
 
     fn expire(&self) {
         self.protocol.scheduler.write().unwrap().expire();
+        self.protocol.fetcher.write().unwrap().age();
+    }
+
+    /// A session whose peers ban on the first bad message.
+    fn strict(fixture: &Fixture) -> Self {
+        let storage = fixture.chain.client_storage();
+        let peers = Arc::new(Peers::new(
+            1,
+            CHECK_POINT_INTERVAL,
+            storage.get_last_check_point(),
+            0,
+        ));
+        let protocol = fixture.chain.create_filter_protocol(Arc::clone(&peers));
+        Self {
+            nc: MockNetworkContext::new(SupportProtocols::Filter),
+            peers,
+            protocol,
+            named: HashMap::new(),
+        }
     }
 
     async fn cached_len(&self) -> usize {
@@ -264,11 +322,26 @@ impl Session {
     }
 }
 
-fn assert_nothing_saved(fixture: &Fixture, settled: u64) {
-    let state = fixture.state();
-    assert_eq!(state.settled, settled, "scan position moved");
-    assert!(state.pending.is_none(), "matched bookkeeping saved");
+/// Whether matches of the window were saved, waiting for their blocks.
+fn matched(fixture: &Fixture) -> bool {
     let storage = fixture.chain.client_storage();
+    if storage.scan_states().unwrap().is_some() {
+        fixture.state().pending.is_some()
+    } else {
+        storage.get_earliest_matched_blocks().is_some()
+    }
+}
+
+fn assert_nothing_saved(fixture: &Fixture, settled: u64) {
+    let storage = fixture.chain.client_storage();
+    if storage.scan_states().unwrap().is_some() {
+        let state = fixture.state();
+        assert_eq!(state.settled, settled, "scan position moved");
+        assert!(state.pending.is_none(), "matched bookkeeping saved");
+    } else {
+        assert_eq!(storage.get_min_filtered_block_number(), settled);
+        assert!(storage.get_earliest_matched_blocks().is_none());
+    }
     assert_eq!(storage.get_filter_scripts()[0].block_number, settled);
 }
 
@@ -286,7 +359,7 @@ async fn split_peers(fixture: &Fixture, session: &mut Session, hashes: Vec<packe
 
 #[tokio::test]
 async fn forged_window_is_rejected() {
-    let fixture = Fixture::new("window-forged", 0, true);
+    let fixture = Fixture::new("window-forged", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
     assert_eq!(session.cached_len().await, INTERVAL);
@@ -305,7 +378,7 @@ async fn forged_window_is_rejected() {
 
 #[tokio::test]
 async fn forged_window_ending_at_checkpoint_is_rejected() {
-    let fixture = Fixture::new("window-forged-end", 0, true);
+    let fixture = Fixture::new("window-forged-end", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
     session.supply_filters(&fixture.other, 1, 1000).await;
@@ -317,82 +390,148 @@ async fn forged_window_ending_at_checkpoint_is_rejected() {
     assert_eq!(session.cached_len().await, 0);
 }
 
-/// A second filter peer, and the first half received from the first one.
-async fn half_received(fixture: &Fixture, session: &mut Session) -> PeerIndex {
-    split_peers(fixture, session, fixture.genuine_hashes()).await;
-    session.supply_filters(&fixture.genuine, 1, 1000).await;
-    let other = PeerIndex::new(3);
-    fixture.connect(&session.peers, other, 4000);
-    other
+const OTHER: fn() -> PeerIndex = || PeerIndex::new(3);
+
+fn pair(number: u64) -> [u8; 32] {
+    block_hash(number).as_slice().try_into().unwrap()
 }
 
-async fn complete_from(
-    fixture: &Fixture,
-    session: &mut Session,
-    other: PeerIndex,
-) {
+#[tokio::test]
+async fn window_failing_checkpoint_chain_is_discarded() {
+    let fixture = Fixture::new("checkpoint-chain", 0, true);
+    let mut session = Session::strict(&fixture);
+    fixture.connect(&session.peers, SENDER(), 4000);
+    // `other` differs from `genuine` at both matching blocks.
+    session.supply_filters(&fixture.other, 1, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    session.supply_filters(&fixture.other, 1001, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.nc.banned_since(
+        SENDER(),
+        crate::protocols::StatusCode::BlockFilterDataIsUnexpected
+    ));
+    assert!(session.distrust(SENDER()) > 0);
+    // The same peer is not asked for this window again.
+    let asked = session.window_requests().len();
+    session.tick().await;
+    assert_eq!(session.window_requests().len(), asked);
+    fixture.connect(&session.peers, OTHER(), 4000);
+    session.supply_window(&fixture.genuine).await;
+    assert!(session.asked(1) == OTHER() && matched(&fixture));
+}
+
+#[tokio::test]
+async fn nothing_of_a_first_half_is_used_before_the_window_verifies() {
+    let fixture = Fixture::new("first-half", 0, true);
+    let mut session = Session::new(&fixture);
+    fixture.connect(&session.peers, SENDER(), 4000);
+    // The first half hides its match; the second half is genuine.
+    session.supply_filters(&fixture.other, 1, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.peers.matched_blocks().read().await.is_empty());
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.peers.matched_blocks().read().await.is_empty());
+    fixture.connect(&session.peers, OTHER(), 4000);
+    session.supply_window(&fixture.genuine).await;
+    assert_eq!(
+        fixture.state().pending.unwrap().matches,
+        vec![pair(FIRST), pair(SECOND)]
+    );
+}
+
+/// The first half from `SENDER`, which then stops; `OTHER` is connected too.
+async fn half_received(fixture: &Fixture, session: &mut Session) {
+    fixture.connect(&session.peers, SENDER(), 4000);
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
+    fixture.connect(&session.peers, OTHER(), 4000);
+}
+
+async fn complete_from_other(fixture: &Fixture, session: &mut Session) {
     assert!(session.nc.not_banned(SENDER()));
-    assert_eq!(session.cached_len().await, INTERVAL);
     assert_nothing_saved(fixture, 0);
-    session.expire();
-    session
-        .protocol
-        .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-        .await;
-    assert_eq!(session.last_request(false), (other, 1001));
-    session.reply(other, &fixture.genuine, 1001, 1000).await;
-    assert!(fixture.state().pending.is_some());
+    // A window comes whole from one peer, so both halves are asked again.
+    session.supply_window(&fixture.genuine).await;
+    assert_eq!((session.asked(1), session.asked(1001)), (OTHER(), OTHER()));
+    assert!(matched(fixture));
     assert!(session.nc.not_banned(SENDER()));
 }
 
 #[tokio::test]
-async fn unanswered_continuation_keeps_the_first_half() {
+async fn unanswered_half_moves_the_window_to_another_peer() {
     let fixture = Fixture::new("window-timeout", 0, true);
     let mut session = Session::new(&fixture);
-    let other = half_received(&fixture, &mut session).await;
-    complete_from(&fixture, &mut session, other).await;
+    half_received(&fixture, &mut session).await;
+    session.expire();
+    complete_from_other(&fixture, &mut session).await;
+    assert!(session.distrust(SENDER()) > 0);
 }
 
 #[tokio::test]
-async fn empty_continuation_keeps_the_first_half() {
-    let fixture = Fixture::new("window-empty-continuation", 0, true);
+async fn empty_half_moves_the_window_to_another_peer() {
+    let fixture = Fixture::new("window-empty-half", 0, true);
     let mut session = Session::new(&fixture);
-    let other = half_received(&fixture, &mut session).await;
-    session.supply_filters(&fixture.genuine, 1001, 0).await;
-    complete_from(&fixture, &mut session, other).await;
+    half_received(&fixture, &mut session).await;
+    session.reply(SENDER(), &fixture.genuine, 1001, 0).await;
+    complete_from_other(&fixture, &mut session).await;
 }
 
 #[tokio::test]
 async fn replies_slower_than_the_retry_time_still_complete_the_window() {
     let fixture = Fixture::new("window-slow", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
-    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
-    for start in [1, 1001] {
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
-        let first = session.last_request(false);
-        assert_eq!(first.1, start);
-        session.expire();
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
-        assert_ne!(session.last_request(false).0, first.0, "asked elsewhere");
-        session
-            .reply(first.0, &fixture.genuine, start, 1000)
-            .await;
-    }
-    assert!(fixture.state().pending.is_some());
+    fixture.connect(&session.peers, SENDER(), 4000);
+    fixture.connect(&session.peers, OTHER(), 4000);
+    session.tick().await;
+    let first = session.asked(1);
+    session.expire();
+    session.tick().await;
+    assert_ne!(session.asked(1), first, "asked elsewhere");
+    // Nothing else arrived, so the late replies are still good.
+    session.reply(first, &fixture.genuine, 1, 1000).await;
+    session.reply(first, &fixture.genuine, 1001, 1000).await;
+    assert!(matched(&fixture));
+}
+
+#[tokio::test]
+async fn late_reply_is_ignored_once_the_next_peer_has_answered() {
+    let fixture = Fixture::new("window-late", 0, true);
+    let mut session = Session::new(&fixture);
+    fixture.connect(&session.peers, SENDER(), 4000);
+    fixture.connect(&session.peers, OTHER(), 4000);
+    session.tick().await;
+    let first = session.asked(1);
+    session.expire();
+    session.tick().await;
+    let second = session.asked(1);
+    session.reply(second, &fixture.genuine, 1, 1000).await;
+    // Wrong filters from the earlier peer change nothing.
+    session.reply(first, &fixture.other, 1001, 1000).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.nc.not_banned(first));
+    session.reply(second, &fixture.genuine, 1001, 1000).await;
+    assert!(matched(&fixture));
+}
+
+#[tokio::test]
+async fn one_block_named_twice_discards_the_window() {
+    let fixture = Fixture::new("named-twice", 0, true);
+    let mut session = Session::strict(&fixture);
+    fixture.connect(&session.peers, SENDER(), 4000);
+    session.named.insert(FIRST, block_hash(SECOND));
+    session.supply_window(&fixture.genuine).await;
+    assert_nothing_saved(&fixture, 0);
+    assert!(session.nc.banned_since(
+        SENDER(),
+        crate::protocols::StatusCode::BlockFilterDataIsUnexpected
+    ));
 }
 
 #[tokio::test]
 async fn honest_window_settles_once_after_both_replies() {
     let fixture = Fixture::new("window-honest", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     assert_nothing_saved(&fixture, 0);
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
@@ -400,13 +539,7 @@ async fn honest_window_settles_once_after_both_replies() {
     assert_eq!(state.settled, 0, "bodies are not indexed yet");
     let range = state.pending.expect("one range for the whole window");
     assert_eq!((range.start, range.end), (1, 2000));
-    assert_eq!(
-        range.matches,
-        [FIRST, SECOND]
-            .map(|n| <[u8; 32]>::try_from(block_hash(n).as_slice()).unwrap())
-            .to_vec()
-    );
-    assert!(session.nc.not_banned(SUPPLIER()));
+    assert_eq!(range.matches, vec![pair(FIRST), pair(SECOND)]);
     assert!(session.nc.not_banned(SENDER()));
 }
 
@@ -414,10 +547,10 @@ async fn honest_window_settles_once_after_both_replies() {
 async fn window_registered_midway_settles_at_the_window_end() {
     let fixture = Fixture::new("window-midway", 1600, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
-    session.supply_filters(&fixture.genuine, 1601, 100).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
+    session.supply_filters(&fixture.genuine, 1, 1000).await;
     assert_nothing_saved(&fixture, 1600);
-    session.supply_filters(&fixture.genuine, 1701, 300).await;
+    session.supply_filters(&fixture.genuine, 1001, 1000).await;
     assert_eq!(fixture.state().settled, 2000);
 }
 
@@ -425,27 +558,14 @@ async fn window_registered_midway_settles_at_the_window_end() {
 async fn second_half_mismatch_discards_first_half() {
     let fixture = Fixture::new("window-mismatch", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     // `other` differs from `genuine` at SECOND.
     session.supply_filters(&fixture.other, 1001, 1000).await;
     assert_nothing_saved(&fixture, 0);
-    assert!(session.nc.not_banned(SUPPLIER()));
-    assert!(session.nc.not_banned(SENDER()));
-    // Hashes again, from another peer, then filters from the window start.
-    let replacement = PeerIndex::new(5);
-    session.peers.remove_peer(SENDER()).await;
-    fixture.connect(&session.peers, replacement, 0);
-    assert_eq!(
-        session
-            .supply_hashes(&fixture, fixture.genuine_hashes())
-            .await,
-        replacement,
-        "a peer that did not supply the rejected hashes is preferred"
-    );
-    session.peers.remove_peer(replacement).await;
-    fixture.connect(&session.peers, PeerIndex::new(6), 4000);
+    fixture.connect(&session.peers, OTHER(), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
+    assert_eq!(session.asked(1), OTHER());
     assert_nothing_saved(&fixture, 0);
 }
 
@@ -453,12 +573,12 @@ async fn second_half_mismatch_discards_first_half() {
 async fn restart_between_replies_rescans_the_window() {
     let fixture = Fixture::new("window-restart", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     drop(session);
     assert_nothing_saved(&fixture, 0);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     assert_nothing_saved(&fixture, 0);
 }
@@ -616,8 +736,8 @@ impl Labelled {
             let states = args
                 .iter()
                 .map(|args| {
-                    let id = ScanIdentity::registered(storage, &wallet(args), ScriptType::Lock)
-                        .unwrap();
+                    let id =
+                        ScanIdentity::registered(storage, &wallet(args), ScriptType::Lock).unwrap();
                     ScanState::settled(id, [7; 16], 1000, 1000)
                 })
                 .collect();
@@ -629,7 +749,12 @@ impl Labelled {
 
     async fn session(&self) -> Session {
         let mut session = Session::new(&self.fixture);
-        split_peers(&self.fixture, &mut session, self.fixture.genuine_hashes()).await;
+        let storage = self.fixture.chain.client_storage();
+        if storage.scan_states().unwrap().is_some() {
+            self.fixture.connect(&session.peers, SENDER(), 4000);
+        } else {
+            split_peers(&self.fixture, &mut session, self.fixture.genuine_hashes()).await;
+        }
         for block in &self.mine {
             let number: u64 = block.header().raw().number().unpack();
             session.named.insert(number, hash_of(block));
@@ -671,9 +796,7 @@ async fn block_named_with_another_number_is_rescanned() {
     let mut session = labelled.session().await;
     let elsewhere = block(1200, wallet(B));
     session.named.insert(SECOND, hash_of(&elsewhere));
-    session
-        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-        .await;
+    session.supply_window(&labelled.fixture.genuine).await;
     deliver(&mut session, &[elsewhere]).await;
     assert_eq!(labelled.settled(), vec![1000]);
     assert!(session.nc.has_banned(SENDER()).is_some());
@@ -684,11 +807,8 @@ async fn block_named_with_another_number_is_rescanned() {
     labelled
         .fixture
         .connect(&session.peers, PeerIndex::new(3), 4000);
-    // The window's hashes were not in doubt and are still held.
     session.expire();
-    session
-        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-        .await;
+    session.supply_window(&labelled.fixture.genuine).await;
     deliver(&mut session, &labelled.mine).await;
     assert_eq!(labelled.settled(), vec![2000]);
     assert!(found(&labelled.fixture, &labelled.mine[0]));
@@ -700,11 +820,7 @@ async fn block_outside_the_range_does_not_hold_up_other_scripts() {
     let mut session = labelled.session().await;
     let outside = block(5000, wallet(B));
     session.named.insert(SECOND, hash_of(&outside));
-    for _ in 0..2 {
-        session
-            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-            .await;
-    }
+    session.supply_window(&labelled.fixture.genuine).await;
     deliver(&mut session, &[outside, labelled.mine[1].clone()]).await;
     assert_eq!(labelled.settled(), vec![1000, 2000]);
     assert!(found(&labelled.fixture, &labelled.mine[1]));
@@ -724,9 +840,7 @@ async fn block_outside_the_range_does_not_hold_up_other_scripts() {
 async fn pending_range_without_block_numbers_is_rescanned_after_restart() {
     let labelled = Labelled::new("label-restart", &[A], true);
     let mut session = labelled.session().await;
-    session
-        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-        .await;
+    session.supply_window(&labelled.fixture.genuine).await;
     assert!(labelled.fixture.state().pending.is_some());
     drop(session);
     let mut session = labelled.session().await;
@@ -826,9 +940,7 @@ impl Session {
     async fn join(&mut self, fixture: &Fixture, peer: PeerIndex, tip: u64, address: &str) {
         fixture.connect(&self.peers, peer, tip);
         self.nc.set_address(peer, address);
-        self.protocol
-            .connected(self.nc.context(), peer, "3")
-            .await;
+        self.protocol.connected(self.nc.context(), peer, "3").await;
     }
 
     fn distrust(&self, peer: PeerIndex) -> u32 {
@@ -846,13 +958,13 @@ async fn verify_with(fixture: &Fixture, session: &mut Session, honest: PeerIndex
     fixture.connect(&session.peers, PeerIndex::new(9), 4000);
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
-    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(matched(fixture), "window verified");
     assert!(session.nc.not_banned(PeerIndex::new(9)));
 }
 
 #[tokio::test]
 async fn supplier_shown_wrong_is_penalised_once_the_window_verifies() {
-    let fixture = Fixture::new("proof-supplier", 0, true);
+    let fixture = Fixture::new("proof-supplier", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
     session.supply_filters(&fixture.genuine, 1, 1000).await;
@@ -867,7 +979,7 @@ async fn supplier_shown_wrong_is_penalised_once_the_window_verifies() {
 
 #[tokio::test]
 async fn sender_shown_wrong_is_penalised_once_the_window_verifies() {
-    let fixture = Fixture::new("proof-sender", 0, true);
+    let fixture = Fixture::new("proof-sender", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
     session.supply_filters(&fixture.genuine, 1, 1000).await;
@@ -884,7 +996,7 @@ async fn sender_shown_wrong_is_penalised_once_the_window_verifies() {
 
 #[tokio::test]
 async fn short_hash_list_that_cannot_be_extended_is_replaced() {
-    let fixture = Fixture::new("short-prefix", 0, true);
+    let fixture = Fixture::new("short-prefix", 0, false);
     let mut session = Session::new(&fixture);
     let genuine = fixture.genuine_hashes();
     fixture.connect(&session.peers, SUPPLIER(), 0);
@@ -922,8 +1034,6 @@ async fn short_hash_list_that_cannot_be_extended_is_replaced() {
 async fn distrust_survives_a_reconnect() {
     let fixture = Fixture::new("reconnect", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
-    session.peers.remove_peer(SENDER()).await;
     session
         .join(&fixture, SENDER(), 4000, "/ip4/10.0.0.2/tcp/1000")
         .await;
@@ -946,9 +1056,7 @@ async fn distrust_survives_a_reconnect() {
     assert!(session.distrust(again) > 0);
     assert_eq!(session.distrust(stranger), 0);
     assert_eq!(
-        session
-            .protocol
-            .preferred_hash_peer(vec![again, stranger]),
+        session.protocol.preferred_hash_peer(vec![again, stranger]),
         Some(stranger)
     );
 }
@@ -957,22 +1065,16 @@ async fn distrust_survives_a_reconnect() {
 async fn one_silent_peer_does_not_stop_the_window() {
     let fixture = Fixture::new("silent-peer", 0, true);
     let mut session = Session::new(&fixture);
-    split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+    fixture.connect(&session.peers, SENDER(), 4000);
     let honest = PeerIndex::new(3);
     fixture.connect(&session.peers, honest, 4000);
+    session.tick().await;
+    if session.asked(1) != honest {
+        session.expire();
+        session.tick().await;
+    }
     for start in [1, 1001] {
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
-        if session.last_request(false).0 != honest {
-            session.expire();
-            session
-                .protocol
-                .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-                .await;
-        }
-        assert_eq!(session.last_request(false), (honest, start));
+        assert_eq!(session.asked(start), honest);
         session.reply(honest, &fixture.genuine, start, 1000).await;
     }
     assert!(fixture.state().pending.is_some());
@@ -981,7 +1083,7 @@ async fn one_silent_peer_does_not_stop_the_window() {
 
 #[tokio::test]
 async fn one_name_from_two_peers_lowers_both_and_the_window_completes() {
-    let fixture = Fixture::new("name-across-peers", 0, true);
+    let fixture = Fixture::new("name-across-peers", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
     // The first peer names its match as the block matched in the other half,
@@ -992,6 +1094,12 @@ async fn one_name_from_two_peers_lowers_both_and_the_window_completes() {
     let other = PeerIndex::new(3);
     fixture.connect(&session.peers, other, 4000);
     session.expire();
+    session
+        .protocol
+        .requested_filters
+        .write()
+        .unwrap()
+        .age(LONG);
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
     assert_nothing_saved(&fixture, 0);
     assert!(session.distrust(SENDER()) > session.distrust(other));
@@ -1008,12 +1116,12 @@ async fn one_name_from_two_peers_lowers_both_and_the_window_completes() {
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
     assert_eq!(session.last_request(false).0, other);
-    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(matched(&fixture), "window verified");
 }
 
 #[tokio::test]
 async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() {
-    let fixture = Fixture::new("list-changed", 0, true);
+    let fixture = Fixture::new("list-changed", 0, false);
     let mut session = Session::new(&fixture);
     let genuine = fixture.genuine_hashes();
     split_peers(&fixture, &mut session, genuine.clone()).await;
@@ -1026,7 +1134,6 @@ async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() 
     }
     let mut changed = genuine.clone();
     changed[..999].fill(packed::Byte32::default());
-    session.protocol.windows.write().unwrap().remove(0);
     session
         .peers
         .update_cached_block_filter_hashes(changed)
@@ -1034,7 +1141,7 @@ async fn hash_list_changed_between_halves_penalises_nobody_for_the_first_half() 
     fixture.connect(&session.peers, earlier, 0);
     session.expire();
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
-    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(matched(&fixture), "window verified");
     assert!(session.nc.not_banned(earlier));
 }
 
@@ -1061,10 +1168,7 @@ async fn rewound_script_discards_the_partial_window() {
         if storage.get_earliest_matched_blocks().is_some() {
             break;
         }
-        session
-            .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
+        session.tick().await;
         let (peer, start) = session.last_request(false);
         let count = 1000.min(CHECK_POINT_INTERVAL + 1 - start);
         session.reply(peer, &fixture.genuine, start, count).await;
@@ -1095,7 +1199,11 @@ async fn empty_reply_between_windows_lowers_the_peer() {
     for scoped in [true, false] {
         let fixture = Fixture::new("empty-between", 0, scoped);
         let mut session = Session::new(&fixture);
-        split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+        if scoped {
+            fixture.connect(&session.peers, SENDER(), 4000);
+        } else {
+            split_peers(&fixture, &mut session, fixture.genuine_hashes()).await;
+        }
         session.supply_filters(&fixture.genuine, 1, 0).await;
         assert!(session.distrust(SENDER()) > 0);
         assert!(session.nc.not_banned(SENDER()));
@@ -1106,8 +1214,8 @@ const LONG: crate::types::Duration = crate::types::Duration::from_secs(60);
 
 #[tokio::test]
 async fn unanswered_hash_request_moves_to_another_peer() {
-    for scoped in [true, false] {
-        let fixture = Fixture::new("silent-supplier", 0, scoped);
+    for name in ["silent-supplier"] {
+        let fixture = Fixture::new(name, 0, false);
         let mut session = Session::new(&fixture);
         fixture.connect(&session.peers, SUPPLIER(), 0);
         session
@@ -1142,12 +1250,14 @@ async fn retried_filter_request_has_its_own_deadline() {
     fixture.connect(&session.peers, PeerIndex::new(3), 4000);
     let mut asked = Vec::new();
     for _ in 0..3 {
+        session.tick().await;
+        asked.push(session.last_request(false).0);
         session
             .protocol
-            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-            .await;
-        asked.push(session.last_request(false).0);
-        session.protocol.requested_filters.write().unwrap().age(LONG);
+            .requested_filters
+            .write()
+            .unwrap()
+            .age(LONG);
     }
     assert_ne!(asked[0], asked[1]);
     assert!(session.distrust(asked[0]) > 0);
@@ -1156,7 +1266,7 @@ async fn retried_filter_request_has_its_own_deadline() {
 
 #[tokio::test]
 async fn peer_caught_up_in_a_rejected_window_recovers() {
-    let fixture = Fixture::new("framed", 0, true);
+    let fixture = Fixture::new("framed", 0, false);
     let mut session = Session::new(&fixture);
     split_peers(&fixture, &mut session, fixture.forged_hashes()).await;
     session.supply_filters(&fixture.genuine, 1, 1000).await;
@@ -1169,13 +1279,13 @@ async fn peer_caught_up_in_a_rejected_window_recovers() {
     session.peers.remove_peer(honest).await;
     session.supply_filters(&fixture.genuine, 1, 1000).await;
     session.supply_filters(&fixture.genuine, 1001, 1000).await;
-    assert!(fixture.state().pending.is_some(), "window verified");
+    assert!(matched(&fixture), "window verified");
     assert_eq!(session.distrust(SENDER()), 0);
 }
 
 #[tokio::test]
 async fn empty_hash_reply_moves_to_another_peer() {
-    let fixture = Fixture::new("empty-hashes", 0, true);
+    let fixture = Fixture::new("empty-hashes", 0, false);
     let mut session = Session::new(&fixture);
     fixture.connect(&session.peers, SUPPLIER(), 0);
     session
@@ -1197,7 +1307,6 @@ async fn empty_hash_reply_moves_to_another_peer() {
     assert_eq!(session.window_hash_request(), (honest, 1));
 }
 
-
 /// Two members share one verified window. The sender names A's matched
 /// position with a real block of A at another height. Only A is rescanned;
 /// B settles; A later finds its real block.
@@ -1207,11 +1316,7 @@ async fn wrong_block_number_for_one_member_rescans_only_it() {
     let mut session = labelled.session().await;
     let elsewhere = block(1200, wallet(A));
     session.named.insert(SECOND, hash_of(&elsewhere));
-    for _ in 0..2 {
-        session
-            .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-            .await;
-    }
+    session.supply_window(&labelled.fixture.genuine).await;
     let states = labelled
         .fixture
         .chain
@@ -1235,9 +1340,7 @@ async fn wrong_block_number_for_one_member_rescans_only_it() {
         .fixture
         .connect(&session.peers, PeerIndex::new(3), 4000);
     session.expire();
-    session
-        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-        .await;
+    session.supply_window(&labelled.fixture.genuine).await;
     deliver(&mut session, &labelled.mine).await;
     assert_eq!(labelled.settled(), vec![2000, 2000]);
     assert!(found(&labelled.fixture, &labelled.mine[0]));
@@ -1250,9 +1353,7 @@ async fn one_hash_named_for_two_members_saves_neither() {
     let labelled = Labelled::new("label-shared-dup", &[A, B], true);
     let mut session = labelled.session().await;
     session.named.insert(SECOND, hash_of(&labelled.mine[1]));
-    session
-        .supply_filters(&labelled.fixture.genuine, 1001, 1000)
-        .await;
+    session.supply_window(&labelled.fixture.genuine).await;
     let states = labelled
         .fixture
         .chain

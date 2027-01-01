@@ -1363,4 +1363,9 @@
     <string name="screen_lock_warning_key">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的私钥，以防忘记密码短语。</string>
     <string name="screen_lock_warning_either">如果您移除此手机的屏幕锁，或添加新的指纹或面容，用它们解锁此钱包将不再有效。您的钱包密码短语仍可打开它。请妥善保管您的助记词或私钥，以防忘记密码短语。</string>
     <string name="screen_lock_warning_settings">移除此手机的屏幕锁或添加新的指纹或面容会关闭设备解锁。使用钱包密码短语保护的钱包仍可用它打开。尚未使用密码短语保护的旧钱包会在此手机上丢失密钥，需要使用助记词或私钥来恢复。</string>
+    <string name="faster_sync_switch">更快同步</string>
+    <string name="faster_sync_blurb">更快地扫描链</string>
+    <string name="faster_sync_dialog_title">开启更快同步？</string>
+    <string name="faster_sync_dialog_body">链数据下载更快。总流量基本相同，但会在更短时间内用完，因此每分钟消耗的移动数据更多。\n\n更耗电，同步时手机可能发热。\n\n长时间同步期间，应用可能会变慢。\n\n建议在连接 Wi-Fi 并充电时使用。</string>
+    <string name="faster_sync_turn_on">开启</string>
 </resources>
