@@ -255,6 +255,71 @@ class ErrorJournalTest {
     }
 
     @Test
+    fun redactsQuotedAmounts() {
+        val cases = mapOf(
+            """{"capacity":"0x1234"}""" to """{"capacity":"[amount]"}""",
+            "capacity '123' too small" to "capacity '[amount]' too small",
+            """"amount": 42, "balance" : "7"""" to """"amount": [amount], "balance" : "[amount]"""",
+            """{\"capacity\":\"0x1234\"}""" to """{\"capacity\":\"[amount]\"}""",
+        )
+        for ((input, expected) in cases) {
+            assertEquals(expected, ErrorJournal.redact(input), input)
+        }
+    }
+
+    @Test
+    fun quotedOrdinaryTextIsNotRedacted() {
+        val message = """the "balance" check failed at input '2'; field "capacity": "missing"; we have "no" cells, code '5'"""
+        assertEquals(message, ErrorJournal.redact(message))
+    }
+
+    @Test
+    fun aFailedReadLosesNothingAndIsNotWrittenOver() {
+        val old = "1\tsend\told"
+        val stored = MemoryStorage(old).apply { failReads = true }
+        val j = ErrorJournal(stored, clock, NoopLogger)
+
+        j.record("dao", "during")
+
+        assertEquals(0, stored.writes)
+        assertEquals(old, stored.text)
+        assertEquals(listOf("during"), j.entries().map { it.message })
+
+        stored.failReads = false
+
+        assertEquals(listOf("old", "during"), j.entries().map { it.message })
+        // The held entry is saved by the read that merged it.
+        assertEquals(listOf("old", "during"), ErrorJournal.decode(stored.text!!).entries.map { it.message })
+        j.record("send", "after")
+        assertEquals(listOf("old", "during", "after"), ErrorJournal.decode(stored.text!!).entries.map { it.message })
+    }
+
+    @Test
+    fun aRecordAfterAFailedReadKeepsTheOldEntries() {
+        val stored = MemoryStorage("1\tsend\told").apply { failReads = true }
+        val j = ErrorJournal(stored, clock, NoopLogger)
+        j.entries()
+        stored.failReads = false
+
+        j.record("send", "new")
+
+        assertEquals(listOf("old", "new"), ErrorJournal.decode(stored.text!!).entries.map { it.message })
+    }
+
+    @Test
+    fun clearWhileUnreadableDropsTheHeldEntriesToo() {
+        val stored = MemoryStorage("1\tsend\told").apply { failReads = true }
+        val j = ErrorJournal(stored, clock, NoopLogger)
+        j.record("send", "held")
+
+        j.clear()
+        stored.failReads = false
+
+        assertTrue(j.entries().isEmpty())
+        assertNull(stored.text)
+    }
+
+    @Test
     fun keepsNumbersThatAreNotAmounts() {
         val message = "TransactionFailedToVerify: script error code 5 at input 2, block 18300000, v1.8.4"
         assertEquals(message, ErrorJournal.redact(message))

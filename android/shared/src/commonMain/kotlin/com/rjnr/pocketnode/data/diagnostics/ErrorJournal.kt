@@ -30,8 +30,8 @@ private typealias Problems = MutableList<Pair<String, Throwable>>
  *    suffix ([redactAddress]);
  *  - a standalone 20-byte hex value (`0x` + 40 hex, a blake160 lock args,
  *    which determines the address) keeps `0x` and 4 hex digits;
- *  - amounts (a number after need/have/amount/balance/capacity, or a number
- *    followed by CKB/shannon(s)) become `[amount]`.
+ *  - amounts (a number after need/have/amount/balance/capacity, quoted or not,
+ *    or a number followed by CKB/shannon(s)) become `[amount]`.
  * 32-byte transaction hashes and outpoints are public chain data and are the
  * diagnostic payload we need, so they are kept as is.
  *
@@ -42,6 +42,13 @@ private typealias Problems = MutableList<Pair<String, Throwable>>
  * [MAX_MESSAGE_LEN] characters. A stored file that still holds unredacted
  * text (written before redaction existed) is rewritten once, redacted, the
  * first time it is read.
+ *
+ * A read that fails is not an empty journal. It is retried on every later call,
+ * and nothing is written over the stored file until a read has succeeded (or
+ * the storage has answered that nothing is stored). What is recorded meanwhile
+ * is held in memory, shown by [entries], and added after the stored entries by
+ * the first call that can read; it is lost if the app closes before that.
+ * [clear] is the user's own request and deletes the file either way.
  *
  * Every public method is blocking (Swift can call it), safe to call from
  * any thread, and never throws. `commonMain` has no `synchronized`, so the
@@ -66,16 +73,21 @@ class ErrorJournal(
 
     private var cache: MutableList<Entry>? = null
 
+    /** Recorded while the stored file could not be read; merged into it once it can. */
+    private val unread = mutableListOf<Entry>()
+
     fun record(tag: String, message: String) {
         val entry = runCatching { Entry(clock.nowMs(), tag, redact(message).take(MAX_MESSAGE_LEN)) }
             .getOrElse { logger.w(TAG, "journal record failed", it); return }
         val problems = locked { problems ->
-            val entries = load(problems)
+            val stored = load(problems)
+            val entries = stored ?: unread
             entries.add(entry)
-            while (entries.size > MAX_ENTRIES) entries.removeAt(0)
-            cache = entries
-            runCatching { storage.write(encode(entries)) }
-                .onFailure { problems += "journal record failed" to it }
+            entries.trim()
+            if (stored != null) {
+                runCatching { storage.write(encode(entries)) }
+                    .onFailure { problems += "journal record failed" to it }
+            }
         }
         problems.log()
     }
@@ -83,13 +95,14 @@ class ErrorJournal(
     /** Oldest first. */
     fun entries(): List<Entry> {
         var snapshot: List<Entry> = emptyList()
-        locked { problems -> snapshot = load(problems).toList() }.log()
+        locked { problems -> snapshot = (load(problems) ?: unread).toList() }.log()
         return snapshot
     }
 
     fun clear() {
         locked { problems ->
             cache = mutableListOf()
+            unread.clear()
             runCatching { storage.delete() }.onFailure { problems += "journal clear failed" to it }
         }.log()
     }
@@ -115,24 +128,29 @@ class ErrorJournal(
         forEach { (msg, t) -> runCatching { logger.w(TAG, msg, t) } }
     }
 
-    /** Call with the lock held. */
-    private fun load(problems: Problems): MutableList<Entry> {
+    /** Call with the lock held. Null when the stored file could not be read. */
+    private fun load(problems: Problems): MutableList<Entry>? {
         cache?.let { return it }
-        val loaded = mutableListOf<Entry>()
-        val text = runCatching { storage.read() }
+        val read = runCatching { storage.read() }
             .onFailure { problems += "journal read failed" to it }
-            .getOrNull()
-        if (text != null) {
-            val decoded = decode(text)
-            loaded.addAll(decoded.entries)
-            if (decoded.redacted) {
-                // Full addresses or amounts from an older build: do not leave them on disk.
-                runCatching { storage.write(encode(loaded)) }
-                    .onFailure { problems += "journal rewrite failed" to it }
-            }
+        if (read.isFailure) return null
+        val decoded = read.getOrNull()?.let { decode(it) }
+        val loaded = decoded?.entries.orEmpty().toMutableList()
+        // Redacted: full addresses or amounts from an older build, not to be left on disk.
+        val rewrite = decoded?.redacted == true || unread.isNotEmpty()
+        loaded.addAll(unread)
+        unread.clear()
+        loaded.trim()
+        if (rewrite) {
+            runCatching { storage.write(encode(loaded)) }
+                .onFailure { problems += "journal rewrite failed" to it }
         }
         cache = loaded
         return loaded
+    }
+
+    private fun MutableList<Entry>.trim() {
+        while (size > MAX_ENTRIES) removeAt(0)
     }
 
     internal class Decoded(val entries: List<Entry>, val redacted: Boolean)
@@ -158,9 +176,12 @@ class ErrorJournal(
          */
         private val LOCK_ARGS = Regex("(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])")
 
-        /** A number after a word that names an amount: "Need 123", "have: 0x1f", "capacity 61". */
+        /**
+         * A number after a word that names an amount: "Need 123", "have: 0x1f", "capacity 61",
+         * and the quoted forms a JSON body carries (`"capacity":"0x1f"`, `capacity '61'`).
+         */
         private val AMOUNT_AFTER_WORD = Regex(
-            "\\b(need(?:\\s+at\\s+least)?|have|amount|balance|capacity)(\\s*[:=]?\\s*)" +
+            "\\b(need(?:\\s+at\\s+least)?|have|amount|balance|capacity)((?:\\\\?[\"'])?\\s*[:=]?\\s*(?:\\\\?[\"'])?)" +
                 "(0x[0-9a-f]+|\\d+(?:[,_]\\d+)*(?:\\.\\d+)?)(?![0-9a-z])",
             RegexOption.IGNORE_CASE,
         )
