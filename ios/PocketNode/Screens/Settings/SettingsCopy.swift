@@ -45,7 +45,7 @@ enum SettingsCopy {
         String(localized: "settings.fiat_price", defaultValue: "Fiat price", comment: "Settings toggle for showing the balance in US dollars")
     }
     static var fiatPriceFooter: String {
-        String(localized: "settings.fiat_price_footer", defaultValue: "Run by CoinGecko and Binance. Shows your balance in USD.", comment: "Footer under the fiat price switch: who is contacted. CoinGecko and Binance are service names")
+        String(localized: "settings.fiat_price_footer", defaultValue: "Run by CoinGecko and Binance. Shows your balance in USD, on Mainnet only.", comment: "Footer under the fiat price switch: who is contacted. CoinGecko and Binance are service names")
     }
     static var networkServicesNote: String {
         String(localized: "settings.network_services_note", defaultValue: "These services see your IP address.", comment: "Settings Privacy & services footer")

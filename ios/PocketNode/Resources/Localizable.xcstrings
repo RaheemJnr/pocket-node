@@ -22274,25 +22274,25 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Run by CoinGecko and Binance. Shows your balance in USD."
+            "value" : "Run by CoinGecko and Binance. Shows your balance in USD, on Mainnet only."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Operado por CoinGecko y Binance. Muestra tu saldo en USD."
+            "value" : "Operado por CoinGecko y Binance. Muestra tu saldo en USD, solo en Mainnet."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Работает на CoinGecko и Binance. Показывает баланс в USD."
+            "value" : "Работает на CoinGecko и Binance. Показывает баланс в USD, только в Mainnet."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "由 CoinGecko 和 Binance 提供。以美元显示您的余额。"
+            "value" : "由 CoinGecko 和 Binance 提供。仅在 Mainnet 上以美元显示您的余额。"
           }
         }
       }

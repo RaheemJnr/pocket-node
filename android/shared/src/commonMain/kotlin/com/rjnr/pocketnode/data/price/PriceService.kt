@@ -48,7 +48,10 @@ sealed interface PriceResult {
  *
  * [json] is the app's configured instance so CoinGecko's body decodes exactly as before.
  * [httpContext] is where the blocking [PriceHttp.get] runs: Android passes `Dispatchers.IO`,
- * iOS keeps the default.
+ * iOS passes its I/O context.
+ *
+ * The user's switch is read again before the fallback request and before every cache write,
+ * since a request can be slow: once it is off, nothing more is asked or stored.
  */
 class PriceService(
     private val http: PriceHttp,
@@ -67,13 +70,16 @@ class PriceService(
         // does not shadow the success of the next.
         val primary = attempt { fetchFromCoinGecko() }
         primary.getOrNull()?.let { price ->
+            if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
             cache.write(price, clock.nowMs())
             return PriceResult.Live(price, PriceSource.COINGECKO)
         }
         logger.w(TAG, "CoinGecko fetch failed: ${primary.exceptionOrNull()?.message}; trying Binance")
 
+        if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
         val fallback = attempt { fetchFromBinance() }
         fallback.getOrNull()?.let { price ->
+            if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
             cache.write(price, clock.nowMs())
             return PriceResult.Live(price, PriceSource.BINANCE)
         }

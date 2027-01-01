@@ -19,6 +19,9 @@ final class FiatPriceModel {
     private let nowMs: @MainActor () -> Int64
 
     @ObservationIgnored private var lastFetchAtMs: Int64?
+    /// When a provider answered with ``price``: now for a live answer, the
+    /// cache's own time for a cached one.
+    @ObservationIgnored private var priceAtMs: Int64?
     /// Bumped by the switch, so an answer asked for before it is dropped.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var inFlight: Task<Void, Never>?
@@ -55,6 +58,7 @@ final class FiatPriceModel {
         generation += 1
         inFlight = nil
         price = nil
+        priceAtMs = nil
         lastFetchAtMs = nil
         guard enabled else { return nil }
         return Task { await fetch() }
@@ -96,16 +100,31 @@ final class FiatPriceModel {
             inFlight = nil
             if let live = result as? PriceResultLive {
                 price = live.price
+                priceAtMs = nowMs()
             } else if let cached = result as? PriceResultCached {
                 price = cached.price
+                priceAtMs = cached.fetchedAtMs
             } else {
-                // Nothing new: an earlier price stays, and the next
-                // appearance tries again.
+                // Nothing new: an earlier price stays while it is as fresh
+                // as the shared cache would allow, and the next appearance
+                // tries again.
+                dropExpiredPrice()
                 return
             }
             lastFetchAtMs = nowMs()
         }
         inFlight = task
         await task.value
+    }
+
+    /// The shared 24 hour rule (`PricePolicy.MAX_CACHE_AGE_MS`) for the price
+    /// held in memory. A time in the future (the clock was set back) is not
+    /// trusted either.
+    private func dropExpiredPrice() {
+        guard let priceAtMs else { return }
+        let age = nowMs() - priceAtMs
+        guard age < 0 || age > PricePolicy.shared.MAX_CACHE_AGE_MS else { return }
+        price = nil
+        self.priceAtMs = nil
     }
 }

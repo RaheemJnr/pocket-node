@@ -3,6 +3,64 @@ import XCTest
 
 @testable import PocketNode
 
+/// Answers each request only when the test lets it, so the switch can be
+/// moved while one is in flight. Requests are numbered in the order made.
+private final class HeldPriceHttp: NSObject, PriceHttp, @unchecked Sendable {
+    private let lock = NSLock()
+    private var gates: [DispatchSemaphore] = []
+    private var bodies: [String] = []
+
+    var count: Int { lock.withLock { gates.count } }
+
+    func get(url: String) throws -> String {
+        let (index, gate) = lock.withLock {
+            let gate = DispatchSemaphore(value: 0)
+            gates.append(gate)
+            bodies.append("")
+            return (gates.count - 1, gate)
+        }
+        guard gate.wait(timeout: .now() + 10) == .success else { throw URLError(.timedOut) }
+        return lock.withLock { bodies[index] }
+    }
+
+    func answer(_ index: Int, usd: Double) {
+        lock.withLock {
+            bodies[index] = #"{"nervos-network":{"usd":\#(usd)}}"#
+            gates[index].signal()
+        }
+    }
+}
+
+/// A `URLProtocol` that answers from the test, so the real session code runs
+/// with no network. `.invalid` hosts, so a miss could reach nothing.
+private final class StubPriceProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var redirects = false
+    nonisolated(unsafe) static var body = Data()
+    nonisolated(unsafe) static var hosts: [String] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        Self.hosts.append(url.host ?? "")
+        if Self.redirects && url.host == "price.invalid" {
+            let response = HTTPURLResponse(
+                url: url, statusCode: 302, httpVersion: "HTTP/1.1",
+                headerFields: ["Location": "https://elsewhere.invalid/"]
+            )!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: "https://elsewhere.invalid/")!), redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        } else {
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Self.body)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 /// A `PriceHttp` with canned answers. Called by the shared service on a
 /// background thread.
 private final class FakePriceHttp: NSObject, PriceHttp, @unchecked Sendable {
@@ -119,7 +177,7 @@ final class FiatPriceTests: XCTestCase {
     func testTheRequestHeadersNameNoDeviceAndPretendToBeNoBrowser() {
         let headers = URLSessionPriceHttp.configuration().httpAdditionalHeaders as? [String: String]
 
-        XCTAssertEqual(headers, ["User-Agent": "PocketNode", "Accept-Language": "en"])
+        XCTAssertEqual(headers, ["User-Agent": "CFNetwork", "Accept-Language": "en"])
     }
 
     func testALivePriceIsShown() async {
@@ -178,6 +236,133 @@ final class FiatPriceTests: XCTestCase {
 
         XCTAssertEqual(line(model), "≈ $500.00 USD")
         XCTAssertEqual(http.urls.count, 2)
+    }
+
+    private func makeModel(http: any PriceHttp) -> FiatPriceModel {
+        AppContainer.makeFiatPriceModel(
+            preferences: preferences, http: http, cache: cache,
+            network: { .mainnet }, nowMs: { [unowned self] in now }
+        )
+    }
+
+    private func waitForRequests(_ count: Int, _ http: HeldPriceHttp) async throws {
+        for _ in 0..<1000 where http.count < count { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(http.count, count)
+    }
+
+    /// An answer asked for before the switch moved is not the new one's.
+    func testAnAnswerAskedForBeforeTheSwitchMovedIsDropped() async throws {
+        let http = HeldPriceHttp()
+        let model = makeModel(http: http)
+        let first = Task { await model.refreshIfStale() }
+        try await waitForRequests(1, http)
+
+        model.setEnabled(false)
+        let second = try XCTUnwrap(model.setEnabled(true))
+        try await waitForRequests(2, http)
+        http.answer(0, usd: 0.009)
+        await first.value
+
+        XCTAssertNil(model.price)
+        http.answer(1, usd: 0.005)
+        await second.value
+        XCTAssertEqual(model.price, 0.005)
+    }
+
+    func testSwitchedOffDuringARequestNothingIsShownOrSaved() async throws {
+        let http = HeldPriceHttp()
+        let model = makeModel(http: http)
+        let first = Task { await model.refreshIfStale() }
+        try await waitForRequests(1, http)
+
+        model.setEnabled(false)
+        http.answer(0, usd: 0.005)
+        await first.value
+
+        XCTAssertNil(model.price)
+        XCTAssertNil(cache.read())
+    }
+
+    func testTwoCallersShareOneRequest() async throws {
+        let http = HeldPriceHttp()
+        let model = makeModel(http: http)
+        let first = Task { await model.refreshIfStale() }
+        try await waitForRequests(1, http)
+        let second = Task { await model.refreshIfStale() }
+        for _ in 0..<20 { await Task.yield() }
+
+        XCTAssertEqual(http.count, 1)
+        http.answer(0, usd: 0.005)
+        await first.value
+        await second.value
+        XCTAssertEqual(http.count, 1)
+        XCTAssertEqual(model.price, 0.005)
+    }
+
+    func testALivePriceInMemoryExpiresWithTheSharedCacheAge() async {
+        http.body = coinGecko
+        let model = makeModel()
+        await model.refreshIfStale()
+        http.body = nil
+        // The service's own cache must not answer either.
+        defaults.removeObject(forKey: "ckb_usd_price_fetched_at")
+
+        now += PricePolicy.shared.MAX_CACHE_AGE_MS
+        await model.refreshIfStale()
+        XCTAssertEqual(line(model), "≈ $500.00 USD")
+
+        now += 1
+        await model.refreshIfStale()
+        XCTAssertEqual(line(model), "≈ - USD")
+    }
+
+    func testACachedPriceAgesFromItsOwnFetchTime() async {
+        let real = Int64(Date().timeIntervalSince1970 * 1000)
+        cache.write(price: 0.002, fetchedAtMs: real - PricePolicy.shared.MAX_CACHE_AGE_MS + 60_000)
+        now = real
+        let model = makeModel()
+        await model.refreshIfStale()
+        XCTAssertEqual(line(model), "≈ $200.00 USD")
+        defaults.removeObject(forKey: "ckb_usd_price_fetched_at")
+
+        now += 120_000
+        await model.refreshIfStale()
+
+        XCTAssertEqual(line(model), "≈ - USD")
+    }
+
+    // MARK: - The real request code
+
+    private func stubbedHttp(redirects: Bool, body: Data) -> URLSessionPriceHttp {
+        StubPriceProtocol.redirects = redirects
+        StubPriceProtocol.body = body
+        StubPriceProtocol.hosts = []
+        let configuration = URLSessionPriceHttp.configuration()
+        configuration.protocolClasses = [StubPriceProtocol.self]
+        return URLSessionPriceHttp(configuration: configuration)
+    }
+
+    /// `get` blocks, so never on the main actor.
+    private func fetch(_ http: URLSessionPriceHttp) async -> Result<String, Error> {
+        await Task.detached { Result { try http.get(url: "https://price.invalid/") } }.value
+    }
+
+    func testARedirectIsNotFollowed() async {
+        let http = stubbedHttp(redirects: true, body: Data("followed".utf8))
+
+        let result = await fetch(http)
+
+        XCTAssertEqual(StubPriceProtocol.hosts, ["price.invalid"])
+        XCTAssertNotEqual(try? result.get(), "followed")
+    }
+
+    func testAnOversizedAnswerFails() async {
+        let limit = URLSessionPriceHttp.maxResponseBytes
+        let atLimit = await fetch(stubbedHttp(redirects: false, body: Data(repeating: 0x61, count: limit)))
+        XCTAssertEqual(try? atLimit.get().count, limit)
+
+        let over = await fetch(stubbedHttp(redirects: false, body: Data(repeating: 0x61, count: limit + 1)))
+        XCTAssertThrowsError(try over.get())
     }
 
     func testTestnetHidesTheLineAndAsksNobody() async {
