@@ -450,10 +450,10 @@ fun HomeScreen(
                     }
                 },
                 actions = {
-                    if (uiState.isSyncing) {
-                        SyncingChip()
-                    } else {
-                        SyncedChip()
+                    when (homeSyncChip(uiState)) {
+                        HomeSyncChip.OFFLINE -> OfflineChip()
+                        HomeSyncChip.SYNCING -> SyncingChip()
+                        HomeSyncChip.SYNCED -> SyncedChip()
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -691,6 +691,8 @@ fun HomeScreenUI(
                     isFiatEnabled = uiState.isFiatShown,
                     address = uiState.address,
                     peerCount = uiState.peerCount,
+                    lastKnownAtBlock = uiState.balanceAsOfBlock
+                        ?.takeIf { uiState.isOffline }?.let(::formatBlockNumber),
                     isBalanceHidden = uiState.isBalanceHidden,
                     onToggleVisibility = onToggleBalanceVisibility,
                     onPeersClick = onNavigateToNodeStatus,
@@ -1047,6 +1049,23 @@ private fun SyncedChip() {
             text = stringResource(R.string.home_synced),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}
+
+/** Shown instead of [SyncedChip] while the light client has no peers (#657). */
+@Composable
+internal fun OfflineChip() {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.padding(vertical = 4.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.home_offline),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }

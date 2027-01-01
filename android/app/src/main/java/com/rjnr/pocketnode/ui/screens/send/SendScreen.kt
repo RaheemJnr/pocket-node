@@ -18,6 +18,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +82,10 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import com.composables.icons.lucide.BookUser
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronLeft
@@ -138,6 +144,17 @@ fun SendScreen(
     // user's later edits. Shannon-exact, in the device locale's separator.
     LaunchedEffect(prefillRecipient, prefillAmountShannons) {
         viewModel.applyRetryPrefill(prefillRecipient, prefillAmountShannons)
+    }
+
+    // While the screen is visible: say so when a send could not reach the network (#657).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                viewModel.refreshConnection()
+                delay(5_000)
+            }
+        }
     }
 
     val context = LocalContext.current
@@ -343,6 +360,9 @@ internal fun SendScreenUI(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                // Notices, large text or a short screen must never push the Send button out of
+                // reach. When everything fits, the weighted spacer still keeps it at the bottom.
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = com.rjnr.pocketnode.ui.util.screenHorizontalPadding(), vertical = 16.dp),
             // verticalArrangement = Arrangement.spacedBy(16.dp)
         )
@@ -766,6 +786,21 @@ internal fun SendScreenUI(
             }
             Spacer(modifier = Modifier.height(12.dp))
 
+            if (uiState.isOffline) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).testTag("send-no-peers"),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.send_no_peers_notice),
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             // Burn Warning
             if (uiState.burnWarning != null) {
                 Card(
@@ -834,7 +869,8 @@ internal fun SendScreenUI(
                 onClick = { sendTransaction() },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp),
+                    .height(56.dp)
+                    .testTag("send-submit"),
                 enabled = !uiState.isLoading && uiState.isBalanceLive &&
                         ((uiState.sendMode == SendMode.SINGLE && uiState.recipientAddress.isNotBlank()) ||
                             (uiState.sendMode == SendMode.BULK && uiState.bulkRecipientsText.isNotBlank())) &&

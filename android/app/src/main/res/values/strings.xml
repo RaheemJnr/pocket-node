@@ -758,6 +758,9 @@
     <string name="home_finish_syncing_before_making_transactions">Finish syncing before making transactions</string>
     <string name="home_see_all">See All</string>
     <string name="home_synced">✓ Synced</string>
+    <string name="home_offline">Offline</string>
+    <string name="home_balance_last_known_label">Last known balance, as of block %1$s</string>
+    <string name="send_no_peers_notice">No peers connected. A transaction sent now will not reach the network until your phone is connected again.</string>
     <string name="home_no_transactions_yet">No transactions yet</string>
     <string name="home_your_transaction_history_will_appear">Your transaction history will appear here</string>
     <string name="home_transaction_details">Transaction Details</string>

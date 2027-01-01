@@ -48,6 +48,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.decodeFromJsonElement
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -1286,6 +1287,21 @@ class GatewayRepository @Inject constructor(
             syncProgress = progress.coerceIn(0.0, 1.0),
             isSynced = isSynced
         )
+    }
+
+    internal val peerOutage = PeerOutage()
+
+    /** Whether this peer count means the phone is offline; see [PeerOutage]. */
+    fun isOffline(peerCount: Int): Boolean = peerOutage.isOffline(peerCount)
+
+    /** Reads the peers and answers whether the phone is offline, or null when they could not be read. */
+    suspend fun readOffline(): Boolean? = try {
+        lightClient.getPeers()?.let { isOffline(json.parseToJsonElement(it).jsonArray.size) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logger.w(TAG, "Peer read failed", e)
+        null
     }
 
     suspend fun getCells(address: String? = null, limit: Int = 100, cursor: String? = null): Result<CellsResponse> = runCatching {
