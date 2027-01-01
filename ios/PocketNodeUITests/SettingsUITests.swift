@@ -44,7 +44,7 @@ final class SettingsUITests: XCTestCase {
         reveal(app.staticTexts["settings.passcodeWarning"].firstMatch, in: app)
         for id in [
             "settings.securityChecklist", "settings.backup", "settings.wallets", "settings.addressBook", "settings.restoreHint",
-            "settings.syncOptions", "settings.nodeStatus", "settings.fiatPrice", "settings.faq", "settings.language",
+            "settings.syncOptions", "settings.network", "settings.nodeStatus", "settings.fiatPrice", "settings.faq", "settings.language",
             "settings.version", "settings.openSource", "settings.privacyPolicy",
         ] {
             reveal(app.descendants(matching: .any)[id].firstMatch, in: app)
@@ -129,6 +129,31 @@ final class SettingsUITests: XCTestCase {
                 "the sync sheet is missing \(mode)"
             )
         }
+    }
+
+    /// The switch only saves a choice: the restart screen names the other
+    /// network, and "Stay on" comes back to Settings.
+    func testSwitchingNetworkShowsTheRestartScreenAndStayComesBack() throws {
+        let app = M3UITest.launch()
+        openSettings(app)
+        let row = app.buttons["settings.network"]
+        reveal(row, in: app)
+        row.tap()
+
+        let alert = app.alerts["Switch to CKB Mainnet?"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        capture(app, named: "network-switch-confirm")
+        // `firstMatch`: an alert button can show up twice in the tree.
+        let confirm = alert.buttons["networkSwitch.confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10), app.debugDescription)
+        confirm.tap()
+
+        XCTAssertTrue(app.staticTexts["Restart to finish"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["root.settings"].exists, "nothing behind the restart screen is reachable")
+        capture(app, named: "network-switch-restart")
+        app.buttons["Stay on Testnet"].tap()
+
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
     }
 
     /// The row used to read "CKB Testnet" whatever the network.
