@@ -134,6 +134,24 @@ final class DaoServiceTests: XCTestCase {
         XCTAssertNil(service.claims.inFlight)
     }
 
+    func testARefusalIsNotedInTheErrorJournalAndASentOperationIsNot() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let journal = ErrorJournal(
+            storage: FileJournalStorage(url: file), clock: SystemClock.shared,
+            logger: NSLogLogger(), timeZone: DeviceTimeZoneOffset()
+        )
+        service.journal = journal
+
+        _ = await service.withdraw(deposited)
+        XCTAssertTrue(journal.entries().isEmpty)
+
+        feed.preflightError = FakeFeedError(message: DaoGateway.companion.ALREADY_UNLOCKED_MESSAGE)
+        _ = await service.unlock(unlockable)
+
+        XCTAssertEqual(journal.entries().map(\.tag), ["dao"])
+    }
+
     func testADepositWhoseChangeWouldBeDustIsRefusedBeforeAnyPrompt() async {
         // 1000 CKB held as two 500 CKB cells, one of them not spendable right
         // now: the builder's dry run picks the other and is left with about

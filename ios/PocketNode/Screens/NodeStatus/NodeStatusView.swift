@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NodeStatusView: View {
     @Environment(AppContainer.self) private var container
+    @State private var appErrors: AppErrorsModel?
 
     private static let refreshInterval = Duration.seconds(5)
 
@@ -51,12 +52,19 @@ struct NodeStatusView: View {
                         .accessibilityIdentifier("nodeStatus.relaunchNotice")
                 }
             }
+
+            if let appErrors {
+                appErrorsSection(appErrors)
+            }
         }
         .navigationTitle(NodeStatusCopy.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
             // Poll while the screen is visible; the task is cancelled on exit.
+            let errors = appErrors ?? container.makeAppErrorsModel()
+            appErrors = errors
             while !Task.isCancelled {
+                errors.reload()
                 await service.refresh()
                 do {
                     try await Task.sleep(for: Self.refreshInterval)
@@ -64,6 +72,32 @@ struct NodeStatusView: View {
                     return
                 }
             }
+        }
+    }
+
+    // The section's identifier sits on its header: one on the Section would
+    // replace the buttons' own.
+    private func appErrorsSection(_ model: AppErrorsModel) -> some View {
+        Section {
+            if model.entries.isEmpty {
+                Text(NodeStatusCopy.appErrorsEmpty)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(model.entries.enumerated()), id: \.offset) { _, entry in
+                    Text(AppErrorsModel.line(entry))
+                        .font(.caption.monospaced())
+                        .machineText()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
+                Button(NodeStatusCopy.appErrorsCopyAll) { model.copyAll() }
+                    .accessibilityIdentifier("nodeStatus.appErrors.copy")
+                Button(NodeStatusCopy.appErrorsClear, role: .destructive) { model.clear() }
+                    .accessibilityIdentifier("nodeStatus.appErrors.clear")
+            }
+        } header: {
+            Text(NodeStatusCopy.sectionAppErrors)
+                .accessibilityIdentifier("nodeStatus.appErrors")
         }
     }
 

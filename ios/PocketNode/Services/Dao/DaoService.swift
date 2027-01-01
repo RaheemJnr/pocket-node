@@ -188,6 +188,10 @@ final class DaoService: DaoServicing {
     /// ``onKeysUnusable``.
     @ObservationIgnored var messageLocale: @MainActor () -> AmountLocale = { AmountLocale.companion.FALLBACK }
 
+    /// Where refusals and failures are noted for a bug report. Assigned after
+    /// construction like ``onKeysUnusable``.
+    @ObservationIgnored var journal: ErrorJournal?
+
     /// Test seam: handed the key array the moment it exists, so a test can
     /// check it is zero on every way out, including the refusals after the
     /// prompt where the feed never sees it. Nil in the app.
@@ -320,15 +324,29 @@ final class DaoService: DaoServicing {
     // MARK: - Operations
 
     func deposit(amount: Int64, keepBack: Int64, from screen: DaoScreenContext) async -> DaoOpResult {
-        await perform(kind: .deposit(amount), position: nil, screen: screen, keepBack: keepBack)
+        journaled(await perform(kind: .deposit(amount), position: nil, screen: screen, keepBack: keepBack))
     }
 
     func withdraw(_ position: DaoPosition, from screen: DaoScreenContext) async -> DaoOpResult {
-        await perform(kind: .withdraw, position: position, screen: screen, keepBack: 0)
+        journaled(await perform(kind: .withdraw, position: position, screen: screen, keepBack: 0))
     }
 
     func unlock(_ position: DaoPosition, from screen: DaoScreenContext) async -> DaoOpResult {
-        await perform(kind: .unlock, position: position, screen: screen, keepBack: 0)
+        journaled(await perform(kind: .unlock, position: position, screen: screen, keepBack: 0))
+    }
+
+    /// Notes a refusal or a failure on the way back to the screen: the raw
+    /// reason where there is one, since that is what a bug report needs.
+    private func journaled(_ result: DaoOpResult) -> DaoOpResult {
+        switch result {
+        case .refused(let message, let source):
+            journal?.record(tag: "dao", message: source?.raw ?? message)
+        case .failed(let alert):
+            journal?.record(tag: "dao", message: alert.detail ?? alert.message)
+        case .sent, .cancelled:
+            break
+        }
+        return result
     }
 
     /// Whether a deposit of `amount` still keeps `keepBack` plus its fee in
@@ -346,10 +364,12 @@ final class DaoService: DaoServicing {
         let feed = self.feed
         // Its own task, like the operations: a screen torn down mid-call must
         // not cancel a registration that is already on its way.
+        let journal = self.journal
         return await Task { @MainActor in
             do {
                 return .success(try await feed.rescan(w))
             } catch {
+                journal?.record(tag: "dao", message: Self.raw(error))
                 // The gateway's reason is developer text; the screen says
                 // what to do, and the raw reason stays in the detail.
                 return .failure(DaoAlert(walletId: w.walletId, message: DaoCopy.deepRescanFailed, detail: Self.raw(error)))

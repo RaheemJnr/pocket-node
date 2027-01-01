@@ -70,6 +70,15 @@ final class AppContainer {
     /// step-up in front. Owned here so an operation outlives the screen.
     let dao: DaoService
 
+    /// App failures Node Status shows and copies. Redacted by the shared
+    /// journal, kept in a file that survives a relaunch.
+    let errorJournal = ErrorJournal(
+        storage: FileJournalStorage(),
+        clock: SystemClock.shared,
+        logger: NSLogLogger(),
+        timeZone: DeviceTimeZoneOffset()
+    )
+
     /// The device's number symbols, which every amount field parses with.
     /// One for the app, so a change of region reaches every open draft.
     let amountLocale = AmountLocaleStore.followingDevice()
@@ -335,6 +344,7 @@ final class AppContainer {
         )
         let daoService = self.dao
         daoService.messageLocale = { [amountLocale] in amountLocale.current }
+        daoService.journal = errorJournal
         self.walletSwitcher = WalletSwitcher(
             walletStore: walletStore,
             writeLock: writeLock,
@@ -712,8 +722,13 @@ final class AppContainer {
     func makeSendViewModel() -> SendViewModel {
         SendViewModel(
             service: send, amountLocale: amountLocale, contacts: contacts, drafts: sendDrafts,
-            lightClient: lightClient
+            lightClient: lightClient, journal: errorJournal
         )
+    }
+
+    /// Backs Node Status's App errors section.
+    func makeAppErrorsModel() -> AppErrorsModel {
+        AppErrorsModel(journal: errorJournal)
     }
 
     /// The one place the address book is wired: the sync stack's database for
