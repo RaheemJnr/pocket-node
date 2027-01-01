@@ -57,9 +57,9 @@ actor PeerCountRunner: NodeRunner {
 /// Offline is only claimed on a peer count that was read, and not before the
 /// node has had time to find a peer (#657).
 final class PeerOutageTests: XCTestCase {
-    private let clock = FakeMonotonicClock()
+    fileprivate let clock = FakeMonotonicClock()
 
-    private func makeOutage() -> PeerOutage {
+    fileprivate func makeOutage() -> PeerOutage {
         PeerOutage(now: { [clock] in clock.now })
     }
 
@@ -99,6 +99,49 @@ final class PeerOutageTests: XCTestCase {
         XCTAssertEqual(outage.connection, .findingPeers)
         clock.advance(20)
         outage.record(peerCount: 0)
+        XCTAssertEqual(outage.connection, .offline)
+    }
+}
+
+extension PeerOutageTests {
+    /// The light client still counts dead peers for a while.
+    func testNoNetworkIsOfflineAtOnceWhateverThePeerCountSays() {
+        var outage = makeOutage()
+        outage.record(peerCount: 3)
+        outage.record(hasNetwork: false)
+        XCTAssertEqual(outage.connection, .offline)
+        outage.record(peerCount: 3)
+        XCTAssertEqual(outage.connection, .offline)
+    }
+
+    func testTheNetworkComingBackStartsTheGraceAgain() {
+        var outage = makeOutage()
+        outage.record(peerCount: 3)
+        outage.record(hasNetwork: false)
+        clock.advance(600)
+        outage.record(hasNetwork: true)
+        XCTAssertEqual(outage.connection, .findingPeers)
+        outage.record(peerCount: 0)
+        XCTAssertEqual(outage.connection, .findingPeers)
+        clock.advance(20)
+        outage.record(peerCount: 0)
+        XCTAssertEqual(outage.connection, .offline)
+    }
+
+    /// iOS reports the path once at launch too, which changes nothing.
+    func testANetworkThatWasThereAllAlongSaysNothing() {
+        var outage = makeOutage()
+        outage.record(hasNetwork: true)
+        XCTAssertEqual(outage.connection, .unknown)
+        outage.record(peerCount: 3)
+        outage.record(hasNetwork: true)
+        XCTAssertEqual(outage.connection, .connected)
+    }
+
+    func testRestartingTheGraceWithoutANetworkStaysOffline() {
+        var outage = makeOutage()
+        outage.record(hasNetwork: false)
+        outage.restartGrace()
         XCTAssertEqual(outage.connection, .offline)
     }
 }
@@ -180,6 +223,31 @@ final class LightClientServicePeerTests: XCTestCase {
 
         XCTAssertTrue(service.isFindingPeers)
         XCTAssertFalse(service.isOffline)
+    }
+
+    func testALostNetworkIsOfflineWithoutWaitingForAPeerRead() async {
+        let service = makeService()
+        await runner.set(peers: 2)
+        await service.refresh()
+
+        service.networkChanged(isAvailable: false)
+        XCTAssertTrue(service.isOffline)
+        await service.refresh()
+        XCTAssertTrue(service.isOffline, "the node still counts dead peers")
+
+        service.networkChanged(isAvailable: true)
+        XCTAssertTrue(service.isFindingPeers)
+        await service.refresh()
+        XCTAssertEqual(service.connection, .connected)
+    }
+
+    func testAStoppedNodeStaysOfflineWhenTheNetworkComesBack() async {
+        let service = makeService()
+        await runner.set(status: 2)
+        await service.refresh()
+        service.networkChanged(isAvailable: false)
+        service.networkChanged(isAvailable: true)
+        XCTAssertTrue(service.isOffline)
     }
 
     func testAStoppedNodeStaysOfflineAfterTheReturn() async {

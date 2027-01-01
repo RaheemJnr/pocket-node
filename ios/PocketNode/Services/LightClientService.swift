@@ -1,5 +1,6 @@
 import CkbLightClient
 import Foundation
+import Network
 import os
 @preconcurrency import PocketNodeCore
 
@@ -154,6 +155,7 @@ final class LightClientService {
     var isFindingPeers: Bool { connection == .findingPeers }
 
     @ObservationIgnored private var outage: PeerOutage
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var isBackgrounded = false
     @ObservationIgnored private var hasBeenActive = false
     /// Moves on every trip to the background and back. A peer read that began
@@ -189,6 +191,7 @@ final class LightClientService {
         self.runner = runner
         self.outage = PeerOutage(now: now)
         guard autoStart else { return }
+        watchNetwork()
         Task { await bootstrap() }
     }
 
@@ -350,6 +353,25 @@ final class LightClientService {
         activation += 1
         guard status != .stopped else { return }
         outage.restartGrace()
+        publishConnection()
+    }
+
+    /// iOS reports a lost network at once, long before the peer count drops.
+    private func watchNetwork() {
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // The newest path, so two quick changes cannot land in the wrong order.
+                self.networkChanged(isAvailable: self.pathMonitor.currentPath.status != .unsatisfied)
+            }
+        }
+        // i18n-allow: a dispatch queue label
+        pathMonitor.start(queue: DispatchQueue(label: "com.rjnr.pocketnode.network"))
+    }
+
+    func networkChanged(isAvailable: Bool) {
+        outage.record(hasNetwork: isAvailable)
+        if status == .stopped { outage.recordStopped() }
         publishConnection()
     }
 
