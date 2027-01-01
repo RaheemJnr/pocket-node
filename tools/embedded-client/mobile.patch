@@ -36960,10 +36960,10 @@ index 0000000000000000000000000000000000000000..873dc4596cb7f0d3f044a54d2ebff320
 +}
 diff --git a/light-client-lib/src/tests/protocols/scan_windows.rs b/light-client-lib/src/tests/protocols/scan_windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..842eb70b06519eb0ad1b40a3df14366d682d8868
+index 0000000000000000000000000000000000000000..b4fda27bea1e16d3c40b2b525cdd327d54e344d0
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/scan_windows.rs
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,916 @@
 +//! Checkpoint windows: scripts at or below the last checkpoint are scanned one
 +//! whole window at a time, verified against the stored checkpoints, and saved
 +//! in block order.
@@ -37826,7 +37826,10 @@ index 0000000000000000000000000000000000000000..842eb70b06519eb0ad1b40a3df14366d
 +                } else {
 +                    1000
 +                };
-+                if peer == liar {
++                // Below the line only. Above it a forged reply gets its peer
++                // banned, and this mock network would keep it connected.
++                let line = u64::from(scan.storage().get_last_check_point().0) * W;
++                if peer == liar && start <= line {
 +                    scan.reply_filters(peer, start, count, &forged).await;
 +                } else {
 +                    scan.reply(peer, start, count).await;
