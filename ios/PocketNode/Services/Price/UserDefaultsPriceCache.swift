@@ -13,7 +13,7 @@ final class UserDefaultsPriceCache: NSObject, PriceCache, @unchecked Sendable {
         self.defaults = defaults
     }
 
-    func read_() -> CachedPrice? {
+    func read() -> CachedPrice? {
         guard let fetchedAt = defaults.object(forKey: Self.fetchedAtKey) as? NSNumber else { return nil }
         return CachedPrice(price: defaults.double(forKey: Self.priceKey), fetchedAtMs: fetchedAt.int64Value)
     }
