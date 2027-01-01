@@ -214,6 +214,31 @@ class SendReviewStateMachineTest {
         assertEquals(6_100_000_000L, vm.uiState.value.reviewRequest!!.transfers.single().amountShannons)
     }
 
+    @Test fun `bulk review names saved recipients and opens without names when contacts cannot be read`() = runTest(testDispatcher) {
+        every { repository.balanceIsLive } returns MutableStateFlow(true)
+        every { repository.balance } returns MutableStateFlow(BalanceResponse(senderAddress,
+            "0x${100_000_00000000L.toString(16)}", "100000", "0x1"))
+        coEvery { repository.getCells() } throws kotlinx.coroutines.CancellationException("public fixture skips cell-count preview")
+        val (saved, unsaved) = (1..2).map { index ->
+            com.rjnr.pocketnode.data.wallet.AddressUtils.encode(
+                Script(Script.SECP256K1_CODE_HASH, "type", "0x" + "%040x".format(index)), NetworkType.TESTNET)
+        }
+        coEvery { contactRepository.getByAddress(saved) } returns feeContact(saved).copy(name = "Alice")
+        val vm = newViewModel(); advanceUntilIdle()
+        try {
+            vm.updateSendMode(SendMode.BULK); vm.updateBulkRecipients("$saved\n$unsaved"); vm.updateAmount("100")
+            vm.sendTransaction(); advanceUntilIdle()
+            assertEquals(mapOf(saved to "Alice"), vm.uiState.value.reviewRequest!!.bulkRecipientNames)
+
+            vm.cancelReview()
+            coEvery { contactRepository.getByAddress(any()) } throws IllegalStateException("contacts unavailable")
+            vm.sendTransaction(); advanceUntilIdle()
+            val review = vm.uiState.value.reviewRequest!!
+            assertEquals(emptyMap<String, String>(), review.bulkRecipientNames)
+            assertEquals(listOf(saved, unsaved), review.transfers.single().recipients.map { it.address })
+        } finally { androidx.lifecycle.ViewModelStore().apply { put("bulkNames", vm); clear() }; runCurrent() }
+    }
+
     @Test fun `single and bulk reject contradictory locks while custom review preserves guidance`() = runTest(testDispatcher) {
         val bad = com.rjnr.pocketnode.data.wallet.AddressUtils.encode(
             Script(Script.SECP256K1_CODE_HASH, "data", "0x" + "bb".repeat(20)), NetworkType.TESTNET)

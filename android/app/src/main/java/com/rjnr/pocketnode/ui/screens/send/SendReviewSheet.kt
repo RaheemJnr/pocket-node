@@ -100,7 +100,11 @@ fun SendReviewSheet(
                 review.transfers.forEach { transfer ->
                     transfer.recipients.forEachIndexed { index, recipient ->
                         Spacer(Modifier.height(16.dp))
-                        ReviewRecipient(address = recipient.address, assessment = transfer.destinationAssessments[index])
+                        ReviewRecipient(
+                            address = recipient.address,
+                            name = review.bulkRecipientNames[recipient.address],
+                            assessment = transfer.destinationAssessments[index],
+                        )
                         Spacer(Modifier.height(8.dp))
                         ReviewRow(
                             label = stringResource(R.string.send_review_amount),

@@ -20,8 +20,13 @@ struct SendReviewSheet: View {
     /// disabled until it is ticked is the whole point of the warning.
     @Binding var acknowledged: Bool
 
+    /// The saved name of the recipient, nil when the address is not saved.
+    var recipientName: () async -> String? = { nil }
+
     let onConfirm: () -> Void
     let onCancel: () -> Void
+
+    @State private var name: String?
 
     var body: some View {
         ScrollView {
@@ -37,6 +42,12 @@ struct SendReviewSheet: View {
                     Text(SendCopy.reviewRecipient)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if let name {
+                        Text(name)
+                            .font(.subheadline.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("review.recipientName")
+                    }
                     Text(review.recipient)
                         .font(.subheadline.weight(.medium))
                         .fontDesign(.monospaced)
@@ -109,6 +120,7 @@ struct SendReviewSheet: View {
         }
         .background(theme.background)
         .presentationDetents([.medium, .large])
+        .task { name = await recipientName() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("review.sheet")
     }

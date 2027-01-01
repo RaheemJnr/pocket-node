@@ -127,6 +127,21 @@ class SendReviewSheetTest {
         rule.onNodeWithText(com.rjnr.pocketnode.data.send.DestinationPolicy.CUSTOM_GUIDANCE).performScrollTo().assertIsDisplayed()
     }
 
+    @Test fun `bulk review names the saved recipient and keeps every complete address`() {
+        val saved = address(0x22)
+        val unsaved = address(0x33)
+        val outputs = listOf(RecipientOutput(saved, 100_00000000L), RecipientOutput(unsaved, 100_00000000L))
+        val intent = ReviewedTransfer("fixture", address(0x55), NetworkType.TESTNET, outputs, 1000, 1, true)
+        val frozen = SendReview(isBulk = true, transfers = listOf(intent), recipientAddress = "", recipientName = null,
+            bulkRecipientNames = mapOf(saved to "Alice"),
+            recipientCount = 2, amountShannons = 200_00000000L, feeShannons = 1000, totalShannons = 200_00001000L)
+        rule.setContent { MaterialTheme { SendReviewSheet(frozen, {}, {}) } }
+        // Exactly one name: the unsaved recipient gets none.
+        rule.onNodeWithText("Alice").performScrollTo().assertIsDisplayed()
+        assertFullWrappedAddress(saved)
+        assertFullWrappedAddress(unsaved)
+    }
+
     @Test fun `every frozen bulk recipient and individual amount can be inspected across batches`() {
         val recipients = (1..8).map { RecipientOutput(address(it), (100L + it) * 100_000_000) }
         val batches = recipients.chunked(3).map {
