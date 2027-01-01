@@ -505,6 +505,8 @@ class GatewayRepository @Inject constructor(
     /** @see NodeLifecycle.switchNetwork */
     suspend fun switchNetwork(target: NetworkType): Result<Unit> = nodeLifecycle.switchNetwork(target)
 
+    suspend fun applyScanSpeed() = nodeLifecycle.applyScanSpeed()
+
     /**
      * Initialize wallet by loading existing one.
      * Does NOT auto-generate a new one anymore (Onboarding flow handles that).

@@ -1564,4 +1564,9 @@
     <string name="older_records_fee_ckb">Fee %1$s CKB</string>
     <string name="older_records_deposit_block">Deposit block %1$s</string>
     <string name="older_records_withdraw_block">Withdrawal block %1$s</string>
+    <string name="faster_sync_switch">Faster sync</string>
+    <string name="faster_sync_blurb">Scans the chain about 3 times faster</string>
+    <string name="faster_sync_dialog_title">Turn on faster sync?</string>
+    <string name="faster_sync_dialog_body">Chain data downloads about 3 times faster. The total is about the same, but it arrives in less time, so mobile data use per minute is higher.\n\nUses more battery, and the phone may get warm while it syncs.\n\nThe app may feel slower during a long sync.\n\nBest on Wi-Fi and while charging.</string>
+    <string name="faster_sync_turn_on">Turn on</string>
 </resources>

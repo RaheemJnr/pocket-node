@@ -503,6 +503,14 @@ class WalletPreferences @Inject constructor(
         prefs.edit().putBoolean(KEY_NETWORK_SERVICE_UPDATES_ENABLED, enabled).apply()
     }
 
+    // --- Faster sync (app-wide, opt-in) ---
+
+    fun isFasterSyncEnabled(): Boolean = prefs.getBoolean(KEY_FASTER_SYNC, false)
+
+    fun setFasterSyncEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FASTER_SYNC, enabled).apply()
+    }
+
     // --- Active wallet (M3 multi-wallet) ---
 
     override fun getActiveWalletId(): String? = prefs.getString(KEY_ACTIVE_WALLET_ID, null)
@@ -616,6 +624,7 @@ class WalletPreferences @Inject constructor(
         private const val KEY_BULK_TX_HASHES = "bulk_tx_hashes"
         private const val KEY_SWEEP_TX_FEES = "sweep_tx_fees"
         private const val KEY_BACKGROUND_SYNC = "background_sync_enabled"
+        private const val KEY_FASTER_SYNC = "faster_sync_enabled"
         private const val KEY_LAST_SYNCED_AT = "last_synced_at_ms"
         private const val KEY_BG_SYNC_PILL_DISMISSED = "bg_sync_pill_dismissed"
         private const val KEY_EVENT_NOTIFICATIONS = "event_notifications_enabled"

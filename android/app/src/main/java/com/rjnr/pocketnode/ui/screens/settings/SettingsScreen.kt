@@ -92,6 +92,7 @@ import com.composables.icons.lucide.ShieldCheck
 import com.composables.icons.lucide.Terminal
 import com.composables.icons.lucide.Users
 import com.composables.icons.lucide.Wallet
+import com.composables.icons.lucide.Zap
 import com.rjnr.pocketnode.BuildConfig
 import com.rjnr.pocketnode.data.gateway.models.NetworkType
 import com.rjnr.pocketnode.data.gateway.models.SyncMode
@@ -277,6 +278,24 @@ fun SettingsScreen(
         )
     }
 
+    if (uiState.showFasterSyncDialog) {
+        AlertDialog(
+            onDismissRequest = { viewModel.cancelFasterSync() },
+            title = { Text(stringResource(R.string.faster_sync_dialog_title)) },
+            text = { Text(stringResource(R.string.faster_sync_dialog_body)) },
+            confirmButton = {
+                Button(onClick = { viewModel.confirmFasterSync() }) {
+                    Text(stringResource(R.string.faster_sync_turn_on))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.cancelFasterSync() }) {
+                    Text(stringResource(R.string.settings_cancel))
+                }
+            }
+        )
+    }
+
     // Sync strategy selection dialog
     if (uiState.showSyncStrategyDialog) {
         SettingsChoiceSheet(
@@ -444,6 +463,7 @@ fun SettingsScreen(
             }
             viewModel.toggleBackgroundSync(enabled)
         },
+        onToggleFasterSync = { viewModel.onFasterSyncSwitch(it) },
         onToggleEventNotifications = { on ->
             if (viewModel.onEventNotificationsSwitch(on)) {
                 eventNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -478,6 +498,7 @@ internal fun SettingsScreenUI(
     onScanOtherAddresses: () -> Unit = {},
     onExportRestoreHint: () -> Unit = {},
     onToggleBackgroundSync: (Boolean) -> Unit = {},
+    onToggleFasterSync: (Boolean) -> Unit = {},
     onToggleEventNotifications: (Boolean) -> Unit = {},
     onOpenNotificationSettings: (EventNotifier.SystemBlock) -> Unit = {},
     onTogglePriceService: (Boolean) -> Unit = {},
@@ -553,6 +574,25 @@ internal fun SettingsScreenUI(
                         title = stringResource(R.string.settings_sync_options),
                         badgeText = syncModeLabel(uiState.syncMode),
                         onClick = { showSyncDialog() }
+                    )
+                }
+
+                item {
+                    SettingsSwitchRow(
+                        icon = Lucide.Zap,
+                        title = stringResource(R.string.faster_sync_switch),
+                        checked = uiState.isFasterSyncEnabled,
+                        onCheckedChange = onToggleFasterSync
+                    )
+                }
+                item {
+                    Text(
+                        text = stringResource(R.string.faster_sync_blurb),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 4.dp, bottom = 8.dp)
                     )
                 }
 

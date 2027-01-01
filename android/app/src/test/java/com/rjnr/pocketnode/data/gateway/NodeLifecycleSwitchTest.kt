@@ -46,7 +46,21 @@ class NodeLifecycleSwitchTest {
     private val cache = mockk<CacheManager>(relaxed = true)
     private val dao = mockk<DaoSyncManager>(relaxed = true)
     private val restart = RestartContext(base)
-    private val lifecycle = NodeLifecycle(restart, client, preferences, cache, dao, NoopLogger, gate)
+    private val walletPreferences = com.rjnr.pocketnode.data.wallet.WalletPreferences(base, NoopLogger)
+    private val applied = mutableListOf<ScanLimits>()
+    private var applyFailure: Throwable? = null
+    private val scanSpeed = ScanSpeed(
+        walletPreferences,
+        object : ScanLimitsApplier {
+            override fun apply(limits: ScanLimits): String? {
+                applyFailure?.let { throw it }
+                applied += limits
+                return "{}"
+            }
+        },
+        NoopLogger,
+    )
+    private val lifecycle = NodeLifecycle(restart, client, preferences, cache, dao, NoopLogger, gate, scanSpeed)
 
     private class Selection : NetworkPreferences {
         var selected = NetworkType.MAINNET
@@ -93,6 +107,37 @@ class NodeLifecycleSwitchTest {
         assertEquals(NetworkType.MAINNET, lifecycle.currentNetwork)
         assertFalse(lifecycle.isSwitchingNetwork.value)
         assertEquals(setOf("MAINNET"), gate.readyNetworks.value)
+    }
+
+    @Test fun `start applies the saved faster scan profile before the started callback`() = runTest {
+        walletPreferences.setFasterSyncEnabled(true)
+        var appliedAtCallback = emptyList<ScanLimits>()
+        lifecycle.initializeNode(NetworkType.MAINNET) { appliedAtCallback = applied.toList() }
+        assertEquals(listOf(ScanProfiles.FASTER), appliedAtCallback)
+    }
+
+    @Test fun `start applies the normal profile by default`() = runTest {
+        walletPreferences.setFasterSyncEnabled(false)
+        start()
+        assertEquals(listOf(ScanProfiles.NORMAL), applied)
+    }
+
+    @Test fun `a failure to set scan limits does not block start`() = runTest {
+        applyFailure = UnsatisfiedLinkError("fixture")
+        var started = false
+        lifecycle.initializeNode(NetworkType.MAINNET) { started = true }
+        assertTrue(started)
+        assertTrue(lifecycle.isNodeReady)
+    }
+
+    @Test fun `a changed choice applies at once only while the node runs`() = runTest {
+        walletPreferences.setFasterSyncEnabled(true)
+        lifecycle.applyScanSpeed()
+        assertTrue(applied.isEmpty())
+        start()
+        walletPreferences.setFasterSyncEnabled(false)
+        lifecycle.applyScanSpeed()
+        assertEquals(listOf(ScanProfiles.FASTER, ScanProfiles.NORMAL), applied)
     }
 
     @Test fun `same network leaves readiness and revision untouched`() = runTest {
