@@ -316,6 +316,29 @@ final class FiatPriceTests: XCTestCase {
         XCTAssertEqual(line(model), "≈ - USD")
     }
 
+    /// Back after more than a day: the old price is gone before the new one
+    /// has arrived.
+    func testAnExpiredPriceIsNotShownWhileTheNextFetchRuns() async throws {
+        let http = HeldPriceHttp()
+        let model = makeModel(http: http)
+        let first = Task { await model.refreshIfStale() }
+        try await waitForRequests(1, http)
+        http.answer(0, usd: 0.005)
+        await first.value
+
+        now += PricePolicy.shared.MAX_CACHE_AGE_MS + 1
+        XCTAssertEqual(line(model), "≈ - USD", "before any refresh")
+
+        let second = Task { await model.refreshIfStale() }
+        try await waitForRequests(2, http)
+        XCTAssertNil(model.price)
+        XCTAssertEqual(line(model), "≈ - USD")
+
+        http.answer(1, usd: 0.006)
+        await second.value
+        XCTAssertEqual(line(model), "≈ $600.00 USD")
+    }
+
     func testACachedPriceAgesFromItsOwnFetchTime() async {
         let real = Int64(Date().timeIntervalSince1970 * 1000)
         cache.write(price: 0.002, fetchedAtMs: real - PricePolicy.shared.MAX_CACHE_AGE_MS + 60_000)

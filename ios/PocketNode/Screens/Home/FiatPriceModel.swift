@@ -43,7 +43,9 @@ final class FiatPriceModel {
     /// have no value), or no balance on screen to price.
     func line(shannons: Int64, hasBalance: Bool, locale: AmountLocale) -> String? {
         guard hasBalance, isFiatShown(network: network(), priceServiceEnabled: isEnabled) else { return nil }
-        guard let price, let cents = fiatCents(shannons: shannons, price: price) else {
+        // Checked here too, so the first draw after a long absence cannot
+        // show a price the refresh has not dropped yet.
+        guard let price, !isPriceExpired, let cents = fiatCents(shannons: shannons, price: price) else {
             return HomeCopy.fiatUnavailable
         }
         return HomeCopy.fiatUsd(formatFiatCents(cents: cents.int64Value, locale: locale))
@@ -74,6 +76,8 @@ final class FiatPriceModel {
     }
 
     func refreshIfStale() async {
+        // Before the request, so an old price is not on screen while it runs.
+        dropExpiredPrice()
         if let lastFetchAtMs {
             let age = nowMs() - lastFetchAtMs
             // A negative age is a clock set back: fetch again.
@@ -120,11 +124,15 @@ final class FiatPriceModel {
     /// The shared 24 hour rule (`PricePolicy.MAX_CACHE_AGE_MS`) for the price
     /// held in memory. A time in the future (the clock was set back) is not
     /// trusted either.
-    private func dropExpiredPrice() {
-        guard let priceAtMs else { return }
+    private var isPriceExpired: Bool {
+        guard let priceAtMs else { return false }
         let age = nowMs() - priceAtMs
-        guard age < 0 || age > PricePolicy.shared.MAX_CACHE_AGE_MS else { return }
+        return age < 0 || age > PricePolicy.shared.MAX_CACHE_AGE_MS
+    }
+
+    private func dropExpiredPrice() {
+        guard isPriceExpired else { return }
         price = nil
-        self.priceAtMs = nil
+        priceAtMs = nil
     }
 }
