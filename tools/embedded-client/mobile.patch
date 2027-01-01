@@ -19011,7 +19011,7 @@ index 3e2e940680078ea42523f20e9896be8c766bbfb8..f5c0ac401d960ecb425cd65f9d26591d
 +#[cfg(all(feature = "uniffi-bridge", not(target_arch = "wasm32")))]
 +uniffi::setup_scaffolding!("CkbLightClient");
 diff --git a/light-client-lib/src/protocols/filter/block_filter.rs b/light-client-lib/src/protocols/filter/block_filter.rs
-index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5b2b66b42 100644
+index 2475f966ad55fab6a5c42f2d27523a824d5af70c..d22e580140d60c87607b744429e38f1cb8ee1ab4 100644
 --- a/light-client-lib/src/protocols/filter/block_filter.rs
 +++ b/light-client-lib/src/protocols/filter/block_filter.rs
 @@ -1,5 +1,13 @@
@@ -19029,7 +19029,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
  use crate::storage::{LightClientStorage, Storage};
  use crate::types::{Duration, Instant, RwLock};
  use crate::utils::network::prove_or_download_matched_blocks;
-@@ -8,10 +16,11 @@ use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
+@@ -8,48 +16,240 @@ use ckb_constant::sync::INIT_BLOCKS_IN_TRANSIT_PER_PEER;
  use ckb_network::{
      async_trait, bytes::Bytes, BoxedCKBProtocolContext, CKBProtocolHandler, PeerIndex,
  };
@@ -19040,9 +19040,10 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
  use rand::seq::SliceRandom as _;
 +use std::collections::HashMap;
  use std::io::Cursor;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
  use std::sync::Arc;
  
-@@ -19,15 +28,39 @@ pub(crate) const GET_BLOCK_FILTERS_TOKEN: u64 = 0;
+ pub(crate) const GET_BLOCK_FILTERS_TOKEN: u64 = 0;
  pub(crate) const GET_BLOCK_FILTER_HASHES_TOKEN: u64 = 1;
  pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_TOKEN: u64 = 2;
  
@@ -19051,6 +19052,10 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
  pub(crate) const GET_BLOCK_FILTER_HASHES_DURATION: Duration = Duration::from_secs(10);
  pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_DURATION: Duration = Duration::from_secs(30);
  
++/// A tick does a full pass this soon after the last one only while there is
++/// scanning to do. A wallet at the tip passes every third second.
++const IDLE_PASS_MS: u64 = 2_500;
++
  const GET_BLOCK_FILTERS_TIMEOUT: Duration = Duration::from_secs(15);
  
 +/// Registered scripts, whether each is a type script, and their cursors.
@@ -19071,6 +19076,10 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
 +    /// Read on every planning pass.
 +    pub(crate) limits: SharedScanLimits,
 +    rate: RwLock<ScanRate>,
++    /// Whether the last pass found nothing left to scan.
++    idle: AtomicBool,
++    /// When a tick last did a full pass.
++    last_pass: AtomicU64,
 +    /// Requests awaiting a reply, as `(peer, start number)`.
 +    pub(crate) requested_hashes: RwLock<Requests>,
 +    pub(crate) requested_filters: RwLock<Requests>,
@@ -19083,13 +19092,22 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
      pub(crate) last_ask_time: Arc<RwLock<Option<Instant>>>,
  }
  
-@@ -36,20 +69,170 @@ impl FilterProtocol {
+ impl FilterProtocol {
++    /// Let the next tick pass, without a clock.
++    #[cfg(test)]
++    pub(crate) fn wake(&self) {
++        self.last_pass.store(0, Ordering::Relaxed);
++    }
++
+     pub fn new(storage: Storage, peers: Arc<Peers>) -> Self {
          Self {
              storage,
              peers,
 +            fetcher: Default::default(),
 +            limits: Default::default(),
 +            rate: Default::default(),
++            idle: Default::default(),
++            last_pass: Default::default(),
 +            requested_hashes: Default::default(),
 +            requested_filters: Default::default(),
 +            hash_suppliers: Default::default(),
@@ -19255,7 +19273,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
          let mut matched = Vec::new();
          for (index, block_filter) in block_filters.filters().into_iter().take(limit).enumerate() {
              let mut input = Cursor::new(block_filter.raw_data());
-@@ -72,7 +255,7 @@ impl FilterProtocol {
+@@ -72,7 +272,7 @@ impl FilterProtocol {
                      }
                  };
                  info!("check_filters_data matched, block_hash: {:#x}", block_hash);
@@ -19264,7 +19282,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
              } else {
                  match block_filters.block_hashes().get(index) {
                      Some(h) => trace!("check_filters_data not matched, block_hash: {:#x}", h),
-@@ -90,6 +273,66 @@ impl FilterProtocol {
+@@ -90,6 +290,66 @@ impl FilterProtocol {
          Ok(matched)
      }
  
@@ -19331,7 +19349,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
      async fn should_ask(&self, immediately: bool) -> bool {
          let last_ask = read_lock!(self.last_ask_time);
          !self.storage.is_filter_scripts_empty()
-@@ -109,15 +352,113 @@ impl FilterProtocol {
+@@ -109,15 +369,120 @@ impl FilterProtocol {
          nc: BoxedCKBProtocolContext,
          immediately: bool,
      ) {
@@ -19378,6 +19396,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
 +                    std::cmp::Reverse(state.get_last_header().total_difficulty())
 +                });
 +                let Some((_, proof)) = proved.first() else {
++                    self.idle.store(true, Ordering::Relaxed);
 +                    return;
 +                };
 +                let tip = proof.get_last_header().header().number();
@@ -19422,6 +19441,11 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
 +                    write_lock!(self.scheduler).sent(&request, peer, now);
 +                    self.send_get_block_filters(Arc::clone(&nc), peer, request.start);
 +                }
++                let synced = states
++                    .iter()
++                    .all(|s| s.pending.is_none() && s.settled >= tip);
++                let idle = synced && read_lock!(self.fetcher).len() == 0;
++                self.idle.store(idle, Ordering::Relaxed);
 +                self.request_tail_hashes(&states, nc);
 +                return;
 +            }
@@ -19432,7 +19456,8 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
 +                );
 +                return;
 +            }
-+            Ok(None) => {}
++            // No windows here, so the slower cadence is enough.
++            Ok(None) => self.idle.store(true, Ordering::Relaxed),
 +        }
          let min_filtered_block_number = self.storage.get_min_filtered_block_number();
 -        let start_number = min_filtered_block_number + 1;
@@ -19450,7 +19475,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
              .await;
          if log_enabled!(Level::Trace) {
              let finalized_check_point_number = self
-@@ -146,13 +487,27 @@ impl FilterProtocol {
+@@ -146,13 +511,27 @@ impl FilterProtocol {
                  next_cached_check_point_number
              );
          }
@@ -19484,7 +19509,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
  
              let mut matched_blocks = self.peers.matched_blocks().write().await;
              if let Some(db_matched_blocks) = self.storage.get_earliest_matched_blocks() {
-@@ -163,65 +518,26 @@ impl FilterProtocol {
+@@ -163,65 +542,26 @@ impl FilterProtocol {
                      db_matched_blocks.blocks_count,
                      matched_blocks.len(),
                  );
@@ -19566,7 +19591,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
                      // recover matched blocks from storage (only non-missing ones)
                      self.peers
                          .add_matched_blocks(&mut matched_blocks, filtered_blocks);
-@@ -260,7 +576,189 @@ impl FilterProtocol {
+@@ -260,7 +600,189 @@ impl FilterProtocol {
          }
      }
  
@@ -19678,7 +19703,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
 +                    .expect("scan epoch cannot disappear under work guard");
 +            }
 +            if done {
-+                write_lock!(self.fetcher).remove(index);
++                write_lock!(self.fetcher).remove(index, settle.serial);
 +            }
 +        }
 +        Ok(states)
@@ -19756,7 +19781,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
          let min_filtered_block_number = self.storage.get_min_filtered_block_number();
          self.peers
              .update_min_filtered_block_number(min_filtered_block_number)
-@@ -286,7 +784,7 @@ impl FilterProtocol {
+@@ -286,7 +808,7 @@ impl FilterProtocol {
                      }
                  })
                  .collect::<Vec<_>>();
@@ -19765,7 +19790,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
                  self.send_get_block_filter_hashes(Arc::clone(&nc), peer, start_number);
              }
          } else if cached_check_point_index >= finalized_check_point_index {
-@@ -343,6 +841,7 @@ impl FilterProtocol {
+@@ -343,6 +865,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19773,7 +19798,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilters, error: {:?}", err);
              info!("{}", error_message);
-@@ -366,6 +865,7 @@ impl FilterProtocol {
+@@ -366,6 +889,7 @@ impl FilterProtocol {
          let message = packed::BlockFilterMessage::new_builder()
              .set(content)
              .build();
@@ -19781,7 +19806,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
          if let Err(err) = nc.send_message_to(peer, message.as_bytes()) {
              let error_message = format!("nc.send_message GetBlockFilterHashes, error: {:?}", err);
              info!("{}", error_message);
-@@ -419,12 +919,22 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -419,12 +943,22 @@ impl CKBProtocolHandler for FilterProtocol {
          .expect("set_notify should be ok");
      }
  
@@ -19805,7 +19830,7 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
      }
  
      async fn received(&mut self, nc: BoxedCKBProtocolContext, peer: PeerIndex, data: Bytes) {
-@@ -445,6 +955,9 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -445,6 +979,9 @@ impl CKBProtocolHandler for FilterProtocol {
          };
  
          let item_name = msg.item_name();
@@ -19815,10 +19840,17 @@ index 2475f966ad55fab6a5c42f2d27523a824d5af70c..4ed5f9b2eddcfefcd2ec4f769e3ddcb5
          let status = self.try_process(Arc::clone(&nc), peer, msg).await;
          status
              .process(nc, &self.peers, peer, "BlockFilter", item_name)
-@@ -455,6 +968,7 @@ impl CKBProtocolHandler for FilterProtocol {
+@@ -454,7 +991,13 @@ impl CKBProtocolHandler for FilterProtocol {
+     async fn notify(&mut self, nc: BoxedCKBProtocolContext, token: u64) {
          match token {
              GET_BLOCK_FILTERS_TOKEN => {
-                 self.try_send_get_block_filters(nc, false).await;
+-                self.try_send_get_block_filters(nc, false).await;
++                let now = ckb_systemtime::unix_time_as_millis();
++                let since = now.saturating_sub(self.last_pass.load(Ordering::Relaxed));
++                if !self.idle.load(Ordering::Relaxed) || since >= IDLE_PASS_MS {
++                    self.last_pass.store(now, Ordering::Relaxed);
++                    self.try_send_get_block_filters(nc, false).await;
++                }
 +                self.log_scan_rate();
              }
              GET_BLOCK_FILTER_HASHES_TOKEN => {
@@ -19986,7 +20018,7 @@ index 579e9974414dc920e05366be2429103b2f7fa40d..01ba6fa5edfd63fdaf834e1282d80683
                  // if couldn't request more block filter hashes,
                  // check if could request more block filters.
 diff --git a/light-client-lib/src/protocols/filter/components/block_filters_process.rs b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
-index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e864ab579 100644
+index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..2a2a844f558a64b8d6add9581f8e90d8b920b4e6 100644
 --- a/light-client-lib/src/protocols/filter/components/block_filters_process.rs
 +++ b/light-client-lib/src/protocols/filter/components/block_filters_process.rs
 @@ -1,7 +1,14 @@
@@ -20098,7 +20130,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
      pub async fn execute(self) -> Status {
          debug!("block filters process execute");
  
-@@ -68,28 +162,71 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -68,28 +162,72 @@ impl<'a> BlockFiltersProcess<'a> {
              filters count: {filters_count}, blocks count: {blocks_count}."
          );
  
@@ -20122,6 +20154,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
 +                        .window_reply(block_filters, prove_state_block_hash)
 +                        .await;
 +                }
++                write_lock!(self.filter.fetcher).arrived(self.peer, start_number);
 +                let Some(request) =
 +                    read_lock!(self.filter.scheduler).binding(self.peer, start_number, &states)
 +                else {
@@ -20186,7 +20219,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
          }
  
          if filters_count != blocks_count {
-@@ -101,6 +238,9 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -101,6 +239,9 @@ impl<'a> BlockFiltersProcess<'a> {
          }
  
          if filters_count == 0 {
@@ -20196,7 +20229,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
              info!("no new filters, ignore peer: {}", self.peer);
              return Status::ok();
          }
-@@ -112,11 +252,15 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -112,11 +253,15 @@ impl<'a> BlockFiltersProcess<'a> {
              .peers
              .calc_check_point_number(finalized_check_point_index);
  
@@ -20212,7 +20245,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
  
                  let cached_check_point_number = self
                      .filter
-@@ -148,6 +292,7 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -148,6 +293,7 @@ impl<'a> BlockFiltersProcess<'a> {
                      let errmsg = "cached block filter hashes is empty";
                      return StatusCode::Ignore.with_context(errmsg);
                  }
@@ -20220,7 +20253,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
                  if start_number == cached_check_point_number + 1 {
                      let Some(cached_check_point) = self
                          .filter
-@@ -203,6 +348,16 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -203,6 +349,16 @@ impl<'a> BlockFiltersProcess<'a> {
              };
  
          let limit = cmp::min(filters_count, expected_block_filter_hashes.len());
@@ -20237,7 +20270,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
  
          for (index, (filter, expected_hash)) in block_filters
              .filters()
-@@ -220,19 +375,53 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -220,19 +376,53 @@ impl<'a> BlockFiltersProcess<'a> {
                      expected_hash,
                      current_hash,
                  );
@@ -20299,7 +20332,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
          let actual_blocks_count = blocks_count.min(limit);
          let tip_header = self.filter.storage.get_tip_header();
          let Some(filtered_block_number) = start_number
-@@ -246,16 +435,252 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -246,16 +436,252 @@ impl<'a> BlockFiltersProcess<'a> {
              return StatusCode::Ignore.with_context(errmsg);
          };
  
@@ -20553,7 +20586,7 @@ index a76a7069aef474ebb6bc7ddc72ad5fed3f03963c..612461a2b15543c42722d8227bee9f4e
              let option = matched_blocks.is_empty();
              if option {
                  if let Some(db_matched_blocks) = self.filter.storage.get_earliest_matched_blocks() {
-@@ -292,16 +717,7 @@ impl<'a> BlockFiltersProcess<'a> {
+@@ -292,16 +718,7 @@ impl<'a> BlockFiltersProcess<'a> {
              .await;
          if could_request_more_block_filters {
              // send next batch GetBlockFilters message to a random best peer
@@ -20594,10 +20627,10 @@ index 4aab1ba6775f116081b2cb577b3493468ec837c5..24b4ad834b56ccb0751d266fa26c596c
 +mod windows;
 diff --git a/light-client-lib/src/protocols/filter/prefetch.rs b/light-client-lib/src/protocols/filter/prefetch.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6942ec8a1
+index 0000000000000000000000000000000000000000..5966d2f6cc0cb165bceca0e3af7388e4c0bff0fb
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/prefetch.rs
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,1021 @@
 +//! Checkpoint windows at or below the last stored checkpoint ("the line").
 +//!
 +//! A window is the blocks `k * interval + 1 ..= (k + 1) * interval`. Its
@@ -20607,14 +20640,16 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +//! read until it verified; then it is handed over to be saved, per script, in
 +//! block order. Everything here is held in memory only, and nothing here does
 +//! network or storage work.
-+use super::scheduler::REQUEST_TIMEOUT_MS;
 +use crate::protocols::trust::Source;
 +use crate::storage::scan::{ScanIdentity, ScanState};
 +use crate::utils::scans::{repeated, Match};
 +use ckb_network::PeerIndex;
 +use ckb_types::{packed, prelude::*};
++use log::warn;
 +use std::collections::{BTreeMap, HashMap, HashSet};
 +
++/// How long a part is first waited for.
++const PART_TIMEOUT_MS: u64 = 6_000;
 +/// The longest a part is waited for, however often its window was retried.
 +const MAX_TIMEOUT_MS: u64 = 30_000;
 +/// A peer that let a part time out gets no new window for this long, as long
@@ -20622,21 +20657,28 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +const COOL_DOWN_MS: u64 = 30_000;
 +/// Windows a script waiting on its proofs has fetched ahead.
 +const PENDING_LOOKAHEAD: u32 = 2;
-+/// Earlier peers of a window whose late reply is still taken.
-+const MAX_ASKED: usize = 8;
++/// How long a sent request is remembered, so that its late reply can be taken.
++const LATE_REPLY_MS: u64 = MAX_TIMEOUT_MS * 4;
++/// Most requests remembered, whatever was sent.
++const MAX_REMEMBERED: usize = 256;
++/// How long a peer whose copy of a window did not verify is not asked for it.
++const EXCLUDE_MS: u64 = 10 * 60_000;
 +/// Most doublings of the part timeout carried over to other windows.
 +const MAX_STRETCH: u32 = 3;
 +
 +/// How much is fetched at once. The defaults are the normal profile; the
 +/// upper bounds hold whatever a caller asks.
 +///
-+/// Memory: a window request is answered by at most about 1.8 MB, and a window
-+/// in flight has at most two outstanding. The default six windows are 12
-+/// replies, about 22 MB if all were full and waiting at once; the bound of 16
-+/// windows is 32 replies, about 58 MB, the same as the 32 requests the tail
-+/// above the line is already allowed. Typical testnet replies are near 100 KB.
-+/// A window held in memory keeps 64 KB of data hashes, its script list and its
-+/// matches, so 40 of them stay within a few MB.
++/// Memory: a window request is answered by at most about 1.8 MB. A request
++/// counts as on the wire from when it is sent until its reply arrives, its
++/// peer disconnects or 30 seconds pass, also after its window was given up or
++/// rebuilt. No request is sent past `2 * windows_per_peer + 2` on the wire for
++/// one peer, or `2 * windows_in_flight + 8` for all peers: 20 replies (about
++/// 36 MB) by default and 40 (about 72 MB) at the upper bounds. A reply later
++/// than 30 seconds can come on top of that. The tail above the line has its
++/// own limit of 32 requests. Typical testnet replies are near 100 KB. A window
++/// held in memory keeps 64 KB of data hashes, its script list and its matches,
++/// so 40 of them stay within a few MB.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub struct ScanLimits {
 +    /// Windows being downloaded.
@@ -20660,6 +20702,17 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            lookahead: 8,
 +            requests_per_job: 8,
 +        }
++    }
++}
++
++impl ScanLimits {
++    /// Most requests on the wire for one peer.
++    fn wire_per_peer(&self) -> usize {
++        2 * self.windows_per_peer.max(1) as usize + 2
++    }
++    /// Most requests on the wire for all peers.
++    fn wire_total(&self) -> usize {
++        2 * self.windows_in_flight.max(1) as usize + 8
 +    }
 +}
 +
@@ -20751,20 +20804,44 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +    }
 +}
 +
++/// A request that was sent and has not been answered.
++#[derive(Clone, Copy, Debug)]
++struct Sent {
++    peer: PeerIndex,
++    start: u64,
++    at: u64,
++}
++
++impl Sent {
++    fn on_wire(&self, now: u64) -> bool {
++        now.saturating_sub(self.at) < MAX_TIMEOUT_MS
++    }
++}
++
 +#[derive(Debug)]
 +struct Job {
++    /// Tells this window from a later one of the same index.
++    serial: u64,
 +    epoch: [u8; 16],
 +    parent: packed::Byte32,
 +    end: packed::Byte32,
 +    members: Vec<Member>,
 +    parts: Vec<Part>,
 +    peer: Option<PeerIndex>,
-+    /// Earlier peers, whose late reply is taken while nothing else arrived.
-+    asked: Vec<PeerIndex>,
++    /// Peers whose late reply already took the window over, which each may do
++    /// once.
++    took_over: Vec<PeerIndex>,
 +    /// Peers asked only when no other can be.
 +    avoid: Vec<PeerIndex>,
-+    /// Peers whose copy of this window did not verify.
-+    excluded: Vec<PeerIndex>,
++    /// Peers whose copy of this window did not verify, each with the time it
++    /// may be asked again.
++    excluded: Vec<(PeerIndex, u64)>,
++    /// When the window was last started over for a new script.
++    rebuilt: Option<u64>,
++    /// Nothing is requested before this.
++    not_before: u64,
++    /// Whether waiting only on excluded peers was logged.
++    waiting_logged: bool,
 +    attempts: u32,
 +    requests: u32,
 +    /// The request limit in force when the window got its peer, so lowering
@@ -20792,6 +20869,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        }
 +    }
 +
++    fn excludes(&self, peer: PeerIndex) -> bool {
++        self.excluded.iter().any(|(p, _)| *p == peer)
++    }
++
 +    /// Give the window up on its peer. What that peer sent is dropped, so a
 +    /// window always comes whole from one peer.
 +    fn release(&mut self) {
@@ -20800,13 +20881,7 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            part.sent = None;
 +        }
 +        self.requests = 0;
-+        if let Some(peer) = self.peer.take() {
-+            self.asked.retain(|p| *p != peer);
-+            self.asked.push(peer);
-+            if self.asked.len() > MAX_ASKED {
-+                self.asked.remove(0);
-+            }
-+        }
++        self.peer = None;
 +    }
 +
 +    fn move_away(&mut self) {
@@ -20857,6 +20932,8 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +
 +pub(crate) struct Settle {
 +    pub epoch: [u8; 16],
++    /// The window this was read from, for [`WindowFetcher::remove`].
++    pub serial: u64,
 +    /// Last block of the window.
 +    pub end: u64,
 +    pub proved: packed::Byte32,
@@ -20883,6 +20960,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +#[derive(Default)]
 +pub(crate) struct WindowFetcher {
 +    jobs: BTreeMap<u32, Job>,
++    /// Requests not yet answered, oldest first. This outlives the windows they
++    /// were for.
++    sent: Vec<Sent>,
++    serial: u64,
 +    cooling: HashMap<PeerIndex, u64>,
 +    /// When each peer last answered a window request.
 +    heard: HashMap<PeerIndex, u64>,
@@ -20901,6 +20982,12 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        .saturating_add(1)
 +}
 +
++/// Whether the stored script can be read. One that cannot is left out, so it
++/// does not hold up the windows of the others.
++fn readable(state: &ScanState) -> bool {
++    member(state).is_some()
++}
++
 +fn member(state: &ScanState) -> Option<Member> {
 +    let suffix = &state.identity.suffix;
 +    let script = packed::Script::from_slice(suffix.get(..suffix.len().checked_sub(1)?)?).ok()?;
@@ -20911,6 +20998,11 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +    })
 +}
 +
++fn timeout(attempts: u32, stretch: u32) -> u64 {
++    let doublings = attempts.max(stretch).min(16);
++    (PART_TIMEOUT_MS << doublings).min(MAX_TIMEOUT_MS)
++}
++
 +/// Windows wanted, most wanted first: the lowest window of each group of
 +/// scripts before any group's second, groups furthest ahead first and those
 +/// waiting on proofs last. Also returns the next window of each group that can
@@ -20919,7 +21011,7 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +    let line = u64::from(view.windows) * view.interval;
 +    // First window of a group, and whether one of its scripts is idle.
 +    let mut fronts = BTreeMap::<u32, bool>::new();
-+    for state in view.states {
++    for state in view.states.iter().filter(|s| readable(s)) {
 +        let next = next_fetch(state);
 +        if next > line {
 +            continue;
@@ -20965,12 +21057,23 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                && checkpoints(*index).is_some_and(|(a, b)| a == job.parent && b == job.end)
 +        });
 +        self.cooling.retain(|_, until| *until > now);
++        self.sent
++            .retain(|s| now.saturating_sub(s.at) < LATE_REPLY_MS);
++        for job in self.jobs.values_mut() {
++            job.excluded.retain(|(_, until)| *until > now);
++        }
 +        self.expire(now, &mut plan);
 +        // A window behind every script's next block is of no further use.
-+        let lowest = view.states.iter().map(next_fetch).min().unwrap_or(u64::MAX);
++        let lowest = view
++            .states
++            .iter()
++            .filter(|s| readable(s))
++            .map(next_fetch)
++            .min()
++            .unwrap_or(u64::MAX);
 +        self.jobs
 +            .retain(|index, _| lowest <= (u64::from(*index) + 1) * interval);
-+        self.refresh_members(view);
++        self.refresh_members(view, now);
 +
 +        let (wanted, heads) = wanted(view);
 +        let capacity = view.limits.jobs_in_memory.max(1) as usize;
@@ -21022,18 +21125,23 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                .filter(|s| next_fetch(s) <= last)
 +                .filter_map(member)
 +                .collect();
++            self.serial += 1;
 +            self.jobs.insert(
 +                index,
 +                Job {
++                    serial: self.serial,
 +                    epoch,
 +                    parent,
 +                    end,
 +                    members,
 +                    parts,
 +                    peer: None,
-+                    asked: Vec::new(),
++                    took_over: Vec::new(),
 +                    avoid: Vec::new(),
 +                    excluded: Vec::new(),
++                    rebuilt: None,
++                    not_before: 0,
++                    waiting_logged: false,
 +                    attempts: 0,
 +                    requests: 0,
 +                    request_limit: 0,
@@ -21043,13 +21151,8 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            );
 +        }
 +        self.assign(view, &wanted, now);
-+        self.send(now, &mut plan);
++        self.send(view, now, &mut plan);
 +        plan
-+    }
-+
-+    fn timeout(&self, attempts: u32) -> u64 {
-+        let doublings = attempts.max(self.stretch).min(16);
-+        (REQUEST_TIMEOUT_MS << doublings).min(MAX_TIMEOUT_MS.max(REQUEST_TIMEOUT_MS))
 +    }
 +
 +    /// Move the windows whose peer stopped answering.
@@ -21059,7 +21162,7 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            let Some(peer) = job.peer.filter(|_| !job.verified) else {
 +                continue;
 +            };
-+            let timeout = self.timeout(job.attempts);
++            let timeout = timeout(job.attempts, self.stretch);
 +            let heard = self.heard.get(&peer).copied().unwrap_or(0);
 +            // Other replies from the peer show it is still sending, which
 +            // delays the deadline, but not without end.
@@ -21085,9 +21188,11 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +    }
 +
 +    /// A window being downloaded starts over when a script whose next block is
-+    /// inside it was not among those it is matched against.
-+    fn refresh_members(&mut self, view: &View) {
++    /// inside it was not among those it is matched against. What it then has
++    /// to ask for again is asked at once, but only once per part timeout.
++    fn refresh_members(&mut self, view: &View, now: u64) {
 +        let interval = view.interval;
++        let stretch = self.stretch;
 +        for (index, job) in &mut self.jobs {
 +            if job.verified {
 +                continue;
@@ -21098,9 +21203,17 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                let next = next_fetch(s);
 +                next >= first
 +                    && next <= last
++                    && readable(s)
 +                    && !job.members.iter().any(|m| m.identity == s.identity)
 +            });
 +            if missing {
++                if !job.empty() {
++                    let wait = timeout(job.attempts, stretch);
++                    match job.rebuilt {
++                        Some(at) if now < at + wait => job.not_before = at + wait,
++                        _ => job.rebuilt = Some(now),
++                    }
++                }
 +                job.clear_received();
 +                job.members = view
 +                    .states
@@ -21130,6 +21243,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                in_flight += 1;
 +            }
 +        }
++        let mut wire = HashMap::<PeerIndex, usize>::new();
++        for sent in self.sent.iter().filter(|s| s.on_wire(now)) {
++            *wire.entry(sent.peer).or_default() += 1;
++        }
 +        let rest = self.jobs.keys().copied().filter(|i| !wanted.contains(i));
 +        let order: Vec<u32> = wanted.iter().copied().chain(rest).collect();
 +        for index in order {
@@ -21143,11 +21260,24 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            if job.verified || job.peer.is_some() {
 +                continue;
 +            }
-+            let mut pool: Vec<&Peer> = view
-+                .peers
-+                .iter()
-+                .filter(|p| p.tip >= last && !job.excluded.contains(&p.id))
-+                .collect();
++            let mut pool: Vec<&Peer> = view.peers.iter().filter(|p| p.tip >= last).collect();
++            let reaching = pool.len();
++            pool.retain(|p| !job.excludes(p.id));
++            if reaching > 0 && pool.is_empty() {
++                if !job.waiting_logged {
++                    job.waiting_logged = true;
++                    let until = job.excluded.iter().map(|(_, until)| *until).min();
++                    warn!(
++                        "window {index} is waiting: no connected peer's copy of it verified, \
++                         asking them again in {} s",
++                        until.unwrap_or(now).saturating_sub(now) / 1000
++                    );
++                }
++                continue;
++            }
++            job.waiting_logged = false;
++            // A peer with its share of requests unanswered takes no window.
++            pool.retain(|p| wire.get(&p.id).copied().unwrap_or(0) < view.limits.wire_per_peer());
 +            if pool.iter().any(|p| !job.avoid.contains(&p.id)) {
 +                pool.retain(|p| !job.avoid.contains(&p.id));
 +            }
@@ -21172,11 +21302,20 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        }
 +    }
 +
-+    fn send(&mut self, now: u64, plan: &mut Plan) {
++    fn send(&mut self, view: &View, now: u64, plan: &mut Plan) {
++        let mut total = 0;
++        let mut wire = HashMap::<PeerIndex, usize>::new();
++        for sent in self.sent.iter().filter(|s| s.on_wire(now)) {
++            *wire.entry(sent.peer).or_default() += 1;
++            total += 1;
++        }
 +        for job in self.jobs.values_mut() {
 +            let Some(peer) = job.peer.filter(|_| !job.verified) else {
 +                continue;
 +            };
++            if job.not_before > now {
++                continue;
++            }
 +            // Doubled with each move, so a window of large filters, whose
 +            // replies are all cut short, still completes in the end.
 +            let cap = job
@@ -21191,11 +21330,34 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                    job.move_away();
 +                    break;
 +                }
++                let loaded = wire.entry(peer).or_default();
++                if total >= view.limits.wire_total() || *loaded >= view.limits.wire_per_peer() {
++                    break;
++                }
++                *loaded += 1;
++                total += 1;
 +                job.parts[at].sent = Some(now);
 +                job.requests += 1;
-+                plan.requests.push((peer, job.parts[at].next()));
++                let start = job.parts[at].next();
++                self.sent.push(Sent {
++                    peer,
++                    start,
++                    at: now,
++                });
++                plan.requests.push((peer, start));
 +            }
 +        }
++        let excess = self.sent.len().saturating_sub(MAX_REMEMBERED);
++        self.sent.drain(..excess);
++    }
++
++    fn remembers(&self, peer: PeerIndex, start: u64) -> bool {
++        self.sent.iter().any(|s| s.peer == peer && s.start == start)
++    }
++
++    /// A reply from `peer` starting at `start` arrived: it is off the wire.
++    pub fn arrived(&mut self, peer: PeerIndex, start: u64) {
++        self.sent.retain(|s| s.peer != peer || s.start != start);
 +    }
 +
 +    /// The window a reply from `peer` starting at `start` answers, and whether
@@ -21212,13 +21374,17 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            })
 +            .map(|(index, _)| (*index, false))
 +            .or_else(|| {
-+                // Taking it over is safe only while the window holds nothing.
++                // Only for a request this peer was really sent, once, and
++                // only while the window holds nothing.
++                if !self.remembers(peer, start) {
++                    return None;
++                }
 +                open()
 +                    .find(|(_, job)| {
 +                        job.peer != Some(peer)
 +                            && job.empty()
-+                            && job.asked.contains(&peer)
-+                            && !job.excluded.contains(&peer)
++                            && !job.took_over.contains(&peer)
++                            && !job.excludes(peer)
 +                            && job.parts.iter().any(|p| p.first == start)
 +                    })
 +                    .map(|(index, _)| (*index, true))
@@ -21237,6 +21403,7 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +                self.stats.discarded += 1;
 +            }
 +        }
++        self.arrived(peer, start);
 +    }
 +
 +    /// Take `count` filters from `start`. `matcher` is given the scripts to
@@ -21251,8 +21418,17 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        matcher: impl FnOnce(&[Member], usize) -> Result<Slice, E>,
 +    ) -> Result<Intake, E> {
 +        let Some((index, late)) = self.find(peer, start) else {
++            self.arrived(peer, start);
 +            return Ok(Intake::Stale);
 +        };
++        // Halves this peer was asked for and still owes, besides this one.
++        let owed: Vec<u64> = self
++            .sent
++            .iter()
++            .filter(|s| s.peer == peer && s.start != start && s.on_wire(now))
++            .map(|s| s.start)
++            .collect();
++        self.arrived(peer, start);
 +        let job = self.jobs.get_mut(&index).expect("found");
 +        if count == 0 {
 +            if !late {
@@ -21263,9 +21439,13 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        if late {
 +            job.release();
 +            job.peer = Some(peer);
-+            job.requests = job.parts.len() as u32;
++            job.took_over.push(peer);
++            // A half it does not owe a reply for is asked for again.
 +            for part in &mut job.parts {
-+                part.sent = Some(now);
++                if part.first == start || owed.contains(&part.first) {
++                    part.sent = Some(now);
++                    job.requests += 1;
++                }
 +            }
 +        }
 +        let at = job
@@ -21298,10 +21478,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        if !job.parts.iter().all(Part::complete) {
 +            return Ok(Intake::Partial);
 +        }
-+        Ok(self.verify(index, peer))
++        Ok(self.verify(index, peer, now))
 +    }
 +
-+    fn verify(&mut self, index: u32, peer: PeerIndex) -> Intake {
++    fn verify(&mut self, index: u32, peer: PeerIndex, now: u64) -> Intake {
 +        let job = self.jobs.get_mut(&index).expect("verifying");
 +        let mut hash = job.parent.clone();
 +        for data in job.parts.iter().flat_map(|p| &p.data) {
@@ -21322,9 +21502,8 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            None
 +        };
 +        if let Some(failure) = failure {
-+            job.excluded.push(peer);
++            job.excluded.push((peer, now + EXCLUDE_MS));
 +            job.move_away();
-+            job.asked.retain(|p| *p != peer);
 +            self.stats.discarded += 1;
 +            return Intake::Failed(failure);
 +        }
@@ -21370,7 +21549,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        let mut items = Vec::new();
 +        let mut missing = false;
 +        let mut later = false;
-+        for state in states.iter().filter(|s| s.epoch == job.epoch) {
++        for state in states
++            .iter()
++            .filter(|s| s.epoch == job.epoch && readable(s))
++        {
 +            let next = next_fetch(state);
 +            if next > end {
 +                continue;
@@ -21395,6 +21577,7 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            }
 +        }
 +        Some(Settle {
++            serial: job.serial,
 +            epoch: job.epoch,
 +            end,
 +            proved: job.proved.clone(),
@@ -21403,8 +21586,11 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +        })
 +    }
 +
-+    pub fn remove(&mut self, index: u32) {
-+        self.jobs.remove(&index);
++    /// Drop window `index`, if it is still the one `serial` was read from.
++    pub fn remove(&mut self, index: u32, serial: u64) {
++        if self.jobs.get(&index).is_some_and(|j| j.serial == serial) {
++            self.jobs.remove(&index);
++        }
 +    }
 +
 +    pub fn peer_gone(&mut self, peer: PeerIndex) {
@@ -21412,8 +21598,8 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +            if job.peer == Some(peer) && !job.verified {
 +                job.release();
 +            }
-+            job.asked.retain(|p| *p != peer);
 +        }
++        self.sent.retain(|s| s.peer != peer);
 +        self.cooling.remove(&peer);
 +        self.heard.remove(&peer);
 +    }
@@ -21448,9 +21634,14 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +    pub fn age(&mut self) {
 +        let age = MAX_TIMEOUT_MS * 8;
 +        for job in self.jobs.values_mut() {
++            job.not_before = 0;
 +            for part in &mut job.parts {
 +                part.sent = part.sent.map(|at| at.saturating_sub(age));
 +            }
++        }
++        for sent in &mut self.sent {
++            // Still remembered, no longer counted as on the wire.
++            sent.at = sent.at.saturating_sub(MAX_TIMEOUT_MS);
 +        }
 +        for at in self.heard.values_mut() {
 +            *at = at.saturating_sub(age);
@@ -21463,10 +21654,10 @@ index 0000000000000000000000000000000000000000..cd112b1f476748f3991a8ea462a9c7b6
 +mod tests;
 diff --git a/light-client-lib/src/protocols/filter/prefetch_tests.rs b/light-client-lib/src/protocols/filter/prefetch_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c691ddab464
+index 0000000000000000000000000000000000000000..f37df321a78bdef8d439ff14483fe1d013714b05
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/prefetch_tests.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,591 @@
 +use super::*;
 +use ckb_types::bytes::Bytes;
 +
@@ -21664,10 +21855,14 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +    let again = h.plan().requests;
 +    assert!(again.iter().all(|(p, _)| *p != first), "{again:?}");
 +    assert_eq!(again.len(), 2);
-+    // Not even when it is the only peer left.
++    // Not even when it is the only peer left, until the exclusion runs out.
 +    h.peers.retain(|p| p.id == first);
-+    h.now += 100_000;
++    h.now += EXCLUDE_MS - 200_000;
 +    assert!(h.plan().requests.is_empty());
++    h.now += 200_000;
++    assert_eq!(h.plan().requests, vec![(first, 1), (first, 6)]);
++    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
++    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
 +}
 +
 +#[test]
@@ -21675,16 +21870,16 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +    let mut h = Harness::new(vec![state(1, 0)], 3);
 +    h.limits.lookahead = 1;
 +    let first = h.plan().requests[0].0;
-+    h.now += REQUEST_TIMEOUT_MS - 1;
++    h.now += PART_TIMEOUT_MS - 1;
 +    assert!(h.plan().requests.is_empty());
 +    h.now += 1;
 +    let moved = h.plan();
 +    assert_eq!(moved.silent, vec![first]);
 +    let second = moved.requests[0].0;
 +    assert_ne!(second, first);
-+    h.now += REQUEST_TIMEOUT_MS;
++    h.now += PART_TIMEOUT_MS;
 +    assert!(h.plan().silent.is_empty(), "waits twice as long");
-+    h.now += MAX_TIMEOUT_MS.min(REQUEST_TIMEOUT_MS * 2) - REQUEST_TIMEOUT_MS;
++    h.now += MAX_TIMEOUT_MS.min(PART_TIMEOUT_MS * 2) - PART_TIMEOUT_MS;
 +    assert_eq!(h.plan().silent, vec![second]);
 +}
 +
@@ -21693,11 +21888,11 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +    let mut h = Harness::new(vec![state(1, 0)], 2);
 +    h.limits.lookahead = 1;
 +    let first = h.plan().requests[0].0;
-+    h.now += REQUEST_TIMEOUT_MS - 1;
++    h.now += PART_TIMEOUT_MS - 1;
 +    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
-+    h.now += REQUEST_TIMEOUT_MS - 1;
++    h.now += PART_TIMEOUT_MS - 1;
 +    assert!(h.plan().silent.is_empty());
-+    h.now += REQUEST_TIMEOUT_MS * 4;
++    h.now += PART_TIMEOUT_MS * 4;
 +    assert_eq!(h.plan().silent, vec![first]);
 +}
 +
@@ -21706,7 +21901,7 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +    let mut h = Harness::new(vec![state(1, 0)], 2);
 +    h.limits.lookahead = 1;
 +    let first = h.plan().requests[0].0;
-+    h.now += REQUEST_TIMEOUT_MS;
++    h.now += PART_TIMEOUT_MS;
 +    let second = h.plan().requests[0].0;
 +    assert_eq!(h.answer(second, 1, 5, None), Intake::Partial);
 +    assert_eq!(h.answer(first, 6, 5, None), Intake::Stale);
@@ -21714,7 +21909,7 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +    let mut h = Harness::new(vec![state(1, 0)], 2);
 +    h.limits.lookahead = 1;
 +    let first = h.plan().requests[0].0;
-+    h.now += REQUEST_TIMEOUT_MS;
++    h.now += PART_TIMEOUT_MS;
 +    h.plan();
 +    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
 +    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
@@ -21888,7 +22083,7 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +        let settle = h.fetcher.settle(index, &h.states, W, checkpoints).unwrap();
 +        assert_eq!(settle.items.len(), 1);
 +        h.states[0].settled = settle.end;
-+        h.fetcher.remove(index);
++        h.fetcher.remove(index, settle.serial);
 +    }
 +    assert!(h.plan().requests.len() <= 2, "one window at a time now");
 +    assert_eq!(h.fetcher.in_flight(), 1);
@@ -21904,6 +22099,155 @@ index 0000000000000000000000000000000000000000..3cba5de15691b18f10c6c8b085543c69
 +        assert_eq!(h.answer(first, start, 1, None), Intake::Partial);
 +        assert_eq!(h.plan().requests, vec![(first, start + 1)]);
 +    }
++}
++
++#[test]
++fn replies_for_requests_never_sent_are_ignored() {
++    let mut h = Harness::new(vec![state(1, 0)], 3);
++    h.limits.lookahead = 2;
++    h.limits.windows_per_peer = 1;
++    assert_eq!(
++        h.plan().requests,
++        vec![(peer(1), 1), (peer(1), 6), (peer(2), 11), (peer(2), 16)]
++    );
++    // Peers that were asked for something else, or for nothing.
++    for (from, start) in [(3, 1), (3, 6), (2, 1), (1, 11)] {
++        assert_eq!(h.answer(peer(from), start, 5, None), Intake::Stale);
++    }
++    assert!(h.fetcher.jobs.values().all(Job::empty));
++    assert_eq!(h.fetcher.jobs[&0].peer, Some(peer(1)));
++}
++
++#[test]
++fn unasked_replies_cannot_keep_a_window_from_another_peer() {
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let quiet = h.plan().requests[0].0;
++    let honest = peer(3 - quiet.value());
++    let mut asked = Vec::new();
++    let mut taken = 0;
++    for _ in 0..50 {
++        h.now += PART_TIMEOUT_MS;
++        asked.extend(h.plan().requests.into_iter().filter(|r| r.0 == honest));
++        // One filter at a time, at both halves, whenever it likes.
++        for start in [1, 6] {
++            if h.answer(quiet, start, 1, None) != Intake::Stale {
++                taken += 1;
++            }
++        }
++        asked.extend(h.plan().requests.into_iter().filter(|r| r.0 == honest));
++        for (from, start) in asked.drain(..) {
++            h.answer(from, start, 5, None);
++        }
++        if !h.fetcher.verified().is_empty() {
++            assert!(taken <= 2, "one takeover, of at most two halves: {taken}");
++            return;
++        }
++    }
++    panic!("the window never verified");
++}
++
++#[test]
++fn a_peer_takes_a_window_over_only_once() {
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    h.now += PART_TIMEOUT_MS;
++    h.plan();
++    assert_eq!(h.answer(first, 1, 1, None), Intake::Partial);
++    h.now += MAX_TIMEOUT_MS;
++    h.plan();
++    assert_ne!(h.fetcher.jobs[&0].peer, Some(first));
++    assert_eq!(h.answer(first, 6, 1, None), Intake::Stale);
++}
++
++#[test]
++fn a_takeover_asks_again_only_for_what_the_peer_does_not_owe() {
++    // Both halves still owed: nothing is asked twice.
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    h.now += PART_TIMEOUT_MS;
++    h.plan();
++    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
++    assert!(h.plan().requests.is_empty());
++    assert_eq!(h.fetcher.jobs[&0].requests, 2);
++    // The other half was received and then thrown away.
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    assert_eq!(h.answer(first, 6, 5, None), Intake::Partial);
++    h.now += PART_TIMEOUT_MS;
++    h.plan();
++    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
++    assert_eq!(h.plan().requests, vec![(first, 6)]);
++    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
++}
++
++#[test]
++fn requests_left_unanswered_stay_within_the_wire_bound() {
++    let mut h = Harness::new(vec![state(1, 0)], 1);
++    h.windows = 100;
++    let bound = h.limits.wire_per_peer();
++    let mut sent = Vec::new();
++    for _ in 0..600 {
++        for _ in h.plan().requests {
++            sent.push(h.now);
++        }
++        let recent = sent.iter().filter(|at| h.now - **at < MAX_TIMEOUT_MS);
++        assert!(recent.count() <= bound);
++        h.now += 500;
++    }
++    assert!(sent.len() > bound, "asking resumes once requests are old");
++}
++
++#[test]
++fn new_scripts_restart_a_window_at_most_once_per_timeout() {
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    h.answer(first, 1, 5, None);
++    h.states.push(state(2, 1));
++    assert_eq!(h.plan().requests, vec![(first, 1)]);
++    h.answer(first, 1, 5, None);
++    h.states.push(state(3, 2));
++    assert!(h.plan().requests.is_empty(), "held back");
++    h.now += PART_TIMEOUT_MS;
++    let later = h.plan();
++    assert!(
++        later.requests.iter().any(|(_, start)| *start == 1),
++        "{:?}",
++        later.requests
++    );
++}
++
++#[test]
++fn a_script_that_cannot_be_read_holds_nothing_up() {
++    let mut broken = state(2, 3);
++    broken.identity.suffix = vec![1, 2, 3];
++    let mut h = Harness::new(vec![state(1, 0), broken], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    assert_eq!(h.answer(first, 1, 5, None), Intake::Partial);
++    assert!(h.plan().requests.is_empty(), "not started over");
++    assert_eq!(h.answer(first, 6, 5, None), Intake::Verified);
++    let settle = h.fetcher.settle(0, &h.states, W, checkpoints).unwrap();
++    assert_eq!(settle.items.len(), 1);
++    assert!(settle.done);
++}
++
++#[test]
++fn remove_leaves_a_newer_window_of_the_same_index() {
++    let mut h = Harness::new(vec![state(1, 0)], 2);
++    h.limits.lookahead = 1;
++    let first = h.plan().requests[0].0;
++    h.answer(first, 1, 5, None);
++    h.answer(first, 6, 5, None);
++    let old = h.fetcher.settle(0, &h.states, W, checkpoints).unwrap();
++    h.states[0].epoch = [8; 16];
++    h.plan();
++    h.fetcher.remove(0, old.serial);
++    assert_eq!(h.held(), vec![0]);
 +}
 diff --git a/light-client-lib/src/protocols/filter/rate.rs b/light-client-lib/src/protocols/filter/rate.rs
 new file mode 100644
@@ -22029,16 +22373,19 @@ index 0000000000000000000000000000000000000000..237d106e55d294cd98c8b19640ba3ddf
 +}
 diff --git a/light-client-lib/src/protocols/filter/scheduler.rs b/light-client-lib/src/protocols/filter/scheduler.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3e8617c348e3aa9ec8de7fadc34832c617477a9
+index 0000000000000000000000000000000000000000..d919ff2dd7640b2d9ee18d72c13473e37d337bc9
 --- /dev/null
 +++ b/light-client-lib/src/protocols/filter/scheduler.rs
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,383 @@
 +//! Bounded fair selection of independently settled script scans.
 +use crate::storage::scan::{ScanIdentity, ScanState};
 +use ckb_network::PeerIndex;
 +use std::collections::VecDeque;
 +
-+pub(super) const REQUEST_TIMEOUT_MS: u64 = 6_000;
++/// Longer than a window part waits: an overdue request stays on the wire
++/// while its script is asked for again, so asking sooner would add copies on a
++/// slow link.
++const REQUEST_TIMEOUT_MS: u64 = 15_000;
 +const MAX_OUTSTANDING: usize = 32;
 +/// Blocks one GetBlockFilters reply is cut to; every script whose next block
 +/// falls in [start, start + BATCH) shares the request.
@@ -32688,10 +33035,10 @@ index 0cc6e19c259ad35f5be39826ca4b6648e31a1e22..0401a8e3a5f084b2b2b90983804bfe20
 +}
 diff --git a/light-client-lib/src/tests/protocols/filter_window.rs b/light-client-lib/src/tests/protocols/filter_window.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d42016a6404770234919d3d7720c698a1ae61c53
+index 0000000000000000000000000000000000000000..637a0246cf9e41e17a63490b95069c15185023c7
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/filter_window.rs
-@@ -0,0 +1,1375 @@
+@@ -0,0 +1,1371 @@
 +//! Filter progress below the last checkpoint is saved one whole window at a
 +//! time. Every message here answers a request the protocol actually sent.
 +//!
@@ -32946,7 +33293,9 @@ index 0000000000000000000000000000000000000000..d42016a6404770234919d3d7720c698a
 +            .collect()
 +    }
 +
++    /// One timer tick, as long after the last as a quiet scan waits.
 +    async fn tick(&mut self) {
++        self.protocol.wake();
 +        self.protocol
 +            .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
 +            .await;
@@ -33860,10 +34209,7 @@ index 0000000000000000000000000000000000000000..d42016a6404770234919d3d7720c698a
 +        if storage.get_earliest_matched_blocks().is_some() {
 +            break;
 +        }
-+        session
-+            .protocol
-+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-+            .await;
++        session.tick().await;
 +        let (peer, start) = session.last_request(false);
 +        let count = 1000.min(CHECK_POINT_INTERVAL + 1 - start);
 +        session.reply(peer, &fixture.genuine, start, count).await;
@@ -33945,10 +34291,7 @@ index 0000000000000000000000000000000000000000..d42016a6404770234919d3d7720c698a
 +    fixture.connect(&session.peers, PeerIndex::new(3), 4000);
 +    let mut asked = Vec::new();
 +    for _ in 0..3 {
-+        session
-+            .protocol
-+            .notify(session.nc.context(), GET_BLOCK_FILTERS_TOKEN)
-+            .await;
++        session.tick().await;
 +        asked.push(session.last_request(false).0);
 +        session
 +            .protocol
@@ -36617,10 +36960,10 @@ index 0000000000000000000000000000000000000000..873dc4596cb7f0d3f044a54d2ebff320
 +}
 diff --git a/light-client-lib/src/tests/protocols/scan_windows.rs b/light-client-lib/src/tests/protocols/scan_windows.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9d1f41ab8c8b8958d334406b109cb41491e090b
+index 0000000000000000000000000000000000000000..842eb70b06519eb0ad1b40a3df14366d682d8868
 --- /dev/null
 +++ b/light-client-lib/src/tests/protocols/scan_windows.rs
-@@ -0,0 +1,730 @@
+@@ -0,0 +1,913 @@
 +//! Checkpoint windows: scripts at or below the last checkpoint are scanned one
 +//! whole window at a time, verified against the stored checkpoints, and saved
 +//! in block order.
@@ -36862,18 +37205,39 @@ index 0000000000000000000000000000000000000000..f9d1f41ab8c8b8958d334406b109cb41
 +    }
 +
 +    fn states(&self) -> Vec<ScanState> {
-+        let order: Vec<_> = self
-+            .scripts
-+            .iter()
-+            .map(|s| {
-+                ScanIdentity::registered(self.storage(), s, ScriptType::Lock)
-+                    .unwrap()
-+                    .suffix
-+            })
-+            .collect();
 +        let mut states = self.storage().scan_states().unwrap().unwrap();
-+        states.sort_by_key(|s| order.iter().position(|o| *o == s.identity.suffix));
++        states.sort_by_key(|s| self.index_of(s));
 +        states
++    }
++
++    fn index_of(&self, state: &ScanState) -> usize {
++        self.scripts
++            .iter()
++            .position(|s| state.identity.suffix.starts_with(s.as_slice()))
++            .expect("a known script")
++    }
++
++    /// No script has passed a block that matches it without naming it, and
++    /// every saved range names exactly its matches.
++    fn check_saved(&mut self, expected: &[BTreeSet<u64>], positions: &[u64], case: &str) {
++        for state in self.states() {
++            let at = self.index_of(&state);
++            if let Some(range) = &state.pending {
++                let named: BTreeSet<_> = range.matches.clone().into_iter().collect();
++                let wanted: BTreeSet<[u8; 32]> = expected[at]
++                    .range(range.start..=range.end)
++                    .map(|n| self.hash_of(*n).as_slice().try_into().unwrap())
++                    .collect();
++                assert_eq!(named, wanted, "{case}: {}..={}", range.start, range.end);
++                self.found[at].extend(expected[at].range(range.start..=range.end));
++            }
++            let passed = expected[at]
++                .iter()
++                .filter(|n| **n > positions[at] && **n <= state.settled);
++            for number in passed {
++                assert!(self.found[at].contains(number), "{case}: passed {number}");
++            }
++        }
 +    }
 +
 +    fn settled(&self) -> Vec<u64> {
@@ -36886,7 +37250,9 @@ index 0000000000000000000000000000000000000000..f9d1f41ab8c8b8958d334406b109cb41
 +            .map_or_else(|| synthetic(number), |b| b.header().calc_header_hash())
 +    }
 +
++    /// One timer tick, as long after the last as a quiet scan waits.
 +    async fn tick(&mut self) {
++        self.protocol.wake();
 +        self.protocol
 +            .notify(self.nc.context(), GET_BLOCK_FILTERS_TOKEN)
 +            .await;
@@ -37316,6 +37682,166 @@ index 0000000000000000000000000000000000000000..f9d1f41ab8c8b8958d334406b109cb41
 +            }
 +        }
 +        assert_eq!(scan.found, scan.expected(&positions), "seed {seed}");
++    }
++}
++
++#[tokio::test]
++async fn a_wallet_at_the_tip_passes_less_often() {
++    let mut scan = Scan::new("windows-idle", &[0], W, 1, 2, no_hits);
++    scan.run(1000).await;
++    scan.tick().await;
++    scan.take();
++    // Something to do again, right after a pass that found nothing.
++    let status = ScriptStatus {
++        script: script(0),
++        script_type: ScriptType::Lock,
++        block_number: 0,
++    };
++    scan.storage()
++        .update_filter_scripts(vec![status], SetScriptsCommand::All);
++    scan.protocol
++        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++        .await;
++    assert_eq!(scan.take(), vec![], "waits for the slower cadence");
++    scan.tick().await;
++    assert!(!scan.take().is_empty());
++    // With windows outstanding every tick passes.
++    scan.protocol.fetcher.write().unwrap().age();
++    scan.protocol
++        .notify(scan.nc.context(), GET_BLOCK_FILTERS_TOKEN)
++        .await;
++    assert!(!scan.take().is_empty());
++}
++
++#[tokio::test]
++async fn unasked_replies_cannot_stall_a_window() {
++    let mut scan = Scan::new("windows-unasked", &[0], W, 1, 2, no_hits);
++    scan.tick().await;
++    let quiet = scan.take()[0].0;
++    for _ in 0..40 {
++        scan.protocol.fetcher.write().unwrap().age();
++        scan.tick().await;
++        let honest: Vec<_> = scan.take().into_iter().filter(|r| r.0 != quiet).collect();
++        // The other peer never answers what it is asked, but keeps sending.
++        scan.reply(quiet, 1, 1).await;
++        scan.reply(quiet, W / 2 + 1, 1).await;
++        for (peer, start) in honest {
++            scan.reply(peer, start, 1000).await;
++        }
++        if scan.done() {
++            return;
++        }
++    }
++    panic!("the window never settled: {:?}", scan.settled());
++}
++
++/// Random runs against a peer that never answers, one that serves filters
++/// with the matches left out, replies that are lost or late or were never
++/// asked for, a script registered part way and checkpoints that move up.
++#[tokio::test]
++async fn randomized_equivalence_with_unreliable_peers() {
++    for seed in 0..32u64 {
++        let case = format!("seed {seed}");
++        let mut rng = StdRng::seed_from_u64(1_000 + seed);
++        let tip = 4 * W + 300;
++        let positions: Vec<u64> = (0..4).map(|_| rng.gen_range(0..2 * W)).collect();
++        let hits: HashMap<u64, Vec<usize>> = (0..60)
++            .map(|_| {
++                let scripts = (0..positions.len()).filter(|_| rng.gen_bool(0.3)).collect();
++                (rng.gen_range(1..=tip), scripts)
++            })
++            .collect();
++        let mut scan = Scan::new(
++            &format!("windows-unreliable-{seed}"),
++            &positions,
++            tip,
++            2,
++            4,
++            |n| hits.get(&n).cloned().unwrap_or_default(),
++        );
++        let expected = scan.expected(&positions);
++        let forged = vec![filter_with(&[]); tip as usize];
++        let (silent, liar) = (PeerIndex::new(3), PeerIndex::new(4));
++        let late_one = || ScriptStatus {
++            script: script(3),
++            script_type: ScriptType::Lock,
++            block_number: positions[3],
++        };
++        scan.storage()
++            .update_filter_scripts(vec![late_one()], SetScriptsCommand::Delete);
++        let register_at = rng.gen_range(1..60);
++        let line_moves_at = rng.gen_range(1..60);
++        let mut waiting = Vec::new();
++        let mut old = Vec::new();
++        let mut step = 0;
++        while step <= register_at || step <= line_moves_at || !scan.done() {
++            step += 1;
++            assert!(step < 5_000, "{case}: {:?}", scan.settled());
++            if step == register_at {
++                scan.storage()
++                    .update_filter_scripts(vec![late_one()], SetScriptsCommand::Partial);
++            }
++            if step == line_moves_at {
++                scan.move_line(4);
++                for peer in 3..7 {
++                    scan.tail_hashes(PeerIndex::new(peer));
++                }
++            }
++            if waiting.is_empty() || rng.gen_bool(0.1) {
++                scan.tick().await;
++                scan.check_saved(&expected, &positions, &case);
++            }
++            waiting.extend(scan.take());
++            if waiting.is_empty() || rng.gen_bool(0.08) {
++                // Time passes: what is outstanding is now overdue.
++                scan.protocol.fetcher.write().unwrap().age();
++                scan.protocol.scheduler.write().unwrap().expire();
++                scan.protocol
++                    .requested_hashes
++                    .write()
++                    .unwrap()
++                    .age(crate::types::Duration::from_secs(60));
++            }
++            let reply = if !old.is_empty() && rng.gen_bool(0.1) {
++                // Lost, or late.
++                Some(old.swap_remove(rng.gen_range(0..old.len())))
++            } else if rng.gen_bool(0.1) {
++                // Never asked for.
++                let peer = PeerIndex::new(rng.gen_range(3..7));
++                Some((peer, rng.gen_range(0..8) * (W / 2) + 1))
++            } else if !waiting.is_empty() {
++                let next = waiting.swap_remove(rng.gen_range(0..waiting.len()));
++                if next.0 == silent || rng.gen_bool(0.1) {
++                    old.push(next);
++                    None
++                } else {
++                    Some(next)
++                }
++            } else {
++                None
++            };
++            if let Some((peer, start)) = reply.filter(|(peer, _)| *peer != silent) {
++                let count = if rng.gen_bool(0.3) {
++                    rng.gen_range(100..1000)
++                } else {
++                    1000
++                };
++                if peer == liar {
++                    scan.reply_filters(peer, start, count, &forged).await;
++                } else {
++                    scan.reply(peer, start, count).await;
++                }
++                scan.check_saved(&expected, &positions, &case);
++            }
++            if rng.gen_bool(0.3) || waiting.is_empty() {
++                scan.deliver().await;
++                scan.tick().await;
++                scan.check_saved(&expected, &positions, &case);
++            }
++        }
++        assert_eq!(scan.found, expected, "{case}");
++        assert!(scan.nc.not_banned(PeerIndex::new(5)), "{case}");
++        assert!(scan.nc.not_banned(PeerIndex::new(6)), "{case}");
 +    }
 +}
 +
