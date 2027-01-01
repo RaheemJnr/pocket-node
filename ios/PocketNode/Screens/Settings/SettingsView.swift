@@ -412,10 +412,14 @@ struct SettingsView: View {
                     systemImage: "network"
                 ) {
                     Task {
-                        if let refusal = await networkSwitch.refusal() {
+                        switch await networkSwitch.check() {
+                        case .refused(let refusal):
                             networkAlert = .refused(refusal, running: networkSwitch.running)
-                        } else {
-                            networkAlert = .confirm(running: networkSwitch.running, target: networkSwitch.other)
+                        case .allowed(let hasUnfinishedWork):
+                            networkAlert = .confirm(
+                                running: networkSwitch.running, target: networkSwitch.other,
+                                hasUnfinishedWork: hasUnfinishedWork
+                            )
                         }
                     }
                 }

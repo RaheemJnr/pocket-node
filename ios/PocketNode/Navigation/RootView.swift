@@ -126,109 +126,109 @@ struct RootView: View {
                     onStay: { container.networkSwitch.stay() }
                 )
             } else {
-            switch phase {
-            case .undecided:
-                Color(uiColor: .systemBackground)
-                    .ignoresSafeArea()
-            case .onboarding:
-                if let onboarding {
-                    // A restore can run for a wallet whose PIN survived, after
-                    // the user unlocked with it. Going to the background locks
-                    // that session like any other, and the restore screen
-                    // (which names the wallet and shows its address) must go
-                    // behind the lock with it.
-                    if onboarding.isRestoring && auth.isGated {
-                        LockView(auth: auth, onForgotPin: presentForgotPin)
-                    } else {
-                        OnboardingView(
-                            model: onboarding,
-                            auth: auth,
-                            makeBackupViewModel: { container.makeBackupViewModel(isOnboarding: true) }
-                        ) {
-                            phase = .wallet
-                            // Asked again at once rather than on the next
-                            // trigger: a recovery that stored the keys but not
-                            // the metadata (a failed save) is a wallet with no
-                            // record, which the gate sends to the rebuild
-                            // instead of an empty shell. The wallet exists only
-                            // now, so this is also the first moment the sync
-                            // layer can be pointed at it: a reroute that stays
-                            // in the wallet phase ends in activateSyncIfAllowed.
-                            Task { await reroute() }
+                switch phase {
+                case .undecided:
+                    Color(uiColor: .systemBackground)
+                        .ignoresSafeArea()
+                case .onboarding:
+                    if let onboarding {
+                        // A restore can run for a wallet whose PIN survived, after
+                        // the user unlocked with it. Going to the background locks
+                        // that session like any other, and the restore screen
+                        // (which names the wallet and shows its address) must go
+                        // behind the lock with it.
+                        if onboarding.isRestoring && auth.isGated {
+                            LockView(auth: auth, onForgotPin: presentForgotPin)
+                        } else {
+                            OnboardingView(
+                                model: onboarding,
+                                auth: auth,
+                                makeBackupViewModel: { container.makeBackupViewModel(isOnboarding: true) }
+                            ) {
+                                phase = .wallet
+                                // Asked again at once rather than on the next
+                                // trigger: a recovery that stored the keys but not
+                                // the metadata (a failed save) is a wallet with no
+                                // record, which the gate sends to the rebuild
+                                // instead of an empty shell. The wallet exists only
+                                // now, so this is also the first moment the sync
+                                // layer can be pointed at it: a reroute that stays
+                                // in the wallet phase ends in activateSyncIfAllowed.
+                                Task { await reroute() }
+                            }
                         }
                     }
-                }
-            case .wallet:
-                // Only a confirmed absence of a PIN opens the gate: a PIN store
-                // that cannot be read stays locked (`AuthService.isGated`,
-                // #513). A wallet with no PIN at all is an onboarding that was
-                // cut short, and a wallet waiting to be restored has no keys:
-                // neither is a wallet to open, so nothing is drawn for them
-                // here, and `reroute()` sends them where they belong.
-                if auth.isGated {
-                    LockView(auth: auth, onForgotPin: presentForgotPin)
-                } else if gate.needsSecuritySetup || pendingRecovery != nil {
-                    // Nothing else is guaranteed to change the session from
-                    // here, so this re-reads it and routes on, rather than
-                    // waiting on an `onChange` that may never fire. Keyed on
-                    // the pending restore: the stand-in can already be up when
-                    // a reroute starts holding one, and a task that has run
-                    // once would leave it blank until the next backgrounding.
-                    // A held restore whose key lookup keeps failing has
-                    // nothing else to move it on, so it is asked again every
-                    // two seconds while it is held.
-                    // After about ten seconds of that the user is told what
-                    // to do, rather than left watching a spinner.
-                    ZStack {
-                        Color(uiColor: .systemBackground)
-                            .ignoresSafeArea()
-                        VStack(spacing: 16) {
-                            ProgressView()
-                                .accessibilityLabel(CommonCopy.loading)
-                            if rebuildNeedsRetry {
-                                Text(rebuildFailureMessage ?? RootCopy.rebuildFailed)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 32)
-                                    .accessibilityIdentifier("root.rebuildFailed")
-                                Button(OnboardingViewModel.retryUnlockTitle) {
-                                    rebuildNeedsRetry = false
-                                    Task { await rebuildMetadata() }
-                                }
-                                .accessibilityIdentifier("root.rebuildRetry")
-                                if OnboardingViewModel.showsReinstallHint(failedAttempts: failedRebuilds) {
-                                    Text(OnboardingViewModel.reinstallHint(hasPin: container.pinService.pinPresence != .absent))
+                case .wallet:
+                    // Only a confirmed absence of a PIN opens the gate: a PIN store
+                    // that cannot be read stays locked (`AuthService.isGated`,
+                    // #513). A wallet with no PIN at all is an onboarding that was
+                    // cut short, and a wallet waiting to be restored has no keys:
+                    // neither is a wallet to open, so nothing is drawn for them
+                    // here, and `reroute()` sends them where they belong.
+                    if auth.isGated {
+                        LockView(auth: auth, onForgotPin: presentForgotPin)
+                    } else if gate.needsSecuritySetup || pendingRecovery != nil {
+                        // Nothing else is guaranteed to change the session from
+                        // here, so this re-reads it and routes on, rather than
+                        // waiting on an `onChange` that may never fire. Keyed on
+                        // the pending restore: the stand-in can already be up when
+                        // a reroute starts holding one, and a task that has run
+                        // once would leave it blank until the next backgrounding.
+                        // A held restore whose key lookup keeps failing has
+                        // nothing else to move it on, so it is asked again every
+                        // two seconds while it is held.
+                        // After about ten seconds of that the user is told what
+                        // to do, rather than left watching a spinner.
+                        ZStack {
+                            Color(uiColor: .systemBackground)
+                                .ignoresSafeArea()
+                            VStack(spacing: 16) {
+                                ProgressView()
+                                    .accessibilityLabel(CommonCopy.loading)
+                                if rebuildNeedsRetry {
+                                    Text(rebuildFailureMessage ?? RootCopy.rebuildFailed)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 32)
-                                        .accessibilityIdentifier("root.reinstallHint")
+                                        .accessibilityIdentifier("root.rebuildFailed")
+                                    Button(OnboardingViewModel.retryUnlockTitle) {
+                                        rebuildNeedsRetry = false
+                                        Task { await rebuildMetadata() }
+                                    }
+                                    .accessibilityIdentifier("root.rebuildRetry")
+                                    if OnboardingViewModel.showsReinstallHint(failedAttempts: failedRebuilds) {
+                                        Text(OnboardingViewModel.reinstallHint(hasPin: container.pinService.pinPresence != .absent))
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.center)
+                                            .padding(.horizontal, 32)
+                                            .accessibilityIdentifier("root.reinstallHint")
+                                    }
+                                } else if pendingRecovery != nil && heldRestoreRetries >= 5 {
+                                    Text(RootCopy.keysUnreadable)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 32)
+                                        .accessibilityIdentifier("root.keysUnreadable")
                                 }
-                            } else if pendingRecovery != nil && heldRestoreRetries >= 5 {
-                                Text(RootCopy.keysUnreadable)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 32)
-                                    .accessibilityIdentifier("root.keysUnreadable")
                             }
                         }
-                    }
-                    .task(id: pendingRecovery?.id) {
-                        heldRestoreRetries = 0
-                        await reroute()
-                        while pendingRecovery != nil, !Task.isCancelled {
-                            try? await Task.sleep(for: .seconds(2))
-                            guard !Task.isCancelled else { return }
-                            heldRestoreRetries += 1
+                        .task(id: pendingRecovery?.id) {
+                            heldRestoreRetries = 0
                             await reroute()
+                            while pendingRecovery != nil, !Task.isCancelled {
+                                try? await Task.sleep(for: .seconds(2))
+                                guard !Task.isCancelled else { return }
+                                heldRestoreRetries += 1
+                                await reroute()
+                            }
                         }
+                    } else {
+                        wallet
                     }
-                } else {
-                    wallet
                 }
-            }
             }
         }
         // Decided once per launch, from what is stored rather than from how

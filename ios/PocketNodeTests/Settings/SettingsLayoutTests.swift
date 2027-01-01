@@ -44,7 +44,7 @@ final class SettingsLayoutTests: XCTestCase {
         let layout = SettingsLayout(input)
         XCTAssertEqual(layout.rows(in: .security), [.securityChecklist, .changePin, .biometrics], "an account has no phrase of its own to back up")
         XCTAssertEqual(layout.rows(in: .wallet), [.wallets, .restoreHint])
-        XCTAssertEqual(layout.rows(in: .syncNetwork), [.nodeStatus], "no sync layer, no sync options")
+        XCTAssertEqual(layout.rows(in: .syncNetwork), [.network, .nodeStatus], "no sync layer, no sync options")
     }
 
     func testAnEmptySectionIsLeftOut() {

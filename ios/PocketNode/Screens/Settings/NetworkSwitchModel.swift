@@ -11,10 +11,17 @@ final class NetworkSwitchModel {
     enum Refusal: Equatable {
         /// A payment, DAO operation or wallet change is running.
         case busy(BusyReason)
-        /// A broadcast or DAO step on this network is still waiting.
-        case unfinished
         /// The wallet list or the database could not be read.
         case unreadable
+    }
+
+    /// What a switch would meet now.
+    enum Check: Equatable {
+        case refused(Refusal)
+        /// `hasUnfinishedWork`: a broadcast or DAO step on this network is
+        /// still waiting. It stays in that network's database, so the dialog
+        /// says so and the switch goes ahead.
+        case allowed(hasUnfinishedWork: Bool)
     }
 
     /// The network the node was started on.
@@ -49,26 +56,28 @@ final class NetworkSwitchModel {
         return pending
     }
 
-    /// Why a switch cannot be made now, or nil when it can.
-    func refusal() async -> Refusal? {
-        if let reason = activityGuard.blockingReason { return .busy(reason) }
-        guard let ids = walletIds() else { return .unreadable }
+    /// Whether a switch can be made now. Refused only while something is
+    /// running, or when the records cannot be read.
+    func check() async -> Check {
+        if let reason = activityGuard.blockingReason { return .refused(.busy(reason)) }
+        guard let ids = walletIds() else { return .refused(.unreadable) }
+        var unfinished = false
         do {
             for id in ids {
-                if try await hasUnfinishedWork(id, running) { return .unfinished }
+                if try await hasUnfinishedWork(id, running) { unfinished = true }
             }
         } catch {
-            return .unreadable
+            return .refused(.unreadable)
         }
         // Something may have started during the reads.
-        if let reason = activityGuard.blockingReason { return .busy(reason) }
-        return nil
+        if let reason = activityGuard.blockingReason { return .refused(.busy(reason)) }
+        return .allowed(hasUnfinishedWork: unfinished)
     }
 
     /// Saves the choice, after asking again: the dialog may have been up for
     /// a while. Answers why it was not saved, or nil when it was.
     func confirm() async -> Refusal? {
-        if let refusal = await refusal() { return refusal }
+        if case .refused(let refusal) = await check() { return refusal }
         preferences.setPendingNetwork(other)
         pending = other
         return nil

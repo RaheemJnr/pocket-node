@@ -13042,35 +13042,6 @@
         }
       }
     },
-    "network_switch.refused_unfinished" : {
-      "comment" : "Network switch refused. The argument is the current network, Mainnet or Testnet",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A payment or Nervos DAO step on %@ is still waiting. You can switch after it is confirmed. Check Activity or Nervos DAO."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un pago o un paso de Nervos DAO en %@ sigue pendiente. Podrás cambiar cuando se confirme. Revisa Actividad o Nervos DAO."
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Платёж или операция Nervos DAO в %@ ещё ожидает. Переключиться можно после подтверждения. Проверьте «Активность» или Nervos DAO."
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ 上有一笔付款或 Nervos DAO 操作仍在等待。确认后即可切换。请查看“动态”或 Nervos DAO。"
-          }
-        }
-      }
-    },
     "network_switch.refused_unreadable" : {
       "comment" : "Network switch refused: the wallet's records could not be read",
       "localizations" : {
@@ -13183,6 +13154,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "继续使用 %@"
+          }
+        }
+      }
+    },
+    "network_switch.unfinished_warning" : {
+      "comment" : "Extra paragraph in the network switch dialog. The argument is the current network, Mainnet or Testnet",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A payment or Nervos DAO step on %@ is still waiting. It continues when you switch back."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un pago o un paso de Nervos DAO en %@ sigue pendiente. Continuará cuando vuelvas a esa red."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Платёж или операция Nervos DAO в %@ ещё ожидает. Обработка продолжится, когда вы переключитесь обратно."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 上有一笔付款或 Nervos DAO 操作仍在等待。切换回来后会继续。"
           }
         }
       }

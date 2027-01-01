@@ -89,6 +89,7 @@ final class NetworkSwitchTests: XCTestCase {
 
         UserDefaultsPreferences(defaults: unreadable).promotePendingNetwork()
 
+        XCTAssertEqual(unreadable.writes, [], "a launch that cannot read must not write")
         XCTAssertEqual(preferences.getPendingNetwork(), NetworkType.mainnet)
         XCTAssertEqual(preferences.getSelectedNetwork(), NetworkType.testnet)
         XCTAssertEqual(preferences.backgroundNetworkMarker, NetworkType.testnet)
@@ -157,15 +158,53 @@ final class NetworkSwitchTests: XCTestCase {
         XCTAssertNil(after)
     }
 
-    func testUnfinishedWorkOfAnyListedWalletRefuses() async {
+    func testUnfinishedWorkOfAnyListedWalletWarnsAndStillSwitches() async {
         unfinished = ["B"]
         let model = makeModel()
 
+        let check = await model.check()
+        XCTAssertEqual(check, .allowed(hasUnfinishedWork: true))
         let refusal = await model.confirm()
 
-        XCTAssertEqual(refusal, .unfinished)
+        XCTAssertNil(refusal)
+        XCTAssertEqual(preferences.getPendingNetwork(), NetworkType.mainnet)
+        XCTAssertEqual(model.restartTarget, NetworkType.mainnet)
+    }
+
+    func testOnlyUnfinishedWorkAddsTheWarningToTheDialog() async {
+        let model = makeModel()
+        let quiet = await model.check()
+        XCTAssertEqual(quiet, .allowed(hasUnfinishedWork: false))
+
+        let body = NetworkSwitchCopy.confirmBody(running: .testnet)
+        let warning = NetworkSwitchCopy.unfinishedWarning(running: .testnet)
+        XCTAssertEqual(
+            NetworkSwitchAlert.confirm(running: .testnet, target: .mainnet, hasUnfinishedWork: false).message,
+            body
+        )
+        XCTAssertEqual(
+            NetworkSwitchAlert.confirm(running: .testnet, target: .mainnet, hasUnfinishedWork: true).message,
+            body + "\n\n" + warning
+        )
+        XCTAssertTrue(warning.contains("Testnet"), warning)
+    }
+
+    /// An action that starts while the records are being read still refuses.
+    func testAHoldTakenDuringTheReadsRefuses() async {
+        let guardian = activity!
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: preferences, activityGuard: guardian,
+            walletIds: { ["A"] },
+            hasUnfinishedWork: { _, _ in
+                _ = guardian.tryBegin(.dao(walletId: "A"))
+                return false
+            }
+        )
+
+        let refusal = await model.confirm()
+
+        XCTAssertEqual(refusal, .busy(.dao))
         XCTAssertNil(preferences.getPendingNetwork())
-        XCTAssertNil(model.restartTarget)
     }
 
     func testWhatCannotBeReadRefuses() async {
@@ -220,5 +259,9 @@ final class NetworkSwitchTests: XCTestCase {
 
 /// Answers every string read as a launch before the first unlock does.
 private final class UnreadableDefaults: UserDefaults {
+    private(set) var writes: [String] = []
+
     override func string(forKey defaultName: String) -> String? { nil }
+    override func set(_ value: Any?, forKey defaultName: String) { writes.append(defaultName) }
+    override func removeObject(forKey defaultName: String) { writes.append(defaultName) }
 }
