@@ -362,6 +362,7 @@ struct ImportWalletView: View {
                         .strokeBorder(isBad(index) ? Color.red : Color.clear)
                 }
                 .accessibilityIdentifier("import.word.\(index)")
+                .withoutWritingTools()
         }
     }
 
@@ -424,6 +425,7 @@ struct ImportWalletView: View {
                 .textInputAutocapitalization(.never)
                 .keyboardType(.asciiCapable)
                 .accessibilityIdentifier("import.privateKey")
+                .withoutWritingTools()
             Text(OnboardingCopy.keyHint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -453,6 +455,19 @@ struct ImportWalletView: View {
         case .privateKey:
             let key = privateKey
             Task { await model.importPrivateKey(hex: key, name: name) }
+        }
+    }
+}
+
+private extension View {
+    /// Keeps Writing Tools away from a field that holds a recovery word or a
+    /// private key: they can send the text they work on off the phone.
+    @ViewBuilder
+    func withoutWritingTools() -> some View {
+        if #available(iOS 18, *) {
+            writingToolsBehavior(.disabled)
+        } else {
+            self
         }
     }
 }
