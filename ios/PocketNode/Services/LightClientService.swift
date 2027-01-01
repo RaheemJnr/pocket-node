@@ -1,5 +1,6 @@
 import CkbLightClient
 import Foundation
+import Network
 import os
 @preconcurrency import PocketNodeCore
 
@@ -142,6 +143,27 @@ final class LightClientService {
     private(set) var peerCount: Int = 0
     private(set) var lastError: String?
 
+    /// What the peer reads add up to (#657). Written only when it changes, so
+    /// a poll that found nothing new redraws nothing.
+    private(set) var connection = PeerOutage.Connection.unknown
+
+    /// No peers: the balance is the last known one and a send cannot reach the
+    /// network.
+    var isOffline: Bool { connection == .offline }
+
+    /// No peer yet, too early to call it offline.
+    var isFindingPeers: Bool { connection == .findingPeers }
+
+    @ObservationIgnored private var outage: PeerOutage
+    @ObservationIgnored private let pathMonitor = NWPathMonitor()
+    @ObservationIgnored private var isBackgrounded = false
+    @ObservationIgnored private var hasBeenActive = false
+    /// Moves on every trip to the background and back. A peer read that began
+    /// before the move describes sockets iOS may have killed since.
+    @ObservationIgnored private var activation = 0
+
+    static let peerPollInterval = Duration.seconds(5)
+
     private let network: NetworkType
     private let runner: any NodeRunner
 
@@ -162,11 +184,14 @@ final class LightClientService {
     init(
         network: NetworkType,
         autoStart: Bool = !ProcessInfo.processInfo.isRunningTests,
-        runner: any NodeRunner = LightClientRunner()
+        runner: any NodeRunner = LightClientRunner(),
+        now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.network = network
         self.runner = runner
+        self.outage = PeerOutage(now: now)
         guard autoStart else { return }
+        watchNetwork()
         Task { await bootstrap() }
     }
 
@@ -263,6 +288,10 @@ final class LightClientService {
         apply(rawStatus: await runner.status())
         isInitialized = await runner.isInitialized()
 
+        if status == .stopped {
+            outage.recordStopped()
+            publishConnection()
+        }
         guard status == .running else { return }
 
         do {
@@ -278,14 +307,76 @@ final class LightClientService {
         }
 
         do {
+            let readDuring = activation
             let json = try await runner.nodeInfo()
             if let info = Self.decode(json),
                let connections = (info["connections"] as? String).flatMap(Hex.parse) {
                 peerCount = connections
+                // A background catch-up's reads are not about what the user
+                // is looking at, and neither is a read from before the return.
+                if !isBackgrounded, readDuring == activation {
+                    outage.record(peerCount: connections)
+                    publishConnection()
+                }
             }
         } catch {
             logger.debug("node info unavailable: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    /// Refreshes every ``peerPollInterval`` until cancelled. Home and Send run
+    /// it while they are visible.
+    func pollPeers() async {
+        while !Task.isCancelled {
+            await refresh()
+            do {
+                try await Task.sleep(for: Self.peerPollInterval)
+            } catch {
+                return
+            }
+        }
+    }
+
+    func enteredBackground() {
+        isBackgrounded = true
+        activation += 1
+    }
+
+    /// The app is active. Only a return from the background (or the first
+    /// activation of this launch) restarts the peer grace: `.inactive` on its
+    /// own never suspends the app. A stopped node stays offline: it cannot
+    /// find a peer before the app is relaunched.
+    func becameActive() {
+        guard isBackgrounded || !hasBeenActive else { return }
+        isBackgrounded = false
+        hasBeenActive = true
+        activation += 1
+        guard status != .stopped else { return }
+        outage.restartGrace()
+        publishConnection()
+    }
+
+    /// iOS reports a lost network at once, long before the peer count drops.
+    private func watchNetwork() {
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                // The newest path, so two quick changes cannot land in the wrong order.
+                self.networkChanged(isAvailable: self.pathMonitor.currentPath.status != .unsatisfied)
+            }
+        }
+        // i18n-allow: a dispatch queue label
+        pathMonitor.start(queue: DispatchQueue(label: "com.rjnr.pocketnode.network"))
+    }
+
+    func networkChanged(isAvailable: Bool) {
+        outage.record(hasNetwork: isAvailable)
+        if status == .stopped { outage.recordStopped() }
+        publishConnection()
+    }
+
+    private func publishConnection() {
+        if connection != outage.connection { connection = outage.connection }
     }
 
     private func apply(rawStatus: UInt8) {

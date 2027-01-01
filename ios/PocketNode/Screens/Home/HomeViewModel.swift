@@ -44,6 +44,10 @@ final class HomeViewModel {
     /// (#559), or nil where none can arrive.
     private let restoreHint: RestoreHintHandoff?
 
+    /// Where the peer state comes from, nil in the tests and previews that do
+    /// not have one.
+    private let lightClient: LightClientService?
+
     /// The loaded wallet's id, so a hint verified for another wallet is never
     /// applied here.
     private var walletId: String?
@@ -63,8 +67,10 @@ final class HomeViewModel {
         sync: (any SyncStatusProviding)? = nil,
         restoreHint: RestoreHintHandoff? = nil,
         notifications: NotificationOptIn? = nil,
-        refreshHistory: (@MainActor () async -> Void)? = nil
+        refreshHistory: (@MainActor () async -> Void)? = nil,
+        lightClient: LightClientService? = nil
     ) {
+        self.lightClient = lightClient
         self.refreshHistory = refreshHistory
         self.walletStore = walletStore
         self.preferences = preferences
@@ -225,6 +231,20 @@ final class HomeViewModel {
     /// Shown once after the light client set an unreadable store aside.
     var storeResetNotice: String? { sync?.storeResetNotice }
 
+    // MARK: - Connection
+
+    /// What the card says once there is no scan progress to show: "Synced"
+    /// only when the peer reads do not say otherwise (#657).
+    /// Without a light client (tests, previews) there is nothing to doubt.
+    var connection: PeerOutage.Connection { lightClient?.connection ?? .connected }
+
+    var isOffline: Bool { connection == .offline }
+
+    /// Peers are read while the screen is up; see ``LightClientService/pollPeers()``.
+    func pollPeers() async {
+        await lightClient?.pollPeers()
+    }
+
     // MARK: - Balance
 
     /// The wallet's spendable balance, cached-first.
@@ -241,6 +261,16 @@ final class HomeViewModel {
     /// True while the number on screen came out of the cache and the live read
     /// has not answered yet. The card puts a quiet line under the number.
     var isBalanceCached: Bool { balance.hasValue && balance.isCached }
+
+    /// The line under the number, or nil for none. Offline it names the block
+    /// the balance itself is complete to.
+    var balanceCaption: String? {
+        guard hasBalance else { return nil }
+        if isOffline, let block = balance.asOfBlock {
+            return HomeCopy.lastKnownBalance(asOfBlock: block.formatted())
+        }
+        return isBalanceCached ? HomeCopy.lastKnownBalance : nil
+    }
 
     /// False until any balance read lands, which is what lets the card tell
     /// "nothing yet" from a real zero.

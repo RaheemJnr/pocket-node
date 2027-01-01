@@ -317,6 +317,18 @@ final class SendViewModel {
 
     private let service: any SendServicing
 
+    /// Where the peer state comes from, nil in the tests of the form alone.
+    private let lightClient: LightClientService?
+
+    /// The light client has no peers, so a send cannot reach the network yet
+    /// (#657). Informs, never blocks.
+    var isOffline: Bool { lightClient?.isOffline ?? false }
+
+    /// Peers are read while the screen is up.
+    func pollPeers() async {
+        await lightClient?.pollPeers()
+    }
+
     /// The number symbols amounts are typed with.
     private let amountLocale: AmountLocaleStore
 
@@ -334,8 +346,10 @@ final class SendViewModel {
         service: any SendServicing,
         amountLocale: AmountLocaleStore,
         contacts: (any ContactBook)? = nil,
-        drafts: SendDraftStore? = nil
+        drafts: SendDraftStore? = nil,
+        lightClient: LightClientService? = nil
     ) {
+        self.lightClient = lightClient
         self.service = service
         self.amountLocale = amountLocale
         self.contacts = contacts

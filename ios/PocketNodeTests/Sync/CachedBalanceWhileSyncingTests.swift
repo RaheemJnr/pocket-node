@@ -100,6 +100,18 @@ final class CachedBalanceWhileSyncingTests: XCTestCase {
         XCTAssertEqual(sync.balance.shannons, 100_000_000)
     }
 
+    /// The offline caption names this block (#657), so it has to survive the
+    /// trip through the cache.
+    func testTheCachedBalanceKeepsItsOwnBlock() async throws {
+        try await seedCache()
+        sync = await makeSync()
+
+        sync.activate(list: list(active: "A"))
+        await waitUntil(3) { sync.balance.hasValue }
+
+        XCTAssertEqual(sync.balance.asOfBlock, 1)
+    }
+
     func testAFailedReadKeepsTheCachedBalance() async throws {
         try await seedCache()
         sync = await makeSync()

@@ -272,8 +272,10 @@ struct RootView: View {
                 // Protected data availability as of now, and the install
                 // marker finished if it was waiting on it.
                 container.appBecameActive()
+                container.lightClient.becameActive()
                 container.sync.startWatchdog()
             } else if newScenePhase == .background {
+                container.lightClient.enteredBackground()
                 container.sync.stopWatchdog()
                 // Queue the next background catch-up for wallet event
                 // notifications. Queues nothing while they are off.
