@@ -1,6 +1,7 @@
 use super::{
     components,
     prefetch::{self, SharedScanLimits, WindowFetcher},
+    rate::{Sample, ScanRate},
     windows::{Requests, WindowProgress},
     BAD_MESSAGE_BAN_TIME,
 };
@@ -50,6 +51,7 @@ pub struct FilterProtocol {
     pub(crate) fetcher: RwLock<WindowFetcher>,
     /// Read on every planning pass.
     pub(crate) limits: SharedScanLimits,
+    rate: RwLock<ScanRate>,
     /// Requests awaiting a reply, as `(peer, start number)`.
     pub(crate) requested_hashes: RwLock<Requests>,
     pub(crate) requested_filters: RwLock<Requests>,
@@ -69,6 +71,7 @@ impl FilterProtocol {
             peers,
             fetcher: Default::default(),
             limits: Default::default(),
+            rate: Default::default(),
             requested_hashes: Default::default(),
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
@@ -687,6 +690,37 @@ impl FilterProtocol {
         Ok(states)
     }
 
+    /// Log how fast the scan is going, at most once per interval.
+    fn log_scan_rate(&self) {
+        let now = ckb_systemtime::unix_time_as_millis();
+        if !read_lock!(self.rate).due(now) {
+            return;
+        }
+        let lowest = match self.storage.scan_states() {
+            Ok(Some(states)) => states.iter().map(|s| s.settled).min().unwrap_or(0),
+            _ => self.storage.get_min_filtered_block_number(),
+        };
+        let sample = {
+            let fetcher = read_lock!(self.fetcher);
+            let mut requests = fetcher.outstanding();
+            for peer in read_lock!(self.scheduler).outstanding() {
+                *requests.entry(peer).or_default() += 1;
+            }
+            Sample {
+                lowest,
+                interval: self.peers.calc_check_point_number(1),
+                stats: fetcher.stats,
+                in_flight: fetcher.in_flight(),
+                in_memory: fetcher.len(),
+                requests,
+                limits: *read_lock!(self.limits),
+            }
+        };
+        if let Some(line) = write_lock!(self.rate).sample(now, sample) {
+            info!("{}", line);
+        }
+    }
+
     fn distrust_overdue(&self, peers: Vec<PeerIndex>) {
         let mut trust = write_lock!(self.peers.trust);
         peers.into_iter().for_each(|peer| trust.distrust(peer));
@@ -921,6 +955,9 @@ impl CKBProtocolHandler for FilterProtocol {
         };
 
         let item_name = msg.item_name();
+        if matches!(msg, packed::BlockFilterMessageUnionReader::BlockFilters(_)) {
+            write_lock!(self.rate).received(data.len());
+        }
         let status = self.try_process(Arc::clone(&nc), peer, msg).await;
         status
             .process(nc, &self.peers, peer, "BlockFilter", item_name)
@@ -931,6 +968,7 @@ impl CKBProtocolHandler for FilterProtocol {
         match token {
             GET_BLOCK_FILTERS_TOKEN => {
                 self.try_send_get_block_filters(nc, false).await;
+                self.log_scan_rate();
             }
             GET_BLOCK_FILTER_HASHES_TOKEN => {
                 self.try_send_get_block_filter_hashes(nc).await;

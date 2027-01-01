@@ -3,6 +3,7 @@ use std::time::Duration;
 mod block_filter;
 mod components;
 mod prefetch;
+mod rate;
 mod scheduler;
 
 const BAD_MESSAGE_BAN_TIME: Duration = Duration::from_secs(5 * 60);
