@@ -17,6 +17,12 @@ enum HomeCopy {
     static func lastKnownBalance(asOfBlock block: String) -> String {
         String(localized: "home.last_known_balance_as_of", defaultValue: "Last known balance, as of block \(block)", comment: "Home balance card while there are no peers. The argument is an already formatted block number")
     }
+    static func fiatUsd(_ amount: String) -> String {
+        String(localized: "home.fiat_usd", defaultValue: "≈ $\(amount) USD", comment: "Home balance card: the balance's value in US dollars. The argument is an already formatted amount")
+    }
+    static var fiatUnavailable: String {
+        String(localized: "home.fiat_unavailable", defaultValue: "≈ - USD", comment: "Home balance card: the US dollar value while there is no price")
+    }
     static var offline: String {
         String(localized: "home.offline", defaultValue: "Offline", comment: "Home sync card: the light client has no peers")
     }

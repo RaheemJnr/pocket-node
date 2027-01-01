@@ -15,7 +15,7 @@ import Foundation
 /// Nothing secret lives here. Wallet key material stays in
 /// `Services/Keys/WalletKeyStore`, backed by the Keychain and the Secure
 /// Enclave.
-final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences, NotificationPreferences {
+final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPreferences, AppStatePreferences, NotificationPreferences, NetworkServicesPreferences {
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) {
@@ -421,6 +421,17 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         defaults.set(true, forKey: Keys.eventNotificationsCardDismissed)
     }
 
+    // MARK: - Network services (global)
+    // Android key: "network_service_price_enabled". Default on.
+
+    func isPriceServiceEnabled() -> Bool {
+        defaults.object(forKey: Keys.priceServiceEnabled) == nil || defaults.bool(forKey: Keys.priceServiceEnabled)
+    }
+
+    func setPriceServiceEnabled(enabled: Bool) {
+        defaults.set(enabled, forKey: Keys.priceServiceEnabled)
+    }
+
     // MARK: - Background network marker (iOS only)
 
     /// The network recorded the last time one was selected, or when the user
@@ -451,6 +462,7 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
 
     private enum Keys {
         static let backgroundNetworkMarker = "bg_network_marker"
+        static let priceServiceEnabled = "network_service_price_enabled"
         static let eventNotificationsEnabled = "event_notifications_enabled"
         static let eventNotificationsAsked = "event_notifications_asked"
         static let eventNotificationsCardDismissed = "event_notifications_card_dismissed"

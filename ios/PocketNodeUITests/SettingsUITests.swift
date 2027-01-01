@@ -37,14 +37,14 @@ final class SettingsUITests: XCTestCase {
         let app = M3UITest.launch()
         openSettings(app)
 
-        for header in ["Security", "Wallet", "Sync & network", "Help & about"] {
+        for header in ["Security", "Wallet", "Sync & network", "Privacy & services", "Help & about"] {
             let text = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", header)).firstMatch
             reveal(text, in: app)
         }
         reveal(app.staticTexts["settings.passcodeWarning"].firstMatch, in: app)
         for id in [
             "settings.securityChecklist", "settings.backup", "settings.wallets", "settings.addressBook", "settings.restoreHint",
-            "settings.syncOptions", "settings.nodeStatus", "settings.faq", "settings.language",
+            "settings.syncOptions", "settings.nodeStatus", "settings.fiatPrice", "settings.faq", "settings.language",
             "settings.version", "settings.openSource", "settings.privacyPolicy",
         ] {
             reveal(app.descendants(matching: .any)[id].firstMatch, in: app)

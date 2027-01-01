@@ -29,6 +29,8 @@ struct SettingsView: View {
     var onAddressBook: (() -> Void)?
     /// The Notifications section's model. Nil hides the section.
     var notifications: SettingsNotificationsModel?
+    /// The fiat price switch's model. Nil hides the Privacy & services section.
+    var fiatPrice: FiatPriceModel?
 
     #if DEBUG
     /// The debug-only "Add test wallet" row's action, set only when
@@ -74,6 +76,7 @@ struct SettingsView: View {
             hasAddressBook: onAddressBook != nil,
             hasSyncOptions: onSyncOptions != nil,
             hasNodeStatus: onNodeStatus != nil,
+            hasFiatPrice: fiatPrice != nil,
             hasNotifications: notifications != nil,
             hasFaq: onFaq != nil
         ))
@@ -267,6 +270,17 @@ struct SettingsView: View {
             } header: {
                 Text(SettingsCopy.sectionSyncNetwork)
             }
+        case .privacyServices:
+            Section {
+                ForEach(rows, id: \.self) { row($0) }
+            } header: {
+                Text(SettingsCopy.sectionPrivacyServices)
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(SettingsCopy.fiatPriceFooter)
+                    Text(SettingsCopy.networkServicesNote)
+                }
+            }
         case .notifications:
             if let notifications {
                 notificationsSection(notifications)
@@ -367,6 +381,16 @@ struct SettingsView: View {
             if let onNodeStatus {
                 navigationRow(NodeStatusCopy.title, systemImage: "antenna.radiowaves.left.and.right", action: onNodeStatus)
                     .accessibilityIdentifier("settings.nodeStatus")
+            }
+        case .fiatPrice:
+            if let fiatPrice {
+                Toggle(isOn: Binding(
+                    get: { fiatPrice.isEnabled },
+                    set: { fiatPrice.setEnabled($0) }
+                )) {
+                    Label(SettingsCopy.fiatPrice, systemImage: "dollarsign.circle")
+                }
+                .accessibilityIdentifier("settings.fiatPrice")
             }
         case .notifications:
             // Drawn by `notificationsSection`, which owns its whole section.

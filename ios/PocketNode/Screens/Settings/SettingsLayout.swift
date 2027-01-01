@@ -2,20 +2,21 @@ import Foundation
 
 /// Which sections and rows Settings shows, in order, from what the screen was
 /// given. Android's Settings hub groups (`SettingsScreen.kt`: Security, Wallet
-/// manager and Address book, then Sync & network, then Help & about) laid out
-/// as one iOS list. A section with no rows is left out.
+/// manager and Address book, then Sync & network, Privacy & services, then
+/// Help & about) laid out as one iOS list. A section with no rows is left out.
 ///
 /// Language opens the app's page in the Settings app, where iOS owns the choice.
 ///
 /// Not here on purpose: Appearance (iOS follows the system setting), Sync
 /// strategy, Remove PIN (the iOS app PIN is mandatory; Change PIN is offered
 /// and the lock screen's Forgot PIN is the way out), Update checks (the App
-/// Store updates the app). Privacy & services comes with its first switch.
+/// Store updates the app).
 struct SettingsLayout {
     enum Section: String, Hashable {
         case security
         case wallet
         case syncNetwork
+        case privacyServices
         case notifications
         case helpAbout
     }
@@ -30,6 +31,7 @@ struct SettingsLayout {
         case restoreHint
         case syncOptions
         case nodeStatus
+        case fiatPrice
         case notifications
         case helpFaq
         case language
@@ -51,6 +53,7 @@ struct SettingsLayout {
         var hasAddressBook = false
         var hasSyncOptions = false
         var hasNodeStatus = false
+        var hasFiatPrice = false
         var hasNotifications = false
         var hasFaq = false
     }
@@ -80,6 +83,7 @@ struct SettingsLayout {
             input.hasSyncOptions ? .syncOptions : nil,
             input.hasNodeStatus ? .nodeStatus : nil,
         ].compactMap { $0 }))
+        all.append((.privacyServices, input.hasFiatPrice ? [.fiatPrice] : []))
         all.append((.notifications, input.hasNotifications ? [.notifications] : []))
         all.append((.helpAbout, [
             input.hasFaq ? .helpFaq : nil,

@@ -74,6 +74,9 @@ final class AppContainer {
     /// One for the app, so a change of region reaches every open draft.
     let amountLocale = AmountLocaleStore.followingDevice()
 
+    /// The CKB/USD price behind Home's fiat line and its Settings switch.
+    let fiatPrice: FiatPriceModel
+
     /// The launch decisions about the wallet and its PIN (see ``LaunchGate``).
     let launchGate: LaunchGate
 
@@ -148,6 +151,11 @@ final class AppContainer {
         self.preferences = UserDefaultsPreferences()
         Self.applyNetworkOverrideForTestingIfPresent(preferences: preferences)
         self.walletStore = WalletStore()
+        let pricePreferences = self.preferences
+        self.fiatPrice = Self.makeFiatPriceModel(
+            preferences: pricePreferences,
+            network: { pricePreferences.getSelectedNetwork() }
+        )
         // Installs that saved `wallet.json` before it was excluded from
         // backups get the flag on their next launch (`WalletStore.save` sets
         // it on every write from now on).
@@ -459,8 +467,30 @@ final class AppContainer {
                 // Failures are Activity's to show; a pull on Home just tries.
                 try? await makeActivityService()?.refreshHistory()
             },
-            lightClient: lightClient
+            lightClient: lightClient,
+            fiatPrice: fiatPrice
         )
+    }
+
+    /// The one place the shared `PriceService` is wired. Building it makes no
+    /// request.
+    static func makeFiatPriceModel(
+        preferences: UserDefaultsPreferences,
+        http: any PriceHttp = URLSessionPriceHttp(),
+        cache: any PriceCache = UserDefaultsPriceCache(),
+        network: @escaping @MainActor () -> NetworkType,
+        nowMs: @escaping @MainActor () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) -> FiatPriceModel {
+        let service = PriceService(
+            http: http,
+            cache: cache,
+            preferences: preferences,
+            clock: SystemClock.shared,
+            json: SharedRuntime.shared.json,
+            logger: NSLogLogger(),
+            httpContext: SharedRuntime.shared.defaultContext
+        )
+        return FiatPriceModel(service: service, preferences: preferences, network: network, nowMs: nowMs)
     }
 
     /// The Settings Notifications section's model, one per launch so the

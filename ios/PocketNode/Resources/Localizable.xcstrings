@@ -12433,6 +12433,64 @@
         }
       }
     },
+    "home.fiat_unavailable" : {
+      "comment" : "Home balance card: the US dollar value while there is no price",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ - USD"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ - USD"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ - USD"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ - USD"
+          }
+        }
+      }
+    },
+    "home.fiat_usd" : {
+      "comment" : "Home balance card: the balance's value in US dollars. The argument is an already formatted amount",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ $%@ USD"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ $%@ USD"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ $%@ USD"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "≈ $%@ USD"
+          }
+        }
+      }
+    },
     "home.last_known_balance" : {
       "comment" : "Home balance card: the cached balance is shown while a fresh one loads",
       "localizations" : {
@@ -22181,6 +22239,64 @@
         }
       }
     },
+    "settings.fiat_price" : {
+      "comment" : "Settings toggle for showing the balance in US dollars",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fiat price"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Precio en fiat"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Курс фиата"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "法币价格"
+          }
+        }
+      }
+    },
+    "settings.fiat_price_footer" : {
+      "comment" : "Footer under the fiat price switch: who is contacted. CoinGecko and Binance are service names",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Run by CoinGecko and Binance. Shows your balance in USD."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Operado por CoinGecko y Binance. Muestra tu saldo en USD."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Работает на CoinGecko и Binance. Показывает баланс в USD."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "由 CoinGecko 和 Binance 提供。以美元显示您的余额。"
+          }
+        }
+      }
+    },
     "settings.help_faq" : {
       "comment" : "Settings row that opens the FAQ",
       "localizations" : {
@@ -22268,6 +22384,35 @@
         }
       }
     },
+    "settings.network_services_note" : {
+      "comment" : "Settings Privacy & services footer",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "These services see your IP address."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estos servicios ven tu dirección IP."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Эти сервисы видят ваш IP-адрес."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这些服务可以看到您的 IP 地址。"
+          }
+        }
+      }
+    },
     "settings.open_source" : {
       "comment" : "Settings row that opens the app's source code",
       "localizations" : {
@@ -22351,6 +22496,35 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "帮助与关于"
+          }
+        }
+      }
+    },
+    "settings.section_privacy_services" : {
+      "comment" : "Settings section header",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Privacy & services"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Privacidad y servicios"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Конфиденциальность и сервисы"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "隐私与服务"
           }
         }
       }
