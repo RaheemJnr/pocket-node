@@ -373,3 +373,66 @@ fn a_full_buffer_still_serves_a_new_group_of_scripts() {
     );
     assert!(h.held().contains(&10));
 }
+
+#[test]
+fn requested_limits_are_held_within_the_bounds() {
+    assert_eq!(
+        ScanLimits::from_requested(0, 0, 0, 0, 0),
+        ScanLimits::default()
+    );
+    let m = u32::MAX;
+    assert_eq!(ScanLimits::from_requested(m, m, m, m, m), ScanLimits::MAX);
+    assert_eq!(ScanLimits::from_requested(1, 1, 1, 1, 1), ScanLimits::MIN);
+}
+
+#[test]
+fn raised_limits_take_effect_on_the_next_pass_within_the_bounds() {
+    let mut h = Harness::new(vec![state(1, 0)], 8);
+    h.windows = 100;
+    h.plan();
+    assert_eq!((h.fetcher.in_flight(), h.fetcher.len()), (6, 8));
+    let m = u32::MAX;
+    h.limits = ScanLimits::from_requested(m, m, m, m, m);
+    h.plan();
+    assert_eq!((h.fetcher.in_flight(), h.fetcher.len()), (16, 40));
+    assert!(h.fetcher.outstanding().values().all(|n| *n <= 12));
+}
+
+#[test]
+fn lowered_limits_keep_what_is_in_flight_and_start_nothing_new() {
+    let mut h = Harness::new(vec![state(1, 0)], 8);
+    let requests = h.plan().requests;
+    let (first, held) = (h.fetcher.in_flight(), h.held());
+    h.limits = ScanLimits::MIN;
+    assert!(h.plan().requests.is_empty());
+    assert_eq!((h.fetcher.in_flight(), h.held()), (first, held));
+    // Every reply still counts, and each window is handed over once.
+    for (peer, start) in requests {
+        assert!(matches!(
+            h.answer(peer, start, 5, None),
+            Intake::Partial | Intake::Verified
+        ));
+    }
+    let verified = h.fetcher.verified();
+    assert_eq!(verified, (0..6).collect::<Vec<_>>());
+    for index in verified {
+        let settle = h.fetcher.settle(index, &h.states, W, checkpoints).unwrap();
+        assert_eq!(settle.items.len(), 1);
+        h.states[0].settled = settle.end;
+        h.fetcher.remove(index);
+    }
+    assert!(h.plan().requests.len() <= 2, "one window at a time now");
+    assert_eq!(h.fetcher.in_flight(), 1);
+}
+
+#[test]
+fn a_lowered_request_limit_spares_windows_already_in_flight() {
+    let mut h = Harness::new(vec![state(1, 0)], 2);
+    h.limits.lookahead = 1;
+    let first = h.plan().requests[0].0;
+    h.limits.requests_per_job = ScanLimits::MIN.requests_per_job;
+    for start in 1..=4 {
+        assert_eq!(h.answer(first, start, 1, None), Intake::Partial);
+        assert_eq!(h.plan().requests, vec![(first, start + 1)]);
+    }
+}

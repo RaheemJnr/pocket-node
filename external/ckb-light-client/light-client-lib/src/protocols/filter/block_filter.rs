@@ -1,6 +1,6 @@
 use super::{
     components,
-    prefetch::{self, ScanLimits, WindowFetcher},
+    prefetch::{self, SharedScanLimits, WindowFetcher},
     windows::{Requests, WindowProgress},
     BAD_MESSAGE_BAN_TIME,
 };
@@ -48,6 +48,8 @@ pub struct FilterProtocol {
     pub(crate) peers: Arc<Peers>,
     /// Checkpoint windows of scripts with their own scan states.
     pub(crate) fetcher: RwLock<WindowFetcher>,
+    /// Read on every planning pass.
+    pub(crate) limits: SharedScanLimits,
     /// Requests awaiting a reply, as `(peer, start number)`.
     pub(crate) requested_hashes: RwLock<Requests>,
     pub(crate) requested_filters: RwLock<Requests>,
@@ -66,6 +68,7 @@ impl FilterProtocol {
             storage,
             peers,
             fetcher: Default::default(),
+            limits: Default::default(),
             requested_hashes: Default::default(),
             requested_filters: Default::default(),
             hash_suppliers: Default::default(),
@@ -73,6 +76,12 @@ impl FilterProtocol {
             scheduler: Default::default(),
             last_ask_time: Arc::new(Default::default()),
         }
+    }
+
+    /// Read the scan limits from `limits` instead of keeping the defaults.
+    pub(crate) fn with_limits(mut self, limits: SharedScanLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Every registered script with its cursor. Which of them a reply was
@@ -596,7 +605,7 @@ impl FilterProtocol {
             windows,
             interval: self.peers.calc_check_point_number(1),
             peers: &peers,
-            limits: ScanLimits::default(),
+            limits: *read_lock!(self.limits),
         };
         let plan = write_lock!(self.fetcher).plan(&view, |index| self.checkpoints(index), now);
         self.distrust_overdue(plan.silent);

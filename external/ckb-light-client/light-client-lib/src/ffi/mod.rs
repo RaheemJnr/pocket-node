@@ -277,6 +277,25 @@ pub fn call_rpc(method: String) -> Result<String, LightClientError> {
     rpc::call_rpc(&method).map_err(Into::into)
 }
 
+/// Replace the chain scan limits while the node runs; see
+/// `bridge_core::scan_limits`. Returns what is now in force, as JSON.
+#[uniffi::export]
+pub fn set_scan_limits(
+    windows_in_flight: u32,
+    windows_per_peer: u32,
+    jobs_in_memory: u32,
+    lookahead: u32,
+    requests_per_job: u32,
+) -> String {
+    crate::bridge_core::scan_limits::set_scan_limits(
+        windows_in_flight,
+        windows_per_peer,
+        jobs_in_memory,
+        lookahead,
+        requests_per_job,
+    )
+}
+
 #[uniffi::export]
 pub fn request_dao_recovery(tx_hash: String) -> Result<String, LightClientError> {
     crate::bridge_core::dao_recovery::request_dao_recovery(&tx_hash).map_err(Into::into)

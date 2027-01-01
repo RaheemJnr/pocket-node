@@ -264,6 +264,24 @@ object LightClientNative {
     }
 
     // ========================================
+    // Chain scan
+    // ========================================
+
+    /**
+     * Replace the chain scan limits while the node runs. The value 0 keeps a
+     * default, and out of range values are clamped by the library.
+     *
+     * @return the limits now in force, as JSON
+     */
+    external fun nativeSetScanLimits(
+        windowsInFlight: Int,
+        windowsPerPeer: Int,
+        jobsInMemory: Int,
+        lookahead: Int,
+        requestsPerJob: Int
+    ): String?
+
+    // ========================================
     // Constants
     // ========================================
 

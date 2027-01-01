@@ -27,9 +27,18 @@ const MAX_ASKED: usize = 8;
 /// Most doublings of the part timeout carried over to other windows.
 const MAX_STRETCH: u32 = 3;
 
-/// How much is fetched at once.
+/// How much is fetched at once. The defaults are the normal profile; the
+/// upper bounds hold whatever a caller asks.
+///
+/// Memory: a window request is answered by at most about 1.8 MB, and a window
+/// in flight has at most two outstanding. The default six windows are 12
+/// replies, about 22 MB if all were full and waiting at once; the bound of 16
+/// windows is 32 replies, about 58 MB, the same as the 32 requests the tail
+/// above the line is already allowed. Typical testnet replies are near 100 KB.
+/// A window held in memory keeps 64 KB of data hashes, its script list and its
+/// matches, so 40 of them stay within a few MB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScanLimits {
+pub struct ScanLimits {
     /// Windows being downloaded.
     pub windows_in_flight: u32,
     /// Windows asked of one peer.
@@ -50,6 +59,47 @@ impl Default for ScanLimits {
             jobs_in_memory: 8,
             lookahead: 8,
             requests_per_job: 8,
+        }
+    }
+}
+
+pub(crate) type SharedScanLimits = std::sync::Arc<std::sync::RwLock<ScanLimits>>;
+
+impl ScanLimits {
+    pub const MIN: Self = Self {
+        windows_in_flight: 1,
+        windows_per_peer: 1,
+        jobs_in_memory: 1,
+        lookahead: 1,
+        requests_per_job: 4,
+    };
+    pub const MAX: Self = Self {
+        windows_in_flight: 16,
+        windows_per_peer: 6,
+        jobs_in_memory: 40,
+        lookahead: 40,
+        requests_per_job: 16,
+    };
+
+    /// The limits asked for: zero keeps a value's default, anything else is
+    /// held within [`Self::MIN`] and [`Self::MAX`].
+    pub fn from_requested(
+        windows_in_flight: u32,
+        windows_per_peer: u32,
+        jobs_in_memory: u32,
+        lookahead: u32,
+        requests_per_job: u32,
+    ) -> Self {
+        let held = |asked: u32, field: fn(&Self) -> u32| match asked {
+            0 => field(&Self::default()),
+            asked => asked.clamp(field(&Self::MIN), field(&Self::MAX)),
+        };
+        Self {
+            windows_in_flight: held(windows_in_flight, |l| l.windows_in_flight),
+            windows_per_peer: held(windows_per_peer, |l| l.windows_per_peer),
+            jobs_in_memory: held(jobs_in_memory, |l| l.jobs_in_memory),
+            lookahead: held(lookahead, |l| l.lookahead),
+            requests_per_job: held(requests_per_job, |l| l.requests_per_job),
         }
     }
 }
@@ -117,6 +167,9 @@ struct Job {
     excluded: Vec<PeerIndex>,
     attempts: u32,
     requests: u32,
+    /// The request limit in force when the window got its peer, so lowering
+    /// it never takes a window off a peer mid-download.
+    request_limit: u32,
     /// Block hash of the serving peer's proved tip.
     proved: packed::Byte32,
     verified: bool,
@@ -383,13 +436,14 @@ impl WindowFetcher {
                     excluded: Vec::new(),
                     attempts: 0,
                     requests: 0,
+                    request_limit: 0,
                     proved: Default::default(),
                     verified: false,
                 },
             );
         }
         self.assign(view, &wanted, now);
-        self.send(view, now, &mut plan);
+        self.send(now, &mut plan);
         plan
     }
 
@@ -511,22 +565,22 @@ impl WindowFetcher {
                 .map(|p| p.id);
             if let Some(peer) = chosen {
                 job.peer = Some(peer);
+                job.request_limit = view.limits.requests_per_job;
                 *load.entry(peer).or_default() += 1;
                 in_flight += 1;
             }
         }
     }
 
-    fn send(&mut self, view: &View, now: u64, plan: &mut Plan) {
+    fn send(&mut self, now: u64, plan: &mut Plan) {
         for job in self.jobs.values_mut() {
             let Some(peer) = job.peer.filter(|_| !job.verified) else {
                 continue;
             };
             // Doubled with each move, so a window of large filters, whose
             // replies are all cut short, still completes in the end.
-            let cap = view
-                .limits
-                .requests_per_job
+            let cap = job
+                .request_limit
                 .max(2)
                 .saturating_mul(1 << job.attempts.min(16));
             for at in 0..job.parts.len() {

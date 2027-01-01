@@ -15,7 +15,9 @@ use ckb_types::{
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-use crate::protocols::{FilterProtocol, Peers, CHECK_POINT_INTERVAL, GET_BLOCK_FILTERS_TOKEN};
+use crate::protocols::{
+    FilterProtocol, Peers, ScanLimits, CHECK_POINT_INTERVAL, GET_BLOCK_FILTERS_TOKEN,
+};
 use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
 use crate::storage::{LightClientStorage, ScriptStatus, ScriptType, SetScriptsCommand};
 use crate::tests::{
@@ -692,4 +694,37 @@ async fn randomized_equivalence() {
         }
         assert_eq!(scan.found, scan.expected(&positions), "seed {seed}");
     }
+}
+
+#[tokio::test]
+async fn limits_changed_mid_run_lose_and_repeat_nothing() {
+    let mut scan = Scan::new("windows-limits", &[0], 20 * W, 20, 8, |n| {
+        if n % 3_100 == 0 {
+            vec![0]
+        } else {
+            vec![]
+        }
+    });
+    let limits = Arc::new(std::sync::RwLock::new(ScanLimits::default()));
+    let (peers, storage) = (Arc::clone(&scan.peers), scan.storage().clone());
+    scan.protocol = FilterProtocol::new(storage, peers).with_limits(Arc::clone(&limits));
+    scan.tick().await;
+    let mut waiting = scan.take();
+    assert_eq!(waiting.len(), 12);
+    *limits.write().unwrap() = ScanLimits::from_requested(16, 6, 40, 40, 0);
+    scan.tick().await;
+    waiting.extend(scan.take());
+    assert_eq!(waiting.len(), 32, "raised limits are used at once");
+    *limits.write().unwrap() = ScanLimits::MIN;
+    for (peer, start) in waiting {
+        scan.reply(peer, start, 1000).await;
+    }
+    scan.run(1000).await;
+    assert_eq!(scan.found, scan.expected(&[0]));
+    let mut asked: Vec<_> = scan.sent.iter().map(|(_, start)| *start).collect();
+    asked.retain(|start| *start <= 20 * W);
+    asked.sort_unstable();
+    let total = asked.len();
+    asked.dedup();
+    assert_eq!(asked.len(), total, "no window is fetched twice");
 }

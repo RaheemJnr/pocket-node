@@ -12,6 +12,7 @@
 //! - `query`: query APIs returning the same JSON strings the JNI bridge returns
 //! - `dao`: Nervos DAO arithmetic helpers (no node state involved)
 //! - `rpc`: JSON-RPC 2.0 passthrough for a few read-only node methods
+//! - `scan_limits`: runtime limits of the chain scan
 //! - `store_version`: format version of the on-device store, checked by `init`
 //!
 //! ## State machine
@@ -28,6 +29,7 @@ pub mod history;
 pub mod lifecycle;
 pub mod query;
 pub mod rpc;
+pub mod scan_limits;
 pub mod store_version;
 pub(crate) mod sync_state;
 pub mod verification_epoch;
