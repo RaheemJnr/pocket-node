@@ -3,7 +3,7 @@ use crate::storage::scan::{ScanIdentity, ScanState};
 use ckb_network::PeerIndex;
 use std::collections::VecDeque;
 
-pub(super) const REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub(super) const REQUEST_TIMEOUT_MS: u64 = 6_000;
 const MAX_OUTSTANDING: usize = 32;
 /// Blocks one GetBlockFilters reply is cut to; every script whose next block
 /// falls in [start, start + BATCH) shares the request.
@@ -279,7 +279,10 @@ mod tests {
         scheduler.sent(&history, PeerIndex::new(3), 1);
         assert!(scheduler.select(&states, 2001, 0, 2).is_none());
         assert_eq!(
-            scheduler.select(&states, 2001, 0, 15000).unwrap().identity,
+            scheduler
+                .select(&states, 2001, 0, REQUEST_TIMEOUT_MS)
+                .unwrap()
+                .identity,
             live.identity
         );
     }

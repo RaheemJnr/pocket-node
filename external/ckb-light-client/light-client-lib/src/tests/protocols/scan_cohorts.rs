@@ -557,6 +557,35 @@ async fn live_script_is_requested_when_lagging_lead_has_no_window() {
 }
 
 #[tokio::test]
+async fn ignored_reply_frees_its_request_at_once() {
+    let mut cohort = Cohort::new("cohort-ignored", &[10], 1010, |_| vec![]);
+    cohort.notify().await;
+    let requests = cohort.take_requests();
+    assert_eq!(requests.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
+    // The hashes the reply would be checked against are gone.
+    let hashes = cohort.protocol.peers.get_latest_block_filter_hashes(0);
+    for id in [3, 4] {
+        cohort.protocol.peers.mock_latest_block_filter_hashes(
+            PeerIndex::new(id),
+            0,
+            hashes[..10].to_vec(),
+        );
+    }
+    cohort.reply(requests[0].0, 11, 1000).await;
+    assert_eq!(cohort.states()[0].settled, 10);
+    for id in [3, 4] {
+        cohort.protocol.peers.mock_latest_block_filter_hashes(
+            PeerIndex::new(id),
+            0,
+            hashes.clone(),
+        );
+    }
+    cohort.notify().await;
+    let again = cohort.take_requests();
+    assert_eq!(again.iter().map(|r| r.1).collect::<Vec<_>>(), vec![11]);
+}
+
+#[tokio::test]
 async fn cohort_shares_a_checkpoint_window_received_in_parts() {
     use crate::protocols::CHECK_POINT_INTERVAL;
     let end = CHECK_POINT_INTERVAL;

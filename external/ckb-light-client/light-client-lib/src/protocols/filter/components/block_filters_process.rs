@@ -1,9 +1,10 @@
 use crate::protocols::filter::prefetch::{Intake, Sender, Slice};
+use crate::protocols::filter::scheduler::ScanRequest;
 use crate::protocols::filter::windows::WindowProgress;
 use crate::protocols::trust::Failure;
 use crate::protocols::FilterProtocol;
 use crate::protocols::{Status, StatusCode};
-use crate::storage::scan::ScanStorage;
+use crate::storage::scan::{ScanState, ScanStorage};
 use crate::storage::LightClientStorage;
 use crate::utils::network::prove_or_download_matched_blocks;
 use crate::utils::scans::{prune_unscoped, repeated, Match};
@@ -52,6 +53,14 @@ impl<'a> BlockFiltersProcess<'a> {
             .choose(&mut rand::thread_rng())
             .cloned()
             .unwrap_or(self.peer)
+    }
+
+    /// A reply that will not be used no longer holds its request's slot, so
+    /// the next pass asks again instead of waiting for the timeout.
+    fn free_slot(&self, request: &Option<(ScanRequest, Vec<ScanState>)>) {
+        if let Some((request, _)) = request {
+            write_lock!(self.filter.scheduler).completed(request);
+        }
     }
 
     /// A reply to part of a checkpoint window. Nothing of it is used until the
@@ -388,6 +397,7 @@ impl<'a> BlockFiltersProcess<'a> {
         }
 
         if limit == 0 {
+            self.free_slot(&scoped_request);
             return StatusCode::Ignore.with_context("no authenticated filter coverage");
         }
         write_lock!(self.filter.requested_filters).forget_start(start_number);
@@ -589,6 +599,7 @@ impl<'a> BlockFiltersProcess<'a> {
                 self.filter.discard_window(window, &[], &list).await;
             }
             let (first, second) = (first.peer, second.peer);
+            self.free_slot(&scoped_request);
             let errmsg = "one block named for two filters";
             // Across two peers nothing tells which one named it wrongly.
             if first != second {
@@ -639,7 +650,10 @@ impl<'a> BlockFiltersProcess<'a> {
                         }
                     }
                 }
-                Err(error) => return StatusCode::Ignore.with_context(error.to_string()),
+                Err(error) => {
+                    write_lock!(self.filter.scheduler).completed(&request);
+                    return StatusCode::Ignore.with_context(error.to_string());
+                }
             }
             // Keep already validated bodies when different scan ranges share a hash.
             for Match { hash, .. } in possible_match_blocks {

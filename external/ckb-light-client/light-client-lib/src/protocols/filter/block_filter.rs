@@ -27,7 +27,7 @@ pub(crate) const GET_BLOCK_FILTERS_TOKEN: u64 = 0;
 pub(crate) const GET_BLOCK_FILTER_HASHES_TOKEN: u64 = 1;
 pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_TOKEN: u64 = 2;
 
-pub(crate) const GET_BLOCK_FILTERS_DURATION: Duration = Duration::from_secs(3);
+pub(crate) const GET_BLOCK_FILTERS_DURATION: Duration = Duration::from_secs(1);
 pub(crate) const GET_BLOCK_FILTER_HASHES_DURATION: Duration = Duration::from_secs(10);
 pub(crate) const GET_BLOCK_FILTER_CHECK_POINTS_DURATION: Duration = Duration::from_secs(30);
 
