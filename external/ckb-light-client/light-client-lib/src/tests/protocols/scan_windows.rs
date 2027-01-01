@@ -13,6 +13,7 @@ use ckb_types::{
     prelude::*,
     utilities::{calc_filter_hash, merkle_mountain_range::VerifiableHeader},
 };
+use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::protocols::{FilterProtocol, Peers, CHECK_POINT_INTERVAL, GET_BLOCK_FILTERS_TOKEN};
 use crate::storage::scan::{ScanIdentity, ScanState, ScanStorage};
@@ -446,6 +447,10 @@ async fn disconnect_mid_window_finishes_on_another_peer() {
     let gone = first[0].0;
     scan.protocol.disconnected(scan.nc.context(), gone).await;
     scan.peers.remove_peer(gone).await;
+    // The other peer still answers what it was asked before.
+    for (peer, start) in first.into_iter().filter(|(peer, _)| *peer != gone) {
+        scan.reply(peer, start, 1000).await;
+    }
     scan.run(1000).await;
     assert_eq!(scan.found, scan.expected(&[0]));
 }
@@ -508,16 +513,12 @@ async fn matched_window_goes_through_proofs() {
         .read()
         .await
         .contains_key(&scan.hash_of(100).unpack()));
-    // The next window is fetched meanwhile, and saved once the block is in.
-    let next = scan.take();
-    assert_eq!(next.first().map(|r| r.1), Some(W + 1));
-    for (peer, start) in next {
-        scan.reply(peer, start, 1000).await;
-    }
+    // The next windows verify meanwhile, and are saved once the block is in.
+    assert_eq!(scan.protocol.fetcher.read().unwrap().verified(), vec![1, 2]);
     assert_eq!(scan.settled(), vec![0]);
     scan.deliver().await;
     scan.tick().await;
-    assert_eq!(scan.settled(), vec![2 * W]);
+    assert_eq!(scan.settled(), vec![3 * W]);
 }
 
 #[tokio::test]
@@ -575,4 +576,120 @@ async fn line_moves_up_mid_run() {
     }
     scan.run(1000).await;
     assert_eq!(scan.found, scan.expected(&positions));
+}
+
+#[tokio::test]
+async fn several_peers_get_windows_on_the_first_pass() {
+    let mut scan = Scan::new("windows-first-pass", &[0], 10 * W, 10, 4, no_hits);
+    scan.tick().await;
+    let requests = scan.take();
+    assert_eq!(requests.len(), 12, "six windows, both halves of each");
+    let peers: BTreeSet<_> = requests.iter().map(|(p, _)| p.value()).collect();
+    assert!(peers.len() >= 3, "{peers:?}");
+}
+
+#[tokio::test]
+async fn out_of_order_replies_settle_in_block_order() {
+    let mut scan = Scan::new("windows-out-of-order", &[0], 3 * W, 3, 4, no_hits);
+    scan.tick().await;
+    let requests = scan.take();
+    assert_eq!(requests.len(), 6);
+    for (peer, start) in requests.iter().rev() {
+        assert_eq!(scan.settled(), vec![0], "nothing before the first window");
+        scan.reply(*peer, *start, 1000).await;
+    }
+    assert_eq!(scan.settled(), vec![3 * W]);
+}
+
+#[tokio::test]
+async fn a_silent_window_does_not_hold_up_the_others() {
+    let mut scan = Scan::new("windows-one-silent", &[0], 4 * W, 4, 4, no_hits);
+    scan.tick().await;
+    let requests = scan.take();
+    for (peer, start) in requests.iter().filter(|(_, start)| *start > W) {
+        scan.reply(*peer, *start, 1000).await;
+    }
+    assert_eq!(scan.protocol.fetcher.read().unwrap().verified().len(), 3);
+    assert_eq!(scan.settled(), vec![0]);
+    // The delayed replies are still good after all the others.
+    for (peer, start) in requests.iter().filter(|(_, start)| *start <= W) {
+        scan.reply(*peer, *start, 1000).await;
+    }
+    assert_eq!(scan.settled(), vec![4 * W]);
+}
+
+#[tokio::test]
+async fn crash_between_verify_and_settle_loses_only_unsaved_windows() {
+    let mut scan = Scan::new("windows-crash", &[0], 4 * W, 4, 4, |n| {
+        if n % 1_500 == 0 {
+            vec![0]
+        } else {
+            vec![]
+        }
+    });
+    scan.tick().await;
+    for (peer, start) in scan.take() {
+        scan.reply(peer, start, 1000).await;
+    }
+    // The first window waits for its block; later ones verified behind it.
+    let state = scan.states().remove(0);
+    assert_eq!(state.settled, 0);
+    assert_eq!(state.pending.map(|r| r.end), Some(W));
+    for (peer, start) in scan.take() {
+        scan.reply(peer, start, 1000).await;
+    }
+    assert_eq!(
+        scan.protocol.fetcher.read().unwrap().verified(),
+        vec![1, 2, 3]
+    );
+    scan.restart();
+    assert_eq!(scan.settled(), vec![0]);
+    scan.run(1000).await;
+    assert_eq!(scan.found, scan.expected(&[0]));
+}
+
+#[tokio::test]
+async fn randomized_equivalence() {
+    for seed in 0..8u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let tip = 4 * W + 300;
+        let positions: Vec<u64> = (0..5).map(|_| rng.gen_range(0..3 * W)).collect();
+        let hits: HashMap<u64, Vec<usize>> = (0..25)
+            .map(|_| {
+                let scripts = (0..positions.len()).filter(|_| rng.gen_bool(0.3)).collect();
+                (rng.gen_range(1..=tip), scripts)
+            })
+            .collect();
+        let mut scan = Scan::new(
+            &format!("windows-random-{seed}"),
+            &positions,
+            tip,
+            4,
+            4,
+            |n| hits.get(&n).cloned().unwrap_or_default(),
+        );
+        let mut waiting = Vec::new();
+        let mut steps = 0;
+        while !scan.done() {
+            steps += 1;
+            assert!(steps < 5_000, "seed {seed}: {:?}", scan.settled());
+            if waiting.is_empty() || rng.gen_bool(0.05) {
+                scan.tick().await;
+            }
+            waiting.extend(scan.take());
+            if !waiting.is_empty() {
+                let (peer, start) = waiting.swap_remove(rng.gen_range(0..waiting.len()));
+                let count = if rng.gen_bool(0.3) {
+                    rng.gen_range(100..1000)
+                } else {
+                    1000
+                };
+                scan.reply(peer, start, count).await;
+            }
+            if rng.gen_bool(0.3) || waiting.is_empty() {
+                scan.deliver().await;
+            }
+        }
+        assert_eq!(scan.found, scan.expected(&positions), "seed {seed}");
+    }
 }

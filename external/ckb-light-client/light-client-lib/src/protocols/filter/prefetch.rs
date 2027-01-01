@@ -45,10 +45,10 @@ pub(crate) struct ScanLimits {
 impl Default for ScanLimits {
     fn default() -> Self {
         Self {
-            windows_in_flight: 1,
-            windows_per_peer: 1,
-            jobs_in_memory: 1,
-            lookahead: 1,
+            windows_in_flight: 6,
+            windows_per_peer: 2,
+            jobs_in_memory: 8,
+            lookahead: 8,
             requests_per_job: 8,
         }
     }
@@ -803,3 +803,7 @@ impl WindowFetcher {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prefetch_tests.rs"]
+mod tests;
