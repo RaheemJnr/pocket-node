@@ -18,6 +18,7 @@ final class SettingsLayoutTests: XCTestCase {
             hasAddressBook: true,
             hasSyncOptions: true,
             hasNodeStatus: true,
+            hasFiatPrice: true,
             hasNotifications: true,
             hasFaq: true
         )
@@ -25,10 +26,11 @@ final class SettingsLayoutTests: XCTestCase {
 
     func testEverySectionInAndroidsOrder() {
         let layout = SettingsLayout(full())
-        XCTAssertEqual(layout.sectionOrder, [.security, .wallet, .syncNetwork, .notifications, .helpAbout])
+        XCTAssertEqual(layout.sectionOrder, [.security, .wallet, .syncNetwork, .privacyServices, .notifications, .helpAbout])
         XCTAssertEqual(layout.rows(in: .security), [.securityChecklist, .changePin, .backUp, .biometrics])
         XCTAssertEqual(layout.rows(in: .wallet), [.wallets, .addressBook, .restoreHint])
         XCTAssertEqual(layout.rows(in: .syncNetwork), [.syncOptions, .nodeStatus])
+        XCTAssertEqual(layout.rows(in: .privacyServices), [.fiatPrice])
         XCTAssertEqual(layout.rows(in: .notifications), [.notifications])
         XCTAssertEqual(layout.rows(in: .helpAbout), [.helpFaq, .language, .version, .openSource, .privacyPolicy])
     }
@@ -48,6 +50,7 @@ final class SettingsLayoutTests: XCTestCase {
         let layout = SettingsLayout(SettingsLayout.Input(showsBackUp: false))
         XCTAssertFalse(layout.contains(.security), "no backup and no sensor leaves nothing to secure here")
         XCTAssertFalse(layout.contains(.syncNetwork))
+        XCTAssertFalse(layout.contains(.privacyServices))
         XCTAssertFalse(layout.contains(.notifications))
         XCTAssertEqual(layout.sectionOrder, [.wallet, .helpAbout], "the restore hint and Help & about are always there")
     }

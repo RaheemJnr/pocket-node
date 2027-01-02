@@ -65,6 +65,7 @@ into a release build.
 
 | Flag | Effect |
 |------|--------|
+| any `POCKETNODE_*` variable | A Debug launch with any of them uses a fixed, made-up fiat price and asks no price provider (`TestLaunchPrice`). |
 | `POCKETNODE_NETWORK` | `testnet` or `mainnet`, seeds `NetworkPreferences.setSelectedNetwork` before anything else reads it. Overrides the default (mainnet, #514). |
 | `POCKETNODE_SKIP_ONBOARDING` | `1` writes a throwaway `WalletRecord` (the pinned test vector's addresses, no key material) so `RootView` opens straight to the wallet shell instead of onboarding. Only takes effect when no wallet is already stored. Used by `WalletShellUITests`, `NodeStatusUITests` and the four M3 suites, none of which cares about onboarding. |
 | `POCKETNODE_RESET_STATE` | `1` deletes the wallet envelope, the Secure Enclave wrapping key, every PIN Keychain item, `wallet.json` and the install marker, before anything else in `init()` runs. Used by `OnboardingUITests` (#517) so the real onboarding flow gets a clean device on every launch, not only a simulator's first one, and by the M3 suites so each starts from the same seeded wallet. It also relaunches with this flag in its own `tearDown`, so it leaves the device the way `WalletShellUITests`/`NodeStatusUITests` expect to find it (see `POCKETNODE_SKIP_ONBOARDING` above). |

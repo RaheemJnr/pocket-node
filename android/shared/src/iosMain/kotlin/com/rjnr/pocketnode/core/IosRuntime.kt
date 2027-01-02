@@ -6,7 +6,7 @@ import kotlinx.coroutines.IO
 import kotlin.coroutines.CoroutineContext
 
 /**
- * The iOS context for blocking light-client reads.
+ * The iOS context for blocking calls: light-client reads and the price request.
  *
  * `Dispatchers.IO` exists on Kotlin/Native (kotlinx-coroutines 1.7 and later, as the
  * `kotlinx.coroutines.IO` extension) but
@@ -18,7 +18,7 @@ import kotlin.coroutines.CoroutineContext
  * parks one of the roughly core-count threads of `Dispatchers.Default`, which
  * also runs Room and coroutine resumption, and starves them.
  *
- * Use it for the bridge reads only. Room's own query context and the UI-facing
+ * Use it for blocking calls only. Room's own query context and the UI-facing
  * scopes stay on [SharedRuntime.defaultContext].
  */
 object IosRuntime {

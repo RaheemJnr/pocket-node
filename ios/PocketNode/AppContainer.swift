@@ -74,6 +74,9 @@ final class AppContainer {
     /// One for the app, so a change of region reaches every open draft.
     let amountLocale = AmountLocaleStore.followingDevice()
 
+    /// The CKB/USD price behind Home's fiat line and its Settings switch.
+    let fiatPrice: FiatPriceModel
+
     /// The launch decisions about the wallet and its PIN (see ``LaunchGate``).
     let launchGate: LaunchGate
 
@@ -148,6 +151,11 @@ final class AppContainer {
         self.preferences = UserDefaultsPreferences()
         Self.applyNetworkOverrideForTestingIfPresent(preferences: preferences)
         self.walletStore = WalletStore()
+        let pricePreferences = self.preferences
+        self.fiatPrice = Self.makeFiatPriceModel(
+            preferences: pricePreferences,
+            network: { pricePreferences.getSelectedNetwork() }
+        )
         // Installs that saved `wallet.json` before it was excluded from
         // backups get the flag on their next launch (`WalletStore.save` sets
         // it on every write from now on).
@@ -459,8 +467,52 @@ final class AppContainer {
                 // Failures are Activity's to show; a pull on Home just tries.
                 try? await makeActivityService()?.refreshHistory()
             },
-            lightClient: lightClient
+            lightClient: lightClient,
+            fiatPrice: fiatPrice
         )
+    }
+
+    /// The one place the shared `PriceService` is wired. Building it makes no
+    /// request. A test launch gets a made-up price (``TestLaunchPrice``), so
+    /// no test ever asks a provider.
+    static func makeFiatPriceModel(
+        preferences: UserDefaultsPreferences,
+        http: any PriceHttp = AppContainer.priceHttp(),
+        cache: any PriceCache = AppContainer.priceCache(),
+        network: @escaping @MainActor () -> NetworkType,
+        nowMs: @escaping @MainActor () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    ) -> FiatPriceModel {
+        let service = PriceService(
+            http: http,
+            cache: cache,
+            preferences: preferences,
+            clock: SystemClock.shared,
+            json: SharedRuntime.shared.json,
+            logger: NSLogLogger(),
+            // `get` blocks its thread until the provider answers, up to 10 s
+            // each, so it runs on the I/O context, not on the shared default
+            // one that Room and coroutine resumption need.
+            httpContext: IosRuntime.shared.ioContext
+        )
+        return FiatPriceModel(service: service, preferences: preferences, network: network, nowMs: nowMs)
+    }
+
+    static func priceHttp(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> any PriceHttp {
+        #if DEBUG
+        if TestLaunchPrice.applies(to: environment) { return TestLaunchPrice.Http() }
+        #endif
+        return URLSessionPriceHttp()
+    }
+
+    static func priceCache(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> any PriceCache {
+        #if DEBUG
+        if TestLaunchPrice.applies(to: environment) { return TestLaunchPrice.Cache() }
+        #endif
+        return UserDefaultsPriceCache()
     }
 
     /// The Settings Notifications section's model, one per launch so the

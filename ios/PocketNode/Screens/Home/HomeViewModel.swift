@@ -48,6 +48,10 @@ final class HomeViewModel {
     /// not have one.
     private let lightClient: LightClientService?
 
+    /// The price behind the fiat line, nil in the tests and previews that do
+    /// not have one.
+    private let fiatPrice: FiatPriceModel?
+
     /// The loaded wallet's id, so a hint verified for another wallet is never
     /// applied here.
     private var walletId: String?
@@ -68,9 +72,11 @@ final class HomeViewModel {
         restoreHint: RestoreHintHandoff? = nil,
         notifications: NotificationOptIn? = nil,
         refreshHistory: (@MainActor () async -> Void)? = nil,
-        lightClient: LightClientService? = nil
+        lightClient: LightClientService? = nil,
+        fiatPrice: FiatPriceModel? = nil
     ) {
         self.lightClient = lightClient
+        self.fiatPrice = fiatPrice
         self.refreshHistory = refreshHistory
         self.walletStore = walletStore
         self.preferences = preferences
@@ -275,6 +281,17 @@ final class HomeViewModel {
     /// False until any balance read lands, which is what lets the card tell
     /// "nothing yet" from a real zero.
     var hasBalance: Bool { balance.hasValue }
+
+    /// The fiat value under the balance, or nil for no line. Only ever priced
+    /// from the balance on screen, and never in its way.
+    var fiatLine: String? {
+        fiatPrice?.line(shannons: balance.shannons, hasBalance: hasBalance, locale: amountLocale.current)
+    }
+
+    /// Keeps the price fresh while the screen is up.
+    func watchFiatPrice() async {
+        await fiatPrice?.refreshWhileVisible()
+    }
 
     /// Re-read the balance. The view calls it on appear; the sync poll calls it
     /// itself after every reading that moved.

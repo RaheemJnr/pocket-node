@@ -38,6 +38,18 @@ enum SettingsCopy {
     static var sectionSyncNetwork: String {
         String(localized: "settings.section_sync_network", defaultValue: "Sync & network", comment: "Settings section header")
     }
+    static var sectionPrivacyServices: String {
+        String(localized: "settings.section_privacy_services", defaultValue: "Privacy & services", comment: "Settings section header")
+    }
+    static var fiatPrice: String {
+        String(localized: "settings.fiat_price", defaultValue: "Fiat price", comment: "Settings toggle for showing the balance in US dollars")
+    }
+    static var fiatPriceFooter: String {
+        String(localized: "settings.fiat_price_footer", defaultValue: "Run by CoinGecko and Binance. Shows your balance in USD, on Mainnet only.", comment: "Footer under the fiat price switch: who is contacted. CoinGecko and Binance are service names")
+    }
+    static var networkServicesNote: String {
+        String(localized: "settings.network_services_note", defaultValue: "These services see your IP address.", comment: "Settings Privacy & services footer")
+    }
     static var sectionHelpAbout: String {
         String(localized: "settings.section_help_about", defaultValue: "Help & about", comment: "Settings section header")
     }

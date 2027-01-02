@@ -48,7 +48,11 @@ sealed interface PriceResult {
  *
  * [json] is the app's configured instance so CoinGecko's body decodes exactly as before.
  * [httpContext] is where the blocking [PriceHttp.get] runs: Android passes `Dispatchers.IO`,
- * iOS keeps the default.
+ * iOS passes its I/O context.
+ *
+ * The user's switch is read again before the fallback request, before every cache write and
+ * before a cached price is served, since a request can be slow: once it is off, nothing more
+ * is asked, stored or returned.
  */
 class PriceService(
     private val http: PriceHttp,
@@ -67,18 +71,22 @@ class PriceService(
         // does not shadow the success of the next.
         val primary = attempt { fetchFromCoinGecko() }
         primary.getOrNull()?.let { price ->
+            if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
             cache.write(price, clock.nowMs())
             return PriceResult.Live(price, PriceSource.COINGECKO)
         }
         logger.w(TAG, "CoinGecko fetch failed: ${primary.exceptionOrNull()?.message}; trying Binance")
 
+        if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
         val fallback = attempt { fetchFromBinance() }
         fallback.getOrNull()?.let { price ->
+            if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
             cache.write(price, clock.nowMs())
             return PriceResult.Live(price, PriceSource.BINANCE)
         }
         logger.w(TAG, "Binance fetch failed: ${fallback.exceptionOrNull()?.message}; checking cache")
 
+        if (!preferences.isPriceServiceEnabled()) return PriceResult.Disabled
         cachedPriceIfFresh()?.let { cached ->
             logger.d(TAG, "Using cached CKB/USD price: ${cached.price}")
             return PriceResult.Cached(cached.price, cached.fetchedAtMs)

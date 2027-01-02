@@ -58,6 +58,12 @@ struct HomeView: View {
             guard scenePhase != .background else { return }
             await model.pollPeers()
         }
+        // The price: on appear, every five minutes while Home is visible, and
+        // on becoming active again.
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            await model.watchFiatPrice()
+        }
         .onChange(of: syncChoiceRequest?.wrappedValue ?? false, initial: true) { _, requested in
             guard requested else { return }
             isChoosingSyncMode = true
@@ -177,6 +183,13 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("home.balance")
+            }
+
+            if let fiat = model.fiatLine {
+                Text(fiat)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("home.fiat")
             }
 
             if let caption = model.balanceCaption {

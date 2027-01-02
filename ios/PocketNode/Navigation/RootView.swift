@@ -873,6 +873,7 @@ struct RootView: View {
         view.onSecurityChecklist = { path.append(Route.securityChecklist) }
         view.onChangePin = { path.append(Route.changePin) }
         view.notifications = container.settingsNotificationsModel()
+        view.fiatPrice = container.fiatPrice
         // An account has no phrase of its own: its backup lives on the parent.
         view.showsBackUp = container.walletStore.load()?.parentWalletId == nil
         // The same sheet Home's sync card opens: back to Home, which opens
