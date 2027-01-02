@@ -192,7 +192,9 @@ final class FiatPriceTests: XCTestCase {
     }
 
     func testARecentCachedPriceIsShownWhenBothProvidersFail() async {
-        cache.write(price: 0.002, fetchedAtMs: Int64(Date().timeIntervalSince1970 * 1000) - 3_600_000)
+        // The shared service reads the real clock, so the model has to as well.
+        now = Int64(Date().timeIntervalSince1970 * 1000)
+        cache.write(price: 0.002, fetchedAtMs: now - 3_600_000)
         let model = makeModel()
 
         await model.refreshIfStale()
