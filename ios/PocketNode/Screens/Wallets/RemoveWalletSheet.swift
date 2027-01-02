@@ -40,6 +40,9 @@ struct RemoveWalletSheet: View {
         WalletsCopy.removeDao(ckb: DaoDepositCard.ckb(daoShannons, amountLocale.current), network: network)
     }
 
+    /// The network the app is not running, lowercased like ``network``.
+    private var otherNetwork: String { network == "mainnet" ? "testnet" : "mainnet" }
+
     var body: some View {
         Group {
             if let preview {
@@ -91,6 +94,18 @@ struct RemoveWalletSheet: View {
                     if preview.daoShannons > 0 {
                         Text(Self.daoWarning(preview.daoShannons, network: network, amountLocale: amountLocale))
                             .accessibilityIdentifier("removeWallet.dao")
+                    }
+                    if !preview.runningNetworkChecked {
+                        Text(WalletsCopy.removeOtherUnchecked(network: network))
+                            .accessibilityIdentifier("removeWallet.unchecked")
+                    }
+                    if preview.otherDaoShannons > 0 {
+                        Text(Self.daoWarning(preview.otherDaoShannons, network: otherNetwork, amountLocale: amountLocale))
+                            .accessibilityIdentifier("removeWallet.daoOtherNetwork")
+                    }
+                    if !preview.otherNetworkChecked {
+                        Text(WalletsCopy.removeOtherUnchecked(network: otherNetwork))
+                            .accessibilityIdentifier("removeWallet.otherUnchecked")
                     }
                     if preview.confirmingTxCount > 0 {
                         Text(WalletsCopy.removeConfirming(preview.confirmingTxCount))

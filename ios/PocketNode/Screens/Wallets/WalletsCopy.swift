@@ -327,6 +327,11 @@ enum WalletsCopy {
         return String(localized: "wallets.remove_dao", defaultValue: "This wallet has \(ckb) CKB in Nervos DAO on \(networkName). Removing the wallet does not withdraw it.", comment: "Remove wallet sheet warning. The first argument is the already formatted amount, the second Mainnet or Testnet")
     }
 
+    static func removeOtherUnchecked(network: String) -> String {
+        let networkName = NetworkNames.title(network)
+        return String(localized: "wallets.remove_other_unchecked", defaultValue: "Pocket Node could not check this wallet's Nervos DAO deposits and unconfirmed transactions on \(networkName).", comment: "Remove wallet sheet warning: the records of one network could not be read. The argument is Mainnet or Testnet")
+    }
+
     static func removeConfirming(_ count: Int) -> String {
         String(localized: "wallets.remove_confirming", defaultValue: "\(count) transactions from this wallet are still confirming.", comment: "Remove wallet sheet warning. The argument is how many transactions are unconfirmed")
     }
@@ -409,7 +414,7 @@ enum WalletsCopy {
             restoreAccounts, restoringAccounts, restoredAccounts(1), restoredAccounts(2),
             scanAccounts, scanAccountsFooter, scanStarted, restoreAccountsFailed, scanAccountsFailed,
             removeEntry, removeConfirm, removeCancel, backUpFirst, removeBody, removeNotBackedUp, removeBlockedClose,
-            removeTitle("Main"), removeDao(ckb: "1", network: "testnet"), removeConfirming(2), removeActive(next: "Main"), removeConfirming(1), removeFailed,
+            removeTitle("Main"), removeDao(ckb: "1", network: "testnet"), removeConfirming(2), removeActive(next: "Main"), removeConfirming(1), removeOtherUnchecked(network: "mainnet"), removeFailed,
             blockedLast, blockedSubAccounts(2), blockedLegacy, blockedNoNext, blockedReadOnly, cleanupPending,
         ]
     }

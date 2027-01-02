@@ -139,10 +139,12 @@ final class SendServicePinningTests: XCTestCase {
 
         XCTAssertEqual(signed.value, true)
         XCTAssertFalse(activityGuard.blocksWalletChange, "released at signing, while the broadcast still hangs")
+        XCTAssertTrue(send.isBusy, "a network switch still has to wait")
         XCTAssertNotNil(finish.value, "the broadcast is still in flight")
         finish.value?.resume()
         _ = await task.value
         XCTAssertFalse(activityGuard.blocksWalletChange)
+        XCTAssertFalse(send.isBusy)
     }
 
     func testTheHoldIsReleasedWhenTheSendFailsBeforeSigning() async throws {

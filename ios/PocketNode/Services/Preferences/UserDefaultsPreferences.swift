@@ -46,6 +46,47 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         defaults.synchronize()
     }
 
+    // MARK: - Pending network switch (iOS only)
+
+    /// The network the user chose to switch to, applied at the next launch.
+    /// The Rust bridge fixes the network for the life of the process and iOS
+    /// cannot relaunch itself, so the choice waits here. Writing it leaves
+    /// `selected_network` and the background marker alone: both must keep
+    /// naming the network the running node is on.
+    func getPendingNetwork() -> NetworkType? {
+        defaults.string(forKey: Keys.pendingNetwork).flatMap { Self.networkType(named: $0) }
+    }
+
+    func setPendingNetwork(_ network: NetworkType) {
+        defaults.set(network.name, forKey: Keys.pendingNetwork)
+        defaults.synchronize()
+    }
+
+    func clearPendingNetwork() {
+        defaults.removeObject(forKey: Keys.pendingNetwork)
+        defaults.synchronize()
+    }
+
+    /// The network saved as selected, or nil when none is saved or the
+    /// defaults cannot be read. Unlike ``getSelectedNetwork()`` it never
+    /// answers the default network instead.
+    func storedSelectedNetwork() -> NetworkType? {
+        defaults.string(forKey: Keys.selectedNetwork).flatMap { Self.networkType(named: $0) }
+    }
+
+    /// Makes a pending choice the selected network. For the start of a launch
+    /// only, before anything reads the network. Does nothing without a valid
+    /// pending name, which is also what unreadable defaults (a launch before
+    /// the first unlock) answer, so the choice waits for a later launch.
+    ///
+    /// The selection is written before the pending key goes: a process killed
+    /// in between promotes the same value again next time.
+    func promotePendingNetwork() {
+        guard let target = getPendingNetwork() else { return }
+        setSelectedNetwork(network: target)
+        clearPendingNetwork()
+    }
+
     // MARK: - Sync mode
     // Android key: "sync_mode", namespaced per network / wallet.
 
@@ -467,6 +508,8 @@ final class UserDefaultsPreferences: SyncPreferences, UiPreferences, NetworkPref
         static let eventNotificationsAsked = "event_notifications_asked"
         static let eventNotificationsCardDismissed = "event_notifications_card_dismissed"
         static let selectedNetwork = "selected_network"
+        /// iOS only: a network switch waiting for the next launch.
+        static let pendingNetwork = "pending_network"
         static let lastSeenVersionCode = "last_seen_version_code"
         static let syncMode = "sync_mode"
         static let customBlockHeight = "custom_block_height"

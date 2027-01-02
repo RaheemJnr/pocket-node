@@ -1111,6 +1111,48 @@ final class SyncService: SyncStatusProviding {
         }
     }
 
+    /// What `walletId` holds on the network this process does not run, for
+    /// the removal's warnings, which cover both: ``purgeWallet(_:)`` erases
+    /// both. Nil when that database is there and cannot be read. A database
+    /// file that is not there holds nothing.
+    func otherNetworkHoldings(_ walletId: String) async -> OtherNetworkHoldings? {
+        let other: NetworkType = network == .mainnet ? .testnet : .mainnet
+        let path = Self.databasePath(network: other, in: databaseDirectory)
+        guard FileManager.default.fileExists(atPath: path) else { return OtherNetworkHoldings() }
+        do {
+            let holdings = try await readRemovalHoldings(
+                path: path, walletId: walletId, network: other.name,
+                queryContext: SharedRuntime.shared.defaultContext
+            )
+            return OtherNetworkHoldings(
+                daoShannons: holdings.daoShannons, confirmingTxCount: Int(holdings.confirmingCount)
+            )
+        } catch {
+            logger.error("removal: the other network's records could not be read: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// ``otherNetworkHoldings(_:)`` for the network this process runs. Nil
+    /// when the records cannot be read.
+    func runningNetworkHoldings(_ walletId: String) async -> OtherNetworkHoldings? {
+        do {
+            let holdings = try await readRemovalHoldings(database: database, walletId: walletId, network: network.name)
+            return OtherNetworkHoldings(
+                daoShannons: holdings.daoShannons, confirmingTxCount: Int(holdings.confirmingCount)
+            )
+        } catch {
+            logger.error("removal: this network's records could not be read: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Whether `walletId` has a broadcast or DAO step still waiting on the
+    /// network this process runs. Throws when the database cannot be read.
+    func hasUnfinishedWork(walletId: String) async throws -> Bool {
+        try await readUnfinishedWork(database: database, walletId: walletId, network: network.name).isWaiting
+    }
+
     /// Retires `walletId`'s watch rows on both networks, so it never notifies
     /// again. Called by a removal right after the record is gone and before
     /// anything waits on the re-registration: a pass that runs in between would

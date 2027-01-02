@@ -1,3 +1,4 @@
+@preconcurrency import PocketNodeCore
 import SwiftUI
 
 /// Routes mirror the Android `NavGraph.kt` names so the two apps stay readable
@@ -112,107 +113,123 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            switch phase {
-            case .undecided:
-                Color(uiColor: .systemBackground)
-                    .ignoresSafeArea()
-            case .onboarding:
-                if let onboarding {
-                    // A restore can run for a wallet whose PIN survived, after
-                    // the user unlocked with it. Going to the background locks
-                    // that session like any other, and the restore screen
-                    // (which names the wallet and shows its address) must go
-                    // behind the lock with it.
-                    if onboarding.isRestoring && auth.isGated {
-                        LockView(auth: auth, onForgotPin: presentForgotPin)
-                    } else {
-                        OnboardingView(
-                            model: onboarding,
-                            auth: auth,
-                            makeBackupViewModel: { container.makeBackupViewModel(isOnboarding: true) }
-                        ) {
-                            phase = .wallet
-                            // Asked again at once rather than on the next
-                            // trigger: a recovery that stored the keys but not
-                            // the metadata (a failed save) is a wallet with no
-                            // record, which the gate sends to the rebuild
-                            // instead of an empty shell. The wallet exists only
-                            // now, so this is also the first moment the sync
-                            // layer can be pointed at it: a reroute that stays
-                            // in the wallet phase ends in activateSyncIfAllowed.
-                            Task { await reroute() }
+            if let target = Self.restartScreenTarget(
+                container.networkSwitch.restartTarget,
+                isUndecided: phase == .undecided,
+                isGated: auth.isGated
+            ) {
+                // In place of everything else, so no payment, DAO step,
+                // address or wallet change is reachable. The node runs on.
+                NetworkRestartView(
+                    target: target,
+                    running: container.networkSwitch.running,
+                    onStay: container.networkSwitch.restart?.canStay == true
+                        ? { container.networkSwitch.stay() }
+                        : nil
+                )
+            } else {
+                switch phase {
+                case .undecided:
+                    Color(uiColor: .systemBackground)
+                        .ignoresSafeArea()
+                case .onboarding:
+                    if let onboarding {
+                        // A restore can run for a wallet whose PIN survived, after
+                        // the user unlocked with it. Going to the background locks
+                        // that session like any other, and the restore screen
+                        // (which names the wallet and shows its address) must go
+                        // behind the lock with it.
+                        if onboarding.isRestoring && auth.isGated {
+                            LockView(auth: auth, onForgotPin: presentForgotPin)
+                        } else {
+                            OnboardingView(
+                                model: onboarding,
+                                auth: auth,
+                                makeBackupViewModel: { container.makeBackupViewModel(isOnboarding: true) }
+                            ) {
+                                phase = .wallet
+                                // Asked again at once rather than on the next
+                                // trigger: a recovery that stored the keys but not
+                                // the metadata (a failed save) is a wallet with no
+                                // record, which the gate sends to the rebuild
+                                // instead of an empty shell. The wallet exists only
+                                // now, so this is also the first moment the sync
+                                // layer can be pointed at it: a reroute that stays
+                                // in the wallet phase ends in activateSyncIfAllowed.
+                                Task { await reroute() }
+                            }
                         }
                     }
-                }
-            case .wallet:
-                // Only a confirmed absence of a PIN opens the gate: a PIN store
-                // that cannot be read stays locked (`AuthService.isGated`,
-                // #513). A wallet with no PIN at all is an onboarding that was
-                // cut short, and a wallet waiting to be restored has no keys:
-                // neither is a wallet to open, so nothing is drawn for them
-                // here, and `reroute()` sends them where they belong.
-                if auth.isGated {
-                    LockView(auth: auth, onForgotPin: presentForgotPin)
-                } else if gate.needsSecuritySetup || pendingRecovery != nil {
-                    // Nothing else is guaranteed to change the session from
-                    // here, so this re-reads it and routes on, rather than
-                    // waiting on an `onChange` that may never fire. Keyed on
-                    // the pending restore: the stand-in can already be up when
-                    // a reroute starts holding one, and a task that has run
-                    // once would leave it blank until the next backgrounding.
-                    // A held restore whose key lookup keeps failing has
-                    // nothing else to move it on, so it is asked again every
-                    // two seconds while it is held.
-                    // After about ten seconds of that the user is told what
-                    // to do, rather than left watching a spinner.
-                    ZStack {
-                        Color(uiColor: .systemBackground)
-                            .ignoresSafeArea()
-                        VStack(spacing: 16) {
-                            ProgressView()
-                                .accessibilityLabel(CommonCopy.loading)
-                            if rebuildNeedsRetry {
-                                Text(rebuildFailureMessage ?? RootCopy.rebuildFailed)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 32)
-                                    .accessibilityIdentifier("root.rebuildFailed")
-                                Button(OnboardingViewModel.retryUnlockTitle) {
-                                    rebuildNeedsRetry = false
-                                    Task { await rebuildMetadata() }
-                                }
-                                .accessibilityIdentifier("root.rebuildRetry")
-                                if OnboardingViewModel.showsReinstallHint(failedAttempts: failedRebuilds) {
-                                    Text(OnboardingViewModel.reinstallHint(hasPin: container.pinService.pinPresence != .absent))
+                case .wallet:
+                    // Only a confirmed absence of a PIN opens the gate: a PIN store
+                    // that cannot be read stays locked (`AuthService.isGated`,
+                    // #513). A wallet with no PIN at all is an onboarding that was
+                    // cut short, and a wallet waiting to be restored has no keys:
+                    // neither is a wallet to open, so nothing is drawn for them
+                    // here, and `reroute()` sends them where they belong.
+                    if auth.isGated {
+                        LockView(auth: auth, onForgotPin: presentForgotPin)
+                    } else if gate.needsSecuritySetup || pendingRecovery != nil {
+                        // Nothing else is guaranteed to change the session from
+                        // here, so this re-reads it and routes on, rather than
+                        // waiting on an `onChange` that may never fire. Keyed on
+                        // the pending restore: the stand-in can already be up when
+                        // a reroute starts holding one, and a task that has run
+                        // once would leave it blank until the next backgrounding.
+                        // A held restore whose key lookup keeps failing has
+                        // nothing else to move it on, so it is asked again every
+                        // two seconds while it is held.
+                        // After about ten seconds of that the user is told what
+                        // to do, rather than left watching a spinner.
+                        ZStack {
+                            Color(uiColor: .systemBackground)
+                                .ignoresSafeArea()
+                            VStack(spacing: 16) {
+                                ProgressView()
+                                    .accessibilityLabel(CommonCopy.loading)
+                                if rebuildNeedsRetry {
+                                    Text(rebuildFailureMessage ?? RootCopy.rebuildFailed)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 32)
-                                        .accessibilityIdentifier("root.reinstallHint")
+                                        .accessibilityIdentifier("root.rebuildFailed")
+                                    Button(OnboardingViewModel.retryUnlockTitle) {
+                                        rebuildNeedsRetry = false
+                                        Task { await rebuildMetadata() }
+                                    }
+                                    .accessibilityIdentifier("root.rebuildRetry")
+                                    if OnboardingViewModel.showsReinstallHint(failedAttempts: failedRebuilds) {
+                                        Text(OnboardingViewModel.reinstallHint(hasPin: container.pinService.pinPresence != .absent))
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.center)
+                                            .padding(.horizontal, 32)
+                                            .accessibilityIdentifier("root.reinstallHint")
+                                    }
+                                } else if pendingRecovery != nil && heldRestoreRetries >= 5 {
+                                    Text(RootCopy.keysUnreadable)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 32)
+                                        .accessibilityIdentifier("root.keysUnreadable")
                                 }
-                            } else if pendingRecovery != nil && heldRestoreRetries >= 5 {
-                                Text(RootCopy.keysUnreadable)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 32)
-                                    .accessibilityIdentifier("root.keysUnreadable")
                             }
                         }
-                    }
-                    .task(id: pendingRecovery?.id) {
-                        heldRestoreRetries = 0
-                        await reroute()
-                        while pendingRecovery != nil, !Task.isCancelled {
-                            try? await Task.sleep(for: .seconds(2))
-                            guard !Task.isCancelled else { return }
-                            heldRestoreRetries += 1
+                        .task(id: pendingRecovery?.id) {
+                            heldRestoreRetries = 0
                             await reroute()
+                            while pendingRecovery != nil, !Task.isCancelled {
+                                try? await Task.sleep(for: .seconds(2))
+                                guard !Task.isCancelled else { return }
+                                heldRestoreRetries += 1
+                                await reroute()
+                            }
                         }
+                    } else {
+                        wallet
                     }
-                } else {
-                    wallet
                 }
             }
         }
@@ -334,6 +351,12 @@ struct RootView: View {
                 forgotPin = nil
             }
         }
+        // A sheet is presented over the root, so one that is up when the
+        // restart screen appears (the switcher left open across a lock, say),
+        // or that arrives later, would sit above it and stay usable.
+        .onChange(of: sheetsOverRestartScreen, initial: true) { _, sheets in
+            if !sheets.isEmpty { dismissSheetsForRestart(sheets) }
+        }
         // Last, so it covers everything drawn inside the root. A sheet is
         // presented outside the root's own hierarchy and so is not covered;
         // the only one today is the PIN challenge above, which shows dots.
@@ -341,6 +364,60 @@ struct RootView: View {
         // Outermost, so the root shield and any nested one (the recovery
         // phrase screens) both stand down for the app's own Face ID prompt.
         .environment(\.shieldStandsDownForOwnPrompt, auth.isEvaluatingBiometrics)
+    }
+
+    private var sheetsOverRestartScreen: Set<RootSheet> {
+        let target = Self.restartScreenTarget(
+            container.networkSwitch.restartTarget, isUndecided: phase == .undecided, isGated: auth.isGated
+        )
+        return Self.sheetsToCloseForRestart(
+            isRestartScreenShown: target != nil,
+            isPinChallengeShown: auth.challenge != nil,
+            isWalletSwitcherShown: isShowingSwitcher,
+            isRestoreShown: restoreSession != nil,
+            isForgotPinShown: forgotPin != nil,
+            isErasing: isErasing
+        )
+    }
+
+    /// The sheets the root presents itself.
+    enum RootSheet: Hashable {
+        case pinChallenge, walletSwitcher, restore, forgotPin
+    }
+
+    /// The root sheets to close because the restart screen is up. A running
+    /// erase is never closed.
+    static func sheetsToCloseForRestart(
+        isRestartScreenShown: Bool,
+        isPinChallengeShown: Bool,
+        isWalletSwitcherShown: Bool,
+        isRestoreShown: Bool,
+        isForgotPinShown: Bool,
+        isErasing: Bool
+    ) -> Set<RootSheet> {
+        guard isRestartScreenShown else { return [] }
+        var sheets: Set<RootSheet> = []
+        if isPinChallengeShown { sheets.insert(.pinChallenge) }
+        if isWalletSwitcherShown { sheets.insert(.walletSwitcher) }
+        if isRestoreShown { sheets.insert(.restore) }
+        if isForgotPinShown && !isErasing { sheets.insert(.forgotPin) }
+        return sheets
+    }
+
+    /// Closes `sheets`. A PIN prompt is answered no, so its caller is not left
+    /// waiting.
+    private func dismissSheetsForRestart(_ sheets: Set<RootSheet>) {
+        if sheets.contains(.pinChallenge) { auth.resolveChallenge(granted: false) }
+        walletsModel?.deferredRestore = nil
+        if sheets.contains(.walletSwitcher) { isShowingSwitcher = false }
+        if sheets.contains(.restore) { restoreSession = nil }
+        if sheets.contains(.forgotPin) { forgotPin = nil }
+    }
+
+    /// The network the restart screen names, or nil when it is not shown: not
+    /// before the launch is routed, and never in front of the lock screen.
+    static func restartScreenTarget(_ target: NetworkType?, isUndecided: Bool, isGated: Bool) -> NetworkType? {
+        isUndecided || isGated ? nil : target
     }
 
     /// Carries out a ``LaunchGate/RestoreRoute``. Returns true when there is
@@ -893,6 +970,7 @@ struct RootView: View {
             }
             view.syncModeLabel = home.syncMode.map(SyncCopy.title(for:))
         }
+        view.networkSwitch = container.networkSwitch
         view.onNodeStatus = { path.append(Route.nodeStatus) }
         view.onFaq = { path.append(Route.faq(nil)) }
         #if DEBUG

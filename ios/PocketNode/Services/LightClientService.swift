@@ -164,7 +164,7 @@ final class LightClientService {
 
     static let peerPollInterval = Duration.seconds(5)
 
-    private let network: NetworkType
+    let network: NetworkType
     private let runner: any NodeRunner
 
     /// The one start in flight, if any. A second `start()` awaits it instead

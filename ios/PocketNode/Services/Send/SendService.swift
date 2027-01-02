@@ -307,6 +307,11 @@ final class SendService: SendServicing {
 
     private(set) var status = SendStatus()
 
+    /// A send or a retry is being carried out. It outlasts the activity hold,
+    /// which goes at signing, so a network switch asks this as well.
+    var isBusy: Bool { sendsInFlight > 0 }
+    @ObservationIgnored private var sendsInFlight = 0
+
     #if DEBUG
     /// Debug-only screenshot hook: shows a status sheet with no send behind
     /// it. Called only for the seeded keyless wallet (`SendView`).
@@ -564,6 +569,8 @@ final class SendService: SendServicing {
             return .failure(.walletChanging)
         }
         defer { activityGuard.end(hold) }
+        sendsInFlight += 1
+        defer { sendsInFlight -= 1 }
         let stillCurrent = Self.reviewValidator(walletURL: walletStore.fileURL, networkReader: preferences.selectedNetworkReader(), review: review, isCurrent: isCurrent)
         // Nothing here is the user saying no, so nothing here ends quietly: an
         // unreadable wallet file and a wallet, network or draft that moved
@@ -798,6 +805,8 @@ final class SendService: SendServicing {
             return .failure(.walletChanging)
         }
         defer { activityGuard.end(hold) }
+        sendsInFlight += 1
+        defer { sendsInFlight -= 1 }
         guard let context = makeContext(for: snap) else {
             return .failure(.notInitialized)
         }

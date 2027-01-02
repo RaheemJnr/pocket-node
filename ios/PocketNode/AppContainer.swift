@@ -62,6 +62,9 @@ final class AppContainer {
     /// the sync stack, the key store and the auth gate.
     let send: SendService
 
+    /// The network switch: the Settings row and the restart screen.
+    let networkSwitch: NetworkSwitchModel
+
     /// The typed Send form, kept in memory across an app lock. Never persisted.
     let sendDrafts = SendDraftStore()
 
@@ -152,33 +155,25 @@ final class AppContainer {
         ProtectedDataMonitor.shared.refresh()
         let keyStore = walletKeyStore
         Task { _ = await keyStore.isInstallCleared }
+        // A launch that could not read the defaults missed a pending choice.
+        networkSwitch.refresh()
     }
 
     init() {
         Self.resetStateForTestingIfRequested()
 
         self.preferences = UserDefaultsPreferences()
-        Self.applyNetworkOverrideForTestingIfPresent(preferences: preferences)
         self.walletStore = WalletStore()
-        let pricePreferences = self.preferences
-        self.fiatPrice = Self.makeFiatPriceModel(
-            preferences: pricePreferences,
-            network: { pricePreferences.getSelectedNetwork() }
-        )
         // Installs that saved `wallet.json` before it was excluded from
         // backups get the flag on their next launch (`WalletStore.save` sets
         // it on every write from now on).
         walletStore.excludeFromBackup()
-        self.lightClient = LightClientService(network: preferences.getSelectedNetwork())
-        self.lightClientApi = UniffiLightClientApi()
-        self.sync = SyncService(
-            lightClient: self.lightClient,
-            api: self.lightClientApi,
-            preferences: self.preferences
-        )
+        let api = UniffiLightClientApi()
+        self.lightClientApi = api
+        (self.lightClient, self.sync) = Self.makeNodeStack(preferences: self.preferences, api: api)
+        self.fiatPrice = Self.makeFiatPriceModel(sync: self.sync, preferences: self.preferences)
         self.contacts = Self.makeContactBook(sync: self.sync, walletStore: self.walletStore)
         Self.resetContactsForTestingIfRequested(sync: self.sync)
-
         // Wallet event notifications. Built here, started by nothing: every
         // piece stays idle while the preference is off (the default).
         let poster = NotificationPoster()
@@ -345,6 +340,15 @@ final class AppContainer {
         let daoService = self.dao
         daoService.messageLocale = { [amountLocale] in amountLocale.current }
         daoService.journal = errorJournal
+        let sendService = self.send
+        self.networkSwitch = Self.makeNetworkSwitchModel(
+            sync: self.sync,
+            preferences: self.preferences,
+            walletStore: self.walletStore,
+            activityGuard: activityGuard,
+            isSendBusy: { sendService.isBusy },
+            isDaoBusy: { daoService.isBusy }
+        )
         self.walletSwitcher = WalletSwitcher(
             walletStore: walletStore,
             writeLock: writeLock,
@@ -382,14 +386,11 @@ final class AppContainer {
                 await syncForRemoval.applyMembershipChange(list, timeout: .seconds(30))
             },
             settle: { [launchGate] purging in await launchGate.settleRemovedWallets(purging: purging) },
-            daoShannons: { id in
-                let network = prefsForRemoval.getSelectedNetwork().name
-                let rows = (try? await syncForRemoval.daoCells.getActiveByWalletAndNetwork(walletId: id, network: network)) ?? []
-                return rows.reduce(Int64(0)) { $0 + $1.capacity }
+            runningNetworkHoldings: { id in
+                await syncForRemoval.runningNetworkHoldings(id)
             },
-            confirmingCount: { id in
-                let network = prefsForRemoval.getSelectedNetwork().name
-                return ((try? await syncForRemoval.pendingBroadcasts.getActive(walletId: id, network: network)) ?? []).count
+            otherNetworkHoldings: { id in
+                await syncForRemoval.otherNetworkHoldings(id)
             },
             // A removed account can be found again by discovery.
             resetParentCandidate: { parent, index in
@@ -480,6 +481,18 @@ final class AppContainer {
             lightClient: lightClient,
             fiatPrice: fiatPrice
         )
+    }
+
+    /// The app's fiat line, priced for the network the node runs on, not the
+    /// saved one, which can differ until the restart screen's close and reopen.
+    static func makeFiatPriceModel(
+        sync: SyncService,
+        preferences: UserDefaultsPreferences,
+        http: any PriceHttp = AppContainer.priceHttp(),
+        cache: any PriceCache = AppContainer.priceCache()
+    ) -> FiatPriceModel {
+        let running = sync.network
+        return makeFiatPriceModel(preferences: preferences, http: http, cache: cache, network: { running })
     }
 
     /// The one place the shared `PriceService` is wired. Building it makes no
@@ -581,7 +594,8 @@ final class AppContainer {
                 self?.backgroundRefresh.cancel()
                 self?.notificationPoster.removeAll()
             },
-            clearJournal: { [errorJournal] in errorJournal.clear() }
+            clearJournal: { [errorJournal] in errorJournal.clear() },
+            networkChoiceCleared: { [weak self] in self?.networkSwitch.refresh() }
         )
         #if DEBUG
         // UI tests only: the iOS 27 simulator fails the owner check at once
@@ -724,6 +738,66 @@ final class AppContainer {
         SendViewModel(
             service: send, amountLocale: amountLocale, contacts: contacts, drafts: sendDrafts,
             lightClient: lightClient, journal: errorJournal
+        )
+    }
+
+    /// The light client and the sync layer, on the network this launch runs.
+    /// A pending choice is applied first, before anything reads the network:
+    /// both, and every database, are fixed to it for the life of the process.
+    static func makeNodeStack(
+        preferences: UserDefaultsPreferences,
+        api: UniffiLightClientApi,
+        databaseDirectory: URL? = nil
+    ) -> (LightClientService, SyncService) {
+        preferences.promotePendingNetwork()
+        applyNetworkOverrideForTestingIfPresent(preferences: preferences)
+        let lightClient = LightClientService(network: preferences.getSelectedNetwork())
+        let sync = SyncService(
+            lightClient: lightClient,
+            api: api,
+            preferences: preferences,
+            databaseDirectory: databaseDirectory
+        )
+        return (lightClient, sync)
+    }
+
+    /// The one place the network switch is wired. Unfinished work is read
+    /// from the running network's database, for every listed wallet.
+    static func makeNetworkSwitchModel(
+        sync: SyncService,
+        preferences: UserDefaultsPreferences,
+        walletStore: WalletStore,
+        activityGuard: WalletActivityGuard,
+        isSendBusy: @escaping @MainActor () -> Bool,
+        isDaoBusy: @escaping @MainActor () -> Bool
+    ) -> NetworkSwitchModel {
+        var walletIds: @MainActor () -> [String]? = {
+            guard case .loaded(let list, _) = walletStore.loadState() else { return nil }
+            return list.records.map(\.id)
+        }
+        #if DEBUG
+        // `POCKETNODE_NETWORK_SWITCH_REFUSE_ON_CONFIRM=1` makes every read of
+        // the list after the first one fail, so a screen test can see the
+        // refusal that follows the confirmation.
+        if ProcessInfo.processInfo.environment["POCKETNODE_NETWORK_SWITCH_REFUSE_ON_CONFIRM"] == "1" {
+            let real = walletIds
+            var reads = 0
+            walletIds = {
+                reads += 1
+                return reads == 1 ? real() : nil
+            }
+        }
+        #endif
+        return NetworkSwitchModel(
+            running: sync.network,
+            preferences: preferences,
+            activityGuard: activityGuard,
+            isSendBusy: isSendBusy,
+            isDaoBusy: isDaoBusy,
+            walletIds: walletIds,
+            // The model asks about the running network, which is the one the
+            // sync layer's database holds.
+            hasUnfinishedWork: { id, _ in try await sync.hasUnfinishedWork(walletId: id) }
         )
     }
 
@@ -1145,9 +1219,20 @@ final class AppContainer {
         try? KeychainStore(service: KeychainPinStore.defaultService).deleteAll()
         try? WalletStore().delete()
         InstallMarker().clearForTesting()
-        // A fresh device has not been asked about wallet notifications.
-        UserDefaultsPreferences().resetEventNotifications()
+        resetPreferencesForTesting(UserDefaultsPreferences())
         AppDirectories.removeOfflineDataForTesting()
         #endif
     }
+
+    #if DEBUG
+    /// The saved settings a fresh device would not have.
+    static func resetPreferencesForTesting(_ preferences: UserDefaultsPreferences) {
+        // A fresh device has not been asked about wallet notifications.
+        preferences.resetEventNotifications()
+        preferences.clearPendingNetwork()
+        // Each wallet's sync mode and flags, on both networks: the seeded
+        // wallet's id is the same in every run.
+        preferences.clearAllWalletSettings()
+    }
+    #endif
 }

@@ -110,7 +110,8 @@ final class LocalWalletResetTests: XCTestCase {
     private func makeReset(
         keyStore: WalletKeyStore? = nil,
         protectedData: Bool = true,
-        lockTimeout: Duration = .seconds(10)
+        lockTimeout: Duration = .seconds(10),
+        networkChoiceCleared: @escaping @MainActor () -> Void = {}
     ) -> LocalWalletReset {
         LocalWalletReset(
             walletStore: walletStore,
@@ -125,6 +126,7 @@ final class LocalWalletResetTests: XCTestCase {
             clearMemory: { [weak self] in self?.memoryClears += 1 },
             cancelBackground: { [weak self] in self?.backgroundCancels += 1 },
             clearJournal: { [weak self] in self?.journal?.clear() },
+            networkChoiceCleared: networkChoiceCleared,
             lockTimeout: lockTimeout
         )
     }
@@ -193,6 +195,38 @@ final class LocalWalletResetTests: XCTestCase {
         // And the launch lands on Welcome.
         let destination = await makeGate().launchDestination
         XCTAssertEqual(destination, .onboarding(.welcome))
+    }
+
+    func testTheEraseDropsAPendingNetworkSwitch() async throws {
+        try await makeTwoWallets()
+        preferences.setPendingNetwork(.mainnet)
+
+        try? await makeReset(protectedData: false).eraseEverything()
+        XCTAssertEqual(preferences.getPendingNetwork(), NetworkType.mainnet)
+
+        try await makeReset().eraseEverything()
+
+        XCTAssertNil(preferences.getPendingNetwork())
+    }
+
+    /// The switch model's copy follows the saved one even when the PIN step
+    /// after it throws.
+    func testTheSwitchModelForgetsTheChoiceWhenThePinStepFails() async throws {
+        try await makeTwoWallets()
+        preferences.setPendingNetwork(.mainnet)
+        let model = NetworkSwitchModel(
+            running: .testnet, preferences: preferences, activityGuard: WalletActivityGuard(),
+            walletIds: { [] }, hasUnfinishedWork: { _, _ in false }
+        )
+        XCTAssertEqual(model.pending, NetworkType.mainnet)
+        let keychain = keyKeychain!
+        data.duringDataErase = {
+            try? keychain.set(Data([1]), account: WalletKeyAccount.envelope(for: WalletKeyID("Z9")!))
+        }
+
+        await assertEraseFails(makeReset(networkChoiceCleared: { model.refresh() }), .pinRemains)
+
+        XCTAssertNil(model.pending)
     }
 
     /// The journal's entries are about the erased wallets. A run refused
