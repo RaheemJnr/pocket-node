@@ -127,13 +127,26 @@ struct SendError: Error, Equatable {
     /// wallet, network or draft moved. Not a failed transaction, so the alert
     /// does not say "Transaction Failed".
     let isStopped: Bool
+    /// Untranslated, fixed words for the error journal when there is no
+    /// ``detail``: ``message`` is in the user's language.
+    let reason: String?
 
-    init(message: String, detail: String? = nil, isCancellation: Bool = false, isStopped: Bool = false) {
+    init(
+        message: String,
+        detail: String? = nil,
+        isCancellation: Bool = false,
+        isStopped: Bool = false,
+        reason: String? = nil
+    ) {
         self.message = message
         self.detail = detail
         self.isCancellation = isCancellation
         self.isStopped = isStopped
+        self.reason = reason
     }
+
+    /// What the error journal records. Never ``message``.
+    var journalReason: String { detail ?? reason ?? "send failed with no detail" }
 
     /// The user dismissed an authentication prompt.
     static let cancelled = SendError(message: "", detail: nil, isCancellation: true)
@@ -141,25 +154,55 @@ struct SendError: Error, Equatable {
     /// Face ID or the PIN did not complete and the user did not cancel it
     /// (the system or app cancelled the prompt, or the app locked). Never
     /// silent: the user is told to try again.
-    static var interrupted: SendError { SendError(message: AuthCopy.interrupted) }
+    static var interrupted: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: AuthCopy.interrupted, reason: "authentication interrupted")
+    }
 
     /// The system prompt was shown and then failed (face not recognised,
     /// locked out). Never silent, and not worded as an interruption.
-    static var verificationFailed: SendError { SendError(message: AuthCopy.verificationFailed) }
+    static var verificationFailed: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: AuthCopy.verificationFailed, reason: "authentication failed")
+    }
 
     /// The wallet, network or draft moved while the send was starting or
     /// waiting on authentication. Nothing was sent.
-    static var changedWhileSending: SendError { SendError(message: SendCopy.changedWhileSending, isStopped: true) }
+    static var changedWhileSending: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.changedWhileSending, isStopped: true, reason: "wallet, network or draft changed while sending")
+    }
 
     /// `wallet.json` could not be read, so the send could not be confirmed to
     /// still be for the wallet that was reviewed. Nothing was sent.
-    static var walletUnreadable: SendError { SendError(message: SendCopy.walletUnreadable, isStopped: true) }
+    static var walletUnreadable: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.walletUnreadable, isStopped: true, reason: "wallet file could not be read")
+    }
 
     /// A wallet change is under way, so no payment starts.
-    static var walletChanging: SendError { SendError(message: SendCopy.walletChanging, isStopped: true) }
+    static var walletChanging: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.walletChanging, isStopped: true, reason: "a wallet change is under way")
+    }
 
     /// A retry for a wallet that is not the active one.
-    static var switchBack: SendError { SendError(message: SendCopy.switchBack) }
+    static var switchBack: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.switchBack, reason: "retry for a wallet that is not active")
+    }
+
+    /// No wallet, or no context to build from.
+    static var notInitialized: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.walletNotInitialized, reason: "wallet not initialized")
+    }
+
+    /// The payment asked for does not make a valid one.
+    static var invalidPayment: SendError {
+        // i18n-allow: a raw reason for the error journal, not shown on screen
+        SendError(message: SendCopy.invalidPayment, reason: "invalid payment")
+    }
 }
 
 /// What the Send screen needs from the send layer.
@@ -465,7 +508,7 @@ final class SendService: SendServicing {
 
     func maxSendableShannons(recipientAddress: String?) async throws -> Int64 {
         guard let from = fromAddress, let context = makeContext() else {
-            throw SendError(message: SendCopy.walletNotInitialized)
+            throw SendError.notInitialized
         }
         let largest = try await pipeline.maxSendable(ctx: context, fromAddress: from, recipientAddress: recipientAddress)
         return largest.int64Value
@@ -473,7 +516,7 @@ final class SendService: SendServicing {
 
     func spendable() async throws -> SpendableAmount {
         guard let from = fromAddress, let context = makeContext() else {
-            throw SendError(message: SendCopy.walletNotInitialized)
+            throw SendError.notInitialized
         }
         let summary = try await pipeline.spendableSummary(ctx: context, fromAddress: from)
         return SpendableAmount(shannons: summary.shannons, hasPending: summary.hasPending)
@@ -481,13 +524,13 @@ final class SendService: SendServicing {
 
     func maxAmountKeepingChange(recipientAddress: String) async throws -> Int64 {
         guard let from = fromAddress, let context = makeContext() else {
-            throw SendError(message: SendCopy.walletNotInitialized)
+            throw SendError.notInitialized
         }
         return try await pipeline.maxAmountKeepingChange(ctx: context, fromAddress: from, recipientAddress: recipientAddress).int64Value
     }
 
     func preview(from: String, recipients: [RecipientOutput]) async throws -> TransferPlan {
-        guard let context = makeContext() else { throw SendError(message: SendCopy.walletNotInitialized) }
+        guard let context = makeContext() else { throw SendError.notInitialized }
         return try await pipeline.previewTransfer(
             ctx: context,
             fromAddress: from,
@@ -503,10 +546,10 @@ final class SendService: SendServicing {
         amount: Int64,
         expectedFee: Int64
     ) async -> Result<String, SendError> {
-        guard let walletId else { return .failure(SendError(message: SendCopy.walletNotInitialized)) }
+        guard let walletId else { return .failure(.notInitialized) }
         guard let review = try? ReviewedTransfer(walletId: walletId, fromAddress: from, network: network,
             recipients: [RecipientOutput(address: to, amountShannons: amount)], feeShannons: expectedFee,
-            generation: 0, isBulk: false) else { return .failure(SendError(message: SendCopy.invalidPayment)) }
+            generation: 0, isBulk: false) else { return .failure(.invalidPayment) }
         return await sendReviewed(review, isCurrent: { true })
     }
 
@@ -538,7 +581,7 @@ final class SendService: SendServicing {
             return .failure(.changedWhileSending)
         }
         guard let context = makeContext(for: snap) else {
-            return .failure(SendError(message: SendCopy.walletNotInitialized))
+            return .failure(.notInitialized)
         }
         // No `lockGeneration` check around this, unlike the phrase reveal: the
         // user approved this send, so it finishes even if the app locks while
@@ -756,7 +799,7 @@ final class SendService: SendServicing {
         }
         defer { activityGuard.end(hold) }
         guard let context = makeContext(for: snap) else {
-            return .failure(SendError(message: SendCopy.walletNotInitialized))
+            return .failure(.notInitialized)
         }
         let turn = UUID()
         currentTurn = turn

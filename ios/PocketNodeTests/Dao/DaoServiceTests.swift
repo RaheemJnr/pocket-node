@@ -134,6 +134,84 @@ final class DaoServiceTests: XCTestCase {
         XCTAssertNil(service.claims.inFlight)
     }
 
+    func testARefusalIsNotedInTheErrorJournalAndASentOperationIsNot() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let journal = ErrorJournal(
+            storage: FileJournalStorage(url: file).journalStorage, clock: SystemClock.shared,
+            logger: NSLogLogger(), timeZone: DeviceTimeZoneOffset()
+        )
+        service.journal = journal
+
+        _ = await service.withdraw(deposited)
+        XCTAssertTrue(journal.entries().isEmpty)
+
+        feed.preflightError = FakeFeedError(message: DaoGateway.companion.ALREADY_UNLOCKED_MESSAGE)
+        _ = await service.unlock(unlockable)
+
+        XCTAssertEqual(journal.entries().map(\.tag), ["dao"])
+    }
+
+    /// A journal over a temporary file, attached to the service.
+    private func attachJournal() -> ErrorJournal {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+        let journal = ErrorJournal(
+            storage: FileJournalStorage(url: file).journalStorage, clock: SystemClock.shared,
+            logger: NSLogLogger(), timeZone: DeviceTimeZoneOffset()
+        )
+        service.journal = journal
+        return journal
+    }
+
+    /// The journal holds the raw reason, never the translated sentence.
+    func testEveryPreflightAndConflictRefusalRecordsTheRawReason() async {
+        let journal = attachJournal()
+        feed.preflightError = FakeFeedError(message: "unlock preflight: header not found")
+        _ = await service.unlock(unlockable)
+        feed.preflightError = nil
+
+        feed.conflictAnswers = [.failure(FakeFeedError(message: "pending_broadcasts read failed"))]
+        let checkFailed = await service.withdraw(deposited)
+        XCTAssertEqual(checkFailed, .refused(DaoCopy.conflictCheckFailed))
+
+        feed.conflictAnswers = [.success(DaoConflict.companion.RESERVED_MESSAGE)]
+        _ = await service.withdraw(deposited)
+
+        feed.depositPreflightError = FakeFeedError(message: "Dust change refused: this DAO deposit would leave a little")
+        _ = await service.deposit(amount: 150 * DaoFixtures.ckb)
+
+        XCTAssertEqual(journal.entries().map(\.message), [
+            "unlock preflight: header not found",
+            "pending_broadcasts read failed",
+            DaoConflict.companion.RESERVED_MESSAGE,
+            "Dust change refused: this DAO deposit would leave a little",
+        ])
+    }
+
+    func testAFailedBroadcastRecordsTheRawReasonRedacted() async {
+        let journal = attachJournal()
+        feed.operationResult = .failure(FakeFeedError(message: "PoolRejected: Insufficient balance. Need 45000100000, have 40000000000"))
+
+        let result = await service.withdraw(deposited)
+
+        guard case .failed = result else { return XCTFail("expected a failure, got \(result)") }
+        XCTAssertEqual(journal.entries().map(\.tag), ["dao"])
+        XCTAssertEqual(
+            journal.entries().map(\.message),
+            ["PoolRejected: Insufficient balance. Need [amount], have [amount]"]
+        )
+    }
+
+    func testAFailedDeepRescanIsRecordedRaw() async {
+        let journal = attachJournal()
+        feed.rescanResult = .failure(FakeFeedError(message: "Light client refused script registration"))
+
+        _ = await service.rescan()
+
+        XCTAssertEqual(journal.entries().map(\.message), ["Light client refused script registration"])
+    }
+
     func testADepositWhoseChangeWouldBeDustIsRefusedBeforeAnyPrompt() async {
         // 1000 CKB held as two 500 CKB cells, one of them not spendable right
         // now: the builder's dry run picks the other and is left with about

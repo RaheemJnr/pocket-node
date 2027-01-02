@@ -33,6 +33,18 @@ enum NodeStatusCopy {
     static var sectionLastError: String {
         String(localized: "node.section_last_error", defaultValue: "Last error", comment: "Node status section header")
     }
+    static var sectionAppErrors: String {
+        String(localized: "node.section_app_errors", defaultValue: "App errors", comment: "Node status section header: failures the app recorded")
+    }
+    static var appErrorsEmpty: String {
+        String(localized: "node.app_errors_empty", defaultValue: "No app errors recorded", comment: "Node status: shown when no app error has been recorded")
+    }
+    static var appErrorsCopyAll: String {
+        String(localized: "node.app_errors_copy_all", defaultValue: "Copy all", comment: "Node status button that copies every recorded app error")
+    }
+    static var appErrorsClear: String {
+        String(localized: "node.app_errors_clear", defaultValue: "Clear", comment: "Node status button that deletes the recorded app errors")
+    }
     static var start: String {
         String(localized: "node.start", defaultValue: "Start", comment: "Node status button that starts the light client")
     }

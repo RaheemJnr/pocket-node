@@ -85,7 +85,7 @@ final class MultiWalletHardeningTests: XCTestCase {
         LocalWalletReset(
             walletStore: walletStore, walletKeyStore: keyStore, keyKeychain: keyKeychain, pinKeychain: pinKeychain,
             preferences: preferences, auth: gate.auth, data: data, writeLock: lock,
-            protectedDataAvailable: { true }, clearMemory: {}
+            protectedDataAvailable: { true }, clearMemory: {}, clearJournal: {}
         )
     }
 

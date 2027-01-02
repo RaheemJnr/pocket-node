@@ -16,8 +16,8 @@ protocol LocalWalletDataErasing: AnyObject {
 ///
 /// Erased: every wallet record and pending add, every key envelope and the
 /// Secure Enclave keys, the wallets' local database rows, their per-wallet
-/// sync settings, the PIN with its lockout counters, and the biometric
-/// opt-in. Kept: the reinstall marker (``InstallMarker``, hazard 9), the
+/// sync settings, the app error journal, the PIN with its lockout counters,
+/// and the biometric opt-in. Kept: the reinstall marker (``InstallMarker``, hazard 9), the
 /// light client's chain data, and contacts.
 ///
 /// ## Order
@@ -84,6 +84,8 @@ final class LocalWalletReset {
     /// refresh and processing tasks) and every shown or pending wallet
     /// notification: there is nothing left to run them for.
     private let cancelBackground: @MainActor () -> Void
+    /// Empties the app error journal: its entries are about the erased wallets.
+    private let clearJournal: @MainActor () -> Void
     private let lockTimeout: Duration
 
     init(
@@ -98,6 +100,7 @@ final class LocalWalletReset {
         protectedDataAvailable: @escaping @MainActor () -> Bool = { ProtectedDataMonitor.shared.isAvailable },
         clearMemory: @escaping @MainActor () -> Void,
         cancelBackground: @escaping @MainActor () -> Void = {},
+        clearJournal: @escaping @MainActor () -> Void,
         lockTimeout: Duration = .seconds(10)
     ) {
         self.walletStore = walletStore
@@ -111,6 +114,7 @@ final class LocalWalletReset {
         self.protectedDataAvailable = protectedDataAvailable
         self.clearMemory = clearMemory
         self.cancelBackground = cancelBackground
+        self.clearJournal = clearJournal
         self.lockTimeout = lockTimeout
     }
 
@@ -185,6 +189,7 @@ final class LocalWalletReset {
         // 3. Data. Best effort: rows left behind are keyed by ids that never
         // return.
         await data.eraseLocalData()
+        clearJournal()
 
         // 4. The PIN, last, and only once it provably guards nothing.
         if KeychainPinStore.pinPresence(keychain: pinKeychain) != .absent {

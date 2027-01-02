@@ -342,13 +342,19 @@ final class SendViewModel {
     /// keep it across (a test of the form alone). Memory only.
     private let drafts: SendDraftStore?
 
+    /// Where a failed send is noted for a bug report, nil in the tests of the
+    /// form alone.
+    private let journal: ErrorJournal?
+
     init(
         service: any SendServicing,
         amountLocale: AmountLocaleStore,
         contacts: (any ContactBook)? = nil,
         drafts: SendDraftStore? = nil,
-        lightClient: LightClientService? = nil
+        lightClient: LightClientService? = nil,
+        journal: ErrorJournal? = nil
     ) {
+        self.journal = journal
         self.lightClient = lightClient
         self.service = service
         self.amountLocale = amountLocale
@@ -1042,6 +1048,7 @@ final class SendViewModel {
             persistDraft()
             // A dismissed Face ID or PIN prompt is an answer, not a failure.
             guard !error.isCancellation else { return }
+            journal?.record(tag: "send", message: error.journalReason)
             // Retry re-broadcasts the ORIGINAL signed bytes, so it is offered
             // only when there is a hash to re-broadcast. A send that failed at
             // authentication, at the key, or during the build never reached a
@@ -1068,6 +1075,7 @@ final class SendViewModel {
         alert = nil
         let result = await service.retry(txHash: hash, walletId: walletId)
         if case let .failure(error) = result, !error.isCancellation {
+            journal?.record(tag: "send", message: error.journalReason)
             alert = SendAlert(message: error.message, detail: error.detail, canRetry: false)
         }
     }

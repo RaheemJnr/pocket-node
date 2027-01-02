@@ -59,7 +59,7 @@ final class ForgotPinViewModelTests: XCTestCase {
             walletStore: walletStore, walletKeyStore: keyStore, keyKeychain: keyKeychain, pinKeychain: pinKeychain,
             preferences: UserDefaultsPreferences(defaults: defaults), auth: gate.auth,
             data: FakeWalletDataEraser(keychain: keyKeychain), writeLock: lock,
-            protectedDataAvailable: { protectedData }, clearMemory: {}
+            protectedDataAvailable: { protectedData }, clearMemory: {}, clearJournal: {}
         )
         return ForgotPinViewModel(
             reset: reset,

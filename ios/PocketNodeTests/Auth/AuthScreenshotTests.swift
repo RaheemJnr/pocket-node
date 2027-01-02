@@ -84,7 +84,7 @@ final class AuthScreenshotTests: XCTestCase {
             auth: auth,
             data: FakeWalletDataEraser(keychain: keychain),
             writeLock: WalletWriteLock(),
-            clearMemory: {}
+            clearMemory: {}, clearJournal: {}
         )
         let model = ForgotPinViewModel(reset: reset, onFinished: { _ in })
 
