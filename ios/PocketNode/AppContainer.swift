@@ -941,17 +941,27 @@ final class AppContainer {
     func makeActivityViewModel() -> ActivityViewModel? {
         guard let record = walletStore.load(), let service = makeActivityService() else { return nil }
         let walletId = record.id
-        return ActivityViewModel(source: service, amountLocale: amountLocale, onRetry: { [send] hash in
+        return ActivityViewModel(source: service, amountLocale: amountLocale, onRetry: { [send, errorJournal] hash in
             // The outcome goes back to the list, which raises an alert for a
             // retry that did not go out. A dismissed auth prompt is an answer,
             // not a failure, and stays silent as it does on the Send screen.
-            switch await send.retry(txHash: hash, walletId: walletId) {
-            case .success:
-                return nil
-            case .failure(let error):
-                return error.isCancellation ? nil : error.message
-            }
+            await Self.retryOutcome(await send.retry(txHash: hash, walletId: walletId), journal: errorJournal)
         })
+    }
+
+    /// What a retry from Activity tells the list: nil when it went out or the
+    /// user dismissed the prompt, else the message for the alert. A real
+    /// failure is also journaled, as a retry from the Send screen is, so Node
+    /// Status shows it whichever screen the retry came from.
+    static func retryOutcome(_ result: Result<String, SendError>, journal: ErrorJournal?) -> String? {
+        switch result {
+        case .success:
+            return nil
+        case .failure(let error):
+            if error.isCancellation { return nil }
+            journal?.record(tag: "send", message: error.journalReason)
+            return error.message
+        }
     }
 
     /// Hands the sync layer this device's wallet list, if there is one.

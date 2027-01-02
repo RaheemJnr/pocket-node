@@ -60,6 +60,18 @@ final class ErrorJournalWiringTests: XCTestCase {
         XCTAssertTrue(journal.entries().isEmpty)
     }
 
+    func testAFailedRetryFromActivityIsRecordedAndACancelledOneIsNot() {
+        let failed = SendError(message: "shown on screen", detail: "PoolRejectedRBF")
+
+        XCTAssertEqual(AppContainer.retryOutcome(.failure(failed), journal: journal), "shown on screen")
+        XCTAssertNil(AppContainer.retryOutcome(.failure(.cancelled), journal: journal))
+        XCTAssertNil(AppContainer.retryOutcome(.success(SendFixtures.txHash), journal: journal))
+
+        let entries = makeJournal().entries()
+        XCTAssertEqual(entries.map(\.tag), ["send"])
+        XCTAssertEqual(entries.map(\.message), ["PoolRejectedRBF"])
+    }
+
     func testAnAddressInAMessageIsRedacted() async throws {
         let address = SendFixtures.testnetAddress
         await sendAndConfirm(.failure(SendError(message: "Could not send", detail: "rejected for \(address)")))
