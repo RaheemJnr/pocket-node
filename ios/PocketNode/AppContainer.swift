@@ -589,13 +589,13 @@ final class AppContainer {
                 self?.restoreHintHandoff.clear()
                 self?.dropRestoreHintExport()
             },
-            networkChoiceCleared: { [weak self] in self?.networkSwitch.refresh() },
             // Queued launches and every shown or pending wallet notification.
             cancelBackground: { [weak self] in
                 self?.backgroundRefresh.cancel()
                 self?.notificationPoster.removeAll()
             },
-            clearJournal: { [errorJournal] in errorJournal.clear() }
+            clearJournal: { [errorJournal] in errorJournal.clear() },
+            networkChoiceCleared: { [weak self] in self?.networkSwitch.refresh() }
         )
         #if DEBUG
         // UI tests only: the iOS 27 simulator fails the owner check at once
